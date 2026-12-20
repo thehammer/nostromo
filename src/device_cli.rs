@@ -117,13 +117,7 @@ fn last_seen(d: &DeviceSummary, now: DateTime<Utc>) -> String {
 }
 
 fn kind_name(d: &DeviceSummary) -> &'static str {
-    match d.kind {
-        crate::ipc::devices::DeviceKind::Iphone => "iPhone",
-        crate::ipc::devices::DeviceKind::Ipad => "iPad",
-        crate::ipc::devices::DeviceKind::Watch => "Apple Watch",
-        crate::ipc::devices::DeviceKind::Satellite => "Mac",
-        crate::ipc::devices::DeviceKind::Unknown => "Device",
-    }
+    d.kind.rules().label
 }
 
 /// Whether a device's token is secure: `Secure` (minted or replaced over TLS
@@ -962,6 +956,35 @@ mod tests {
         let future_row = text.lines().find(|l| l.contains("Newcomer")).unwrap();
         assert!(future_row.contains("Device"), "{text}");
         assert!(!future_row.contains("Apple Watch"), "{text}");
+    }
+
+    #[test]
+    fn an_apple_tv_is_listed_as_an_apple_tv_on_the_view_tier() {
+        let now = Utc::now();
+        let mut tv = summary("Living Room", DeviceKind::AppleTv);
+        tv.tier = Some(crate::ipc::act::ActTier::Watch);
+        assert_eq!(kind_name(&tv), "Apple TV");
+        let text = format_device_list(&[tv], &[], false, now);
+        let row = text.lines().find(|l| l.contains("Living Room")).unwrap();
+        assert!(row.contains("Apple TV"), "{text}");
+        assert!(
+            !row.contains("Apple Watch") && !row.contains("iPhone") && !row.contains("Mac"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn every_kind_is_named_the_way_the_cli_always_has() {
+        for (kind, name) in [
+            (DeviceKind::Iphone, "iPhone"),
+            (DeviceKind::Ipad, "iPad"),
+            (DeviceKind::Watch, "Apple Watch"),
+            (DeviceKind::Satellite, "Mac"),
+            (DeviceKind::AppleTv, "Apple TV"),
+            (DeviceKind::Unknown, "Device"),
+        ] {
+            assert_eq!(kind_name(&summary("x", kind)), name, "{kind:?}");
+        }
     }
 
     #[test]

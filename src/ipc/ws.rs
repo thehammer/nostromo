@@ -44,7 +44,7 @@ use super::codec::read_frame;
 use super::decisions::DecisionRegistry;
 use super::device_hub::{DeviceHub, HubSlot};
 use super::devices::{
-    hash_token, DeviceKind, DeviceStanding, RevokedBy, SatelliteAdmin, TokenCheck,
+    hash_token, DeviceStanding, KindTransport, RevokedBy, SatelliteAdmin, TokenCheck,
 };
 use super::peer::SensitiveTags;
 use super::protocol::{ClientMsg, ServerMsg, MAX_FRAME_LEN, MIN_CLIENT_VERSION, PROTOCOL_VERSION};
@@ -526,8 +526,14 @@ async fn serve(
             return Err(too_many_requests());
         }
         let decided = match token.map(|t| presenter.present_token(t, secure, Some(ip))) {
-            // A watch's token is for the HTTP path only: no live session.
-            Some(TokenCheck::Active { id }) if registry.kind_of(&id) == Some(DeviceKind::Watch) => {
+            // A watch's token is for the HTTP path only: no live session. A kind
+            // with no transport at all (an Apple TV, an unknown kind) is turned
+            // away by `DeviceRegistry::admit`, which reads the same table.
+            Some(TokenCheck::Active { id })
+                if registry
+                    .kind_of(&id)
+                    .is_some_and(|k| k.rules().transport == KindTransport::WatchHttp) =>
+            {
                 Admission::Rejected("not_paired")
             }
             Some(TokenCheck::Active { id }) => {

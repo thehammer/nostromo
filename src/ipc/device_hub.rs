@@ -17,8 +17,8 @@ use tracing::{info, warn};
 
 use super::act::{ActAlert, ActTierChange};
 use super::devices::{
-    ActGrantError, ConfirmOutcome, DeviceKind, DeviceRegistry, Egress, PairRefusedReason,
-    RevokeError, RevokedBy, SatelliteAdmin, Secret,
+    ActGrantError, ConfirmOutcome, DeviceKind, DeviceRegistry, Egress, KindTransport,
+    PairRefusedReason, RevokeError, RevokedBy, SatelliteAdmin, Secret,
 };
 use super::pairing::{CheckAnswer, PairingTable, RotationClass, RotationRefused};
 use super::peer::PeerTrust;
@@ -1522,10 +1522,10 @@ impl DeviceHub {
     fn card_eligible(&self, host: &str, device_id: &str) -> bool {
         self.registry.act_key(device_id).is_some()
             && self.host_accepts_decisions(host, device_id)
-            && self
-                .registry
-                .kind_of(device_id)
-                .is_some_and(|k| matches!(k, DeviceKind::Iphone | DeviceKind::Ipad))
+            && self.registry.kind_of(device_id).is_some_and(|k| {
+                let r = k.rules();
+                r.transport == KindTransport::WebSocket && r.may_receive_approval_cards
+            })
     }
 
     /// Write the cards held (`host`'s alone when given) to the Act devices they
@@ -1783,7 +1783,7 @@ impl DeviceHub {
         let holds_act = self
             .registry
             .kind_of(device_id)
-            .is_some_and(DeviceKind::is_phone_or_ipad);
+            .is_some_and(|k| k.rules().may_mint_watch_pairing);
         let Some(key) = self.registry.act_key(device_id).filter(|_| holds_act) else {
             return refuse(ActRefusal::NotAct);
         };

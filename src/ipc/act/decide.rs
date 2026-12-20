@@ -158,7 +158,7 @@ pub fn device_may_answer_decision(
         && facts.stays_on_host.is_none()
         && holds_act_now
         && accepted_by_host
-        && matches!(kind, DeviceKind::Iphone | DeviceKind::Ipad)
+        && kind.rules().may_answer_decisions
 }
 
 /// Where a focus's open decisions stand for one device on this Mac: the answer of

@@ -336,11 +336,15 @@ fn extras_redacted(extras: &[CardExtra]) -> Vec<CardExtra> {
 /// an extra or makes the card Deny-only. Every other path that offers an Allow
 /// goes through here.
 pub fn deny_only_for(kind: DeviceKind, req: &ApprovalRequestWire) -> Option<DenyOnly> {
+    // A kind that may not be sent cards is never offered an Allow.
+    if !kind.rules().may_receive_approval_cards {
+        return Some(DenyOnly::StaysOnHost);
+    }
     let extras = rules::bash_extras(req);
     if let Some(why) = phone_deny_only(req, &extras) {
         return Some(why);
     }
-    if kind == DeviceKind::Watch
+    if kind.rules().wrist_limits
         && over_wrist_limit(&WristView {
             tool_name: &req.tool_name,
             has_preview: req.preview.is_some(),

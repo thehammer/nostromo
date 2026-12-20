@@ -42,6 +42,12 @@ pub enum DeviceKind {
     Watch,
     /// A managed Mac that dials out to this daemon (W10).
     Satellite,
+    /// An Apple TV showing the dashboard. Reserved: it can be listed and
+    /// revoked and nothing else until its own slices turn on a transport. Its
+    /// tier is fixed at View and every state-changing verb is refused (a rule,
+    /// not a missing button).
+    #[serde(rename = "appletv")]
+    AppleTv,
     /// A kind a newer daemon adds. It may be listed and revoked and nothing
     /// else: never a phone, never sent a card, never able to hold Act or to be
     /// replaced by a pairing.
@@ -49,34 +55,140 @@ pub enum DeviceKind {
     Unknown,
 }
 
+/// How a kind reaches the daemon. Admission on the WebSocket listener and on
+/// `/v1/watch/*` reads this.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KindTransport {
+    /// The paired WebSocket listener (a phone, an iPad).
+    WebSocket,
+    /// The watch's HTTP surface, `/v1/watch/*`.
+    WatchHttp,
+    /// The satellite's uplink.
+    Uplink,
+    /// No transport: the kind is admitted nowhere.
+    None,
+}
+
+/// Everything the daemon decides from a device's kind, in one place. No kind is
+/// decided anywhere else: add a kind by adding a row to [`DeviceKind::rules`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KindRules {
+    /// Shown in device lists, revocable, last-seen, and shown a tier.
+    pub listed: bool,
+    /// May be raised to Act.
+    pub may_hold_act: bool,
+    /// Which door the kind comes in by.
+    pub transport: KindTransport,
+    /// May mint a watch pairing code.
+    pub may_mint_watch_pairing: bool,
+    /// May be sent approval cards.
+    pub may_receive_approval_cards: bool,
+    /// Refused every state-changing verb whatever its tier (see
+    /// `peer::kind_allows`).
+    pub read_only: bool,
+    /// A wrist: narrower approval limits, never answers a decision, no queue edits.
+    pub wrist_limits: bool,
+    /// May send messages (and pictures) to a session, and is named as the sender.
+    pub may_send_messages: bool,
+    /// May answer an open decision.
+    pub may_answer_decisions: bool,
+    /// The word the CLI and the Mac use for the kind.
+    pub label: &'static str,
+}
+
 impl DeviceKind {
+    /// The one table of what each kind may do. Exhaustive: a new kind does not
+    /// compile until it has a row.
+    pub const fn rules(self) -> KindRules {
+        const BASE: KindRules = KindRules {
+            listed: false,
+            may_hold_act: false,
+            transport: KindTransport::None,
+            may_mint_watch_pairing: false,
+            may_receive_approval_cards: false,
+            read_only: false,
+            wrist_limits: false,
+            may_send_messages: false,
+            may_answer_decisions: false,
+            label: "Device",
+        };
+        match self {
+            DeviceKind::Iphone => KindRules {
+                listed: true,
+                may_hold_act: true,
+                transport: KindTransport::WebSocket,
+                may_mint_watch_pairing: true,
+                may_receive_approval_cards: true,
+                may_send_messages: true,
+                may_answer_decisions: true,
+                label: "iPhone",
+                ..BASE
+            },
+            DeviceKind::Ipad => KindRules {
+                listed: true,
+                may_hold_act: true,
+                transport: KindTransport::WebSocket,
+                may_mint_watch_pairing: true,
+                may_receive_approval_cards: true,
+                may_send_messages: true,
+                may_answer_decisions: true,
+                label: "iPad",
+                ..BASE
+            },
+            DeviceKind::Watch => KindRules {
+                listed: true,
+                may_hold_act: true,
+                transport: KindTransport::WatchHttp,
+                may_receive_approval_cards: true,
+                wrist_limits: true,
+                label: "Apple Watch",
+                ..BASE
+            },
+            DeviceKind::Satellite => KindRules {
+                transport: KindTransport::Uplink,
+                label: "Mac",
+                ..BASE
+            },
+            // Transport `None` until the TV's own slice 1 gives it one.
+            DeviceKind::AppleTv => KindRules {
+                listed: true,
+                read_only: true,
+                label: "Apple TV",
+                ..BASE
+            },
+            DeviceKind::Unknown => KindRules {
+                read_only: true,
+                ..BASE
+            },
+        }
+    }
+
     pub fn is_satellite(self) -> bool {
-        self == DeviceKind::Satellite
+        matches!(self.rules().transport, KindTransport::Uplink)
     }
 
-    /// A phone, an iPad or a watch: listed, revocable, last-seen, read through
-    /// the sharing rules. Never a satellite and never an unknown kind.
+    /// Listed, revocable and last-seen (a phone, an iPad, a watch, an Apple TV).
+    /// Never a satellite and never an unknown kind.
     pub fn is_device(self) -> bool {
-        matches!(
-            self,
-            DeviceKind::Iphone | DeviceKind::Ipad | DeviceKind::Watch
-        )
+        self.rules().listed
     }
 
-    /// May a device of this kind be raised to Act? A phone, an iPad or a watch
-    /// (the watch's grant is the phone's, with its own key).
+    /// May a device of this kind be raised to Act?
     pub fn can_hold_act(self) -> bool {
-        matches!(
-            self,
-            DeviceKind::Iphone | DeviceKind::Ipad | DeviceKind::Watch
-        )
+        self.rules().may_hold_act
     }
 
-    /// A phone or an iPad: the kinds that hold a WebSocket session, that a
-    /// WebSocket `Pair` makes, and that may mint a watch pairing. Never a
-    /// watch (HTTP only), a satellite or an unknown kind.
+    /// A kind that holds a WebSocket session (a phone, an iPad).
     pub fn is_phone_or_ipad(self) -> bool {
-        matches!(self, DeviceKind::Iphone | DeviceKind::Ipad)
+        matches!(self.rules().transport, KindTransport::WebSocket)
+    }
+
+    /// A kind the WebSocket listener admits: a phone, an iPad or a satellite.
+    fn holds_session(self) -> bool {
+        matches!(
+            self.rules().transport,
+            KindTransport::WebSocket | KindTransport::Uplink
+        )
     }
 }
 
@@ -449,6 +561,12 @@ impl DeviceRecord {
         self.revoked_at.is_none()
     }
 
+    /// An Act grant counts only for a kind that may hold one: a hand-edited
+    /// record for a kind fixed at View stays at View.
+    fn holds_act(&self) -> bool {
+        self.act.is_some() && self.kind.can_hold_act()
+    }
+
     fn summary(&self, connected: bool, pending: bool) -> DeviceSummary {
         let phone = self.kind.is_device();
         DeviceSummary {
@@ -465,10 +583,10 @@ impl DeviceRecord {
                 .kind
                 .is_satellite()
                 .then(|| self.egress.unwrap_or_default()),
-            tier: phone.then_some(match (&self.act, pending) {
-                (Some(_), _) => ActTier::Act,
-                (None, true) => ActTier::Pending,
-                (None, false) => ActTier::Watch,
+            tier: phone.then_some(match (self.holds_act(), pending) {
+                (true, _) => ActTier::Act,
+                (false, true) => ActTier::Pending,
+                (false, false) => ActTier::Watch,
             }),
             act_key_fingerprint: self
                 .act
@@ -961,7 +1079,7 @@ impl DeviceRegistry {
             .iter_mut()
             .find(|d| d.id == id && d.active())
             .ok_or_else(|| anyhow::anyhow!("no active device"))?;
-        if !(rec.kind.is_phone_or_ipad() || rec.kind.is_satellite()) {
+        if !rec.kind.holds_session() {
             anyhow::bail!("this kind of device cannot rotate its token");
         }
         let replaced = rec.pending.replace(PendingToken {
@@ -1063,7 +1181,7 @@ impl DeviceRegistry {
         state
             .devices
             .iter()
-            .any(|d| d.id == phone && d.active() && d.kind.is_phone_or_ipad())
+            .any(|d| d.id == phone && d.active() && d.kind.rules().may_mint_watch_pairing)
             .then(|| phone.to_string())
     }
 
@@ -1168,7 +1286,7 @@ impl DeviceRegistry {
         // Only a phone, an iPad or a satellite holds a WebSocket session. A
         // watch speaks HTTP only (`watch_http`), and a kind this daemon does
         // not know is never admitted as a phone.
-        if !d.kind.is_phone_or_ipad() && !d.kind.is_satellite() {
+        if !d.kind.holds_session() {
             return None;
         }
         Some(d.kind.is_satellite().then(|| SatelliteInfo {
@@ -1359,11 +1477,9 @@ impl DeviceRegistry {
     pub fn match_proof(&self, challenge: &str, code: &str, proof: &str) -> Option<String> {
         let state = self.state.lock().unwrap();
         let mut matched = None;
-        for rec in state
-            .devices
-            .iter()
-            .filter(|d| d.active() && d.kind.is_device())
-        {
+        for rec in state.devices.iter().filter(|d| {
+            d.active() && d.kind.is_device() && d.kind.rules().transport != KindTransport::None
+        }) {
             let Ok(key) = URL_SAFE_NO_PAD.decode(&rec.token_hash) else {
                 continue;
             };
@@ -1521,7 +1637,7 @@ impl DeviceRegistry {
             RevokeError::Ambiguous => ActGrantError::Ambiguous,
             _ => ActGrantError::Unknown,
         })?;
-        if !state.devices[idx].kind.is_device() {
+        if !state.devices[idx].kind.can_hold_act() {
             return Err(ActGrantError::NotADevice);
         }
         let id = state.devices[idx].id.clone();
@@ -1580,7 +1696,7 @@ impl DeviceRegistry {
         else {
             return (ActTier::Watch, None);
         };
-        if let Some(act) = &rec.act {
+        if let Some(act) = rec.act.as_ref().filter(|_| rec.holds_act()) {
             return (ActTier::Act, Some(act.key_id.clone()));
         }
         let open = raises
@@ -2590,12 +2706,17 @@ mod tests {
             serde_json::from_str::<DeviceKind>("\"watch\"").unwrap(),
             DeviceKind::Watch
         );
-        for word in ["iphone", "ipad", "satellite"] {
+        for word in ["iphone", "ipad", "satellite", "appletv"] {
             let kind: DeviceKind = serde_json::from_str(&format!("\"{word}\"")).unwrap();
             assert_ne!(kind, DeviceKind::Unknown, "{word}");
             assert_eq!(serde_json::to_string(&kind).unwrap(), format!("\"{word}\""));
         }
-        for future in ["vision_pro", "toaster", ""] {
+        assert_eq!(
+            serde_json::from_str::<DeviceKind>("\"appletv\"").unwrap(),
+            DeviceKind::AppleTv
+        );
+        // Only the exact wire word is an Apple TV: near misses stay unknown.
+        for future in ["vision_pro", "toaster", "", "apple_tv", "AppleTV", "tvos"] {
             assert_eq!(
                 serde_json::from_str::<DeviceKind>(&format!("\"{future}\"")).unwrap(),
                 DeviceKind::Unknown,
@@ -2613,8 +2734,226 @@ mod tests {
         );
     }
 
+    /// The table, written down independently of `rules()`: every cell of every
+    /// kind (`docs/device-kinds.md`). The `match` has no wildcard, so a new kind
+    /// does not compile until its row is written here too.
+    fn expected_rules(kind: DeviceKind) -> KindRules {
+        let none = KindRules {
+            listed: false,
+            may_hold_act: false,
+            transport: KindTransport::None,
+            may_mint_watch_pairing: false,
+            may_receive_approval_cards: false,
+            read_only: false,
+            wrist_limits: false,
+            may_send_messages: false,
+            may_answer_decisions: false,
+            label: "Device",
+        };
+        match kind {
+            DeviceKind::Iphone => KindRules {
+                listed: true,
+                may_hold_act: true,
+                transport: KindTransport::WebSocket,
+                may_mint_watch_pairing: true,
+                may_receive_approval_cards: true,
+                read_only: false,
+                wrist_limits: false,
+                may_send_messages: true,
+                may_answer_decisions: true,
+                label: "iPhone",
+            },
+            DeviceKind::Ipad => KindRules {
+                listed: true,
+                may_hold_act: true,
+                transport: KindTransport::WebSocket,
+                may_mint_watch_pairing: true,
+                may_receive_approval_cards: true,
+                read_only: false,
+                wrist_limits: false,
+                may_send_messages: true,
+                may_answer_decisions: true,
+                label: "iPad",
+            },
+            DeviceKind::Watch => KindRules {
+                listed: true,
+                may_hold_act: true,
+                transport: KindTransport::WatchHttp,
+                may_mint_watch_pairing: false,
+                may_receive_approval_cards: true,
+                read_only: false,
+                wrist_limits: true,
+                may_send_messages: false,
+                may_answer_decisions: false,
+                label: "Apple Watch",
+            },
+            DeviceKind::Satellite => KindRules {
+                transport: KindTransport::Uplink,
+                label: "Mac",
+                ..none
+            },
+            DeviceKind::AppleTv => KindRules {
+                listed: true,
+                read_only: true,
+                label: "Apple TV",
+                ..none
+            },
+            DeviceKind::Unknown => KindRules {
+                read_only: true,
+                ..none
+            },
+        }
+    }
+
     #[test]
-    fn a_phone_an_ipad_and_a_watch_can_hold_act_and_only_a_phone_or_ipad_holds_a_websocket() {
+    fn every_kind_has_the_row_the_device_kinds_doc_gives_it() {
+        for kind in [
+            DeviceKind::Iphone,
+            DeviceKind::Ipad,
+            DeviceKind::Watch,
+            DeviceKind::Satellite,
+            DeviceKind::AppleTv,
+            DeviceKind::Unknown,
+        ] {
+            assert_eq!(kind.rules(), expected_rules(kind), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_phone_an_ipad_or_a_satellite_is_admitted_to_the_websocket_listener() {
+        let (_d, reg) = registry_from(&[
+            ("dev_phone", "iphone", "t-phone", false),
+            ("dev_ipad", "ipad", "t-ipad", false),
+            ("dev_sat", "satellite", "t-sat", false),
+            ("dev_watch", "watch", "t-watch", false),
+            ("dev_tv", "appletv", "t-tv", false),
+            ("dev_new", "vision_pro", "t-new", false),
+        ]);
+        assert!(matches!(reg.admit("dev_phone"), Some(None)));
+        assert!(matches!(reg.admit("dev_ipad"), Some(None)));
+        assert!(matches!(reg.admit("dev_sat"), Some(Some(_))));
+        for id in ["dev_watch", "dev_tv", "dev_new"] {
+            assert!(reg.admit(id).is_none(), "{id} is not admitted");
+        }
+    }
+
+    #[test]
+    fn an_apple_tv_record_loads_as_an_apple_tv_and_is_written_back_as_appletv() {
+        let (dir, reg) = registry_from(&[
+            ("dev_tv", "appletv", "t-tv", false),
+            ("dev_phone", "iphone", "t-phone", false),
+        ]);
+        assert_eq!(reg.kind_of("dev_tv"), Some(DeviceKind::AppleTv));
+        let reg = reg.with_touch_save_every(std::time::Duration::ZERO);
+        reg.touch("dev_phone");
+        let file: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.path().join("devices.json")).unwrap())
+                .unwrap();
+        let word = file["devices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["id"] == "dev_tv")
+            .map(|d| d["kind"].as_str().unwrap().to_string());
+        assert_eq!(word.as_deref(), Some("appletv"));
+        let again = DeviceRegistry::load(dir.path().join("devices.json")).unwrap();
+        assert_eq!(again.kind_of("dev_tv"), Some(DeviceKind::AppleTv));
+    }
+
+    #[test]
+    fn an_apple_tv_is_listed_on_the_view_tier_revocable_and_nothing_else() {
+        let (_d, reg) = registry_from(&[
+            ("dev_tv", "appletv", "t-tv", false),
+            ("dev_phone", "iphone", "t-phone", false),
+        ]);
+        let now = Instant::now();
+
+        // Listed as a device (not a host), on the View tier.
+        let (devices, hosts) = reg.summaries(|_| false);
+        assert!(hosts.is_empty());
+        let listed = devices.iter().find(|d| d.id == "dev_tv").expect("listed");
+        assert_eq!(listed.kind, DeviceKind::AppleTv);
+        assert_eq!(listed.tier, Some(ActTier::Watch));
+        let wire = serde_json::to_value(listed).unwrap();
+        assert_eq!(wire["kind"].as_str(), Some("appletv"));
+
+        // Never admitted to a session, never raised, never on the roster,
+        // never able to prove a re-pair, never given a new token.
+        assert!(reg.admit("dev_tv").is_none());
+        assert!(
+            matches!(reg.admit("dev_phone"), Some(None)),
+            "control: a phone is admitted"
+        );
+        assert_eq!(
+            reg.raise_act("dev_tv", now).map(|_| ()),
+            Err(ActGrantError::NotADevice)
+        );
+        assert_eq!(
+            reg.raise_act("name of dev_tv", now).map(|_| ()),
+            Err(ActGrantError::NotADevice),
+            "by name too"
+        );
+        assert!(reg.open_offer("dev_tv", now).is_none());
+        assert_eq!(
+            reg.withdraw_act("dev_tv"),
+            Err(ActGrantError::NotADevice),
+            "it holds nothing to withdraw"
+        );
+        let proof_for =
+            |token: &str| pairing_proof(&Sha256::digest(token.as_bytes()), "chal", "123456");
+        assert_eq!(reg.match_proof("chal", "123456", &proof_for("t-tv")), None);
+        assert_eq!(
+            reg.match_proof("chal", "123456", &proof_for("t-phone")),
+            Some("dev_phone".to_string()),
+            "control: the phone's proof matches"
+        );
+        assert!(reg.rotate_token_at("dev_tv", Utc::now()).is_err());
+        assert!(
+            reg.rotate_token_at("dev_phone", Utc::now()).is_ok(),
+            "control: a phone can rotate"
+        );
+        assert!(reg.satellite_info("dev_tv").is_none());
+
+        // A pairing of another kind never replaces it.
+        for kind in [DeviceKind::Iphone, DeviceKind::Ipad, DeviceKind::Watch] {
+            let r = reg.redeem("Fresh", kind, None, Some("dev_tv")).unwrap();
+            assert!(!r.replaced, "{kind:?} replaced an Apple TV record");
+        }
+        assert_eq!(reg.standing("dev_tv"), Some(DeviceStanding::Active));
+
+        // Revoking is what it can do.
+        reg.revoke("dev_tv", RevokedBy::Operator).unwrap();
+        assert!(matches!(
+            reg.standing("dev_tv"),
+            Some(DeviceStanding::Revoked(_))
+        ));
+        assert_eq!(reg.validate("t-tv"), TokenCheck::Revoked);
+    }
+
+    #[test]
+    fn an_apple_tv_record_that_somehow_holds_an_act_grant_is_not_on_the_roster() {
+        let (_d, reg) = registry_from(&[
+            ("dev_tv", "appletv", "t-tv", true),
+            ("dev_phone", "iphone", "t-phone", true),
+        ]);
+        let roster: Vec<String> = reg.act_roster().into_iter().map(|e| e.device_id).collect();
+        assert_eq!(roster, vec!["dev_phone".to_string()]);
+    }
+
+    #[test]
+    fn an_apple_tv_is_on_the_view_tier_even_if_the_file_says_it_holds_act() {
+        let (_d, reg) = registry_from(&[("dev_tv", "appletv", "t-tv", true)]);
+        let (devices, _) = reg.summaries(|_| false);
+        assert_eq!(
+            devices[0].tier,
+            Some(ActTier::Watch),
+            "its tier is fixed at View"
+        );
+        assert_eq!(reg.act_tier("dev_tv", Instant::now()).0, ActTier::Watch);
+    }
+
+    #[test]
+    fn the_kind_questions_are_answered_from_the_table() {
         use DeviceKind::*;
         // (kind, is_device, can_hold_act, is_phone_or_ipad, is_satellite)
         let table = [
@@ -2622,6 +2961,7 @@ mod tests {
             (Ipad, true, true, true, false),
             (Watch, true, true, false, false),
             (Satellite, false, false, false, true),
+            (AppleTv, true, false, false, false),
             (Unknown, false, false, false, false),
         ];
         for (kind, device, act, phone, satellite) in table {

@@ -1522,3 +1522,33 @@ fn a_watch_card_that_fits_a_wrist_is_allowable_like_a_phone_card() {
     assert!(!card.text_omitted);
     assert!(card_safe(&card));
 }
+
+// ═════════════════════════════════════════════════════════════════════════════
+// the Apple TV: shown nothing it could Allow
+// ═════════════════════════════════════════════════════════════════════════════
+
+#[test]
+fn an_apple_tv_is_never_sent_approval_cards() {
+    assert!(!DeviceKind::AppleTv.rules().may_receive_approval_cards);
+    assert!(!DeviceKind::Unknown.rules().may_receive_approval_cards);
+    // Control: the kinds that are, are.
+    for kind in [DeviceKind::Iphone, DeviceKind::Ipad, DeviceKind::Watch] {
+        assert!(kind.rules().may_receive_approval_cards, "{kind:?}");
+    }
+}
+
+#[test]
+fn an_apple_tv_is_never_offered_an_allow_even_for_a_request_a_phone_may_allow() {
+    // Control: a phone may Allow each of these, so a `None` for the TV is a
+    // real Allow, not a request that was Deny-only anyway.
+    for command in ["cargo test --lib", "git status && ls -la"] {
+        let req = bash(command);
+        assert_eq!(deny_only_for(DeviceKind::Iphone, &req), None, "{command}");
+        assert_ne!(
+            deny_only_for(DeviceKind::AppleTv, &req),
+            None,
+            "an Apple TV is Deny-only for {command:?}"
+        );
+        assert_ne!(card_for(DeviceKind::AppleTv, &req).deny_only, None);
+    }
+}

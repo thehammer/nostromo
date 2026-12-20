@@ -26,6 +26,8 @@ Required` with `{"error":"tls_required"}` before it is parsed (loopback is exemp
 
 ## The `watch` kind
 
+The full per-kind table (what each kind may do, and how to add a kind) is in [device-kinds.md](device-kinds.md); the predicates below are thin wrappers over it.
+
 `DeviceKind` is `iphone`, `ipad`, `watch`, `satellite`, and `unknown` for any kind a newer daemon adds. The original
 word of such a record is kept in `devices.json` and written back unchanged, so an older daemon that rewrites the file
 does not erase a newer daemon's kind. Two predicates replace the old "not a satellite" test:

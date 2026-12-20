@@ -579,7 +579,7 @@ impl ActExecutor {
             self.refuse(device_id, &name, &action, reason);
         };
         // A watch never answers a decision: its card cannot be shown whole.
-        if action.kind == ActKind::Decide && kind == DeviceKind::Watch {
+        if action.kind == ActKind::Decide && kind.rules().wrist_limits {
             return self.refuse_approve(
                 device_id,
                 &name,
@@ -589,7 +589,7 @@ impl ActExecutor {
             );
         }
         // A watch has no screen to change the queue from.
-        if action.kind == ActKind::PerriQueue && kind == DeviceKind::Watch {
+        if action.kind == ActKind::PerriQueue && kind.rules().wrist_limits {
             return self.refuse_approve(device_id, &name, &action, ActRefusal::NotAct, false);
         }
         // 4. Signed by the pinned key, for this host.

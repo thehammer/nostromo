@@ -256,10 +256,7 @@ pub fn dimensions(media_type: ImageMediaType, bytes: &[u8]) -> Option<(u32, u32)
 /// May a device of this kind send pictures? An iPhone or an iPad; every other
 /// kind (a watch, a satellite) fails closed.
 pub fn kind_may_send_pictures(kind: crate::ipc::devices::DeviceKind) -> bool {
-    matches!(
-        kind,
-        crate::ipc::devices::DeviceKind::Iphone | crate::ipc::devices::DeviceKind::Ipad
-    )
+    kind.rules().may_send_messages
 }
 
 const PNG_SIGNATURE: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];

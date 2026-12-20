@@ -573,7 +573,9 @@ impl ActRouter {
         // Everything else (a Deny, a phone's Allow) is the satellite's to judge.
         let wrist_refused = action.approve.is_some_and(|a| {
             a.answer != DeviceApproveAnswer::Deny
-                && hub.device_kind(device_id) == Some(DeviceKind::Watch)
+                && hub
+                    .device_kind(device_id)
+                    .is_some_and(|k| k.rules().wrist_limits)
                 && !hub.wrist_passed(device_id, action.host, a.card_id, a.card_digest)
         });
 
