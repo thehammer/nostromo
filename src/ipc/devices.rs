@@ -1179,6 +1179,19 @@ impl DeviceRegistry {
         )
     }
 
+    /// Record whether the token of `id` went out over TLS (an Apple TV's token
+    /// is minted at approval and handed over by its next poll, so only the poll
+    /// knows).
+    pub fn set_token_secured(&self, id: &str, secured: bool) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(rec) = state.devices.iter_mut().find(|d| d.id == id && d.active()) {
+            rec.token_secured = secured;
+            if let Err(e) = self.save(&state) {
+                tracing::warn!("could not save the device registry: {e:#}");
+            }
+        }
+    }
+
     /// An Apple TV approved on the primary: always kind `appletv`, named as the
     /// TV asked (de-duplicated like any device name).
     pub fn redeem_tv(&self, name: &str, secure: bool) -> Result<Redeemed> {

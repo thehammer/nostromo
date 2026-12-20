@@ -736,7 +736,7 @@ async fn handle(
         let reply = if head.target == PATH_TV_PAIR_START {
             super::tv_http::pair_start(hub, &body)
         } else {
-            super::tv_http::pair_poll(hub, &body)
+            super::tv_http::pair_poll(hub, &body, stream.is_secure())
         };
         drop(slot);
         return Some(reply);

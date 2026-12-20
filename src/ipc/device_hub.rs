@@ -568,12 +568,16 @@ impl DeviceHub {
     }
 
     /// The TV's poll. A decided request is handed over once.
-    pub fn tv_pair_poll(&self, request_id: &str, poll_secret: &str) -> TvPoll {
+    /// `secure`: the poll arrived over TLS, which is how the token travels.
+    pub fn tv_pair_poll(&self, request_id: &str, poll_secret: &str, secure: bool) -> TvPoll {
         let answer = self
             .pairing
             .lock()
             .unwrap()
             .poll_tv(request_id, poll_secret, Instant::now());
+        if let TvPoll::Approved { device_id, .. } = &answer {
+            self.registry.set_token_secured(device_id, secure);
+        }
         self.notify_tv_requests_changed();
         answer
     }
@@ -609,13 +613,12 @@ impl DeviceHub {
     /// local admin client. Never logs the code.
     fn tv_decide(&self, request_id: &str, code: &str, approve: bool) -> ServerMsg {
         let now = Instant::now();
-        let secure = self.tls().is_some();
         let result = {
             let mut table = self.pairing.lock().unwrap();
             if approve {
                 table
                     .approve_tv(code, now, |name| {
-                        match self.registry.redeem_tv(name, secure) {
+                        match self.registry.redeem_tv(name, false) {
                             Ok(r) => Some((r.device_id, r.token)),
                             Err(e) => {
                                 warn!("could not save a new device: {e:#}");

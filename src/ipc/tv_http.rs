@@ -75,7 +75,7 @@ pub(super) fn pair_start(hub: &std::sync::Arc<DeviceHub>, body: &[u8]) -> Reply 
 }
 
 /// `POST /v1/tv/pair/poll`: `{"request_id", "poll_secret"}`. No token.
-pub(super) fn pair_poll(hub: &DeviceHub, body: &[u8]) -> Reply {
+pub(super) fn pair_poll(hub: &DeviceHub, body: &[u8], secure: bool) -> Reply {
     let parsed: Value = match serde_json::from_slice(body) {
         Ok(v) => v,
         Err(_) => return Reply::error(400, "malformed"),
@@ -89,7 +89,7 @@ pub(super) fn pair_poll(hub: &DeviceHub, body: &[u8]) -> Reply {
     if id.len() > MAX_FIELD_BYTES || secret.len() > MAX_FIELD_BYTES {
         return Reply::error(400, "malformed");
     }
-    match hub.tv_pair_poll(id, secret) {
+    match hub.tv_pair_poll(id, secret, secure) {
         TvPoll::Pending => Reply::ok(json!({ "state": "pending" })),
         TvPoll::Denied => Reply::ok(json!({ "state": "denied" })),
         TvPoll::Expired => Reply::error(410, "expired"),

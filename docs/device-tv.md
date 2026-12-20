@@ -176,3 +176,9 @@ first contact (trust on first use), so the comparison is what stops a machine in
 middle. A TV request opens only three at a time and lives five minutes; five wrong
 codes close every open one. A paired TV can read the wall (TP2) and unpair itself,
 and nothing else: every state-changing verb is refused for the kind.
+
+Known limit: the three open slots are global (T2), so a stranger on the LAN can keep
+them full with requests nobody approves until they expire (five minutes); the start
+budget (20 a minute per address) is the only brake. Nothing of the stranger's gets
+paired; the real TV is told `429` with `Retry-After`. The TV's token is recorded as
+secured only when the poll that hands it over arrived over TLS.
