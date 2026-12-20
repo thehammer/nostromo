@@ -1310,6 +1310,23 @@ impl DeviceRegistry {
             })
     }
 
+    /// Every active satellite, with when it was last seen and whether its
+    /// egress is `work`: what a voice summary's `stale_hosts` is checked against
+    /// the connected hosts from.
+    pub fn satellite_last_seen(&self) -> Vec<super::voice_summary::RegistrySatellite> {
+        let state = self.state.lock().unwrap();
+        state
+            .devices
+            .iter()
+            .filter(|d| d.active() && d.kind.is_satellite())
+            .map(|d| super::voice_summary::RegistrySatellite {
+                host: d.name.clone(),
+                last_seen: d.last_seen_at,
+                work: d.egress.unwrap_or_default() == Egress::Work,
+            })
+            .collect()
+    }
+
     /// The kind of any record (active or not), for the admin arm that must
     /// tell a phone from a satellite before it revokes.
     pub fn kind_of(&self, device_id: &str) -> Option<DeviceKind> {

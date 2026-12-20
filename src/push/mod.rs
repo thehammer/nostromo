@@ -23,6 +23,7 @@ pub mod schedule;
 pub mod sent_log;
 pub mod transport;
 pub mod vocab;
+pub mod voice;
 pub mod wire;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -52,6 +53,7 @@ use schedule::{enabled_waiting, DeviceSchedule, Effect, ScheduleCfg};
 use sent_log::{SentLine, SentLog};
 use transport::PushTransport;
 use vocab::{render_alert, render_summary, render_withdrawal, RenderContext, Rendered};
+pub use voice::{mother_reason_code, VoiceWaiting, VoiceWaitingItem};
 use wire::{
     HostClass, PushCapabilities, PushEnded, PushEndedHow, PushEnvironment, PushKind, PushOutcome,
     PushPrefs, PushResultClass, PushStatusBody, PushWaitingItem,
@@ -202,6 +204,24 @@ impl Eligible {
                     }
             }
             _ => true,
+        }
+    }
+
+    /// Is `w` an approval `device_id` could answer on a host that is settled,
+    /// but whose session the host does not publish? That is a sensitive focus
+    /// (held from devices by its Mac), but also any session not published for
+    /// another reason, such as sharing just turned off; counting it leaks
+    /// nothing. The only reason [`Self::reachable`] refuses it that a voice
+    /// answer may count (as a private item, never named).
+    fn withheld_as_sensitive(&self, w: &Waiting, caps: PushCapabilities, device_id: &str) -> bool {
+        match &w.key {
+            ItemKey::Approval { host, tag } => {
+                caps.approvals
+                    && !self.away(w)
+                    && self.may_answer(host, device_id)
+                    && !self.shared.contains(&(host.clone(), tag.clone()))
+            }
+            _ => false,
         }
     }
 }
@@ -748,6 +768,11 @@ impl PushEngine {
             .collect()
     }
 
+    /// The primary's own host label, as its items carry it.
+    pub fn local_host(&self) -> &str {
+        &self.local_host
+    }
+
     /// What `PushWaiting` answers `device_id` at `now`.
     pub fn waiting_at(&self, device_id: &str, now: DateTime<Utc>) -> ServerMsg {
         self.waiting_for(device_id, now)
@@ -785,6 +810,56 @@ impl PushEngine {
             ..Default::default()
         };
         waiting_msg_with(&st, &waiting, watch_id, &eligible, now, &prefs, caps, None)
+    }
+
+    /// What a **voice** answer for `device_id` is built from: the device's own
+    /// waiting list, filtered exactly as `push_waiting` is (its own
+    /// capabilities, kind switches and schedule) and the badge that list gives,
+    /// reduced to the closed facts a spoken summary may use. Read-only: nothing
+    /// is put in the live map or the sent log (never use [`Self::waiting_at`]
+    /// for this: it records the live map).
+    pub fn voice_waiting(&self, device_id: &str, now: DateTime<Utc>) -> VoiceWaiting {
+        let eligible = self.eligible_now_with(Some(device_id));
+        let mut st = self.state.lock().unwrap();
+        let waiting = self.waiting(&mut st, now);
+        let (prefs, caps) = st
+            .devices
+            .get(device_id)
+            .map(|d| (d.prefs.clone(), d.capabilities))
+            .unwrap_or_default();
+        let schedule = st.schedules.get(device_id);
+        let enabled = device_enabled(&waiting, device_id, &eligible, now, &prefs, caps, schedule);
+        let withheld: Vec<Waiting> = waiting
+            .iter()
+            .filter(|w| eligible.withheld_as_sensitive(w, caps, device_id))
+            .cloned()
+            .collect();
+        let withheld_sensitive_approvals = enabled_waiting(&withheld, &prefs, now).len();
+        let sensitive = self.sensitive.lock().unwrap().clone();
+        let items = enabled
+            .iter()
+            .map(|w| {
+                let mut item = VoiceWaitingItem::of(w);
+                item.sensitive = match &w.key {
+                    ItemKey::Decision { .. } => st
+                        .texts
+                        .get(&w.key)
+                        .and_then(|t| t.tag())
+                        .is_some_and(|tag| sensitive.tag_is_sensitive(tag)),
+                    ItemKey::Approval { tag, .. } => sensitive.tag_is_sensitive(tag),
+                    ItemKey::Mother { job_id, .. } | ItemKey::Attention { job_id, .. } => {
+                        sensitive.job_is_sensitive(job_id)
+                    }
+                    ItemKey::Review { .. } => false,
+                };
+                item
+            })
+            .collect();
+        VoiceWaiting {
+            badge: enabled.len() as u32,
+            items,
+            withheld_sensitive_approvals,
+        }
     }
 
     fn waiting_for(&self, device_id: &str, now: DateTime<Utc>) -> ServerMsg {
@@ -1727,6 +1802,26 @@ fn item_facts(st: &State, w: &Waiting, device_id: &str, eligible: &Eligible) -> 
     }
 }
 
+/// What `device_id` is told is waiting: [`device_waiting`] then
+/// [`enabled_waiting`]. The one place the two are chained, so `push_waiting`,
+/// its badge and a voice summary cannot differ.
+#[allow(clippy::too_many_arguments)]
+fn device_enabled(
+    waiting: &[Waiting],
+    device_id: &str,
+    eligible: &Eligible,
+    now: DateTime<Utc>,
+    prefs: &PushPrefs,
+    caps: PushCapabilities,
+    schedule: Option<&DeviceSchedule>,
+) -> Vec<Waiting> {
+    let reachable = device_waiting(waiting, caps, device_id, eligible, schedule);
+    enabled_waiting(&reachable, prefs, now)
+        .into_iter()
+        .cloned()
+        .collect()
+}
+
 /// `push_waiting` for one device. The single filter ([`device_waiting`] then
 /// [`enabled_waiting`]) feeds the list and the badge, as it feeds the pushes.
 fn waiting_msg(
@@ -1766,8 +1861,7 @@ fn waiting_msg_with(
     caps: PushCapabilities,
     schedule: Option<&DeviceSchedule>,
 ) -> ServerMsg {
-    let reachable = device_waiting(waiting, caps, device_id, eligible, schedule);
-    let enabled = enabled_waiting(&reachable, prefs, now);
+    let enabled = device_enabled(waiting, device_id, eligible, now, prefs, caps, schedule);
     let items = enabled
         .iter()
         .map(|w| {
@@ -2430,5 +2524,188 @@ mod tests {
             !after.0.iter().any(|(id, ..)| id == "watch-1"),
             "the watch became a device the engine has told"
         );
+    }
+
+    fn register(engine: &PushEngine, device_id: &str, token_byte: &str) {
+        let (reply, _rx) = mpsc::unbounded_channel();
+        engine.dispatch(
+            &ClientMsg::RegisterPush {
+                apns_token: token_byte.repeat(32),
+                environment: wire::PushEnvironment::Sandbox,
+                tz: "UTC".into(),
+                capabilities: wire::PushCapabilities {
+                    approvals: true,
+                    ..Default::default()
+                },
+            },
+            PeerTrust::Paired,
+            Some(device_id),
+            &reply,
+        );
+    }
+
+    /// A voice summary reads a device's waiting list the way `push_waiting`
+    /// does but is never a delivery: the live map (what a device was last
+    /// given, which a later change is measured from) and the sent log are
+    /// exactly as they were, for a device that was given a list, one that never
+    /// was and one the engine does not know. `waiting_at` is the control: it
+    /// does record.
+    #[test]
+    fn reading_a_voice_waiting_list_leaves_the_live_map_and_the_sent_log_as_they_were() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = pc(dir.path());
+        let engine = test_engine(Arc::new(move || cfg.clone())).expect("engine");
+        register(&engine, "phone-1", "ab");
+        register(&engine, "phone-2", "cd");
+        let now = Utc::now();
+        engine.ingest(decision_frame("req-1"), now);
+        // phone-1 was given its list; a second decision then arrives, so a read
+        // that recorded would move what phone-1 was "last given".
+        let first = engine.waiting_at("phone-1", now);
+        engine.ingest(decision_frame("req-2"), now);
+        {
+            let mut st = engine.state.lock().unwrap();
+            let push_id = st
+                .devices
+                .get("phone-1")
+                .expect("registered")
+                .push_id
+                .clone();
+            st.sent.append(
+                SentLine {
+                    ts: now,
+                    push_id,
+                    kind: "decision".into(),
+                    host: "local".into(),
+                    title: "t".into(),
+                    body: "b".into(),
+                    outcome: wire::PushOutcome::DeliveredToApple,
+                },
+                now,
+            );
+        }
+        let before = live_and_sent(&engine);
+        assert_eq!(before.0.len(), 1, "control: only phone-1 was given a list");
+
+        for at in [now, now + ChronoDuration::hours(1)] {
+            for device in ["phone-1", "phone-2", "a-device-nobody-registered"] {
+                let _ = engine.voice_waiting(device, at);
+            }
+        }
+        assert_eq!(live_and_sent(&engine), before);
+
+        // It did read the waiting set: the list and the badge are the ones
+        // `push_waiting` gives the same device, item for item.
+        let voice = engine.voice_waiting("phone-1", now);
+        assert!(!voice.items.is_empty(), "control: the decisions are listed");
+        match engine.waiting_at("phone-2", now) {
+            ServerMsg::PushWaiting { badge, items } => {
+                assert_eq!(voice.badge, badge, "the badge is push_waiting's");
+                assert_eq!(voice.items.len(), items.len());
+                assert_eq!(voice.badge as usize, items.len());
+            }
+            other => panic!("push_waiting expected: {other:?}"),
+        }
+        assert!(matches!(first, ServerMsg::PushWaiting { .. }));
+        // Control: `waiting_at` is a delivery and does move the live map.
+        assert_ne!(live_and_sent(&engine), before);
+    }
+
+    /// What a device turned off is absent from its voice list and its badge, as
+    /// from `push_waiting`: one filter, three readers.
+    #[test]
+    fn a_kind_the_device_turned_off_is_absent_from_its_voice_list_and_badge() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = pc(dir.path());
+        let engine = test_engine(Arc::new(move || cfg.clone())).expect("engine");
+        register(&engine, "phone-1", "ab");
+        let now = Utc::now();
+        engine.ingest(decision_frame("req-1"), now);
+        let on = engine.voice_waiting("phone-1", now);
+        assert_eq!(on.items.len(), 1, "control: the decision is listed");
+        assert_eq!(on.items[0].kind, PushKind::Decision);
+        assert_eq!(on.badge, 1);
+
+        let (reply, _rx) = mpsc::unbounded_channel();
+        engine.dispatch(
+            &ClientMsg::SetPushPrefs {
+                prefs: wire::PushPrefs {
+                    kinds: wire::PushKinds {
+                        decision: false,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            },
+            PeerTrust::Paired,
+            Some("phone-1"),
+            &reply,
+        );
+        let off = engine.voice_waiting("phone-1", now);
+        assert!(off.items.is_empty(), "{off:?}");
+        assert_eq!(off.badge, 0);
+        match engine.waiting_at("phone-1", now) {
+            ServerMsg::PushWaiting { badge, items } => {
+                assert_eq!((badge, items.len()), (0, 0));
+            }
+            other => panic!("push_waiting expected: {other:?}"),
+        }
+    }
+
+    /// A decision on a registered sensitive tag, and a Mother job queued from a
+    /// work item, are marked sensitive in the voice list whatever their agent;
+    /// an ordinary decision is not.
+    #[test]
+    fn a_voice_item_on_a_sensitive_tag_or_job_is_marked_sensitive() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = pc(dir.path());
+        let engine = test_engine(Arc::new(move || cfg.clone())).expect("engine");
+        register(&engine, "phone-1", "ab");
+        let now = Utc::now();
+        engine.ingest(decision_frame("req-plain"), now);
+        let before = engine.voice_waiting("phone-1", now);
+        assert_eq!(before.items.len(), 1, "control");
+        assert!(
+            !before.items[0].sensitive,
+            "control: not on a sensitive tag"
+        );
+        let tags = SensitiveTags::in_memory();
+        tags.mark_tag("t");
+        tags.mark_job("20261126T100000Z-0a1b2c3d");
+        engine.set_sensitive_tags(tags);
+        let after = engine.voice_waiting("phone-1", now);
+        assert_eq!(after.items.len(), 1, "still counted");
+        assert!(after.items[0].sensitive, "{after:?}");
+        assert_eq!(after.badge, 1);
+
+        // A Mother job registered as sensitive, and one that is not.
+        let job = |id: &str| -> crate::mother::MotherJob {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "state": "awaiting", "paused_reason": "user",
+                "paused_at": now.to_rfc3339(), "title": "t", "repo": "r",
+            }))
+            .unwrap()
+        };
+        engine.ingest(
+            ServerMsg::MotherJobs {
+                jobs: vec![
+                    job("20261126T100000Z-0a1b2c3d"),
+                    job("20261126T100000Z-0a1b2c3e"),
+                ],
+                host: None,
+            },
+            now,
+        );
+        let voice = engine.voice_waiting("phone-1", now);
+        let mothers: Vec<_> = voice
+            .items
+            .iter()
+            .filter(|i| i.kind == PushKind::Mother)
+            .collect();
+        assert_eq!(mothers.len(), 2, "both counted: {voice:?}");
+        for m in mothers {
+            let id = m.join.as_deref().unwrap();
+            assert_eq!(m.sensitive, id.ends_with('d'), "{id}");
+        }
     }
 }

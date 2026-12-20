@@ -63,6 +63,11 @@ pub const REQUESTS_PER_MINUTE: usize = 30;
 /// Authenticated `/v1/watch/act` requests one watch may make in a minute: a
 /// budget of its own, so polling can never make the watch's answer a 429.
 pub const ACT_REQUESTS_PER_MINUTE: usize = 30;
+/// Authenticated `/v1/voice/summary` requests one phone may make in a minute.
+pub const VOICE_REQUESTS_PER_MINUTE: usize = 20;
+/// How long a voice summary may take once its request is read: the app's whole
+/// answer has about five seconds.
+pub const VOICE_LIMIT: Duration = Duration::from_secs(5);
 const WINDOW: Duration = Duration::from_secs(60);
 /// How long a snapshot may take once its request is read: a safety net, never
 /// how a snapshot is known to be complete (the session ending is).
@@ -90,11 +95,14 @@ pub const MAX_LEASES_PER_WATCH: usize = 4;
 /// The longest host name and focus tag an attach names, in bytes.
 const MAX_NAME_BYTES: usize = 255;
 
-const PATH_PREFIX: &str = "/v1/watch/";
+/// The path prefixes routed as HTTP (an `Upgrade` still goes to the WebSocket):
+/// the watch's and the voice summary's.
+const HTTP_PREFIXES: [&str; 2] = ["/v1/watch/", "/v1/voice/"];
 const PATH_PAIR: &str = "/v1/watch/pair";
 const PATH_SNAPSHOT: &str = "/v1/watch/snapshot";
 const PATH_ATTACH: &str = "/v1/watch/attach";
 const PATH_ACT: &str = "/v1/watch/act";
+const PATH_VOICE_SUMMARY: &str = "/v1/voice/summary";
 
 /// The frame types an attach keeps: what a phone's routed attach with
 /// `approval_cards` is sent about the focus's held requests and questions, and
@@ -209,14 +217,21 @@ fn classify(prefix: &[u8]) -> Class {
         return Class::Ws;
     }
     let rest = &prefix[space + 1..];
-    let want = PATH_PREFIX.as_bytes();
-    let n = rest.len().min(want.len());
-    if rest[..n] != want[..n] {
-        Class::Ws
-    } else if rest.len() >= want.len() {
-        Class::WatchPath
-    } else {
+    let mut undecided = false;
+    for want in HTTP_PREFIXES {
+        let want = want.as_bytes();
+        let n = rest.len().min(want.len());
+        if rest[..n] == want[..n] {
+            if rest.len() >= want.len() {
+                return Class::WatchPath;
+            }
+            undecided = true;
+        }
+    }
+    if undecided {
         Class::Undecided
+    } else {
+        Class::Ws
     }
 }
 
@@ -315,6 +330,8 @@ pub enum Budget {
     Read,
     /// An action: [`ACT_REQUESTS_PER_MINUTE`].
     Act,
+    /// A voice summary: [`VOICE_REQUESTS_PER_MINUTE`].
+    Voice,
 }
 
 impl Budget {
@@ -322,6 +339,7 @@ impl Budget {
         match self {
             Self::Read => REQUESTS_PER_MINUTE,
             Self::Act => ACT_REQUESTS_PER_MINUTE,
+            Self::Voice => VOICE_REQUESTS_PER_MINUTE,
         }
     }
 }
@@ -331,6 +349,7 @@ impl Budget {
 pub struct WatchHttp {
     hits: Mutex<HashMap<(String, Budget), VecDeque<Instant>>>,
     snapshot_limit: Duration,
+    voice_limit: Duration,
     snapshot_buffer: usize,
     attach_limit: Duration,
     act_limit: Duration,
@@ -353,6 +372,7 @@ impl WatchHttp {
         Self {
             hits: Mutex::default(),
             snapshot_limit: limits.watch_snapshot_limit,
+            voice_limit: limits.voice_summary_limit,
             snapshot_buffer: limits.watch_snapshot_buffer,
             attach_limit: limits.watch_attach_limit,
             act_limit: limits.watch_act_limit,
@@ -639,12 +659,10 @@ async fn handle(
     if head.all("origin").next().is_some() {
         return Some(Reply::error(403, "origin"));
     }
-    if !head.target.starts_with(PATH_PREFIX)
-        || !matches!(
-            head.target.as_str(),
-            PATH_PAIR | PATH_SNAPSHOT | PATH_ATTACH | PATH_ACT
-        )
-    {
+    if !matches!(
+        head.target.as_str(),
+        PATH_PAIR | PATH_SNAPSHOT | PATH_ATTACH | PATH_ACT | PATH_VOICE_SUMMARY
+    ) {
         return Some(Reply::error(404, "not_found"));
     }
     if head.method != "POST" {
@@ -703,8 +721,14 @@ async fn handle(
             return Some(Reply::error(401, why));
         }
     };
-    if hub.registry().kind_of(&id).map(|k| k.rules().transport) != Some(KindTransport::WatchHttp) {
-        // This surface is for watches only.
+    let kind = hub.registry().kind_of(&id);
+    if head.target == PATH_VOICE_SUMMARY {
+        // The voice summary is for a phone or an iPad only.
+        if !kind.is_some_and(|k| k.is_phone_or_ipad()) {
+            return Some(Reply::error(403, "not_a_phone"));
+        }
+    } else if kind.map(|k| k.rules().transport) != Some(KindTransport::WatchHttp) {
+        // The watch paths are for watches only.
         return Some(Reply::error(403, "not_a_watch"));
     }
     // Authenticated: no longer counted against the unauthenticated caps. An
@@ -714,10 +738,10 @@ async fn handle(
     hub.registry()
         .note_transport(&id, super::devices::LastTransport::of(stream.is_secure()));
     hub.registry().touch(&id);
-    let budget = if head.target == PATH_ACT {
-        Budget::Act
-    } else {
-        Budget::Read
+    let budget = match head.target.as_str() {
+        PATH_ACT => Budget::Act,
+        PATH_VOICE_SUMMARY => Budget::Voice,
+        _ => Budget::Read,
     };
     if let Err(secs) = watch.allow(&id, budget, Instant::now()) {
         return Some(Reply::too_many(secs));
@@ -737,6 +761,7 @@ async fn handle(
     Some(match head.target.as_str() {
         PATH_ATTACH => attach(hub, shared, watch, &id, &body).await,
         PATH_ACT => act(hub, shared, watch, &id, body).await,
+        PATH_VOICE_SUMMARY => voice_summary(hub, shared, watch, &id, &body).await,
         _ => snapshot(hub, shared, watch, &id).await,
     })
 }
@@ -1516,17 +1541,85 @@ async fn snapshot(
     device_id: &str,
 ) -> Reply {
     let registry = hub.registry();
+    let all = match collect_device_view(
+        hub,
+        shared,
+        device_id,
+        watch.snapshot_limit,
+        watch.snapshot_buffer,
+        "snapshot_unavailable",
+    )
+    .await
+    {
+        Ok(all) => all,
+        Err(reply) => return reply,
+    };
+    let features = all
+        .first()
+        .and_then(|f| f.get("features"))
+        .cloned()
+        .unwrap_or_else(|| json!([]));
+    // The session's own frames never include `push_waiting`; if one ever did it
+    // would be for a push-less device, so it is dropped: ours is the only one.
+    let mut frames: Vec<Value> = all
+        .into_iter()
+        .filter(|f| f.get("type").and_then(Value::as_str) != Some("push_waiting"))
+        .filter(keep)
+        .collect();
+    // Without a running push engine a phone would be told nothing either: the
+    // frame is then omitted and the watch shows "–".
+    if let Some(push) = shared.hub_slot.push() {
+        let waiting = push.waiting_for_watch(
+            device_id,
+            registry.companion_of(device_id).as_deref(),
+            chrono::Utc::now(),
+        );
+        match serde_json::to_value(&waiting) {
+            Ok(frame) => frames.push(frame),
+            Err(e) => {
+                warn!(device = %device_id, error = %e, "watch push_waiting frame not serialisable; omitted")
+            }
+        }
+    }
+    // Counts only: never a frame's content.
+    info!(device = %device_id, frames = frames.len(), "watch snapshot served");
+    debug!(device = %device_id, "watch snapshot complete");
+    Reply::ok(json!({
+        "v": 1,
+        "as_of_ms": chrono::Utc::now().timestamp_millis().max(0),
+        "features": features,
+        "addresses": hub.watch_addresses(),
+        "frames": frames,
+    }))
+}
+
+/// Run `device_id`'s ordinary paired session in its snapshot-only mode (the same
+/// `handle_client` the WebSocket bridge uses, under `PeerTrust::Paired`, so its
+/// replay passes the same `outbound` filter and sharing rules) and collect every
+/// frame it writes, the `welcome` first. The one collector a watch snapshot and
+/// a voice summary share; each keeps only what it names.
+///
+/// `unavailable` is the error code when `limit` passes first.
+async fn collect_device_view(
+    hub: &Arc<DeviceHub>,
+    shared: &Arc<WsShared>,
+    device_id: &str,
+    limit: Duration,
+    buffer: usize,
+    unavailable: &'static str,
+) -> Result<Vec<Value>, Reply> {
+    let registry = hub.registry();
     // A revoke between the check and now: the same refusal as at the door.
     if !matches!(
         registry.standing(device_id),
         Some(super::devices::DeviceStanding::Active)
     ) {
-        return Reply::error(401, "revoked");
+        return Err(Reply::error(401, "revoked"));
     }
     // The same as a connect: it was seen.
     registry.touch(device_id);
 
-    let (client_side, server_side) = tokio::io::duplex(watch.snapshot_buffer);
+    let (client_side, server_side) = tokio::io::duplex(buffer);
     let handler = tokio::spawn(handle_client(
         server_side,
         PeerOrigin::Ws {
@@ -1572,7 +1665,7 @@ async fn snapshot(
     };
     // The start-up writes are inside the limit too: a session that cannot take
     // them is as stalled as one that cannot finish.
-    let collected = tokio::time::timeout(watch.snapshot_limit, async {
+    let collected = tokio::time::timeout(limit, async {
         for msg in [&hello, &subscribe] {
             let bytes = serde_json::to_vec(msg).map_err(|_| ())?;
             write_frame(&mut wr, &bytes).await.map_err(|_| ())?;
@@ -1591,12 +1684,12 @@ async fn snapshot(
         // Never wait on a handler that may be blocked writing: end it.
         handler.abort();
         let _ = handler.await;
-        warn!(device = %device_id, "a watch snapshot did not complete");
-        return Reply::error(503, "snapshot_unavailable");
+        warn!(device = %device_id, "a device view did not complete");
+        return Err(Reply::error(503, unavailable));
     };
     let _ = handler.await;
     let Ok(all) = all else {
-        return Reply::error(400, "malformed");
+        return Err(Reply::error(400, "malformed"));
     };
     // A device that was refused at `Hello` (an unknown role) gets nothing.
     if all
@@ -1605,45 +1698,66 @@ async fn snapshot(
         .and_then(Value::as_str)
         != Some("welcome")
     {
-        return Reply::error(401, "revoked");
+        return Err(Reply::error(401, "revoked"));
     }
-    let features = all
-        .first()
-        .and_then(|f| f.get("features"))
-        .cloned()
-        .unwrap_or_else(|| json!([]));
-    // The session's own frames never include `push_waiting`; if one ever did it
-    // would be for a push-less device, so it is dropped: ours is the only one.
-    let mut frames: Vec<Value> = all
-        .into_iter()
-        .filter(|f| f.get("type").and_then(Value::as_str) != Some("push_waiting"))
-        .filter(keep)
-        .collect();
-    // Without a running push engine a phone would be told nothing either: the
-    // frame is then omitted and the watch shows "–".
-    if let Some(push) = shared.hub_slot.push() {
-        let waiting = push.waiting_for_watch(
-            device_id,
-            registry.companion_of(device_id).as_deref(),
-            chrono::Utc::now(),
-        );
-        match serde_json::to_value(&waiting) {
-            Ok(frame) => frames.push(frame),
-            Err(e) => {
-                warn!(device = %device_id, error = %e, "watch push_waiting frame not serialisable; omitted")
-            }
-        }
+    Ok(all)
+}
+
+// ── voice summary ─────────────────────────────────────────────────────────────
+
+/// `POST /v1/voice/summary`: the voice profile for a phone or an iPad
+/// (`docs/device-voice.md`). Read-only: it marks nothing read and changes no
+/// push-engine state.
+async fn voice_summary(
+    hub: &Arc<DeviceHub>,
+    shared: &Arc<WsShared>,
+    watch: &WatchHttp,
+    device_id: &str,
+    body: &Value,
+) -> Reply {
+    let started = Instant::now();
+    let now = chrono::Utc::now();
+    let day_start_ms = body
+        .get("day_start_ms")
+        .and_then(Value::as_i64)
+        .filter(|ms| *ms >= 0);
+    // The view's own limit is the 5 s bound: building from it is instant.
+    let view = match collect_device_view(
+        hub,
+        shared,
+        device_id,
+        watch.voice_limit,
+        watch.snapshot_buffer,
+        "summary_unavailable",
+    )
+    .await
+    {
+        Ok(view) => view,
+        Err(reply) => return reply,
+    };
+    let push = shared.hub_slot.push();
+    let waiting = push.map(|push| push.voice_waiting(device_id, now));
+    let local_host = push.map_or_else(
+        || super::chat_safe::local_host().to_string(),
+        |push| push.local_host().to_string(),
+    );
+    let satellites = hub.registry().satellite_last_seen();
+    let summary =
+        super::voice_summary::build(&view, waiting, &satellites, &local_host, day_start_ms, now);
+    // Counts and duration only: never a name, a frame or a body.
+    info!(
+        device = %device_id,
+        now = summary.now.count,
+        waiting = summary.waiting.count,
+        decisions = summary.decisions.count,
+        badge = ?summary.badge,
+        ms = started.elapsed().as_millis() as u64,
+        "voice summary served"
+    );
+    match serde_json::to_value(&summary) {
+        Ok(body) => Reply::ok(body),
+        Err(_) => Reply::error(503, "summary_unavailable"),
     }
-    // Counts only: never a frame's content.
-    info!(device = %device_id, frames = frames.len(), "watch snapshot served");
-    debug!(device = %device_id, "watch snapshot complete");
-    Reply::ok(json!({
-        "v": 1,
-        "as_of_ms": chrono::Utc::now().timestamp_millis().max(0),
-        "features": features,
-        "addresses": hub.watch_addresses(),
-        "frames": frames,
-    }))
 }
 
 // ── addresses ─────────────────────────────────────────────────────────────────

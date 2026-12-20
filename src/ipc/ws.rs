@@ -125,6 +125,8 @@ pub struct WsLimits {
     pub pong_timeout: Duration,
     /// How long a watch snapshot may take before it is abandoned (503).
     pub watch_snapshot_limit: Duration,
+    /// How long a voice summary may take before it is abandoned (503).
+    pub voice_summary_limit: Duration,
     /// The in-memory pipe a watch snapshot's session writes into, in bytes.
     pub watch_snapshot_buffer: usize,
     /// The longest a watch attach waits for the host's end of replay before it
@@ -148,6 +150,7 @@ impl Default for WsLimits {
             ping_every: Duration::from_secs(20),
             pong_timeout: Duration::from_secs(60),
             watch_snapshot_limit: watch_http::SNAPSHOT_LIMIT,
+            voice_summary_limit: watch_http::VOICE_LIMIT,
             watch_snapshot_buffer: watch_http::SNAPSHOT_BUFFER,
             watch_attach_limit: watch_http::ATTACH_LIMIT,
             watch_act_limit: watch_http::ACT_LIMIT,

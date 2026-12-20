@@ -192,6 +192,11 @@ impl Capture {
 }
 
 impl ItemText {
+    /// A decision's tag, for the sensitive-registry check.
+    pub fn tag(&self) -> Option<&str> {
+        self.tag.as_deref()
+    }
+
     /// May this text leave at all: not PHI-scoped, not on a sensitive tag, not a
     /// work send. Judged against the current PHI repositories and sensitive tags.
     fn shareable(&self, phi: &PhiScope, sensitive: &SensitiveTags) -> bool {

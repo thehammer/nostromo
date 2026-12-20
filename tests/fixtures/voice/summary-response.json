@@ -1,0 +1,106 @@
+{
+  "v": 1,
+  "profile": "voice",
+  "as_of_ms": 1797249600000,
+  "now": {
+    "count": 2,
+    "items": [
+      {
+        "kind": "approval",
+        "reason": "approval",
+        "host": "kobe",
+        "work": false,
+        "agent": "claudia",
+        "name": "PORT-12",
+        "approvals": 2,
+        "since_ms": 1797242400000
+      },
+      {
+        "kind": "approval",
+        "reason": "approval",
+        "work": false,
+        "private": true
+      }
+    ]
+  },
+  "waiting": {
+    "count": 2,
+    "items": [
+      {
+        "kind": "mother_job",
+        "reason": "cost_cap",
+        "host": "wk",
+        "work": true,
+        "since_ms": 1797235200000
+      },
+      {
+        "kind": "review",
+        "reason": "review",
+        "host": "kobe",
+        "work": false,
+        "since_ms": 1797240600000
+      }
+    ]
+  },
+  "decisions": {
+    "count": 1,
+    "items": [
+      {
+        "kind": "decision",
+        "reason": "decision",
+        "host": "kobe",
+        "work": false,
+        "agent": "perri",
+        "since_ms": 1797244200000
+      }
+    ]
+  },
+  "badge": 4,
+  "complete": true,
+  "not_in_badge": {
+    "problems": 0,
+    "private": 1
+  },
+  "mother": {
+    "running": 1,
+    "queued": 2,
+    "held": {
+      "count": 1,
+      "items": [
+        {
+          "host": "wk",
+          "work": true,
+          "reason": "cost_cap",
+          "since_ms": 1797235200000
+        }
+      ]
+    },
+    "failed_today": {
+      "count": 1,
+      "items": [
+        {
+          "host": "kobe",
+          "work": false,
+          "name": "Port the exporter",
+          "reason": "failed",
+          "since_ms": 1797238800000
+        }
+      ]
+    }
+  },
+  "activity": {
+    "sessions_working": 1,
+    "mother_running": 1
+  },
+  "stale_hosts": [
+    {
+      "host": "oslo",
+      "work": false,
+      "last_seen_ms": 1797235200000
+    },
+    {
+      "host": "wk-old",
+      "work": true
+    }
+  ]
+}

@@ -71,6 +71,7 @@ mod uplink_sharing_tests;
 pub mod uplink_wire;
 pub mod visual_relay;
 pub mod visual_wire;
+pub mod voice_summary;
 pub mod watch_http;
 pub mod work_cards;
 pub mod ws;

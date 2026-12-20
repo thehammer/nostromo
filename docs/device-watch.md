@@ -6,6 +6,9 @@ needs the operator; once it **holds Act** (its own Secure Enclave key, granted i
 is a full approving device for requests that fit a wrist, and a Deny-and-hand-off device for everything else (see
 [Act for a watch](#act-for-a-watch)).
 
+The same listener serves one more HTTP request for a phone or an iPad, the Siri and Shortcuts summary:
+`POST /v1/voice/summary` ([device-voice.md](device-voice.md)). Same surface and rules, another path.
+
 ## The platform constraint
 
 A watchOS app may use HTTP(S) through `URLSession`; WebSockets and every other low-level connection are blocked
@@ -28,11 +31,12 @@ Required` with `{"error":"tls_required"}` before it is parsed (loopback is exemp
 
 The full per-kind table (what each kind may do, and how to add a kind) is in [device-kinds.md](device-kinds.md); the predicates below are thin wrappers over it.
 
-`DeviceKind` is `iphone`, `ipad`, `watch`, `satellite`, and `unknown` for any kind a newer daemon adds. The original
+`DeviceKind` is `iphone`, `ipad`, `watch`, `appletv`, `satellite`, and `unknown` for any kind a newer daemon adds. The original
 word of such a record is kept in `devices.json` and written back unchanged, so an older daemon that rewrites the file
 does not erase a newer daemon's kind. Two predicates replace the old "not a satellite" test:
 
-* `is_device()`: iphone, ipad or watch. Listed, revocable, last-seen, read through the sharing rules.
+* `is_device()`: the kinds the per-kind table lists (`listed`): iphone, ipad, watch and appletv. Listed, revocable,
+  last-seen, read through the sharing rules.
 * `can_hold_act()`: iphone, ipad **and watch**. A watch is raised, confirms, is accepted per Mac, withdrawn and revoked
   exactly as a phone (below). A satellite or an unknown kind is refused with "Only a paired phone, iPad or Apple Watch
   can hold Act."

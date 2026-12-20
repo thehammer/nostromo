@@ -1,0 +1,178 @@
+{
+  "comment": "One device's view of a busy estate, built to leak: every free-text field the voice summary must never speak carries a SEED- marker. kobe is a personal host, wk a work host, the primary is tokyo. The waiting list is what the push engine tells the device; the registry is what the primary has enrolled.",
+  "now": "2026-12-14T12:00:00Z",
+  "local_host": "tokyo",
+  "day_start_ms": 1797228000000,
+  "never": [
+    "SEED-CMD-7f3a",
+    "SEED-TOOL-1d1d",
+    "SEED-DEC-41c2",
+    "SEED-DETAIL-6e6e",
+    "SEED-OPT-9a9a",
+    "SEED-GONE-b0b0",
+    "SEED-PR-9d10",
+    "SEED-REPO-e1e1",
+    "SEED-Q-3b9e",
+    "SEED-ADH-8a21",
+    "SEED-PLAN-c4d5",
+    "SEED-FAIL-77aa",
+    "SEED-SUM-a1b2",
+    "SEED-MSG-0f0f",
+    "SEED-PATH-5f5f",
+    "SEED-TERI-todo-8c8c",
+    "SEED-FRED-subject-2f2f",
+    "SEED-WKTITLE-1b2c",
+    "SEED-WKLABEL-5e6f",
+    "SEED-WKLABEL2-0d0d",
+    "SEED-WKFAIL-4a4a",
+    "SEED-DEVID-3c3c",
+    "SEED-TOKEN-6b6b",
+    "SEED-TAG-secret-7e7e",
+    "SEED-REQID-2a2a"
+  ],
+  "registry": [
+    {"host": "kobe", "last_seen": "2026-12-14T11:59:00Z", "work": false},
+    {"host": "wk", "last_seen": "2026-12-14T11:59:30Z", "work": true},
+    {"host": "oslo", "last_seen": "2026-12-14T08:00:00Z", "work": false},
+    {"host": "wk-old", "last_seen": null, "work": true}
+  ],
+  "waiting": {
+    "badge": 8,
+    "withheld_sensitive_approvals": 1,
+    "items": [
+      {"kind": "approval", "host": "kobe", "agent": "claudia", "since": "2026-12-14T10:00:00Z", "approvals": 2, "join": "cody-1"},
+      {"kind": "approval", "host": "wk", "agent": "claudia", "since": "2026-12-14T11:00:00Z", "approvals": 1, "join": "wk-appr"},
+      {"kind": "decision", "host": "kobe", "agent": "perri", "since": "2026-12-14T10:30:00Z"},
+      {"kind": "decision", "host": "kobe", "agent": "fred", "since": "2026-12-14T10:31:00Z"},
+      {"kind": "decision", "host": "kobe", "agent": "teri", "since": "2026-12-14T10:32:00Z"},
+      {"kind": "review", "host": "kobe", "since": "2026-12-14T09:30:00Z"},
+      {"kind": "mother", "host": "kobe", "reason": "user", "since": "2026-12-14T09:00:00Z", "join": "job-1"},
+      {"kind": "mother", "host": "wk", "reason": "cost_cap", "since": "2026-12-14T08:00:00Z", "join": "job-w"}
+    ]
+  },
+  "view": [
+    {"type": "welcome", "features": ["ws"], "server_token": "SEED-TOKEN-6b6b"},
+    {
+      "type": "hosts",
+      "hosts": [
+        {"name": "kobe", "egress": "personal", "connected_since": "2026-12-14T07:00:00Z", "last_seen": "2026-12-14T11:59:00Z"},
+        {"name": "wk", "egress": "work", "connected_since": "2026-12-14T07:00:00Z", "last_seen": "2026-12-14T11:59:30Z"}
+      ]
+    },
+    {
+      "type": "mother_jobs",
+      "jobs": [
+        {"id": "prim-run", "state": "running", "title": "Primary running job", "question": null, "paused_reason": null},
+        {"id": "prim-q", "state": "queued", "title": "Primary queued job", "question": null, "paused_reason": null}
+      ]
+    },
+    {
+      "type": "mother_jobs",
+      "host": "kobe",
+      "jobs": [
+        {
+          "id": "job-1", "state": "awaiting", "title": "Port the importer",
+          "question": "SEED-Q-3b9e which database?",
+          "paused_reason": "user", "paused_at": "2026-12-14T09:00:00Z",
+          "adherence_notes": "SEED-ADH-8a21 the diff touches billing",
+          "adherence_status": "blocked_for_human",
+          "plan_path": "/home/SEED-PLAN-c4d5/plan.md",
+          "current_activity": "waiting on you", "repo": "SEED-REPO-e1e1"
+        },
+        {
+          "id": "job-f", "state": "failed", "title": "Port the exporter",
+          "finished_at": "2026-12-14T09:00:00Z",
+          "failure_reason": "SEED-FAIL-77aa boom"
+        }
+      ]
+    },
+    {
+      "type": "mother_jobs",
+      "host": "wk",
+      "jobs": [
+        {
+          "id": "job-w", "state": "awaiting", "title": "SEED-WKTITLE-1b2c",
+          "paused_reason": "cost_cap", "paused_at": "2026-12-14T08:00:00Z",
+          "question": "SEED-Q-3b9e work question"
+        },
+        {"id": "job-wr", "state": "running", "title": "SEED-WKTITLE-1b2c running"},
+        {
+          "id": "job-wf", "state": "failed", "title": "SEED-WKTITLE-1b2c failed",
+          "finished_at": "2026-12-14T05:59:59.999Z", "failure_reason": "SEED-WKFAIL-4a4a"
+        }
+      ]
+    },
+    {
+      "type": "session_list_resp",
+      "sessions": [
+        {"tag": "own-1", "agent_name": "cody", "view_name": "Cody", "session_id": null, "alive": true, "remote_control": false, "state": "mid_turn"}
+      ]
+    },
+    {
+      "type": "session_list_resp",
+      "host": "kobe",
+      "sessions": [
+        {"tag": "cody-1", "agent_name": "cody", "view_name": "Cody", "session_id": null, "alive": true, "remote_control": false, "state": "idle"},
+        {"tag": "cody-2", "agent_name": "cody", "view_name": "Cody", "session_id": null, "alive": false, "remote_control": false, "state": "crashed", "last_problem": "crashed"},
+        {"tag": "cody-3", "agent_name": "cody", "view_name": "Cody", "session_id": null, "alive": true, "remote_control": false, "state": "mid_turn"},
+        {"tag": "cody-4", "agent_name": "cody", "view_name": "Cody", "session_id": null, "alive": false, "remote_control": false, "state": "idle", "stop_reason": "operator", "last_problem": "stopped"}
+      ]
+    },
+    {
+      "type": "session_list_resp",
+      "host": "wk",
+      "sessions": [
+        {"tag": "w-1", "agent_name": "cody", "view_name": "Cody", "session_id": null, "alive": true, "remote_control": false, "state": "idle", "last_problem": "turn_error"},
+        {"tag": "w-2", "agent_name": "cody", "view_name": "Cody", "session_id": null, "alive": true, "remote_control": false, "state": "mid_turn"}
+      ]
+    },
+    {
+      "type": "focus_list_resp",
+      "host": "kobe",
+      "focuses": [
+        {
+          "tag": "cody-1", "agent_name": "cody", "display_name": "Cody in Admin Portal", "project_name": "Admin Portal",
+          "is_built_in": false, "label": "PORT-12",
+          "session_summary": "SEED-SUM-a1b2 refactoring the importer",
+          "project_path": "/Users/SEED-PATH-5f5f/proj"
+        },
+        {
+          "tag": "cody-2", "agent_name": "cody", "display_name": "Cody in Exporter", "project_name": "Exporter",
+          "is_built_in": false, "label": "EXPORT-3"
+        }
+      ]
+    },
+    {
+      "type": "focus_registry_updated",
+      "host": "wk",
+      "focuses": [
+        {"tag": "wk-appr", "agent_name": "cody", "display_name": "Cody in SEED-WKLABEL2-0d0d", "project_name": "SEED-WKLABEL2-0d0d", "is_built_in": false, "label": "SEED-WKLABEL-5e6f"},
+        {"tag": "w-1", "agent_name": "cody", "display_name": "Cody in SEED-WKLABEL2-0d0d", "project_name": "SEED-WKLABEL2-0d0d", "is_built_in": false, "label": "SEED-WKLABEL-5e6f again"}
+      ]
+    },
+    {"type": "approval_pending", "host": "kobe", "tag": "cody-1", "count": 2, "devices_may_answer": true, "agent_class": "claudia", "tool_input": "SEED-TOOL-1d1d"},
+    {"type": "approval_pending", "host": "wk", "tag": "wk-appr", "count": 1, "devices_may_answer": true, "agent_class": "claudia"},
+    {
+      "type": "decision_request", "host": "kobe", "tag": "perri", "request_id": "r-perri", "agent_class": "perri",
+      "prompt": "SEED-DEC-41c2 which one?", "detail": "SEED-DETAIL-6e6e",
+      "choices": [{"id": "a", "label": "SEED-OPT-9a9a one"}, {"id": "b", "label": "SEED-OPT-9a9a two"}]
+    },
+    {
+      "type": "decision_request", "host": "kobe", "tag": "fred", "request_id": "r-fred", "agent_class": "fred",
+      "prompt": "SEED-FRED-subject-2f2f", "choices": []
+    },
+    {
+      "type": "decision_request", "host": "kobe", "tag": "teri", "request_id": "r-teri", "agent_class": "teri",
+      "prompt": "SEED-TERI-todo-8c8c", "choices": []
+    },
+    {
+      "type": "decision_request", "host": "kobe", "tag": "SEED-TAG-secret-7e7e", "request_id": "SEED-REQID-2a2a", "agent_class": "claudia",
+      "prompt": "SEED-GONE-b0b0", "choices": []
+    },
+    {"type": "decision_resolved", "host": "kobe", "tag": "SEED-TAG-secret-7e7e", "request_id": "SEED-REQID-2a2a", "resolution": "answered", "choice_id": "a"},
+    {"type": "approval_card", "host": "kobe", "tag": "cody-1", "command": "SEED-CMD-7f3a --force", "path": "/Users/SEED-PATH-5f5f/x"},
+    {"type": "perri_queue", "host": "kobe", "items": [{"title": "SEED-PR-9d10 fix the thing", "repo": "SEED-REPO-e1e1", "number": 4821}]},
+    {"type": "session_turns", "host": "kobe", "tag": "cody-1", "turns": [{"text": "SEED-MSG-0f0f"}]},
+    {"type": "device_act_state", "device_id": "SEED-DEVID-3c3c", "tier": "act"}
+  ]
+}

@@ -168,7 +168,7 @@ pub fn job_ref(id: &str) -> Option<String> {
     .then(|| suffix.to_string())
 }
 
-fn reason_of(job: &MotherJob) -> MotherReason {
+pub(crate) fn reason_of(job: &MotherJob) -> MotherReason {
     match job.paused_reason.as_deref() {
         Some("user") => MotherReason::Asked,
         Some("adherence_blocked") => MotherReason::BlockedAfterReview,
