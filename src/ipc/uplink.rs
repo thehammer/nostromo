@@ -975,8 +975,8 @@ fn visual_from_store(
     visual_id: &str,
     show_id: &str,
 ) -> ServerMsg {
-    use base64::Engine;
     use crate::ipc::act::images::ImageMediaType;
+    use base64::Engine;
     let Some((meta, bytes)) = store.get_for(real_tag, visual_id) else {
         return ServerMsg::VisualUnavailable {
             host: Some(host.to_string()),
@@ -5517,10 +5517,16 @@ mod tests {
 
     // ── agent visuals: a Show on the satellite ───────────────────────────────
 
-    fn picture_store() -> (tempfile::TempDir, Arc<crate::visuals::store::VisualStore>, crate::visuals::store::VisualMeta) {
+    fn picture_store() -> (
+        tempfile::TempDir,
+        Arc<crate::visuals::store::VisualStore>,
+        crate::visuals::store::VisualMeta,
+    ) {
         use crate::visuals::encode::{Encoded, Media};
         let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(crate::visuals::store::VisualStore::open(dir.path().join("v")));
+        let store = Arc::new(crate::visuals::store::VisualStore::open(
+            dir.path().join("v"),
+        ));
         let meta = store
             .offer(
                 "coordinator",
@@ -5536,11 +5542,18 @@ mod tests {
         (dir, store, meta)
     }
 
-    fn show_forwarder(egress: Egress, share: bool, store: &Arc<crate::visuals::store::VisualStore>) -> Forwarder {
+    fn show_forwarder(
+        egress: Egress,
+        share: bool,
+        store: &Arc<crate::visuals::store::VisualStore>,
+    ) -> Forwarder {
         let mut f = forwarder(egress)
             .with_share_transcripts(true)
             .with_visuals(share, Arc::clone(store));
-        f.refresh_registry(&[focus("coordinator", "/code/blog"), focus("cody-phi", "/code/admin-portal")]);
+        f.refresh_registry(&[
+            focus("coordinator", "/code/blog"),
+            focus("cody-phi", "/code/admin-portal"),
+        ]);
         f
     }
 
@@ -5561,9 +5574,21 @@ mod tests {
         let (_d, store, meta) = picture_store();
         let f = show_forwarder(Egress::Personal, true, &store);
         match f.visual_answer("coordinator", &meta.visual_id, SHOW_ID) {
-            Some(ServerMsg::VisualData { host, tag, visual_id, show_id, media_type, width, height, data }) => {
+            Some(ServerMsg::VisualData {
+                host,
+                tag,
+                visual_id,
+                show_id,
+                media_type,
+                width,
+                height,
+                data,
+            }) => {
                 assert_eq!(host.as_deref(), Some("kobe"));
-                assert_eq!((tag.as_str(), visual_id.as_str(), show_id.as_str()), ("coordinator", meta.visual_id.as_str(), SHOW_ID));
+                assert_eq!(
+                    (tag.as_str(), visual_id.as_str(), show_id.as_str()),
+                    ("coordinator", meta.visual_id.as_str(), SHOW_ID)
+                );
                 assert_eq!(media_type, crate::ipc::act::images::ImageMediaType::Png);
                 assert_eq!((width, height), (2, 2));
                 assert_eq!(data, "iVBORwECAwQ=");
@@ -5579,36 +5604,69 @@ mod tests {
         // A focus in a protected repository, an unknown one and an opaque id: kept.
         let f = show_forwarder(Egress::Personal, true, &store);
         for tag in ["cody-phi", "never-heard-of", "focus-0123abcd"] {
-            assert_eq!(reason(f.visual_answer(tag, &meta.visual_id, SHOW_ID)), Why::Kept, "{tag}");
+            assert_eq!(
+                reason(f.visual_answer(tag, &meta.visual_id, SHOW_ID)),
+                Why::Kept,
+                "{tag}"
+            );
         }
         // Kept is judged before the picture switch.
         let off = show_forwarder(Egress::Personal, false, &store);
-        assert_eq!(reason(off.visual_answer("cody-phi", &meta.visual_id, SHOW_ID)), Why::Kept);
-        assert_eq!(reason(off.visual_answer("coordinator", &meta.visual_id, SHOW_ID)), Why::PicturesOff);
+        assert_eq!(
+            reason(off.visual_answer("cody-phi", &meta.visual_id, SHOW_ID)),
+            Why::Kept
+        );
+        assert_eq!(
+            reason(off.visual_answer("coordinator", &meta.visual_id, SHOW_ID)),
+            Why::PicturesOff
+        );
         // A picture this Mac does not hold for that focus: expired.
         let f = show_forwarder(Egress::Personal, true, &store);
-        assert_eq!(reason(f.visual_answer("coordinator", "v_AAAAAAAAAAAAAAAAAAAAAA", SHOW_ID)), Why::Expired);
+        assert_eq!(
+            reason(f.visual_answer("coordinator", "v_AAAAAAAAAAAAAAAAAAAAAA", SHOW_ID)),
+            Why::Expired
+        );
         // A picture of another focus is not handed out under this one.
         let mut f2 = show_forwarder(Egress::Personal, true, &store);
-        f2.refresh_registry(&[focus("coordinator", "/code/blog"), focus("other", "/code/blog")]);
-        assert_eq!(reason(f2.visual_answer("other", &meta.visual_id, SHOW_ID)), Why::Expired);
+        f2.refresh_registry(&[
+            focus("coordinator", "/code/blog"),
+            focus("other", "/code/blog"),
+        ]);
+        assert_eq!(
+            reason(f2.visual_answer("other", &meta.visual_id, SHOW_ID)),
+            Why::Expired
+        );
         // No transcripts shared: kept.
-        let no_transcripts = show_forwarder(Egress::Personal, true, &store).with_share_transcripts(false);
-        assert_eq!(reason(no_transcripts.visual_answer("coordinator", &meta.visual_id, SHOW_ID)), Why::Kept);
+        let no_transcripts =
+            show_forwarder(Egress::Personal, true, &store).with_share_transcripts(false);
+        assert_eq!(
+            reason(no_transcripts.visual_answer("coordinator", &meta.visual_id, SHOW_ID)),
+            Why::Kept
+        );
         // A forwarder with no picture access answers pictures_off.
         let mut bare = forwarder(Egress::Personal);
         bare.refresh_registry(&[focus("coordinator", "/code/blog")]);
-        assert_eq!(reason(bare.visual_answer("coordinator", &meta.visual_id, SHOW_ID)), Why::PicturesOff);
+        assert_eq!(
+            reason(bare.visual_answer("coordinator", &meta.visual_id, SHOW_ID)),
+            Why::PicturesOff
+        );
     }
 
     #[test]
     fn a_work_host_answers_no_show_and_the_generic_reply_never_carries_one() {
         let (_d, store, meta) = picture_store();
         let work = show_forwarder(Egress::Work, true, &store);
-        assert!(work.visual_answer("coordinator", &meta.visual_id, SHOW_ID).is_none());
+        assert!(work
+            .visual_answer("coordinator", &meta.visual_id, SHOW_ID)
+            .is_none());
         let f = show_forwarder(Egress::Personal, true, &store);
-        let data = f.visual_answer("coordinator", &meta.visual_id, SHOW_ID).unwrap();
-        assert!(f.reply(data.clone()).is_none(), "the generic reply path carries no picture");
+        let data = f
+            .visual_answer("coordinator", &meta.visual_id, SHOW_ID)
+            .unwrap();
+        assert!(
+            f.reply(data.clone()).is_none(),
+            "the generic reply path carries no picture"
+        );
         assert!(f.visual_reply(data.clone()).is_some());
         assert!(work.visual_reply(data).is_none());
         assert!(f.visual_reply(ServerMsg::Pong).is_none());

@@ -68,7 +68,11 @@ fn a_successful_picture_result_is_followed_by_one_visual_note() {
         TOOL,
         "mcp__nostromo__nostromo.show_picture",
     ] {
-        let lines = [prompt(), call(tool, "t1", None), result("t1", &success().to_string(), false)];
+        let lines = [
+            prompt(),
+            call(tool, "t1", None),
+            result("t1", &success().to_string(), false),
+        ];
         let turns = ingest(&lines, false);
         let blocks = &turns[0].blocks;
         let at = blocks
@@ -98,7 +102,11 @@ fn a_successful_picture_result_is_followed_by_one_visual_note() {
 fn a_note_without_a_title_says_picture() {
     let mut ok = success();
     ok.as_object_mut().unwrap().remove("title");
-    let lines = [prompt(), call(TOOL, "t1", None), result("t1", &ok.to_string(), false)];
+    let lines = [
+        prompt(),
+        call(TOOL, "t1", None),
+        result("t1", &ok.to_string(), false),
+    ];
     let turns = ingest(&lines, false);
     match visual_notes(&turns)[0] {
         TurnBlock::Note { text, .. } => assert_eq!(text, "Picture shown to devices: Picture"),
@@ -108,7 +116,11 @@ fn a_note_without_a_title_says_picture() {
 
 #[test]
 fn live_and_rebuilt_transcripts_are_equal_and_the_delta_follows_the_result() {
-    let lines = [prompt(), call(TOOL, "t1", None), result("t1", &success().to_string(), false)];
+    let lines = [
+        prompt(),
+        call(TOOL, "t1", None),
+        result("t1", &success().to_string(), false),
+    ];
     let mut live = SessionTranscript::new();
     live.set_live(true);
     let mut deltas = Vec::new();
@@ -176,8 +188,15 @@ fn nothing_else_gives_a_note() {
         (TOOL, bad_expiry.to_string(), false),
     ];
     for (tool, content, is_error) in cases {
-        let lines = [prompt(), call(tool, "t1", None), result("t1", &content, is_error)];
-        assert!(visual_notes(&ingest(&lines, false)).is_empty(), "{tool} {content}");
+        let lines = [
+            prompt(),
+            call(tool, "t1", None),
+            result("t1", &content, is_error),
+        ];
+        assert!(
+            visual_notes(&ingest(&lines, false)).is_empty(),
+            "{tool} {content}"
+        );
     }
     // A result whose call was never seen.
     let lines = [prompt(), result("unknown", &success().to_string(), false)];
@@ -187,7 +206,11 @@ fn nothing_else_gives_a_note() {
 #[test]
 fn the_note_is_never_read_back_from_the_ledger() {
     use crate::model::notes::LedgerNote;
-    let lines = [prompt(), call(TOOL, "t1", None), result("t1", &success().to_string(), false)];
+    let lines = [
+        prompt(),
+        call(TOOL, "t1", None),
+        result("t1", &success().to_string(), false),
+    ];
     let mut t = SessionTranscript::new();
     for l in &lines {
         t.ingest_line(l);

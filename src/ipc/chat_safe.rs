@@ -24,9 +24,9 @@
 //! already trimmed passes it unchanged.
 
 use crate::ipc::protocol::{QuestionState, ServerMsg};
+use crate::ipc::stream_json::{AskOption, SentFrom, Turn, TurnBlock, TurnDelta, TurnOrigin};
 use crate::ipc::visual_wire::VisualOffer;
 use crate::model::notes::NoteKind;
-use crate::ipc::stream_json::{AskOption, SentFrom, Turn, TurnBlock, TurnDelta, TurnOrigin};
 use crate::terminal::redact::Redactor;
 
 /// Turns a snapshot keeps (the newest).
@@ -517,11 +517,10 @@ fn block_safe(block: TurnBlock, host: &str) -> TurnBlock {
 /// nothing.
 fn picture_call_safe(input_summary: &str, input_full: &str, host: &str) -> (String, String) {
     let input_note = format!("[input on {host}]");
-    let stripped = serde_json::from_str::<serde_json::Value>(input_full)
-        .map_or_else(
-            |_| input_note.clone(),
-            |v| crate::ipc::stream_json::pretty_json(&crate::visuals::call_input_without_path(&v)),
-        );
+    let stripped = serde_json::from_str::<serde_json::Value>(input_full).map_or_else(
+        |_| input_note.clone(),
+        |v| crate::ipc::stream_json::pretty_json(&crate::visuals::call_input_without_path(&v)),
+    );
     let full = tidy(stripped, TOOL_INPUT_CAP, Marker::Tool, host);
     match serde_json::from_str::<serde_json::Value>(&full) {
         Ok(v) => {
@@ -534,7 +533,12 @@ fn picture_call_safe(input_summary: &str, input_full: &str, host: &str) -> (Stri
             (summary, full)
         }
         Err(_) => (
-            tidy(input_summary.to_owned(), SUMMARY_CAP, Marker::Ellipsis, host),
+            tidy(
+                input_summary.to_owned(),
+                SUMMARY_CAP,
+                Marker::Ellipsis,
+                host,
+            ),
             input_note,
         ),
     }
@@ -1997,8 +2001,10 @@ mod tests {
         let blocks = vec![
             // As the transcript writes it: pretty, sorted, without a path.
             picture_call(
-                &serde_json::to_string_pretty(&serde_json::json!({"description": "d", "title": "Sheet"}))
-                    .unwrap(),
+                &serde_json::to_string_pretty(
+                    &serde_json::json!({"description": "d", "title": "Sheet"}),
+                )
+                .unwrap(),
                 None,
             ),
             visual_note(offer(Some("Sheet"), "Twelve icons\nin two rows")),
@@ -2011,8 +2017,14 @@ mod tests {
 
     #[test]
     fn secrets_in_the_title_and_description_are_redacted() {
-        let note = visual_note(offer(Some(&format!("key {GH}")), &format!("token {GH} here")));
-        let TurnBlock::Note { visual: Some(v), .. } = only_block(turns_msg(vec![turn("t1", "x", vec![note])])) else {
+        let note = visual_note(offer(
+            Some(&format!("key {GH}")),
+            &format!("token {GH} here"),
+        ));
+        let TurnBlock::Note {
+            visual: Some(v), ..
+        } = only_block(turns_msg(vec![turn("t1", "x", vec![note])]))
+        else {
             panic!("the note stays");
         };
         assert!(!v.title.unwrap().contains(GH));
@@ -2023,8 +2035,14 @@ mod tests {
     fn the_caps_land_in_characters_and_control_characters_go() {
         let long_title = "é".repeat(200);
         let long_description = format!("a\r\nb\u{7}{}", "ü".repeat(600));
-        let note = visual_note(offer(Some(&format!("one\ntwo\t{long_title}")), &long_description));
-        let TurnBlock::Note { visual: Some(v), .. } = only_block(turns_msg(vec![turn("t1", "x", vec![note])])) else {
+        let note = visual_note(offer(
+            Some(&format!("one\ntwo\t{long_title}")),
+            &long_description,
+        ));
+        let TurnBlock::Note {
+            visual: Some(v), ..
+        } = only_block(turns_msg(vec![turn("t1", "x", vec![note])]))
+        else {
             panic!("the note stays");
         };
         let title = v.title.unwrap();
@@ -2038,8 +2056,13 @@ mod tests {
     #[test]
     fn an_empty_title_goes_and_an_empty_description_or_a_bad_number_drops_the_visual() {
         let mut v = offer(Some("  \n "), "d");
-        let TurnBlock::Note { visual: Some(kept), .. } =
-            only_block(turns_msg(vec![turn("t1", "x", vec![visual_note(v.clone())])]))
+        let TurnBlock::Note {
+            visual: Some(kept), ..
+        } = only_block(turns_msg(vec![turn(
+            "t1",
+            "x",
+            vec![visual_note(v.clone())],
+        )]))
         else {
             panic!("kept");
         };
@@ -2053,7 +2076,14 @@ mod tests {
         bad_id.visual_id = "v_nope".into();
         for bad in [v, wide, heavy, bad_id] {
             let block = only_block(turns_msg(vec![turn("t1", "x", vec![visual_note(bad)])]));
-            assert!(matches!(block, TurnBlock::Note { visual: None, note_kind: NoteKind::Visual, .. }));
+            assert!(matches!(
+                block,
+                TurnBlock::Note {
+                    visual: None,
+                    note_kind: NoteKind::Visual,
+                    ..
+                }
+            ));
         }
     }
 
@@ -2061,7 +2091,11 @@ mod tests {
     fn an_unknown_visual_kind_keeps_its_common_fields() {
         let mut v = offer(Some("Chart"), "d");
         v.visual_kind = crate::ipc::visual_wire::VisualKind::Unknown;
-        let block = only_block(turns_msg(vec![turn("t1", "x", vec![visual_note(v.clone())])]));
+        let block = only_block(turns_msg(vec![turn(
+            "t1",
+            "x",
+            vec![visual_note(v.clone())],
+        )]));
         assert!(matches!(block, TurnBlock::Note { visual: Some(ref kept), .. } if *kept == v));
     }
 
@@ -2080,8 +2114,17 @@ mod tests {
         let input = r#"{"path":"/tmp/CANARY-secret.png","title":"Sheet","description":"d","extra":"CANARY"}"#;
         for target in [None, Some("/tmp/CANARY-secret.png")] {
             let msg = turns_msg(vec![turn("t1", "x", vec![picture_call(input, target)])]);
-            assert!(!is_chat_safe(&msg, HOST), "a frame with the path is not chat safe");
-            let TurnBlock::ToolCall { input_full, input_summary, target, .. } = only_block(msg) else {
+            assert!(
+                !is_chat_safe(&msg, HOST),
+                "a frame with the path is not chat safe"
+            );
+            let TurnBlock::ToolCall {
+                input_full,
+                input_summary,
+                target,
+                ..
+            } = only_block(msg)
+            else {
                 panic!("a call");
             };
             assert!(!input_full.contains("CANARY"), "{input_full}");
@@ -2090,7 +2133,9 @@ mod tests {
         }
         // Garbage in the call's input is replaced, not carried.
         let garbage = picture_call("/tmp/CANARY-secret.png is not json", None);
-        let TurnBlock::ToolCall { input_full, .. } = only_block(turns_msg(vec![turn("t1", "x", vec![garbage])])) else {
+        let TurnBlock::ToolCall { input_full, .. } =
+            only_block(turns_msg(vec![turn("t1", "x", vec![garbage])]))
+        else {
             panic!("a call");
         };
         assert_eq!(input_full, format!("[input on {HOST}]"));

@@ -20,7 +20,9 @@ use crate::ipc::peer::PeerTrust;
 use crate::ipc::protocol::{ClientMsg, ServerMsg};
 use crate::ipc::router::{ShowAsk, ShowRoute};
 use crate::ipc::stream_json::{Turn, TurnBlock, TurnDelta};
-use crate::ipc::visual_wire::{is_well_formed_show_id, is_well_formed_visual_id, VisualUnavailableReason};
+use crate::ipc::visual_wire::{
+    is_well_formed_show_id, is_well_formed_visual_id, VisualUnavailableReason,
+};
 use crate::model::notes::NoteKind;
 
 /// The longest focus tag a Show names.
@@ -58,9 +60,21 @@ pub fn handle(
         // Only well-formed ids and a short tag are echoed back.
         let _ = targeted_tx.send(ServerMsg::VisualUnavailable {
             host: host.clone(),
-            tag: if tag.len() <= MAX_TAG_BYTES { tag.clone() } else { String::new() },
-            visual_id: if is_well_formed_visual_id(visual_id) { visual_id.clone() } else { String::new() },
-            show_id: if is_well_formed_show_id(show_id) { show_id.clone() } else { String::new() },
+            tag: if tag.len() <= MAX_TAG_BYTES {
+                tag.clone()
+            } else {
+                String::new()
+            },
+            visual_id: if is_well_formed_visual_id(visual_id) {
+                visual_id.clone()
+            } else {
+                String::new()
+            },
+            show_id: if is_well_formed_show_id(show_id) {
+                show_id.clone()
+            } else {
+                String::new()
+            },
             reason,
         });
     };
@@ -72,7 +86,9 @@ pub fn handle(
         return answer(Why::NotAllowed);
     };
     let registry = hub.registry();
-    let kind_ok = registry.kind_of(device_id).is_some_and(kind_may_send_pictures);
+    let kind_ok = registry
+        .kind_of(device_id)
+        .is_some_and(kind_may_send_pictures);
     let active = matches!(
         registry.standing(device_id),
         Some(crate::ipc::devices::DeviceStanding::Active)
@@ -89,7 +105,11 @@ pub fn handle(
     // 2. No host: a session on this Mac. V-S1 shows none; a kept focus is
     // never confirmed.
     let Some(host) = host.as_deref() else {
-        return answer(if primary_may_read(tag) { Why::NotOnThisMac } else { Why::Kept });
+        return answer(if primary_may_read(tag) {
+            Why::NotOnThisMac
+        } else {
+            Why::Kept
+        });
     };
 
     // 3, 4, 5. The host, the focus, the allowance, the route.
@@ -153,8 +173,7 @@ pub fn without_visuals(msg: ServerMsg) -> Option<ServerMsg> {
             Some(ServerMsg::SessionTurns { tag, turns, host })
         }
         ServerMsg::SessionTurnDelta {
-            delta:
-                TurnDelta::Note { block, .. } | TurnDelta::BlockAppended { block, .. },
+            delta: TurnDelta::Note { block, .. } | TurnDelta::BlockAppended { block, .. },
             ..
         } if is_visual_note(&block) => None,
         ServerMsg::SessionTurnDelta {
@@ -170,7 +189,11 @@ pub fn without_visuals(msg: ServerMsg) -> Option<ServerMsg> {
             })
         }
         ServerMsg::VisualData { .. } => None,
-        ServerMsg::VisualUnavailable { reason, .. } if reason != VisualUnavailableReason::NotAllowed => None,
+        ServerMsg::VisualUnavailable { reason, .. }
+            if reason != VisualUnavailableReason::NotAllowed =>
+        {
+            None
+        }
         other => Some(other),
     }
 }
@@ -201,7 +224,11 @@ mod tests {
     }
 
     fn pair(w: &World, name: &str, kind: DeviceKind) -> String {
-        w.hub.registry().redeem(name, kind, None, None).unwrap().device_id
+        w.hub
+            .registry()
+            .redeem(name, kind, None, None)
+            .unwrap()
+            .device_id
     }
 
     fn show(host: Option<&str>, show_id: &str) -> ClientMsg {
@@ -241,7 +268,11 @@ mod tests {
         }
     }
 
-    fn connect_kobe(w: &World, egress: Egress, published: bool) -> tokio::sync::mpsc::UnboundedReceiver<crate::ipc::uplink_wire::UplinkFrame> {
+    fn connect_kobe(
+        w: &World,
+        egress: Egress,
+        published: bool,
+    ) -> tokio::sync::mpsc::UnboundedReceiver<crate::ipc::uplink_wire::UplinkFrame> {
         let (host_tx, host_rx) = unbounded_channel();
         w.hub.router().register("kobe", egress, host_tx);
         if published {
@@ -272,15 +303,39 @@ mod tests {
         w.hub.registry().revoke(&gone, RevokedBy::Operator).unwrap();
         let ask_as = |trust, dev: Option<&str>| ask(&w, trust, dev, show(Some("kobe"), SHOW), true);
         // No host connected: the iPhone and iPad get as far as `host_unreachable`.
-        assert_eq!(ask_as(PeerTrust::Paired, Some(&phone)), Some(Why::HostUnreachable));
-        assert_eq!(ask_as(PeerTrust::Paired, Some(&pad)), Some(Why::HostUnreachable));
+        assert_eq!(
+            ask_as(PeerTrust::Paired, Some(&phone)),
+            Some(Why::HostUnreachable)
+        );
+        assert_eq!(
+            ask_as(PeerTrust::Paired, Some(&pad)),
+            Some(Why::HostUnreachable)
+        );
         // Everyone else is `not_allowed`.
-        assert_eq!(ask_as(PeerTrust::Paired, Some(&watch)), Some(Why::NotAllowed));
-        assert_eq!(ask_as(PeerTrust::Paired, Some(&gone)), Some(Why::NotAllowed));
-        assert_eq!(ask_as(PeerTrust::Paired, Some("dev_unknown")), Some(Why::NotAllowed));
+        assert_eq!(
+            ask_as(PeerTrust::Paired, Some(&watch)),
+            Some(Why::NotAllowed)
+        );
+        assert_eq!(
+            ask_as(PeerTrust::Paired, Some(&gone)),
+            Some(Why::NotAllowed)
+        );
+        assert_eq!(
+            ask_as(PeerTrust::Paired, Some("dev_unknown")),
+            Some(Why::NotAllowed)
+        );
         assert_eq!(ask_as(PeerTrust::Paired, None), Some(Why::NotAllowed));
-        for trust in [PeerTrust::Tcp, PeerTrust::OperatorApp, PeerTrust::LocalOther, PeerTrust::Routed] {
-            assert_eq!(ask_as(trust, Some(&phone)), Some(Why::NotAllowed), "{trust:?}");
+        for trust in [
+            PeerTrust::Tcp,
+            PeerTrust::OperatorApp,
+            PeerTrust::LocalOther,
+            PeerTrust::Routed,
+        ] {
+            assert_eq!(
+                ask_as(trust, Some(&phone)),
+                Some(Why::NotAllowed),
+                "{trust:?}"
+            );
         }
     }
 
@@ -289,11 +344,29 @@ mod tests {
         let w = world();
         let phone = pair(&w, "Phone", DeviceKind::Iphone);
         for bad in [
-            ClientMsg::VisualShow { host: Some("kobe".into()), tag: TAG.into(), visual_id: "v_x".into(), show_id: SHOW.into() },
-            ClientMsg::VisualShow { host: Some("kobe".into()), tag: TAG.into(), visual_id: VID.into(), show_id: "s_x".into() },
-            ClientMsg::VisualShow { host: Some("kobe".into()), tag: "t".repeat(257), visual_id: VID.into(), show_id: SHOW.into() },
+            ClientMsg::VisualShow {
+                host: Some("kobe".into()),
+                tag: TAG.into(),
+                visual_id: "v_x".into(),
+                show_id: SHOW.into(),
+            },
+            ClientMsg::VisualShow {
+                host: Some("kobe".into()),
+                tag: TAG.into(),
+                visual_id: VID.into(),
+                show_id: "s_x".into(),
+            },
+            ClientMsg::VisualShow {
+                host: Some("kobe".into()),
+                tag: "t".repeat(257),
+                visual_id: VID.into(),
+                show_id: SHOW.into(),
+            },
         ] {
-            assert_eq!(ask(&w, PeerTrust::Paired, Some(&phone), bad, true), Some(Why::NotAllowed));
+            assert_eq!(
+                ask(&w, PeerTrust::Paired, Some(&phone), bad, true),
+                Some(Why::NotAllowed)
+            );
         }
     }
 
@@ -301,8 +374,14 @@ mod tests {
     fn no_host_is_not_on_this_mac_and_a_kept_focus_is_never_confirmed() {
         let w = world();
         let phone = pair(&w, "Phone", DeviceKind::Iphone);
-        assert_eq!(ask(&w, PeerTrust::Paired, Some(&phone), show(None, SHOW), true), Some(Why::NotOnThisMac));
-        assert_eq!(ask(&w, PeerTrust::Paired, Some(&phone), show(None, SHOW), false), Some(Why::Kept));
+        assert_eq!(
+            ask(&w, PeerTrust::Paired, Some(&phone), show(None, SHOW), true),
+            Some(Why::NotOnThisMac)
+        );
+        assert_eq!(
+            ask(&w, PeerTrust::Paired, Some(&phone), show(None, SHOW), false),
+            Some(Why::Kept)
+        );
     }
 
     #[test]
@@ -311,7 +390,16 @@ mod tests {
         let phone = pair(&w, "Phone", DeviceKind::Iphone);
         let mut host_rx = connect_kobe(&w, Egress::Personal, true);
         // A fresh phone is on the View tier, and may Show.
-        assert_eq!(ask(&w, PeerTrust::Paired, Some(&phone), show(Some("kobe"), SHOW), true), None);
+        assert_eq!(
+            ask(
+                &w,
+                PeerTrust::Paired,
+                Some(&phone),
+                show(Some("kobe"), SHOW),
+                true
+            ),
+            None
+        );
         match host_rx.try_recv().unwrap() {
             crate::ipc::uplink_wire::UplinkFrame::Request { msg, device_id, .. } => {
                 assert_eq!(device_id.as_deref(), Some(phone.as_str()));
@@ -320,7 +408,16 @@ mod tests {
             other => panic!("{other:?}"),
         }
         // The same tap again is `not_allowed`.
-        assert_eq!(ask(&w, PeerTrust::Paired, Some(&phone), show(Some("kobe"), SHOW), true), Some(Why::NotAllowed));
+        assert_eq!(
+            ask(
+                &w,
+                PeerTrust::Paired,
+                Some(&phone),
+                show(Some("kobe"), SHOW),
+                true
+            ),
+            Some(Why::NotAllowed)
+        );
         assert!(host_rx.try_recv().is_err());
     }
 
@@ -329,11 +426,29 @@ mod tests {
         let w = world();
         let phone = pair(&w, "Phone", DeviceKind::Iphone);
         let _rx = connect_kobe(&w, Egress::Personal, false);
-        assert_eq!(ask(&w, PeerTrust::Paired, Some(&phone), show(Some("kobe"), SHOW), true), Some(Why::Kept));
+        assert_eq!(
+            ask(
+                &w,
+                PeerTrust::Paired,
+                Some(&phone),
+                show(Some("kobe"), SHOW),
+                true
+            ),
+            Some(Why::Kept)
+        );
         let w = world();
         let phone = pair(&w, "Phone", DeviceKind::Iphone);
         let mut work_rx = connect_kobe(&w, Egress::Work, true);
-        assert_eq!(ask(&w, PeerTrust::Paired, Some(&phone), show(Some("kobe"), SHOW), true), Some(Why::NotAllowed));
+        assert_eq!(
+            ask(
+                &w,
+                PeerTrust::Paired,
+                Some(&phone),
+                show(Some("kobe"), SHOW),
+                true
+            ),
+            Some(Why::NotAllowed)
+        );
         assert!(work_rx.try_recv().is_err());
     }
 
@@ -418,7 +533,12 @@ mod tests {
             show_id: SHOW.into(),
             reason,
         };
-        for kind in [None, Some(DeviceKind::Watch), Some(DeviceKind::Satellite), Some(DeviceKind::Unknown)] {
+        for kind in [
+            None,
+            Some(DeviceKind::Watch),
+            Some(DeviceKind::Satellite),
+            Some(DeviceKind::Unknown),
+        ] {
             match for_device_kind(turns.clone(), kind) {
                 Some(ServerMsg::SessionTurns { turns, .. }) => {
                     assert_eq!(turns[0].blocks, vec![text(), text()], "{kind:?}");
@@ -426,7 +546,10 @@ mod tests {
                 other => panic!("{other:?}"),
             }
             match for_device_kind(started.clone(), kind) {
-                Some(ServerMsg::SessionTurnDelta { delta: TurnDelta::TurnStarted { turn }, .. }) => {
+                Some(ServerMsg::SessionTurnDelta {
+                    delta: TurnDelta::TurnStarted { turn },
+                    ..
+                }) => {
                     assert_eq!(turn.blocks, vec![text()], "{kind:?}");
                 }
                 other => panic!("{other:?}"),
@@ -439,9 +562,19 @@ mod tests {
             assert!(for_device_kind(unavailable(Why::NotAllowed), kind).is_some());
         }
         for kind in [DeviceKind::Iphone, DeviceKind::Ipad] {
-            for msg in [turns.clone(), started.clone(), appended.clone(), noted.clone(), data.clone(), unavailable(Why::Expired)] {
+            for msg in [
+                turns.clone(),
+                started.clone(),
+                appended.clone(),
+                noted.clone(),
+                data.clone(),
+                unavailable(Why::Expired),
+            ] {
                 let sent = for_device_kind(msg.clone(), Some(kind)).unwrap();
-                assert_eq!(serde_json::to_value(&sent).unwrap(), serde_json::to_value(&msg).unwrap());
+                assert_eq!(
+                    serde_json::to_value(&sent).unwrap(),
+                    serde_json::to_value(&msg).unwrap()
+                );
             }
         }
     }

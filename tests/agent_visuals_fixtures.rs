@@ -14,9 +14,7 @@ use std::path::PathBuf;
 use base64::Engine;
 use chrono::{TimeZone, Utc};
 use nostromo::ipc::act::images::{dimensions, ImageMediaType};
-use nostromo::ipc::protocol::{
-    ClientMsg, ServerMsg, FEATURE_AGENT_VISUALS, PROTOCOL_VERSION,
-};
+use nostromo::ipc::protocol::{ClientMsg, ServerMsg, FEATURE_AGENT_VISUALS, PROTOCOL_VERSION};
 use nostromo::ipc::stream_json::{Turn, TurnBlock, TurnDelta};
 use nostromo::ipc::visual_wire::{VisualKind, VisualOffer, VisualUnavailableReason};
 use nostromo::model::notes::NoteKind;
@@ -69,9 +67,13 @@ fn at(h: u32, m: u32, s: u32, ms: u32) -> chrono::DateTime<Utc> {
 }
 
 fn encoded(format: image::ImageFormat) -> Vec<u8> {
-    let img = image::RgbImage::from_fn(2, 2, |x, y| image::Rgb([60 * x as u8 + 80, 40 * y as u8 + 90, 150]));
+    let img = image::RgbImage::from_fn(2, 2, |x, y| {
+        image::Rgb([60 * x as u8 + 80, 40 * y as u8 + 90, 150])
+    });
     let mut out = std::io::Cursor::new(Vec::new());
-    image::DynamicImage::ImageRgb8(img).write_to(&mut out, format).unwrap();
+    image::DynamicImage::ImageRgb8(img)
+        .write_to(&mut out, format)
+        .unwrap();
     out.into_inner()
 }
 
@@ -209,7 +211,9 @@ fn the_welcome_lists_the_feature() {
     let text = check_golden("welcome_with_feature.json", &welcome);
     assert!(text.contains("\"agent_visuals_v1\""));
     match decode(&text) {
-        ServerMsg::Welcome { features, .. } => assert!(features.iter().any(|f| f == FEATURE_AGENT_VISUALS)),
+        ServerMsg::Welcome { features, .. } => {
+            assert!(features.iter().any(|f| f == FEATURE_AGENT_VISUALS))
+        }
         other => panic!("{other:?}"),
     }
 }
@@ -222,7 +226,10 @@ fn the_turn_with_a_visual_note_is_pinned_and_holds_no_path() {
         host: Some(HOST.into()),
     };
     let text = check_golden("session_turns_with_visual.json", &frame);
-    assert!(!text.contains("\"path\""), "no path in the call or the result");
+    assert!(
+        !text.contains("\"path\""),
+        "no path in the call or the result"
+    );
     match decode(&text) {
         ServerMsg::SessionTurns { turns, .. } => {
             let blocks = &turns[0].blocks;
@@ -250,7 +257,16 @@ fn the_live_delta_carries_the_note() {
     let text = check_golden("turn_delta_visual_note.json", &frame);
     assert!(matches!(
         decode(&text),
-        ServerMsg::SessionTurnDelta { delta: TurnDelta::BlockAppended { block: TurnBlock::Note { visual: Some(_), .. }, .. }, .. }
+        ServerMsg::SessionTurnDelta {
+            delta: TurnDelta::BlockAppended {
+                block: TurnBlock::Note {
+                    visual: Some(_),
+                    ..
+                },
+                ..
+            },
+            ..
+        }
     ));
 }
 
@@ -264,7 +280,11 @@ fn a_newer_daemons_unknown_kind_decodes_with_its_extra_field_ignored() {
     frame["turns"][0]["blocks"] = json!([value]);
     let text = check_golden("note_visual_unknown_kind.json", &frame);
     match note_of(decode(&text)) {
-        TurnBlock::Note { note_kind: NoteKind::Visual, visual: Some(v), .. } => {
+        TurnBlock::Note {
+            note_kind: NoteKind::Visual,
+            visual: Some(v),
+            ..
+        } => {
             assert_eq!(v.visual_kind, VisualKind::Unknown);
             assert_eq!(v.visual_id, VISUAL_ID);
         }
@@ -281,7 +301,11 @@ fn a_malformed_visual_decodes_as_a_plain_note() {
     let text = check_golden("note_visual_malformed.json", &frame);
     assert!(matches!(
         note_of(decode(&text)),
-        TurnBlock::Note { note_kind: NoteKind::Visual, visual: None, .. }
+        TurnBlock::Note {
+            note_kind: NoteKind::Visual,
+            visual: None,
+            ..
+        }
     ));
 }
 
@@ -296,7 +320,11 @@ fn a_future_note_kind_decodes_and_is_a_marker() {
     let text = check_golden("note_kind_future.json", &frame);
     assert!(matches!(
         note_of(decode(&text)),
-        TurnBlock::Note { note_kind: NoteKind::Unknown, visual: None, .. }
+        TurnBlock::Note {
+            note_kind: NoteKind::Unknown,
+            visual: None,
+            ..
+        }
     ));
 }
 
@@ -315,7 +343,12 @@ fn the_show_request_is_pinned_and_round_trips() {
         serde_json::from_str::<Value>(&text).unwrap()
     );
     // The host is the field a request without one leaves out.
-    let none = ClientMsg::VisualShow { host: None, tag: TAG.into(), visual_id: VISUAL_ID.into(), show_id: SHOW_ID.into() };
+    let none = ClientMsg::VisualShow {
+        host: None,
+        tag: TAG.into(),
+        visual_id: VISUAL_ID.into(),
+        show_id: SHOW_ID.into(),
+    };
     assert!(serde_json::to_value(none).unwrap().get("host").is_none());
 }
 
@@ -327,15 +360,43 @@ fn the_pictures_are_real_two_by_two_files_the_primary_accepts() {
     assert_eq!(dimensions(ImageMediaType::Jpeg, &jpeg), Some((2, 2)));
     // No EXIF in the JPEG: its only application segment is JFIF.
     assert!(!jpeg.windows(4).any(|w| w == b"Exif"));
-    let png_text = check_golden("visual_data_png.json", &data_frame(ImageMediaType::Png, &png));
-    let jpeg_text = check_golden("visual_data_jpeg.json", &data_frame(ImageMediaType::Jpeg, &jpeg));
-    for (text, media, want) in [(png_text, ImageMediaType::Png, png), (jpeg_text, ImageMediaType::Jpeg, jpeg)] {
+    let png_text = check_golden(
+        "visual_data_png.json",
+        &data_frame(ImageMediaType::Png, &png),
+    );
+    let jpeg_text = check_golden(
+        "visual_data_jpeg.json",
+        &data_frame(ImageMediaType::Jpeg, &jpeg),
+    );
+    for (text, media, want) in [
+        (png_text, ImageMediaType::Png, png),
+        (jpeg_text, ImageMediaType::Jpeg, jpeg),
+    ] {
         match decode(&text) {
-            ServerMsg::VisualData { media_type, width, height, data, host, tag, visual_id, show_id } => {
+            ServerMsg::VisualData {
+                media_type,
+                width,
+                height,
+                data,
+                host,
+                tag,
+                visual_id,
+                show_id,
+            } => {
                 assert_eq!((media_type, width, height), (media, 2, 2));
-                assert_eq!(base64::engine::general_purpose::STANDARD.decode(data).unwrap(), want);
                 assert_eq!(
-                    (host.as_deref(), tag.as_str(), visual_id.as_str(), show_id.as_str()),
+                    base64::engine::general_purpose::STANDARD
+                        .decode(data)
+                        .unwrap(),
+                    want
+                );
+                assert_eq!(
+                    (
+                        host.as_deref(),
+                        tag.as_str(),
+                        visual_id.as_str(),
+                        show_id.as_str()
+                    ),
                     (Some(HOST), TAG, VISUAL_ID, SHOW_ID)
                 );
             }
@@ -355,10 +416,15 @@ fn every_reason_has_a_frame_and_a_newer_one_decodes_as_unknown() {
         ("not_on_this_mac", VisualUnavailableReason::NotOnThisMac),
         ("not_allowed", VisualUnavailableReason::NotAllowed),
     ] {
-        let text = check_golden(&format!("visual_unavailable_{name}.json"), &unavailable(reason));
+        let text = check_golden(
+            &format!("visual_unavailable_{name}.json"),
+            &unavailable(reason),
+        );
         let value: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(value["reason"], name);
-        assert!(matches!(decode(&text), ServerMsg::VisualUnavailable { reason: r, .. } if r == reason));
+        assert!(
+            matches!(decode(&text), ServerMsg::VisualUnavailable { reason: r, .. } if r == reason)
+        );
     }
     // A reason from a newer daemon (the hand-built file keeps its own word).
     let mut future = serde_json::to_value(unavailable(VisualUnavailableReason::Expired)).unwrap();
@@ -366,7 +432,10 @@ fn every_reason_has_a_frame_and_a_newer_one_decodes_as_unknown() {
     let text = check_golden("visual_unavailable_future.json", &future);
     assert!(matches!(
         decode(&text),
-        ServerMsg::VisualUnavailable { reason: VisualUnavailableReason::Unknown, .. }
+        ServerMsg::VisualUnavailable {
+            reason: VisualUnavailableReason::Unknown,
+            ..
+        }
     ));
 }
 

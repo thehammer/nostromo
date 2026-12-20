@@ -12,7 +12,9 @@ use base64::Engine;
 use tracing::info;
 
 use super::*;
-use crate::ipc::act::images::{dimensions, ImageMediaType, IMAGE_BYTES_PER_HOUR, IMAGE_BYTES_PER_MINUTE};
+use crate::ipc::act::images::{
+    dimensions, ImageMediaType, IMAGE_BYTES_PER_HOUR, IMAGE_BYTES_PER_MINUTE,
+};
 use crate::ipc::visual_wire::VisualUnavailableReason;
 use crate::visuals::{MAX_DELIVERED_BYTES, MAX_EDGE_PX};
 
@@ -344,7 +346,10 @@ fn checked_picture_len(
     }
     match dimensions(media_type, &bytes) {
         Some((w, h))
-            if w == width && h == height && (1..=MAX_EDGE_PX).contains(&w) && (1..=MAX_EDGE_PX).contains(&h) =>
+            if w == width
+                && h == height
+                && (1..=MAX_EDGE_PX).contains(&w)
+                && (1..=MAX_EDGE_PX).contains(&h) =>
         {
             Ok(bytes.len() as u64)
         }
@@ -384,7 +389,13 @@ mod tests {
     }
 
     fn good_png() -> ServerMsg {
-        data_frame("kobe", &encoded(image::ImageFormat::Png, 2, 2), ImageMediaType::Png, 2, 2)
+        data_frame(
+            "kobe",
+            &encoded(image::ImageFormat::Png, 2, 2),
+            ImageMediaType::Png,
+            2,
+            2,
+        )
     }
 
     struct Rig {
@@ -430,7 +441,9 @@ mod tests {
         fn routed(&mut self) -> String {
             assert_eq!(self.ask(SHOW, "dev-1"), ShowRoute::Sent);
             match self.host_rx.try_recv().unwrap() {
-                UplinkFrame::Request { id, msg, device_id, .. } => {
+                UplinkFrame::Request {
+                    id, msg, device_id, ..
+                } => {
                     assert_eq!(device_id.as_deref(), Some("dev-1"));
                     assert!(matches!(msg, ClientMsg::VisualShow { host: None, .. }));
                     id
@@ -483,7 +496,10 @@ mod tests {
         let mut rig = Rig::new();
         let id = rig.routed();
         let frame = good_png();
-        assert_eq!(rig.reply(&id, frame.clone(), Duration::from_secs(1)), Ok(()));
+        assert_eq!(
+            rig.reply(&id, frame.clone(), Duration::from_secs(1)),
+            Ok(())
+        );
         assert_eq!(
             serde_json::to_value(rig.answer().unwrap()).unwrap(),
             serde_json::to_value(&frame).unwrap()
@@ -519,62 +535,108 @@ mod tests {
             f(&mut m);
             m
         };
-        cases.push(("wrong show_id", tweak(&|m| {
-            if let ServerMsg::VisualData { show_id, .. } = m {
-                *show_id = "s_AAAAAAAAAAAAAAAAAAAAAA".into();
-            }
-        })));
-        cases.push(("wrong visual_id", tweak(&|m| {
-            if let ServerMsg::VisualData { visual_id, .. } = m {
-                *visual_id = "v_AAAAAAAAAAAAAAAAAAAAAA".into();
-            }
-        })));
-        cases.push(("wrong tag", tweak(&|m| {
-            if let ServerMsg::VisualData { tag, .. } = m {
-                *tag = "other".into();
-            }
-        })));
-        cases.push(("wrong host", tweak(&|m| {
-            if let ServerMsg::VisualData { host, .. } = m {
-                *host = Some("sendai".into());
-            }
-        })));
-        cases.push(("no host", tweak(&|m| {
-            if let ServerMsg::VisualData { host, .. } = m {
-                *host = None;
-            }
-        })));
-        cases.push(("base64 over length", tweak(&|m| {
-            if let ServerMsg::VisualData { data, .. } = m {
-                *data = "A".repeat(MAX_DATA_LEN + 4);
-            }
-        })));
-        cases.push(("not base64", tweak(&|m| {
-            if let ServerMsg::VisualData { data, .. } = m {
-                *data = "!!!not base64!!!".into();
-            }
-        })));
-        cases.push(("empty", tweak(&|m| {
-            if let ServerMsg::VisualData { data, .. } = m {
-                data.clear();
-            }
-        })));
+        cases.push((
+            "wrong show_id",
+            tweak(&|m| {
+                if let ServerMsg::VisualData { show_id, .. } = m {
+                    *show_id = "s_AAAAAAAAAAAAAAAAAAAAAA".into();
+                }
+            }),
+        ));
+        cases.push((
+            "wrong visual_id",
+            tweak(&|m| {
+                if let ServerMsg::VisualData { visual_id, .. } = m {
+                    *visual_id = "v_AAAAAAAAAAAAAAAAAAAAAA".into();
+                }
+            }),
+        ));
+        cases.push((
+            "wrong tag",
+            tweak(&|m| {
+                if let ServerMsg::VisualData { tag, .. } = m {
+                    *tag = "other".into();
+                }
+            }),
+        ));
+        cases.push((
+            "wrong host",
+            tweak(&|m| {
+                if let ServerMsg::VisualData { host, .. } = m {
+                    *host = Some("sendai".into());
+                }
+            }),
+        ));
+        cases.push((
+            "no host",
+            tweak(&|m| {
+                if let ServerMsg::VisualData { host, .. } = m {
+                    *host = None;
+                }
+            }),
+        ));
+        cases.push((
+            "base64 over length",
+            tweak(&|m| {
+                if let ServerMsg::VisualData { data, .. } = m {
+                    *data = "A".repeat(MAX_DATA_LEN + 4);
+                }
+            }),
+        ));
+        cases.push((
+            "not base64",
+            tweak(&|m| {
+                if let ServerMsg::VisualData { data, .. } = m {
+                    *data = "!!!not base64!!!".into();
+                }
+            }),
+        ));
+        cases.push((
+            "empty",
+            tweak(&|m| {
+                if let ServerMsg::VisualData { data, .. } = m {
+                    data.clear();
+                }
+            }),
+        ));
         // Within the base64 bound but decoding over 1 MiB.
         let mut big = png.clone();
         big.resize(MAX_DELIVERED_BYTES + 1, 0);
-        cases.push(("decoded over the cap", data_frame("kobe", &big, ImageMediaType::Png, 2, 2)));
-        cases.push(("jpeg labelled png", data_frame("kobe", &jpeg, ImageMediaType::Png, 2, 2)));
-        cases.push(("png labelled jpeg", data_frame("kobe", &png, ImageMediaType::Jpeg, 2, 2)));
-        cases.push(("unknown media type", data_frame("kobe", &png, ImageMediaType::Unknown, 2, 2)));
-        cases.push(("dimensions differ", data_frame("kobe", &png, ImageMediaType::Png, 3, 2)));
+        cases.push((
+            "decoded over the cap",
+            data_frame("kobe", &big, ImageMediaType::Png, 2, 2),
+        ));
+        cases.push((
+            "jpeg labelled png",
+            data_frame("kobe", &jpeg, ImageMediaType::Png, 2, 2),
+        ));
+        cases.push((
+            "png labelled jpeg",
+            data_frame("kobe", &png, ImageMediaType::Jpeg, 2, 2),
+        ));
+        cases.push((
+            "unknown media type",
+            data_frame("kobe", &png, ImageMediaType::Unknown, 2, 2),
+        ));
+        cases.push((
+            "dimensions differ",
+            data_frame("kobe", &png, ImageMediaType::Png, 3, 2),
+        ));
         let wide = encoded(image::ImageFormat::Png, 2049, 1);
-        cases.push(("over 2048 pixels", data_frame("kobe", &wide, ImageMediaType::Png, 2049, 1)));
+        cases.push((
+            "over 2048 pixels",
+            data_frame("kobe", &wide, ImageMediaType::Png, 2049, 1),
+        ));
         for (what, frame) in cases {
             let mut rig = Rig::new();
             let id = rig.routed();
             let got = rig.reply(&id, frame, Duration::from_secs(1));
             assert!(matches!(got, Err(ReplyDrop::Visual(_))), "{what}: {got:?}");
-            assert_eq!(reason_of(rig.answer()), VisualUnavailableReason::NotAllowed, "{what}");
+            assert_eq!(
+                reason_of(rig.answer()),
+                VisualUnavailableReason::NotAllowed,
+                "{what}"
+            );
             assert!(rig.answer().is_none(), "{what}: exactly one answer");
             assert_eq!(rig.router.outstanding(), 0, "{what}: the entry is used up");
         }
@@ -600,7 +662,9 @@ mod tests {
             name: "sendai".into(),
             egress: Egress::Personal,
         };
-        let got = rig.router.accept_visual_reply(&other, &id, good_png(), rig.now, &|_| true);
+        let got = rig
+            .router
+            .accept_visual_reply(&other, &id, good_png(), rig.now, &|_| true);
         assert_eq!(got, Err(ReplyDrop::ForeignHost));
         assert_eq!(
             rig.reply("nope", good_png(), Duration::ZERO),
@@ -696,7 +760,10 @@ mod tests {
             &other_tx,
             rig.now + Duration::from_secs(60),
         );
-        assert_eq!(again, ShowRoute::Unavailable(VisualUnavailableReason::NotAllowed));
+        assert_eq!(
+            again,
+            ShowRoute::Unavailable(VisualUnavailableReason::NotAllowed)
+        );
         // Forgotten after fifteen minutes.
         let later = rig.router.route_visual_show(
             &ShowAsk {
@@ -734,7 +801,10 @@ mod tests {
             );
             rig.router.inner.lock().unwrap().out.clear();
         }
-        assert_eq!(rig.router.inner.lock().unwrap().recent_shows.len(), RECENT_SHOWS_MAX);
+        assert_eq!(
+            rig.router.inner.lock().unwrap().recent_shows.len(),
+            RECENT_SHOWS_MAX
+        );
     }
 
     #[test]
@@ -760,11 +830,23 @@ mod tests {
             ShowRoute::Unavailable(Why::HostUnreachable)
         );
         assert_eq!(
-            ask(&rig, "kobe", "not-published", "dev-1", "s_2AAAAAAAAAAAAAAAAAAAAA"),
+            ask(
+                &rig,
+                "kobe",
+                "not-published",
+                "dev-1",
+                "s_2AAAAAAAAAAAAAAAAAAAAA"
+            ),
             ShowRoute::Unavailable(Why::Kept)
         );
         assert_eq!(
-            ask(&rig, "kobe", "focus-abc123", "dev-1", "s_3AAAAAAAAAAAAAAAAAAAAA"),
+            ask(
+                &rig,
+                "kobe",
+                "focus-abc123",
+                "dev-1",
+                "s_3AAAAAAAAAAAAAAAAAAAAA"
+            ),
             ShowRoute::Unavailable(Why::Kept)
         );
         // A work host is never routed to.
@@ -794,8 +876,14 @@ mod tests {
             ask(&rig, "kobe", TAG, "dev-2", "s_6AAAAAAAAAAAAAAAAAAAAA"),
             ShowRoute::Sent
         );
-        assert!(matches!(rig.host_rx.try_recv(), Ok(UplinkFrame::Request { .. })));
-        assert!(rig.host_rx.try_recv().is_err(), "only the allowed Show was routed");
+        assert!(matches!(
+            rig.host_rx.try_recv(),
+            Ok(UplinkFrame::Request { .. })
+        ));
+        assert!(
+            rig.host_rx.try_recv().is_err(),
+            "only the allowed Show was routed"
+        );
     }
 
     #[test]
@@ -819,7 +907,31 @@ mod tests {
             &rig.req_tx,
             later,
         );
-        assert_eq!(got, ShowRoute::Unavailable(VisualUnavailableReason::RateLimited));
+        assert_eq!(
+            got,
+            ShowRoute::Unavailable(VisualUnavailableReason::RateLimited)
+        );
+    }
+
+    #[test]
+    fn a_show_is_never_a_generic_routed_read() {
+        let mut rig = Rig::new();
+        let show = ClientMsg::VisualShow {
+            host: Some("kobe".into()),
+            tag: TAG.into(),
+            visual_id: VID.into(),
+            show_id: SHOW.into(),
+        };
+        assert_eq!(crate::ipc::router::client_host(&show), None);
+        let got = rig
+            .router
+            .route("kobe", show, &rig.req_tx, "conn-1", rig.now);
+        assert_eq!(got, Routed::NotRoutable);
+        assert!(
+            rig.host_rx.try_recv().is_err(),
+            "nothing was sent to the host"
+        );
+        assert_eq!(rig.router.outstanding(), 0);
     }
 
     #[test]

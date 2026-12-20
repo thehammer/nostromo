@@ -112,8 +112,10 @@ pub fn client_host(msg: &ClientMsg) -> Option<&str> {
         | ClientMsg::SessionModelGet { host, .. }
         | ClientMsg::ActivitySnapshotRequest { host, .. }
         | ClientMsg::SessionAttach { host, .. }
-        | ClientMsg::SessionDetach { host, .. }
-        | ClientMsg::VisualShow { host, .. } => host.as_deref(),
+        | ClientMsg::SessionDetach { host, .. } => host.as_deref(),
+        // A Show names a host too, but it is never a generic routed read: it
+        // is answered by `visual_relay::handle` and routed by
+        // `Router::route_visual_show` alone.
         _ => None,
     }
 }
@@ -1318,7 +1320,7 @@ impl Router {
         replay_end: Option<oneshot::Sender<()>>,
     ) -> Routed {
         let wants_end = replay_end.is_some();
-        let Some(verb) = verb_of(&msg) else {
+        let Some(verb) = verb_of(&msg).filter(|v| *v != Verb::VisualShow) else {
             return Routed::NotRoutable;
         };
         let tag = tag_of(&msg).map(String::from);

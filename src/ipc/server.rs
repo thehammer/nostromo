@@ -2826,10 +2826,12 @@ where
                                 continue;
                             }
                         }
-                        // A Show of an offered picture (agent visuals): answered here
-                        // for every peer (all but a paired iPhone or iPad get
-                        // `not_allowed`), never by the generic routed read.
-                        if matches!(msg, ClientMsg::VisualShow { .. }) {
+                        // A paired device's Show of an offered picture (agent visuals):
+                        // answered here (only an active iPhone or iPad is routed, any
+                        // other paired device gets `not_allowed`), never by the generic
+                        // routed read. Every other peer meets `network_policy` or the
+                        // refusal in `handle_client_msg`.
+                        if trust == PeerTrust::Paired && matches!(msg, ClientMsg::VisualShow { .. }) {
                             crate::ipc::visual_relay::handle(
                                 &msg,
                                 &crate::ipc::visual_relay::Asker {
@@ -5761,21 +5763,16 @@ fn handle_client_msg(
         // a paired phone's is taken by the act hook first. Whatever reaches
         // here (a local process, the operator app, a routed peer) is refused:
         // nothing is written.
-        // A Show is answered in the connection loop before it gets here; one
-        // that does (a routed read) is told `not_allowed`.
-        msg @ ClientMsg::VisualShow { .. } => {
-            crate::ipc::visual_relay::handle(
-                &msg,
-                &crate::ipc::visual_relay::Asker {
-                    trust,
-                    device_id: None,
-                    conn_key,
-                },
-                None,
-                &|_| false,
-                targeted_tx,
-                std::time::Instant::now(),
-            );
+        // A paired device's Show is answered in the connection loop before it
+        // gets here; whatever reaches here (a local process, the operator app, a
+        // routed peer; a TCP peer was refused above) is refused: nothing is
+        // routed and no picture is sent. A visual frame is written to a paired
+        // device alone, so the refusal is an error.
+        ClientMsg::VisualShow { .. } => {
+            warn!(?trust, "a visual_show from a peer that is not a paired device was refused");
+            let _ = targeted_tx.send(ServerMsg::Error {
+                message: VISUAL_SHOW_ONLY_FROM_DEVICE.to_string(),
+            });
         }
         ClientMsg::DeviceActSend { .. }
         | ClientMsg::DeviceActStop { .. }
@@ -6820,6 +6817,9 @@ fn activity_query_reply(
 
 /// The answer to a `DeviceAct*` verb from any peer but the primary's act path.
 pub const DEVICE_ACT_ONLY_FROM_PRIMARY: &str = "device actions arrive only from the primary";
+
+/// The answer to a `visual_show` from any peer but a paired device's own connection.
+pub const VISUAL_SHOW_ONLY_FROM_DEVICE: &str = "visual_show is only for a paired iPhone or iPad";
 
 /// Is `msg` one of the local device-admin verbs?
 fn is_device_admin_verb(msg: &ClientMsg) -> bool {
@@ -9520,18 +9520,23 @@ mod tests {
             },
             host: None,
         };
-        let has = |blocks: &[crate::ipc::stream_json::TurnBlock], kind: crate::model::notes::NoteKind| {
+        let has = |blocks: &[crate::ipc::stream_json::TurnBlock],
+                   kind: crate::model::notes::NoteKind| {
             blocks.iter().any(|b| {
                 matches!(b, crate::ipc::stream_json::TurnBlock::Note { note_kind, .. } if *note_kind == kind)
             })
         };
         use crate::model::notes::NoteKind;
-        let topic_sets: [&[Topic]; 4] = [&[], &[Topic::Activity], &[Topic::Model], &[Topic::Devices]];
+        let topic_sets: [&[Topic]; 4] =
+            [&[], &[Topic::Activity], &[Topic::Model], &[Topic::Devices]];
         for trust in [PeerTrust::OperatorApp, PeerTrust::Paired, PeerTrust::Tcp] {
             for topics in topic_sets {
                 match without_notes_unless_model(turns.clone(), topics, trust) {
                     Some(ServerMsg::SessionTurns { turns, .. }) => {
-                        assert!(has(&turns[0].blocks, NoteKind::Visual), "{trust:?} {topics:?}");
+                        assert!(
+                            has(&turns[0].blocks, NoteKind::Visual),
+                            "{trust:?} {topics:?}"
+                        );
                         // The model note is still the Model topic's alone.
                         assert_eq!(
                             has(&turns[0].blocks, NoteKind::ModelChanged),

@@ -902,13 +902,11 @@ impl UplinkSession {
                     msg,
                     ServerMsg::VisualData { .. } | ServerMsg::VisualUnavailable { .. }
                 ) {
-                    if let Err(why) = router.accept_visual_reply(
-                        &self.record,
-                        &id,
-                        msg,
-                        now,
-                        &|device| hub.may_be_shown_pictures(device),
-                    ) {
+                    if let Err(why) =
+                        router.accept_visual_reply(&self.record, &id, msg, now, &|device| {
+                            hub.may_be_shown_pictures(device)
+                        })
+                    {
                         router.drops.reply.fetch_add(1, Ordering::Relaxed);
                         router.note_drop(&name, "visual_reply", &format!("{why:?}"));
                     }

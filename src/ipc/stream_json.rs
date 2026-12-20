@@ -3312,7 +3312,11 @@ impl ToolIndex {
         else {
             return None;
         };
-        if !self.names.get(id).is_some_and(|n| crate::visuals::is_show_picture_tool(n)) {
+        if !self
+            .names
+            .get(id)
+            .is_some_and(|n| crate::visuals::is_show_picture_tool(n))
+        {
             return None;
         }
         let offer = crate::ipc::visual_wire::offer_from_tool_result(content)?;
