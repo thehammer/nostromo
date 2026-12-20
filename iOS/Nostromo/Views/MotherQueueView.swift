@@ -17,8 +17,7 @@ struct MotherQueueView: View {
                 disconnectedView
             } else if !store.canMutate {
                 MergedQueueList()
-            } else if store.motherJobs.isEmpty && session.push?.waiting.isEmpty != false
-                        && session.push?.departed.isEmpty != false {
+            } else if store.motherJobs.isEmpty && !queueWaiting {
                 emptyView
             } else {
                 jobList
@@ -31,6 +30,11 @@ struct MotherQueueView: View {
         .safeAreaInset(edge: .top, spacing: 0) {
             MissedUpdatesBanner(topics: MissedUpdatesNotice.motherTopics)
         }
+    }
+
+    /// Something on the Queue's own "Waiting on you" list (Mother and generic items; never a session's or a review).
+    private var queueWaiting: Bool {
+        session.push.map { WaitingList.hasContent(home: .queue, waiting: $0.waiting, departed: $0.departed) } ?? false
     }
 
     // MARK: - Sub-views

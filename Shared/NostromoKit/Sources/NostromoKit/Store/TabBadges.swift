@@ -1,23 +1,60 @@
 // NostromoKit — TabBadges.swift
 //
-// What the phone's Queue tab lists and what its two tab badges count. Pure.
+// Which phone tab owns each waiting item, and what the tab badges count. Pure.
 //
-// The Queue tab lists jobs, approvals and held decisions; sessions of any Mac are the Sessions
-// tab's. The Queue badge is the "Waiting on you" count, equal to the app icon's; the Perri badge is the PRs
-// waiting for the operator's review, each counted once however many Macs list it.
+// The tab principle: the phone has one tab for every interactive session (Sessions) and one static tab
+// per Mac surface (Queue = the Mac's Mother focus, Perri, Teri, Fred). Each waiting item has exactly one
+// home tab, and that tab's badge counts it. Anything new from the Mac gets a home as a static tab or as a
+// session; it never gets a cross-cutting list.
+//
+// Homes, over the primary's `push_waiting` (`home(of:)`):
+//   - Sessions: a session's `.decision` (`ask_decision`) and `.approval` (permission), on the session's row.
+//   - Queue: `.mother` items, and generic (unknown-kind) items: a newer daemon's item the app cannot place
+//     is Mac work, and its row already reads "Needs your Mac". Mother jobs are the Queue tab's rows.
+//   - Perri: `.review` items (PRs from others that need the operator's review).
+//
+// Invariant: Sessions + Queue + Perri == `push_waiting.count` == the app icon's badge. Generic is checked
+// before `kind` (a generic item's `kind` is a placeholder), so each item counts exactly once.
+//
+// Without a push model (legacy transport, push off) the Perri badge falls back to the curated count of
+// the **Needs you** group (`perri(primaryQueue:sections:)`).
 
 import Foundation
 
 public enum TabBadges {
 
-    /// Every row but a session's.
-    public static func queueTabRows(_ rows: [MergedQueueRow]) -> [MergedQueueRow] {
-        rows.filter { $0.kind != .session }
+    /// The tab that owns a waiting item.
+    public enum Home: Equatable, Sendable { case sessions, queue, perri }
+
+    /// An item's one home. Generic first: its `kind` is a placeholder.
+    public static func home(of item: PushWaitingItemWire) -> Home {
+        if item.isGeneric { return .queue }
+        switch item.kind {
+        case .decision, .approval: return .sessions
+        case .review: return .perri
+        case .mother: return .queue
+        }
     }
 
-    /// The Queue tab's badge: "Waiting on you", which is the app icon's badge (the same items, counted by
-    /// the primary), not the "Needs you" group of the list below it.
-    public static func queue(waiting: [PushWaitingItemWire]) -> Int { waiting.count }
+    /// The Queue tab lists Mother jobs only: no session, decision or approval row.
+    public static func queueTabRows(_ rows: [MergedQueueRow]) -> [MergedQueueRow] {
+        rows.filter { $0.kind == .job }
+    }
+
+    /// The Sessions tab's badge: the decisions and approvals that wait on the operator.
+    public static func sessions(waiting: [PushWaitingItemWire]) -> Int { count(waiting, in: .sessions) }
+
+    /// The Queue tab's badge: `.mother` and generic items.
+    public static func queue(waiting: [PushWaitingItemWire]) -> Int { count(waiting, in: .queue) }
+
+    /// The Perri tab's badge with a push model: the `.review` items. It can exceed the rows in the Perri
+    /// tab's **Needs you** group (a held PR still counts).
+    public static func perri(waiting: [PushWaitingItemWire]) -> Int { count(waiting, in: .perri) }
+
+    /// The first home with something waiting, in the order Sessions, Queue, Perri; `nil` when none.
+    public static func firstHome(waiting: [PushWaitingItemWire]) -> Home? {
+        [Home.sessions, .queue, .perri].first { count(waiting, in: $0) > 0 }
+    }
 
     /// The pull requests that need the operator: the distinct `repo#number` the daemon put in **Needs you**,
     /// across the primary's queue and the personal satellites' sections. A bump that is ready, a PR waiting
@@ -44,7 +81,15 @@ public enum TabBadges {
         }
     }
 
-    /// What VoiceOver says for the Queue tab: "Queue: 3 waiting on you". It counts what the app icon counts
-    /// (jobs, approvals, decisions and review requests), so it does not say "jobs" or "approvals" only.
+    /// What VoiceOver says for the Queue tab: "Queue: 3 waiting on you".
     public static func queueLabel(count: Int) -> String { "Queue: \(count) waiting on you" }
+
+    /// What VoiceOver says for the Sessions tab: "Sessions: 1 needs you".
+    public static func sessionsLabel(count: Int) -> String {
+        count == 0 ? "Sessions: none need you" : "Sessions: \(count) \(count == 1 ? "needs" : "need") you"
+    }
+
+    private static func count(_ waiting: [PushWaitingItemWire], in home: Home) -> Int {
+        waiting.filter { self.home(of: $0) == home }.count
+    }
 }

@@ -46,12 +46,12 @@ final class WaitingOnYouTests: XCTestCase {
     }
 
     func testTheBannerTakesNoRoomWhileNothingWaits() {
-        XCTAssertEqual(fittingHeight(of: WaitingBanner(count: 0, show: {})), 0, accuracy: 0.5)
+        XCTAssertEqual(fittingHeight(of: WaitingBanner(count: 0, destinationName: "Queue", show: {})), 0, accuracy: 0.5)
     }
 
     func testTheBannerTakesRoomWhileSomethingWaits() {
-        XCTAssertGreaterThan(fittingHeight(of: WaitingBanner(count: 1, show: {})), 10)
-        XCTAssertGreaterThan(fittingHeight(of: WaitingBanner(count: 2, show: {})), 10)
+        XCTAssertGreaterThan(fittingHeight(of: WaitingBanner(count: 1, destinationName: "Queue", show: {})), 10)
+        XCTAssertGreaterThan(fittingHeight(of: WaitingBanner(count: 2, destinationName: "Queue", show: {})), 10)
     }
 
     // MARK: - The section

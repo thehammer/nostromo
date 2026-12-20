@@ -1,6 +1,6 @@
 // NostromoKit — WaitingList.swift
 //
-// "Waiting on you": the list that heads the Queue tab. Pure. The primary's `push_waiting` is the source
+// "Waiting on you": the list that heads the Queue tab (filtered by `home`, it also feeds the Sessions rows). Pure. The primary's `push_waiting` is the source
 // of truth for what is on it and how many (`PushModel.waiting`), so the row count is the badge's by
 // construction: the primary computes both from one set. The store only lends display text (a decision's
 // prompt, an approval's focus label); a row whose text has not arrived yet still shows its kind and host.
@@ -81,6 +81,8 @@ public struct WaitingList: Equatable {
         public let itemRef: String
         public let kind: PushKindWire
         public let host: String
+        /// The focus tag the item named (a decision's or an approval's session), when it did.
+        public let tag: String?
         public let title: String
         /// `Answered on tokyo`, `Answered from Ada's iPad`, `Timed out`, `Cancelled`, `Ended on sendai`.
         public let how: String
@@ -107,6 +109,12 @@ public struct WaitingList: Equatable {
         }
     }
 
+    /// Is anything in `home` waiting or recently gone? For an empty state.
+    public static func hasContent(home: TabBadges.Home, waiting: [PushWaitingItemWire],
+                                  departed: [PushDepartedItem]) -> Bool {
+        waiting.contains { TabBadges.home(of: $0) == home } || departed.contains { TabBadges.home(of: $0.item) == home }
+    }
+
     public let answerHere: [Row]
     public let needsMac: [Row]
     public let ended: [Ended]
@@ -119,7 +127,9 @@ public struct WaitingList: Equatable {
     public var bannerText: String? { WaitingList.bannerText(count: count) }
 
     public static func make(waiting: [PushWaitingItemWire], departed: [PushDepartedItem],
-                            display: Display = Display(), now: Date) -> WaitingList {
+                            display: Display = Display(), home: TabBadges.Home? = nil, now: Date) -> WaitingList {
+        let waiting = waiting.filter { home == nil || TabBadges.home(of: $0) == home }
+        let departed = departed.filter { home == nil || TabBadges.home(of: $0.item) == home }
         let rows: [Row] = waiting.map { row(for: $0, display: display) }.sorted(by: newestFirst)
         let live = Set(waiting.map(\.itemRef))
         var entries: [Ended] = []
@@ -216,7 +226,7 @@ public struct WaitingList: Equatable {
             how = item.kind == .approval ? "Ended on \(name(item.host) ?? "your Mac")" : "No longer waiting"
         }
         return Ended(id: item.itemRef, itemRef: item.itemRef, kind: item.kind, host: item.host,
-                     title: title(for: item, display: display), how: how, at: at)
+                     tag: item.tag, title: title(for: item, display: display), how: how, at: at)
     }
 
     /// A host or device name as a sentence carries it (`ReasonPhrases.hostText`): control and bidi characters
