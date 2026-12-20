@@ -126,6 +126,12 @@ final class PushModelWaitingTests: XCTestCase {
         WaitingList.make(waiting: model.waiting, departed: model.departed, now: clock.now.addingTimeInterval(seconds))
     }
 
+    /// Sessions + Queue + Perri: every waiting item has exactly one home tab.
+    private func threeBadgeSum(_ model: PushModel) -> Int {
+        TabBadges.sessions(waiting: model.waiting) + TabBadges.queue(waiting: model.waiting)
+            + TabBadges.perri(waiting: model.waiting)
+    }
+
     // MARK: - push_waiting is the truth
 
     func testNothingIsKnownToWaitUntilThePrimaryHasAnswered() async {
@@ -150,7 +156,7 @@ final class PushModelWaitingTests: XCTestCase {
         let (model, transport) = await make()
         await deliver([decisionItem(), approvalItem(), motherItem(), reviewItem()], via: transport)
         XCTAssertEqual(list(model).count, model.badge)
-        XCTAssertEqual(TabBadges.queue(waiting: model.waiting), model.badge)
+        XCTAssertEqual(threeBadgeSum(model), model.badge)
     }
 
     func testALaterFrameReplacesWhatWaitsRatherThanAddingToIt() async {
@@ -672,6 +678,7 @@ final class PushModelWaitingTests: XCTestCase {
         await deliver(items, badge: badge, via: transport)
         XCTAssertEqual(model.badge, 2)
         XCTAssertEqual(list(model).count, model.badge)
-        XCTAssertEqual(TabBadges.queue(waiting: model.waiting), model.badge)
+        XCTAssertEqual(threeBadgeSum(model), model.badge)
+        XCTAssertEqual(TabBadges.queue(waiting: model.waiting), 1, "the unknown kind lands on Queue")
     }
 }

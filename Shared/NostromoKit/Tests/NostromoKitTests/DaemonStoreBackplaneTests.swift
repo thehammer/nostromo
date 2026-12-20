@@ -727,6 +727,86 @@ final class DaemonStoreBackplaneTests: XCTestCase {
         XCTAssertEqual(transport.refreshes, 1)
     }
 
+    // A full snapshot of the primary's list numbered past the gap makes it current again; anything else
+    // proves nothing and the notice stays.
+
+    private func jobsFrame(seq: UInt64?, host: String? = nil) -> String {
+        let seqKey = seq.map { #","seq":\#($0)"# } ?? ""
+        let hostKey = host.map { #","host":"\#($0)""# } ?? ""
+        return #"{"type":"mother_jobs"\#(seqKey)\#(hostKey),"jobs":[]}"#
+    }
+
+    private func perriFrame(seq: UInt64?, host: String? = nil) -> String {
+        let seqKey = seq.map { #","seq":\#($0)"# } ?? ""
+        let hostKey = host.map { #","host":"\#($0)""# } ?? ""
+        return #"{"type":"perri_state"\#(seqKey)\#(hostKey),"tag":"perri","queue":[]}"#
+    }
+
+    func testAPrimaryMotherJobsSnapshotNumberedPastAGapClearsTheNotice() async throws {
+        let (store, transport) = await makeStore(cache: makeCache())
+        await deliver(#"{"type":"gap","topic":"mother_jobs","from":3,"to":8,"reason":"client_slow"}"#, via: transport)
+        XCTAssertEqual(store.missedUpdates, ["mother_jobs"])
+        await deliver(jobsFrame(seq: 9), via: transport)
+        XCTAssertTrue(store.missedUpdates.isEmpty)
+    }
+
+    func testAMotherJobsFrameThatProvesNothingKeepsTheNotice() async throws {
+        let (store, transport) = await makeStore(cache: makeCache())
+        await deliver(#"{"type":"gap","topic":"mother_jobs","from":3,"to":8,"reason":"client_slow"}"#, via: transport)
+
+        await deliver(jobsFrame(seq: 7), via: transport)
+        XCTAssertEqual(store.missedUpdates, ["mother_jobs"], "older than the gap")
+        await deliver(jobsFrame(seq: 8), via: transport)
+        XCTAssertEqual(store.missedUpdates, ["mother_jobs"], "the gap's own number")
+        await deliver(jobsFrame(seq: nil), via: transport)
+        XCTAssertEqual(store.missedUpdates, ["mother_jobs"], "no number")
+        await deliver(#"{"type":"mother_await_detected","seq":9,"job_id":"j1"}"#, via: transport)
+        XCTAssertEqual(store.missedUpdates, ["mother_jobs"], "a delta, not a replacement of the list")
+        await deliver(jobsFrame(seq: 9, host: "kobe"), via: transport)
+        XCTAssertEqual(store.missedUpdates, ["mother_jobs"], "a satellite's list is not the primary's")
+    }
+
+    func testAPrimaryPerriStateNumberedPastAGapClearsTheNotice() async throws {
+        let (store, transport) = await makeStore(cache: makeCache())
+        await deliver(#"{"type":"gap","topic":"perri","from":3,"to":8,"reason":"lagged"}"#, via: transport)
+        XCTAssertEqual(store.missedUpdates, ["perri"])
+        await deliver(perriFrame(seq: 9), via: transport)
+        XCTAssertTrue(store.missedUpdates.isEmpty)
+    }
+
+    func testAPerriStateFrameThatProvesNothingKeepsTheNotice() async throws {
+        let (store, transport) = await makeStore(cache: makeCache())
+        await deliver(#"{"type":"gap","topic":"perri","from":3,"to":8,"reason":"lagged"}"#, via: transport)
+
+        await deliver(perriFrame(seq: 7), via: transport)
+        XCTAssertEqual(store.missedUpdates, ["perri"])
+        await deliver(perriFrame(seq: nil), via: transport)
+        XCTAssertEqual(store.missedUpdates, ["perri"])
+        await deliver(perriFrame(seq: 9, host: "kobe"), via: transport)
+        XCTAssertEqual(store.missedUpdates, ["perri"])
+    }
+
+    func testASnapshotOfOneTopicDoesNotClearAnotherTopicsNotice() async throws {
+        let (store, transport) = await makeStore(cache: makeCache())
+        await deliver(#"{"type":"gap","topic":"perri","from":3,"to":8,"reason":"lagged"}"#, via: transport)
+        await deliver(jobsFrame(seq: 99), via: transport)
+        XCTAssertEqual(store.missedUpdates, ["perri"])
+    }
+
+    func testRefreshAndWipeAllStillClearAMarkNoSnapshotHasAnswered() async throws {
+        let (store, transport) = await makeStore(cache: makeCache())
+        await deliver(#"{"type":"gap","topic":"mother_jobs","from":3,"to":8,"reason":"client_slow"}"#, via: transport)
+        store.refreshMissedUpdates()
+        XCTAssertTrue(store.missedUpdates.isEmpty)
+
+        await deliver(#"{"type":"gap","topic":"perri","from":3,"to":8,"reason":"client_slow"}"#, via: transport)
+        store.wipeAll()
+        XCTAssertTrue(store.missedUpdates.isEmpty)
+        // And the forgotten gap does not linger: a later snapshot finds nothing to clear, nothing to mark.
+        await deliver(perriFrame(seq: 20), via: transport)
+        XCTAssertTrue(store.missedUpdates.isEmpty)
+    }
+
     func testAGapAfterADaemonRestartLeavesNoMissedUpdatesNotice() async throws {
         let (store, transport) = await makeStore(cache: makeCache())
         await deliver(#"{"type":"gap","topic":"mother_jobs","from":0,"to":0,"reason":"daemon_restarted"}"#, via: transport)

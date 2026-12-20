@@ -146,15 +146,19 @@ def haptic_violations(source):
 
 
 def one_destination_violations(focus_list, queue_list):
-    """5. Sessions and Queue open `FocusScreen(`; neither names the two screens; the work sheet survives."""
+    """5. Sessions opens `FocusScreen(`; the Queue list (Mother jobs only) names no chat or focus screen;
+    neither names the two screens; the work sheet survives."""
     out = []
-    for name, source in (("FocusListView.swift", focus_list), ("MergedQueueList.swift", queue_list)):
-        code = code_of(source)
-        if not re.search(r"\bFocusScreen\(", code):
-            out.append("%s never opens FocusScreen(" % name)
-        for banned in ("DynamicFocusView(", "HostedChatView("):
-            if banned in code:
-                out.append("%s names %s: one destination is FocusScreen(" % (name, banned))
+    code = code_of(focus_list)
+    if not re.search(r"\bFocusScreen\(", code):
+        out.append("FocusListView.swift never opens FocusScreen(")
+    for banned in ("DynamicFocusView(", "HostedChatView("):
+        if banned in code:
+            out.append("FocusListView.swift names %s: one destination is FocusScreen(" % banned)
+    queue_code = code_of(queue_list)
+    for banned in ("FocusScreen(", "DynamicFocusView(", "HostedChatView("):
+        if banned in queue_code:
+            out.append("MergedQueueList.swift names %s: the Queue is Mother jobs, sessions open from Sessions" % banned)
     code = code_of(focus_list)
     if not re.search(r"\.sheet\(item:[^)]*\)\s*\{[^}]*HostedFocusSheet\(", code):
         out.append("FocusListView no longer presents HostedFocusSheet")
@@ -287,6 +291,12 @@ class RealTreeTests(unittest.TestCase):
 
     def test_the_cards_haptic_needs_chat_shown(self):
         self.assertEqual(haptic_violations(CHAT), [])
+
+    def test_the_sessions_list_observes_the_push_model_it_reads(self):
+        code = code_of(LIST)
+        self.assertTrue(re.search(r"@ObservedObject\s+var\s+push\s*:\s*PushModel", code),
+                        "FocusListView must observe PushModel")
+        self.assertNotIn("session.push?.waiting", code, "reads the push model without observing it")
 
     def test_there_is_one_destination_and_the_work_sheet_survives(self):
         self.assertEqual(one_destination_violations(LIST, QUEUE), [])

@@ -1,9 +1,9 @@
 // NostromoKit — TabBadgesTests.swift
 //
-// What the phone's Queue tab lists and what its two badges count. The Queue tab lists every row but a
-// session's (those are the Sessions tab's); its badge is the "Waiting on you" count, the number the
-// primary computed for the app icon from `push_waiting`; the Perri badge is the PRs the daemon put in
-// **Needs you** (never a bump that is ready, a PR waiting on its author, held, deferred, ignored or with
+// What the phone's Queue tab lists and what the tab badges count. The Queue tab lists Mother jobs only;
+// each waiting item has one home tab (decisions and approvals: Sessions; Mother and unknown kinds: Queue;
+// reviews: Perri), so the three badges sum to the app icon's number. Without a push model the Perri
+// badge is the PRs the daemon put in **Needs you** (never a bump that is ready, a PR waiting on its author, held, deferred, ignored or with
 // checks not ready), each counted once however many Macs list it, and never a work Mac's.
 
 import XCTest
@@ -59,18 +59,18 @@ final class TabBadgesTests: XCTestCase {
 
     // MARK: Queue tab rows
 
-    func testTheQueueTabListsNoSessionsOfAnyMac() {
+    func testTheQueueTabListsMotherJobsOnly() {
         let rows = [row("s1", kind: .session), row("s2", kind: .session, host: "kobe"),
                     job("j", "running"), row("a", kind: .approval), row("d", kind: .decision, host: "kobe")]
-        XCTAssertEqual(TabBadges.queueTabRows(rows).map(\.kind), [.job, .approval, .decision])
+        XCTAssertEqual(TabBadges.queueTabRows(rows).map(\.kind), [.job])
     }
 
-    func testTheQueueTabKeepsEveryOtherRowInOrder() {
-        let rows = [job("a", "failed"), job("b", "queued"), job("c", "succeeded")]
-        XCTAssertEqual(TabBadges.queueTabRows(rows).map(\.text), ["a", "b", "c"])
+    func testTheQueueTabKeepsEveryJobInOrderWhateverItsState() {
+        let rows = [job("a", "failed"), job("b", "queued"), job("c", "succeeded"), job("d", "awaiting", host: "kobe")]
+        XCTAssertEqual(TabBadges.queueTabRows(rows).map(\.text), ["a", "b", "c", "d"])
     }
 
-    // MARK: Queue badge
+    // MARK: Tab badges: one home per item
 
     private func waitingDecision(_ ref: String, host: String = "tokyo", mayAnswer: Bool = true) -> PushWaitingItemWire {
         PushWaitingItemWire(itemRef: ref, kind: .decision, host: host, ref: nil, mayAnswer: mayAnswer,
@@ -90,40 +90,75 @@ final class TabBadgesTests: XCTestCase {
         PushWaitingItemWire(itemRef: ref, kind: .review, host: "kobe", ref: "PR #4821")
     }
 
-    func testNothingWaitingCountsZero() {
-        XCTAssertEqual(TabBadges.queue(waiting: []), 0)
+    /// An item of a kind this build does not know; `kind` is only a placeholder.
+    private func waitingGeneric(_ ref: String, placeholder: PushKindWire = .decision) -> PushWaitingItemWire {
+        PushWaitingItemWire(itemRef: ref, kind: placeholder, host: "tokyo", ref: nil, isGeneric: true)
     }
 
-    func testEveryItemThePrimaryListsAsWaitingCountsOne() {
-        XCTAssertEqual(TabBadges.queue(waiting: [waitingJob("j")]), 1)
-        XCTAssertEqual(TabBadges.queue(waiting: [waitingApproval("a")]), 1)
-        XCTAssertEqual(TabBadges.queue(waiting: [waitingDecision("d", host: "kobe")]), 1)
-        XCTAssertEqual(TabBadges.queue(waiting: [waitingReview("r")]), 1)
+    private func badges(_ waiting: [PushWaitingItemWire]) -> [Int] {
+        [TabBadges.sessions(waiting: waiting), TabBadges.queue(waiting: waiting), TabBadges.perri(waiting: waiting)]
     }
 
-    func testTheBadgeCountsItemsThisPhoneCanAnswerAndItemsThatNeedAMacAlike() {
+    func testNothingWaitingCountsZeroOnEveryTab() {
+        XCTAssertEqual(badges([]), [0, 0, 0])
+        XCTAssertNil(TabBadges.firstHome(waiting: []))
+    }
+
+    func testADecisionOrAnApprovalCountsOnSessionsAlone() {
+        for item in [waitingDecision("d", host: "kobe"), waitingDecision("d2", mayAnswer: false), waitingApproval("a")] {
+            XCTAssertEqual(badges([item]), [1, 0, 0], item.itemRef)
+        }
+    }
+
+    func testAMotherJobCountsOnQueueAlone() {
+        XCTAssertEqual(badges([waitingJob("j")]), [0, 1, 0])
+    }
+
+    func testAReviewCountsOnPerriAlone() {
+        XCTAssertEqual(badges([waitingReview("r")]), [0, 0, 1])
+    }
+
+    func testAGenericItemCountsOnQueueWhateverItsPlaceholderKind() {
+        for placeholder in [PushKindWire.decision, .approval, .review, .mother] {
+            XCTAssertEqual(badges([waitingGeneric("g", placeholder: placeholder)]), [0, 1, 0], "\(placeholder)")
+        }
+    }
+
+    func testEveryItemCountsOnExactlyOneTab() {
         let waiting = [waitingDecision("d1"), waitingDecision("d2", mayAnswer: false), waitingApproval("a"),
-                       waitingJob("j"), waitingReview("r")]
-        XCTAssertEqual(TabBadges.queue(waiting: waiting), 5)
+                       waitingJob("j"), waitingReview("r"), waitingGeneric("g")]
+        XCTAssertEqual(badges(waiting), [3, 2, 1])
+        XCTAssertEqual(badges(waiting).reduce(0, +), waiting.count)
     }
 
-    func testTheQueueBadgeIsTheWaitingOnYouListsCount() {
+    func testTheQueueTabsWaitingListHoldsWhatTheQueueBadgeCounts() {
         let waiting = [waitingDecision("d1"), waitingDecision("d2", host: "kobe", mayAnswer: false),
-                       waitingApproval("a"), waitingJob("j")]
-        let list = WaitingList.make(waiting: waiting, departed: [], now: Date(timeIntervalSince1970: 1_800_000_000))
+                       waitingApproval("a"), waitingJob("j"), waitingReview("r"), waitingGeneric("g")]
+        let list = WaitingList.make(waiting: waiting, departed: [], home: .queue,
+                                    now: Date(timeIntervalSince1970: 1_800_000_000))
         XCTAssertEqual(TabBadges.queue(waiting: waiting), list.count)
+        XCTAssertEqual(Set((list.answerHere + list.needsMac).map(\.itemRef)), ["j", "g"])
     }
 
-    func testTheQueueBadgeIsTheBadgeTheSameFrameCarries() throws {
+    func testTheFirstHomeWithSomethingWaitingIsSessionsThenQueueThenPerri() {
+        XCTAssertEqual(TabBadges.firstHome(waiting: [waitingReview("r"), waitingJob("j"), waitingApproval("a")]), .sessions)
+        XCTAssertEqual(TabBadges.firstHome(waiting: [waitingReview("r"), waitingJob("j")]), .queue)
+        XCTAssertEqual(TabBadges.firstHome(waiting: [waitingReview("r")]), .perri)
+    }
+
+    func testTheThreeBadgesSumToTheBadgeTheSameFrameCarries() throws {
         let items: [[String: Any]] = [
             ["item_ref": "d1", "kind": "decision", "host": "tokyo", "may_answer": true, "request_id": "r1"],
             ["item_ref": "a1", "kind": "approval", "host": "sendai", "may_answer": true, "tag": "claudia-7f3a9c"],
             ["item_ref": "j1", "kind": "mother", "host": "kobe", "ref": "Job 3f9a1c2e"],
+            ["item_ref": "p1", "kind": "review", "host": "kobe", "ref": "PR #4821"],
+            ["item_ref": "n1", "kind": "somethingnew", "host": "tokyo"],
         ]
-        let frame: [String: Any] = ["type": "push_waiting", "badge": 3, "items": items]
+        let frame: [String: Any] = ["type": "push_waiting", "badge": 5, "items": items]
         guard case .pushWaiting(let decoded, let badge) = ServerMsg.decode(from: try JSONSerialization.data(withJSONObject: frame))
         else { return XCTFail("push_waiting did not decode") }
-        XCTAssertEqual(TabBadges.queue(waiting: decoded), badge, "the tab badge and the app icon say the same number")
+        XCTAssertEqual(badges(decoded).reduce(0, +), badge, "the tab badges and the app icon say the same number")
+        XCTAssertEqual(badges(decoded), [2, 2, 1])
     }
 
     // MARK: Perri badge

@@ -90,6 +90,9 @@ public enum ReasonPhrases {
         count == 1 ? "Waiting for approval" : "\(count) approvals waiting"
     }
 
+    /// A session's row on the Sessions tab while it holds an `ask_decision` for the operator.
+    public static let decisionWaiting = "Decision waiting"
+
     /// A work host's approval row: no focus is named, only the host.
     public static func sessionOnHostWaiting(host: String, count: Int) -> String {
         count == 1 ? "A session on \(host) is waiting for approval" : "A session on \(host) has \(count) approvals waiting"

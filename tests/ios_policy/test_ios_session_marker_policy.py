@@ -296,11 +296,11 @@ class BitesTests(unittest.TestCase):
         self.assertTrue(gate_violations(_read(FOCUS_LIST), store))
 
     def test_key_bites_on_a_display_label(self):
-        src = mutated(_read(FOCUS_LIST), "host: section.host.id, tag: meta.tag)", "host: HostNames.primary, tag: meta.tag)")
+        src = mutated(_read(FOCUS_LIST), "sessionActivityState(host: section.host.id, tag: meta.tag)", "sessionActivityState(host: HostNames.primary, tag: meta.tag)")
         self.assertTrue(key_violations(src, [(FOCUS_LIST, src)]))
 
     def test_key_bites_on_a_host_name_for_the_primary(self):
-        src = mutated(_read(FOCUS_LIST), "host: section.host.id, tag: meta.tag)", "host: section.host.name, tag: meta.tag)")
+        src = mutated(_read(FOCUS_LIST), "sessionActivityState(host: section.host.id, tag: meta.tag)", "sessionActivityState(host: section.host.name, tag: meta.tag)")
         self.assertTrue(key_violations(src, [(FOCUS_LIST, src)]))
 
     def test_key_bites_on_a_label_in_another_ios_file(self):

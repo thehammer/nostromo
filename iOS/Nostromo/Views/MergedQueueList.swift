@@ -5,11 +5,9 @@
 // Every row carries its Mac's name only when the list holds rows from more than one Mac, or while
 // the scope is a group of Macs (All, Work, Personal). It is
 // read-only: no cancel, retry, answer or approve control (B10). A work host's row is a fixed phrase;
-// tapping it opens a card that says where the details are. No Mac's sessions are listed here (the
-// Sessions tab lists them). A satellite's held decision is a row that
-// says to answer it on the Mac. An approval row (the primary's too) names its focus and opens that
-// focus's chat (work host: the card); the phone still answers nothing. A Mac that is not connected shows its last-known rows
-// dimmed, with when it was last seen.
+// tapping it opens a card that says where the details are. The list holds Mother jobs only: no Mac's
+// sessions, and no session's decision or approval (the Sessions tab shows who needs the operator). A Mac
+// that is not connected shows its last-known rows dimmed, with when it was last seen.
 
 import SwiftUI
 import NostromoKit
@@ -19,7 +17,7 @@ struct MergedQueueList: View {
     @EnvironmentObject var session: AppSession
 
     var body: some View {
-        // Sessions of every Mac are the Sessions tab's; this list is jobs, approvals and decisions.
+        // Sessions of every Mac, and their decisions and approvals, are the Sessions tab's; this list is jobs.
         let rows = TabBadges.queueTabRows(store.mergedQueue(primaryName: HostNames.primary, includeSessions: false))
         content(rows)
             .toolbar { ToolbarItem(placement: .topBarLeading) { HostScopePicker() } }
@@ -29,7 +27,10 @@ struct MergedQueueList: View {
 
     @ViewBuilder
     private func content(_ rows: [MergedQueueRow]) -> some View {
-        if rows.isEmpty && !(session.push?.waiting.isEmpty == false || session.push?.departed.isEmpty == false) {
+        let queueWaiting = session.push.map {
+            WaitingList.hasContent(home: .queue, waiting: $0.waiting, departed: $0.departed)
+        } ?? false
+        if rows.isEmpty && !queueWaiting {
             VStack(spacing: 12) {
                 Image(systemName: "tray").font(.system(size: 48)).foregroundStyle(.secondary)
                 Text("No jobs").font(.title3.weight(.semibold))
@@ -61,14 +62,6 @@ struct MergedQueueList: View {
             NavigationLink { WorkHostCardView(row: row, host: host) } label: { label(row) }
         } else if let job = row.job {
             NavigationLink { MotherJobDetailView(job: job, host: row.host) } label: { label(row) }
-        } else if row.kind == .approval, let tag = row.tag {
-            if isBuiltInFocus(tag: tag, agentName: row.host == nil ? store.focuses[tag]?.agentName ?? "" : "") {
-                label(row)
-            } else if row.host != nil || store.focuses[tag] != nil {
-                NavigationLink { FocusScreen(host: row.host, tag: tag, label: row.text, arrival: .queueRow) } label: { label(row) }
-            } else {
-                label(row)
-            }
         } else {
             label(row)
         }

@@ -134,8 +134,14 @@ struct ContentView: View {
     @State private var selection: Tab = .sessions
     /// The Queue tab's stack: an approval route pushes the session's chat onto it.
     @State private var queuePath = NavigationPath()
-    /// What the app icon's badge counts, for the Queue tab's badge and the banner on the other tabs.
+    /// What each tab's badge counts, by home (`TabBadges`): Queue (Mother and generic items), Sessions
+    /// (decisions and approvals), Perri (reviews). Together they are the app icon's badge.
     @State private var waitingCount = 0
+    @State private var sessionsCount = 0
+    @State private var reviewCount = 0
+    /// The first home with something waiting, in the order Sessions, Queue, Perri: where the banner and the
+    /// waiting-list notification go.
+    @State private var firstHome: TabBadges.Home?
     /// The decision actually on screen right now, captured at presentation time (see `.onAppear` below),
     /// never re-derived from the live queue head. `pendingDecisions.first` can change out from under a
     /// presented sheet (a `decision_resolved` for request A removes it while A's sheet is on screen,
@@ -151,8 +157,9 @@ struct ContentView: View {
         VStack(spacing: 0) {
             ConnectionBanner()
             if let push = session.push { PushDeliveryBanner(push: push) }
-            if selection != .queue {
-                WaitingBanner(count: waitingCount) { selection = .queue }
+            if let home = firstHome, selection != tab(for: home) {
+                WaitingBanner(count: waitingCount + sessionsCount + reviewCount,
+                              destinationName: tabName(for: home)) { selection = tab(for: home) }
             }
             if session.approvalOpening {
                 Label("Opening…", systemImage: "hourglass").font(.footnote).foregroundStyle(.secondary).padding(.vertical, 4)
@@ -183,11 +190,14 @@ struct ContentView: View {
         // Waiting on you: the same count as the app icon's badge, and the list a notification can ask for.
         .onReceive(session.push?.$waiting.eraseToAnyPublisher() ?? Just([]).eraseToAnyPublisher()) { items in
             waitingCount = TabBadges.queue(waiting: items)
+            sessionsCount = TabBadges.sessions(waiting: items)
+            reviewCount = TabBadges.perri(waiting: items)
+            firstHome = TabBadges.firstHome(waiting: items)
         }
         .onChange(of: session.waitingListTick) { _, _ in
             session.push?.tapped = nil
             session.dismissSheetsTick += 1
-            selection = .queue
+            selection = tab(for: firstHome ?? .queue)
             queuePath = NavigationPath()
         }
         // Settings lives on the Sessions tab.
@@ -310,9 +320,27 @@ struct ContentView: View {
         queuePath = NavigationPath([ApprovalChatTarget(host: host, tag: tag, label: label)])
     }
 
-    /// The Perri tab's badge: the pull requests in Needs you, once each however many Macs list them.
+    private func tab(for home: TabBadges.Home) -> Tab {
+        switch home {
+        case .sessions: return .sessions
+        case .queue: return .queue
+        case .perri: return .perri
+        }
+    }
+
+    private func tabName(for home: TabBadges.Home) -> String {
+        switch home {
+        case .sessions: return "Sessions"
+        case .queue: return "Queue"
+        case .perri: return "Perri"
+        }
+    }
+
+    /// The Perri tab's badge. With a push model it is the `.review` items, so the three badges sum to the
+    /// app icon's; without one, the pull requests in Needs you, once each however many Macs list them.
     private var perriBadge: Int {
-        TabBadges.perri(
+        if session.push != nil { return reviewCount }
+        return TabBadges.perri(
             primaryQueue: store.showsPrimary(primaryName: HostNames.primary) ? store.perriQueue : nil,
             sections: store.perriSections(primaryName: HostNames.primary))
     }
@@ -321,7 +349,12 @@ struct ContentView: View {
         TabView(selection: $selection) {
             SessionsTab()
                 .tag(Tab.sessions)
-                .tabItem { Label("Sessions", systemImage: "list.bullet.rectangle") }
+                .tabItem {
+                    Label("Sessions", systemImage: "list.bullet.rectangle")
+                        .accessibilityLabel(TabBadges.sessionsLabel(count: sessionsCount))
+                        .help(TabBadges.sessionsLabel(count: sessionsCount))
+                }
+                .badge(sessionsCount)
 
             QueueTab(path: $queuePath)
                 .tag(Tab.queue)

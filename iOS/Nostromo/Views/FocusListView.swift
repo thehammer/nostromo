@@ -5,13 +5,17 @@
 // a personal focus (the paired machine's or a personal Mac's) opens the one focus screen
 // (`FocusScreen`); a focus on a work Mac (or one of unknown egress) opens a small card that says to
 // open it on that Mac; a built-in opens nothing. `FocusEntry` decides. Everything is keyed by (host, tag).
+//
+// The Sessions tab is the home of a session that needs the operator (`TabBadges.home`): its row says
+// "Decision waiting" or the approval count, and carries an Answer button when this phone may answer
+// (`SessionNeedsYou`). A needing item that matches no row is listed under "Also needs you", never dropped.
 
 import SwiftUI
 import NostromoKit
 
 struct FocusListView: View {
     @EnvironmentObject var store: DaemonStore
-
+    @EnvironmentObject var session: AppSession
     /// A satellite's focus the operator tapped: read-only, so it opens a small card, not the focus.
     @State private var hostedSelection: HostedFocusSelection?
     /// A personal focus the operator tapped: opens the one focus screen.
@@ -48,13 +52,46 @@ struct FocusListView: View {
     // MARK: - Sub-views
 
     private func focusList(_ sections: [FocusHostSection]) -> some View {
+        // The clock lets a "Just answered" line expire without a frame from the primary.
+        // The push model is observed (`PushObserved`), so "Decision waiting" and Answer come and go at once.
+        PushObserved(push: session.push) { waiting, departed in
+            TimelineView(.periodic(from: .now, by: 30)) { context in
+                focusList(sections, needsYou: needsYou(for: sections, waiting: waiting, departed: departed, now: context.date),
+                          now: context.date)
+            }
+        }
+    }
+
+    private func needsYou(for sections: [FocusHostSection], waiting: [PushWaitingItemWire]?,
+                          departed: [PushDepartedItem], now: Date) -> SessionNeedsYou {
+        var keys = Set<SessionNeedsYou.Key>()
+        for section in sections {
+            for case .focus(let meta, _, _, _) in section.rows {
+                keys.insert(SessionNeedsYou.Key(host: section.host.id, tag: meta.tag))
+            }
+        }
+        return store.sessionNeedsYou(
+            waiting: waiting, departed: departed, rows: keys,
+            primaryAddress: ConnectionSettings.lastAddress, now: now)
+    }
+
+    private func focusList(_ sections: [FocusHostSection], needsYou: SessionNeedsYou, now: Date) -> some View {
         List {
+            if !needsYou.other.isEmpty {
+                Section {
+                    ForEach(needsYou.other) { row in otherRow(row, now: now) }
+                } header: {
+                    Text("Also needs you \(needsYou.other.count)")
+                        .accessibilityLabel("Also needs you, \(needsYou.other.count)")
+                        .accessibilityAddTraits(.isHeader)
+                }
+            }
             ForEach(sections) { section in
                 if let title = section.title {
                     hostHeader(title, lastKnown: section.lastKnownLabel)
                 }
                 ForEach(section.rows) { row in
-                    rowView(row, in: section)
+                    rowView(row, in: section, needsYou: needsYou)
                         .opacity(section.isLastKnown ? 0.55 : 1)
                 }
             }
@@ -78,7 +115,8 @@ struct FocusListView: View {
     }
 
     @ViewBuilder
-    private func rowView(_ row: NostromoKit.FocusRow, in section: FocusHostSection) -> some View {
+    private func rowView(_ row: NostromoKit.FocusRow, in section: FocusHostSection,
+                         needsYou: SessionNeedsYou) -> some View {
         switch row {
         case .orgHeader(let title):
             Text(title)
@@ -96,7 +134,9 @@ struct FocusListView: View {
 
         case .focus(let meta, let label, let secondary, let indented):
             let session = section.sessions[meta.tag]
-            let approvals = store.approvalCount(host: section.host.isPrimary ? nil : section.host.name, tag: meta.tag)
+            let needs = needsYou.needs(host: section.host.id, tag: meta.tag)
+            let approvals = max(store.approvalCount(host: section.host.isPrimary ? nil : section.host.name, tag: meta.tag),
+                                needsYou.approvalCount(host: section.host.id, tag: meta.tag))
             // Keyed by the host's identity ("" for the primary), never by a display label.
             let marker = SessionRowMarker.make(
                 state: store.sessionActivityState(host: section.host.id, tag: meta.tag),
@@ -108,7 +148,8 @@ struct FocusListView: View {
                 state: session?.state,
                 alive: session?.alive,
                 waitingForApproval: approvals,
-                marker: marker
+                marker: marker,
+                needs: needs
             )
             // The row's own 8 pt marker slot makes up the difference, so the badge and text stay put.
             .listRowInsets(EdgeInsets(
@@ -118,6 +159,7 @@ struct FocusListView: View {
             let entry = FocusEntry.destination(hostIsPairedMachine: section.host.isPrimary,
                                                egress: section.host.egress,
                                                tag: meta.tag, agentName: meta.agentName)
+            VStack(alignment: .leading, spacing: 4) {
             switch entry {
             case .focusScreen:
                 Button {
@@ -139,7 +181,56 @@ struct FocusListView: View {
             case .none:
                 content
             }
+            ForEach(needs.filter(\.canAnswerHere)) { need in answerButton(need) }
+            }
         }
+    }
+
+    /// The only control the Sessions tab adds: it opens the decision card or the approval, as the Queue's
+    /// "Waiting on you" row used to. Shown only when this phone may answer.
+    private func answerButton(_ need: SessionNeedsYou.Need) -> some View {
+        Button("Answer") {
+            switch need.kind {
+            case .decision(let requestId?):
+                session.openDecision(host: need.host, requestId: requestId)
+            case .approval:
+                let payload = PushPayload(item: need.itemRef, kind: .approval, host: need.host)
+                Task { await session.routeApproval(payload) }
+            default:
+                break
+            }
+        }
+        .buttonStyle(.borderedProminent)
+        .controlSize(.small)
+        .padding(.leading, 56)
+        .accessibilityLabel("Answer \(need.line)")
+    }
+
+    /// A needing item that matches no row on this tab.
+    private func otherRow(_ row: WaitingList.Row, now: Date) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(row.host).font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
+            Text(row.title).font(.body).lineLimit(2)
+            Text(row.kind == .decision ? ReasonPhrases.decisionWaiting : "Waiting for approval")
+                .font(.caption).foregroundStyle(.orange)
+            if let note = row.footnote { Text(note).font(.caption).foregroundStyle(.secondary) }
+            if row.footnote == nil, row.target != .nothing {
+                Button("Answer") {
+                    switch row.target {
+                    case .decision(let host, let requestId):
+                        session.openDecision(host: host, requestId: requestId)
+                    case .approval:
+                        let payload = PushPayload(item: row.itemRef, kind: .approval, host: row.host)
+                        Task { await session.routeApproval(payload) }
+                    case .nothing:
+                        break
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private var disconnectedView: some View {
@@ -170,6 +261,30 @@ struct FocusListView: View {
                 .multilineTextAlignment(.center)
         }
         .padding()
+    }
+}
+
+// MARK: - PushObserved
+
+/// Draws `content` from the push model's lists and again whenever they change. With no push model (the
+/// legacy transport) the lists are `nil` and `[]`, and the store's own lists stand in.
+private struct PushObserved<Content: View>: View {
+    let push: PushModel?
+    @ViewBuilder let content: ([PushWaitingItemWire]?, [PushDepartedItem]) -> Content
+
+    var body: some View {
+        if let push {
+            Observing(push: push, content: content)
+        } else {
+            content(nil, [])
+        }
+    }
+
+    private struct Observing: View {
+        @ObservedObject var push: PushModel
+        let content: ([PushWaitingItemWire]?, [PushDepartedItem]) -> Content
+
+        var body: some View { content(push.waiting, push.departed) }
     }
 }
 
@@ -224,6 +339,8 @@ private struct FocusRow: View {
     var waitingForApproval: Int = 0
     /// The new-content bar and the problem line (`.none` when there is nothing to say).
     var marker: SessionRowMarker = .none
+    /// What else needs the operator on this session: a decision, why it is answered elsewhere, how it ended.
+    var needs: [SessionNeedsYou.Need] = []
 
     var body: some View {
         HStack(spacing: 0) {
@@ -232,10 +349,15 @@ private struct FocusRow: View {
         }
         .padding(.vertical, 4)
         .accessibilityElement(children: .combine)
-        .accessibilityLabel([label,
-                             waitingForApproval > 0 ? ReasonPhrases.waitingForApproval(count: waitingForApproval) : nil,
-                             marker.accessibilityPhrase,
-                             secondary].compactMap { $0 }.joined(separator: ". "))
+        .accessibilityLabel(accessibilityText)
+    }
+
+    private var accessibilityText: String {
+        let head = [label,
+                    waitingForApproval > 0 ? ReasonPhrases.waitingForApproval(count: waitingForApproval) : nil,
+                    marker.accessibilityPhrase]
+        let tail = needs.flatMap { [$0.isApproval ? nil : $0.line, $0.footnote] } + [secondary]
+        return (head + tail).compactMap { $0 }.joined(separator: ". ")
     }
 
     /// A fixed 8 pt slot that follows the row's height: a full-height bar is a new reply, a half-height
@@ -268,6 +390,18 @@ private struct FocusRow: View {
                         .font(.caption)
                         .foregroundStyle(.orange)
                         .lineLimit(1)
+                }
+                ForEach(needs) { need in
+                    // The approval's own line is the orange one above.
+                    if !need.isApproval {
+                        Text(need.line)
+                            .font(.caption)
+                            .foregroundStyle(need.isEnded ? Color.secondary : Color.orange)
+                            .lineLimit(1)
+                    }
+                    if let note = need.footnote {
+                        Text(note).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    }
                 }
                 if let line = marker.problemLine {
                     Text(line)

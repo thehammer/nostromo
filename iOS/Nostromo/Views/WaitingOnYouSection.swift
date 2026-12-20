@@ -1,16 +1,18 @@
 // Nostromo iOS — WaitingOnYouSection.swift
 //
-// "Waiting on you": the first thing in the Queue tab, and a banner on the other tabs while it is not
-// empty. Its rows are exactly what the app icon's badge counts (`WaitingList`). "You can answer here" rows
+// "Waiting on you": the first thing in the Queue tab (Mother and generic items), and a banner on the other tabs while
+// anything waits. Its rows are exactly what the app icon's badge counts (`WaitingList`). "You can answer here" rows
 // open the decision card or the session's approval card; "Needs your Mac" rows say where to answer. An
 // item leaves the moment it is answered anywhere; "Just answered" says how, for 10 minutes.
 
 import SwiftUI
 import NostromoKit
 
-/// The sections that head the Queue tab's list. Put inside a `List`.
+/// The sections that head the Queue tab's list. Put inside a `List`. The Queue tab takes the `.queue` home
+/// (Mother and generic items); a session's decision or approval is the Sessions tab's, a review the Perri tab's.
 struct WaitingOnYouSection: View {
     @ObservedObject var push: PushModel
+    var home: TabBadges.Home = .queue
     @EnvironmentObject var store: DaemonStore
     @EnvironmentObject var session: AppSession
 
@@ -20,7 +22,7 @@ struct WaitingOnYouSection: View {
             let list = WaitingList.make(
                 waiting: push.waiting, departed: push.departed,
                 display: store.waitingDisplay(primaryName: HostNames.primary, primaryAddress: ConnectionSettings.lastAddress),
-                now: context.date)
+                home: home, now: context.date)
             if list.count > 0 || !list.ended.isEmpty {
                 if !list.answerHere.isEmpty {
                     Section {
@@ -92,9 +94,11 @@ struct WaitingOnYouSection: View {
     }
 }
 
-/// "2 waiting on you", on the tabs that are not the Queue's. A tap shows the Queue tab.
+/// "2 waiting on you", on every tab but the one a tap opens: the first home with something waiting
+/// (Sessions, then Queue, then Perri).
 struct WaitingBanner: View {
     let count: Int
+    let destinationName: String
     let show: () -> Void
 
     var body: some View {
@@ -107,7 +111,7 @@ struct WaitingBanner: View {
                     .background(Color.orange.opacity(0.18))
             }
             .buttonStyle(.plain)
-            .accessibilityHint("Shows the Queue tab")
+            .accessibilityHint("Shows the \(destinationName) tab")
         }
     }
 }

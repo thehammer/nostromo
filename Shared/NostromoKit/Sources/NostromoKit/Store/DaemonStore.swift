@@ -15,6 +15,9 @@
 import Foundation
 import Combine
 import SwiftUI
+import os
+
+private let gapLog = Logger(subsystem: "com.hammer.nostromo.ios", category: "DaemonStore")
 
 @MainActor
 public final class DaemonStore: ObservableObject {
@@ -188,6 +191,8 @@ public final class DaemonStore: ObservableObject {
     /// (`"mother_jobs"`, `"perri"`, ...). A list shows `MissedUpdatesNotice.text` while its topic is
     /// here; `refreshMissedUpdates()` is the pull-to-refresh that clears them.
     @Published public private(set) var missedUpdates: Set<String> = []
+    /// Where `missedUpdates` comes from: a full snapshot numbered past a gap's `to` clears its topic.
+    private var missedMarks = MissedUpdatesMarks()
 
     /// What each host last reported it may do with content. Kept after the host disconnects, so its
     /// last-known rows keep their shape; a host never heard from is treated as `work`.
@@ -808,6 +813,7 @@ public final class DaemonStore: ObservableObject {
                 if let raw = frame.raw { self?.cache?.record(host: frame.host, raw: raw) }
                 self?.noteRefusal(frame)
                 self?.handle(frame.msg, host: frame.host)
+                self?.noteSnapshot(frame)
             }
             .store(in: &cancellables)
     }
@@ -878,9 +884,25 @@ public final class DaemonStore: ObservableObject {
         lastKnownAt = snapshot.savedAt
     }
 
+    /// The primary's own full-replacement frames (`mother_jobs`, `perri_state`) clear a gap's mark once
+    /// applied, if they are numbered past the gap. Run after `handle` has applied the frame.
+    private func noteSnapshot(_ frame: HostedServerMsg) {
+        guard frame.host == nil, !missedMarks.topics.isEmpty else { return }
+        let topic: String
+        switch frame.msg {
+        case .motherJobs: topic = "mother_jobs"
+        case .perriState: topic = "perri"
+        default: return
+        }
+        let seq = frame.raw.flatMap(SeqWire.topicSeq(from:)).flatMap { $0.topic == topic ? $0.seq : nil }
+        missedMarks.noteSnapshot(topic: topic, seq: seq)
+        missedUpdates = missedMarks.topics
+    }
+
     /// Pull to refresh after a `gap`: start the subscription over (fresh snapshots, no replay) and
     /// forget the notices.
     public func refreshMissedUpdates() {
+        missedMarks.reset()
         missedUpdates = []
         client.refreshNow()
     }
@@ -894,6 +916,7 @@ public final class DaemonStore: ObservableObject {
         client.resetResume()
         isWiped = true
         drawnReports = [:]
+        missedMarks.reset()
         missedUpdates = []
         approvalGates = [:]
         cache?.wipe()
@@ -957,6 +980,14 @@ public final class DaemonStore: ObservableObject {
     private func handle(_ msg: ServerMsg, host: String?) {
         guard let host else { handle(msg); return }
         guard HostName.isValid(host) else { return }   // cached frames take this path too
+        // A decision frame that names the paired Mac itself is the primary's own (as `decisionCard` reads
+        // it): held under its name as a "satellite", the phone would call it "Answer it on <primary>".
+        if host == deviceActClient.primaryHostName {
+            switch msg {
+            case .decisionRequest, .decisionResolved: handle(msg); return
+            default: break
+            }
+        }
         switch msg {
         case .motherJobs(let jobs):
             hostedMotherJobs[host] = jobs
@@ -1157,9 +1188,12 @@ public final class DaemonStore: ObservableObject {
         case .approvalPending(let tag, let count):
             refreshNeedsYouApprovals(host: "", tag: tag, count: count)
 
-        case .gap(let topic, _, _, _, let reason):
+        case .gap(let topic, _, let from, let to, let reason):
+            // Topic, reason and numbers only: never a host or any content.
+            gapLog.info("gap topic=\(topic, privacy: .public) reason=\(String(describing: reason), privacy: .public) from=\(from, privacy: .public) to=\(to, privacy: .public)")
             // A daemon restart came with the snapshots that replace the list: nothing to warn of.
-            if reason.mayHaveMissedUpdates { missedUpdates.insert(topic) }
+            missedMarks.noteGap(topic: topic, to: to, reason: reason)
+            missedUpdates = missedMarks.topics
 
         case .hosts(let list):
             let valid = list.filter { HostName.isValid($0.name) }
