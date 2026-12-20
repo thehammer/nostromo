@@ -296,3 +296,9 @@ satellite that applied a phone's limits yields `wrist_limit` cards that the watc
 ## What a watch never sends
 
 A message, a Stop, a picture or a watch pairing: `/v1/watch/act` refuses every verb but the four above.
+
+## The Apple TV
+
+The Apple TV shares this listener and its HTTP plumbing; its routes, pairing by a code shown on the TV and
+its rules are in [device-tv.md](device-tv.md). A TV token is refused on every `/v1/watch/*` route
+(`403 not_a_watch`).

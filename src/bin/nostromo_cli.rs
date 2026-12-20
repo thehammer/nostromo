@@ -205,6 +205,22 @@ enum Device {
         /// Include satellite Macs and their admin level.
         #[arg(long)]
         all: bool,
+        /// Show the Apple TVs asking to pair instead.
+        #[arg(long, conflicts_with = "all")]
+        pending: bool,
+    },
+    /// Approve the Apple TV whose screen shows this code (primary only).
+    Approve {
+        /// The six digits on the TV.
+        code: String,
+        /// Do not ask first.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Deny the Apple TV whose screen shows this code (primary only).
+    Deny {
+        /// The six digits on the TV.
+        code: String,
     },
     /// Revoke a device by name or id.
     Revoke { device: String },
@@ -274,7 +290,34 @@ async fn run(device: Device) -> anyhow::Result<i32> {
             };
             device_cli::pair(&client, name, satellite, admin, egress, &mut out, cancel).await
         }
-        Device::List { all } => device_cli::list(&client, all, &mut out).await,
+        Device::List { all, pending } => {
+            if pending {
+                device_cli::list_pending(&client, &mut out).await
+            } else {
+                device_cli::list(&client, all, &mut out).await
+            }
+        }
+        Device::Approve { code, yes } => {
+            let fingerprint = nostromo::ipc::tls::load(&nostromo::ipc::tls::default_tls_dir())
+                .ok()
+                .flatten()
+                .map(|id| id.fingerprint().to_string());
+            let answer = || {
+                let mut line = String::new();
+                let _ = std::io::stdin().read_line(&mut line);
+                line
+            };
+            device_cli::approve(
+                &client,
+                &code,
+                yes,
+                fingerprint.as_deref(),
+                answer,
+                &mut out,
+            )
+            .await
+        }
+        Device::Deny { code } => device_cli::deny(&client, &code, &mut out).await,
         Device::Revoke { device } => device_cli::revoke(&client, &device, &mut out).await,
         Device::Act { device } => device_cli::act(&client, &device, &mut out).await,
         Device::View { device } => device_cli::watch(&client, &device, &mut out).await,

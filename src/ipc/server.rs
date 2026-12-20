@@ -2890,6 +2890,14 @@ where
                             },
                             // A satellite has no registry: its local clients' admin verbs
                             // go up the uplink (answered `server_unreachable` when it is down).
+                            // Apple TVs are approved on the primary: a satellite says so.
+                            None if !trust.is_network() && is_tv_admin_verb(&msg) => {
+                                let _ = targeted_tx.send(ServerMsg::DeviceAdminError {
+                                    request_id: device_admin_request_id(&msg),
+                                    reason: "tv_on_primary".to_string(),
+                                });
+                                continue;
+                            }
                             None if !trust.is_network() && is_device_admin_verb(&msg) => {
                                 match hub.relay() {
                                     Some(relay) => relay.relay_verb(msg, &conn_key, &targeted_tx),
@@ -5748,6 +5756,9 @@ fn handle_client_msg(
         | ClientMsg::DeviceList { .. }
         | ClientMsg::DeviceRevoke { .. }
         | ClientMsg::DeviceSetAdmin { .. }
+        | ClientMsg::DeviceTvRequests { .. }
+        | ClientMsg::DeviceTvApprove { .. }
+        | ClientMsg::DeviceTvDeny { .. }
         | ClientMsg::DeviceSetTier { .. }
         | ClientMsg::DeviceActConfirm { .. }
         | ClientMsg::DeviceAcceptancesReport { .. } => {
@@ -6846,8 +6857,21 @@ fn is_device_admin_verb(msg: &ClientMsg) -> bool {
     )
 }
 
+/// Is `msg` one of the Apple TV pairing verbs (the primary's local clients only)?
+fn is_tv_admin_verb(msg: &ClientMsg) -> bool {
+    matches!(
+        msg,
+        ClientMsg::DeviceTvRequests { .. }
+            | ClientMsg::DeviceTvApprove { .. }
+            | ClientMsg::DeviceTvDeny { .. }
+    )
+}
+
 fn device_admin_request_id(msg: &ClientMsg) -> String {
     match msg {
+        ClientMsg::DeviceTvRequests { request_id }
+        | ClientMsg::DeviceTvApprove { request_id, .. }
+        | ClientMsg::DeviceTvDeny { request_id, .. } => request_id.clone(),
         ClientMsg::DevicePairStart { request_id, .. }
         | ClientMsg::DevicePairCancel { request_id, .. }
         | ClientMsg::DeviceList { request_id }
@@ -8471,6 +8495,10 @@ pub(super) fn message_matches_topics(msg: &ServerMsg, topics: &[Topic]) -> bool 
         ServerMsg::AuthoredPrs { .. } => wants_authored_prs(topics),
         // The device list: only to a client that names the topic.
         ServerMsg::Devices { .. } => topics.contains(&Topic::Devices),
+        // An Apple TV request opened, closed or expired: the same followers ask again.
+        ServerMsg::DeviceTvRequestsChanged { .. } => topics.contains(&Topic::Devices),
+        // The replies are targeted, never broadcast.
+        ServerMsg::DeviceTvRequestsResp { .. } | ServerMsg::DeviceTvApproveResp { .. } => false,
         // The connected-host list: every subscriber, whatever its topics.
         ServerMsg::Hosts { .. } => true,
         // The other admin frames and the pairing replies are targeted, never broadcast.

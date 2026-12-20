@@ -20,7 +20,9 @@ use super::devices::{
     ActGrantError, ConfirmOutcome, DeviceKind, DeviceRegistry, Egress, KindTransport,
     PairRefusedReason, RevokeError, RevokedBy, SatelliteAdmin, Secret,
 };
-use super::pairing::{CheckAnswer, PairingTable, RotationClass, RotationRefused};
+use super::pairing::{
+    CheckAnswer, PairingTable, RotationClass, RotationRefused, TvDecisionError, TvPoll, TvStarted,
+};
 use super::peer::PeerTrust;
 use super::protocol::{ClientMsg, ServerMsg};
 use super::router::Router;
@@ -550,6 +552,112 @@ impl DeviceHub {
         })
     }
 
+    // ── Apple TV pairing ──────────────────────────────────────────────────────
+
+    /// A TV asks to pair (`POST /v1/tv/pair/start`): open a request that only
+    /// a local admin client on this primary can approve, by its code. `name`
+    /// is already cleaned. `Err(secs)`: too many are open; retry after.
+    pub fn tv_pair_start(self: &Arc<Self>, name: &str) -> Result<TvStarted, u64> {
+        let started = self.pairing.lock().unwrap().start_tv(name, Instant::now());
+        if started.is_ok() {
+            info!("an Apple TV asked to pair");
+            self.schedule_expiry();
+            self.notify_tv_requests_changed();
+        }
+        started
+    }
+
+    /// The TV's poll. A decided request is handed over once.
+    /// `secure`: the poll arrived over TLS, which is how the token travels.
+    pub fn tv_pair_poll(&self, request_id: &str, poll_secret: &str, secure: bool) -> TvPoll {
+        let answer = self
+            .pairing
+            .lock()
+            .unwrap()
+            .poll_tv(request_id, poll_secret, Instant::now());
+        if let TvPoll::Approved { device_id, .. } = &answer {
+            self.registry.set_token_secured(device_id, secure);
+        }
+        self.notify_tv_requests_changed();
+        answer
+    }
+
+    /// Tell the local admin clients to re-ask for the open TV requests, when
+    /// one opened, closed or expired since they last were told.
+    fn notify_tv_requests_changed(&self) {
+        let changed = self.pairing.lock().unwrap().take_tv_changed();
+        if changed {
+            if let Some(tx) = self.broadcast.get() {
+                let _ = tx.send(ServerMsg::DeviceTvRequestsChanged {});
+            }
+        }
+    }
+
+    fn tv_requests_msg(&self, request_id: &str) -> ServerMsg {
+        let pending = self.pairing.lock().unwrap().tv_requests(Instant::now());
+        self.notify_tv_requests_changed();
+        ServerMsg::DeviceTvRequestsResp {
+            request_id: request_id.to_string(),
+            requests: pending
+                .into_iter()
+                .map(|p| super::protocol::TvRequestInfo {
+                    pairing_id: p.pairing_id,
+                    name: p.name,
+                    expires_at_ms: p.expires_at_ms,
+                })
+                .collect(),
+        }
+    }
+
+    /// Approve (`approve`) or deny the TV request `code` opens: the verb of a
+    /// local admin client. Never logs the code.
+    fn tv_decide(&self, request_id: &str, code: &str, approve: bool) -> ServerMsg {
+        let now = Instant::now();
+        let result = {
+            let mut table = self.pairing.lock().unwrap();
+            if approve {
+                table
+                    .approve_tv(code, now, |name| {
+                        match self.registry.redeem_tv(name, false) {
+                            Ok(r) => Some((r.device_id, r.token)),
+                            Err(e) => {
+                                warn!("could not save a new device: {e:#}");
+                                None
+                            }
+                        }
+                    })
+                    .map(|(id, name)| (Some(id), name))
+            } else {
+                table.deny_tv(code, now).map(|name| (None, name))
+            }
+        };
+        self.notify_tv_requests_changed();
+        match result {
+            Ok((device_id, name)) => {
+                if let Some(id) = &device_id {
+                    info!(device = %id, kind = ?DeviceKind::AppleTv, "device paired");
+                    self.broadcast_devices();
+                } else {
+                    info!("an Apple TV request was denied");
+                }
+                ServerMsg::DeviceTvApproveResp {
+                    request_id: request_id.to_string(),
+                    ok: true,
+                    device_id,
+                    name: Some(name),
+                    error: None,
+                }
+            }
+            Err(e) => ServerMsg::DeviceTvApproveResp {
+                request_id: request_id.to_string(),
+                ok: false,
+                device_id: None,
+                name: None,
+                error: Some(TvDecisionError::as_str(e).to_string()),
+            },
+        }
+    }
+
     pub fn registry(&self) -> &Arc<DeviceRegistry> {
         &self.registry
     }
@@ -982,6 +1090,9 @@ impl DeviceHub {
             ClientMsg::DeviceRevoke { .. } => "device_revoke",
             ClientMsg::DeviceSetAdmin { .. } => "device_set_admin",
             ClientMsg::DeviceSetTier { .. } => "device_set_tier",
+            ClientMsg::DeviceTvRequests { .. } => "device_tv_requests",
+            ClientMsg::DeviceTvApprove { .. } => "device_tv_approve",
+            ClientMsg::DeviceTvDeny { .. } => "device_tv_deny",
             _ => return Dispatched::NotHandled,
         };
         info!(?trust, verb, "device admin verb");
@@ -1039,6 +1150,11 @@ impl DeviceHub {
                 admin_error(request_id, "unknown_pairing")
             }
             ClientMsg::DeviceList { .. } => self.devices_msg(),
+            ClientMsg::DeviceTvRequests { request_id } => self.tv_requests_msg(request_id),
+            ClientMsg::DeviceTvApprove { request_id, code } => {
+                self.tv_decide(request_id, code, true)
+            }
+            ClientMsg::DeviceTvDeny { request_id, code } => self.tv_decide(request_id, code, false),
             ClientMsg::DeviceRevoke { request_id, device } => match self.registry.resolve(device) {
                 Err(e) => admin_error(request_id, revoke_reason(e)),
                 Ok(target) => {
@@ -1986,6 +2102,7 @@ impl DeviceHub {
         tokio::spawn(async move {
             tokio::time::sleep(ttl + Duration::from_millis(5)).await;
             hub.pairing.lock().unwrap().sweep(Instant::now());
+            hub.notify_tv_requests_changed();
         });
     }
 

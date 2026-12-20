@@ -1,0 +1,6 @@
+{
+  "type": "device_tv_approve_resp",
+  "request_id": "req-6",
+  "ok": true,
+  "name": "Living Room"
+}

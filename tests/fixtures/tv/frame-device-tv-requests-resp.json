@@ -1,0 +1,11 @@
+{
+  "type": "device_tv_requests_resp",
+  "request_id": "req-3",
+  "requests": [
+    {
+      "pairing_id": "pair_abcdefghij",
+      "name": "Living Room",
+      "expires_at_ms": 1795000300000
+    }
+  ]
+}

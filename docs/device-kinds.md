@@ -14,8 +14,8 @@ word a newer daemon adds (read as `unknown` and written back unchanged).
 * `may_hold_act`: may be raised to Act. iphone, ipad, watch. Never appletv (its tier is fixed at
   View: a rule, not a missing button), satellite or unknown.
 * `transport`: how the kind reaches the daemon. `WebSocket` (iphone, ipad), `WatchHttp` (watch),
-  `Uplink` (satellite), `None` (appletv until its own slice turns one on; unknown). Admission on
-  the WebSocket listener and on `/v1/watch/*` reads this.
+  `Uplink` (satellite), `TvHttp` (appletv, `/v1/tv/*`), `None` (unknown). Admission on the
+  WebSocket listener, on `/v1/watch/*` and on `/v1/tv/*` reads this.
 * `may_mint_watch_pairing`: may mint a watch pairing code, and is a valid companion. iphone, ipad.
 * `may_receive_approval_cards`: may be sent approval cards. iphone, ipad, watch.
 * `read_only`: refused every state-changing verb whatever its tier (`peer::kind_allows`). appletv,
@@ -32,5 +32,5 @@ word a newer daemon adds (read as `unknown` and written back unchanged).
 Add a variant to `DeviceKind` and a row to `rules()`. The `match` is exhaustive, so the compiler
 finds every place that needs the new kind; the table test in `src/ipc/devices.rs` fails until the
 row's cells are written down there. Give a new transport its own `KindTransport` variant and read
-it where admission reads the others. Nothing in this job lets any pairing path create an
-`appletv` record.
+it where admission reads the others. An `appletv` record is made by exactly one path: a TV
+request approved on the primary (see [device-tv.md](device-tv.md)).

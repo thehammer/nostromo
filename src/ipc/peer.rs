@@ -1388,6 +1388,12 @@ pub fn classify_server_msg(msg: &ServerMsg) -> ServerClass<'_> {
             ServerClass::LocalOnly
         }
 
+        // Apple TV pairing requests (names and times, never a code): local admin
+        // clients on the primary only.
+        ServerMsg::DeviceTvRequestsResp { .. }
+        | ServerMsg::DeviceTvApproveResp { .. }
+        | ServerMsg::DeviceTvRequestsChanged { .. } => ServerClass::LocalOnly,
+
         // Device administration: local peers only.
         ServerMsg::DevicePairing { .. }
         | ServerMsg::DevicePairOutcome { .. }
@@ -2022,6 +2028,9 @@ pub fn network_policy(msg: &ClientMsg) -> NetworkPolicy {
         | ClientMsg::DeviceList { .. }
         | ClientMsg::DeviceRevoke { .. }
         | ClientMsg::DeviceSetAdmin { .. }
+        | ClientMsg::DeviceTvRequests { .. }
+        | ClientMsg::DeviceTvApprove { .. }
+        | ClientMsg::DeviceTvDeny { .. }
         // Act tier (slice 1). The confirm is a paired phone's, handled by
         // `DeviceHub::act_dispatch` for `(Paired, Some(device_id))` only.
         | ClientMsg::DeviceActConfirm { .. }
@@ -2151,6 +2160,9 @@ pub fn targets_sensitive_session(msg: &ClientMsg, tags: &SensitiveTags) -> bool 
         | ClientMsg::DeviceList { .. }
         | ClientMsg::DeviceRevoke { .. }
         | ClientMsg::DeviceSetAdmin { .. }
+        | ClientMsg::DeviceTvRequests { .. }
+        | ClientMsg::DeviceTvApprove { .. }
+        | ClientMsg::DeviceTvDeny { .. }
         // None of the five Act verbs names a session.
         | ClientMsg::DeviceActConfirm { .. }
         | ClientMsg::DeviceSetTier { .. }
@@ -4320,6 +4332,17 @@ mod tests {
                 host: "h".into(),
                 admin: crate::ipc::devices::SatelliteAdmin::Full,
             },
+            ClientMsg::DeviceTvRequests {
+                request_id: "r".into(),
+            },
+            ClientMsg::DeviceTvApprove {
+                request_id: "r".into(),
+                code: "123456".into(),
+            },
+            ClientMsg::DeviceTvDeny {
+                request_id: "r".into(),
+                code: "123456".into(),
+            },
             ClientMsg::DeviceActConfirm {
                 grant_id: "g".into(),
                 public_key: "k".into(),
@@ -4794,7 +4817,7 @@ mod tests {
     /// number, bump this, and add a fixture to `every_client_msg()`; the test below fails
     /// otherwise, so a verb can't be added to the Allowed arm of `network_policy` without the
     /// fixture list (and so the exactness test) covering it.
-    const CLIENT_MSG_VARIANTS: usize = 158;
+    const CLIENT_MSG_VARIANTS: usize = 161;
 
     /// Wildcard-free: a new `ClientMsg` variant does not compile until it gets an ordinal.
     fn ordinal(msg: &ClientMsg) -> usize {
@@ -4960,6 +4983,9 @@ mod tests {
             ClientMsg::PerriHiddenHistory { .. } => 155,
             ClientMsg::DeviceActPerriQueue { .. } => 156,
             ClientMsg::VisualShow { .. } => 157,
+            ClientMsg::DeviceTvRequests { .. } => 158,
+            ClientMsg::DeviceTvApprove { .. } => 159,
+            ClientMsg::DeviceTvDeny { .. } => 160,
         }
     }
 
@@ -5028,8 +5054,9 @@ mod tests {
         // 156 with the satellite's two forwarded manual-state verbs (Q2b), carried on its uplink alone.
         // 157 with the device's signed Perri queue verb (Q2c), the Act hook's alone.
         // 158 with `VisualShow` (agent visuals V-S1), a paired iPhone or iPad's alone.
-        assert_eq!(CLIENT_MSG_VARIANTS, 158);
-        assert_eq!(every_client_msg().len(), 158);
+        // 161 with the three Apple TV pairing verbs (local admin clients only).
+        assert_eq!(CLIENT_MSG_VARIANTS, 161);
+        assert_eq!(every_client_msg().len(), 161);
     }
 
     #[test]
@@ -5130,6 +5157,9 @@ mod tests {
         "DevicePairStart",
         "DevicePairCancel",
         "DeviceRotateToken",
+        "DeviceTvRequests",
+        "DeviceTvApprove",
+        "DeviceTvDeny",
     ];
 
     #[test]

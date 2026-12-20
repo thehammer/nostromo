@@ -1,0 +1,6 @@
+{
+  "request_id": "pair_abcdefghij",
+  "code": "123456",
+  "poll_secret": "cGxhY2Vob2xkZXItcG9sbC1zZWNyZXQtMzItYnl0ZXM",
+  "expires_at_ms": 1795000300000
+}

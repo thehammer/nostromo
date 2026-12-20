@@ -65,6 +65,8 @@ pub enum KindTransport {
     WatchHttp,
     /// The satellite's uplink.
     Uplink,
+    /// The Apple TV's HTTP surface, `/v1/tv/*` (`docs/device-tv.md`).
+    TvHttp,
     /// No transport: the kind is admitted nowhere.
     None,
 }
@@ -149,9 +151,9 @@ impl DeviceKind {
                 label: "Mac",
                 ..BASE
             },
-            // Transport `None` until the TV's own slice 1 gives it one.
             DeviceKind::AppleTv => KindRules {
                 listed: true,
+                transport: KindTransport::TvHttp,
                 read_only: true,
                 label: "Apple TV",
                 ..BASE
@@ -437,6 +439,10 @@ struct DeviceRecord {
     /// cleared by revoking that phone: a revoked or missing companion reads as
     /// "use defaults". An older daemon rewriting `devices.json` drops it.
     companion: Option<String>,
+    /// An Apple TV only: 32 random bytes (base64url) that key the opaque tile
+    /// ids the wall sends this TV. An older daemon rewriting `devices.json`
+    /// drops it, which only re-keys the ids.
+    tile_salt: Option<String>,
 }
 
 /// How many replaced token hashes a record remembers.
@@ -483,6 +489,8 @@ struct RecordWire {
     old_token_seen_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     companion: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tile_salt: Option<String>,
 }
 
 impl From<RecordWire> for DeviceRecord {
@@ -512,6 +520,7 @@ impl From<RecordWire> for DeviceRecord {
             superseded: w.superseded_token_hashes,
             old_token_seen_at: w.old_token_seen_at,
             companion: w.companion,
+            tile_salt: w.tile_salt,
         }
     }
 }
@@ -543,6 +552,7 @@ impl From<DeviceRecord> for RecordWire {
             superseded_token_hashes: r.superseded,
             old_token_seen_at: r.old_token_seen_at,
             companion: r.companion,
+            tile_salt: r.tile_salt,
         }
     }
 }
@@ -1169,6 +1179,25 @@ impl DeviceRegistry {
         )
     }
 
+    /// Record whether the token of `id` went out over TLS (an Apple TV's token
+    /// is minted at approval and handed over by its next poll, so only the poll
+    /// knows).
+    pub fn set_token_secured(&self, id: &str, secured: bool) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(rec) = state.devices.iter_mut().find(|d| d.id == id && d.active()) {
+            rec.token_secured = secured;
+            if let Err(e) = self.save(&state) {
+                tracing::warn!("could not save the device registry: {e:#}");
+            }
+        }
+    }
+
+    /// An Apple TV approved on the primary: always kind `appletv`, named as the
+    /// TV asked (de-duplicated like any device name).
+    pub fn redeem_tv(&self, name: &str, secure: bool) -> Result<Redeemed> {
+        self.redeem_record(name, DeviceKind::AppleTv, None, None, None, secure, None)
+    }
+
     /// The phone a watch was paired through, while that phone is still active.
     /// The one lookup: a revoked, missing or non-phone companion is `None`.
     pub fn companion_of(&self, watch_id: &str) -> Option<String> {
@@ -1257,6 +1286,7 @@ impl DeviceRegistry {
                 companion: (kind == DeviceKind::Watch)
                     .then(|| companion.map(str::to_string))
                     .flatten(),
+                tile_salt: (kind == DeviceKind::AppleTv).then(random_token),
             });
             self.save(&state)?;
             (device_id, final_name, replaced)
@@ -1495,7 +1525,14 @@ impl DeviceRegistry {
         let state = self.state.lock().unwrap();
         let mut matched = None;
         for rec in state.devices.iter().filter(|d| {
-            d.active() && d.kind.is_device() && d.kind.rules().transport != KindTransport::None
+            // An Apple TV never proves a re-pair: a phone's pairing may not
+            // replace (and so revoke) a TV.
+            d.active()
+                && d.kind.is_device()
+                && !matches!(
+                    d.kind.rules().transport,
+                    KindTransport::None | KindTransport::TvHttp
+                )
         }) {
             let Ok(key) = URL_SAFE_NO_PAD.decode(&rec.token_hash) else {
                 continue;
@@ -1817,17 +1854,25 @@ fn is_invisible_format(c: char) -> bool {
         | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e007f}')
 }
 
-/// `name`, or `name 2`, `name 3`, … the first free among active devices.
-fn unique_name(devices: &[DeviceRecord], name: &str) -> String {
-    // Device-supplied: drop control characters (ESC, bidi overrides) and cap
-    // the length so the name is safe to print in a terminal.
+/// A device-supplied name made safe to print in a terminal: control characters
+/// (ESC, bidi overrides) dropped, at most 64 characters, trimmed. May be empty.
+pub fn clean_device_name(name: &str) -> String {
     let cleaned: String = name
         .chars()
         .filter(|c| !c.is_control() && !is_invisible_format(*c))
         .take(64)
         .collect();
-    let name = cleaned.trim();
-    let name = if name.is_empty() { "Device" } else { name };
+    cleaned.trim().to_string()
+}
+
+/// `name`, or `name 2`, `name 3`, … the first free among active devices.
+fn unique_name(devices: &[DeviceRecord], name: &str) -> String {
+    let cleaned = clean_device_name(name);
+    let name = if cleaned.is_empty() {
+        "Device"
+    } else {
+        &cleaned
+    };
     let taken = |candidate: &str| {
         devices
             .iter()
@@ -2811,6 +2856,7 @@ mod tests {
             },
             DeviceKind::AppleTv => KindRules {
                 listed: true,
+                transport: KindTransport::TvHttp,
                 read_only: true,
                 label: "Apple TV",
                 ..none

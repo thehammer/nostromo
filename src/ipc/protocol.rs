@@ -198,6 +198,15 @@ where
         .collect())
 }
 
+/// One open Apple TV pairing request, as local admin clients list it. The code
+/// is never part of it: approving needs the code read off the TV's screen.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TvRequestInfo {
+    pub pairing_id: String,
+    pub name: String,
+    pub expires_at_ms: i64,
+}
+
 /// What the daemon's replay rings hold (see [`crate::ipc::seq`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReplayUsage {
@@ -3541,6 +3550,22 @@ pub enum ClientMsg {
         device: String,
         tier: crate::ipc::act::ActTierChange,
     },
+    /// The open Apple TV pairing requests (name and time left, never the
+    /// code). Local admin clients on the primary only.
+    DeviceTvRequests {
+        request_id: String,
+    },
+    /// Approve the Apple TV request whose screen shows `code`. Local admin
+    /// clients on the primary only; never relayed by a satellite.
+    DeviceTvApprove {
+        request_id: String,
+        code: String,
+    },
+    /// Deny the Apple TV request whose screen shows `code` (same rules).
+    DeviceTvDeny {
+        request_id: String,
+        code: String,
+    },
     /// Step 3: this satellite's human accepts (or withdraws acceptance of) a
     /// device, pinning the key with `key_id`. Answered by the satellite's own
     /// daemon, for the verified operator app only; never relayed.
@@ -5716,6 +5741,26 @@ pub enum ServerMsg {
         #[serde(default)]
         hosts: Vec<crate::ipc::devices::DeviceSummary>,
     },
+    /// The reply to `DeviceTvRequests`. The code is never listed.
+    DeviceTvRequestsResp {
+        request_id: String,
+        requests: Vec<TvRequestInfo>,
+    },
+    /// The reply to `DeviceTvApprove` and `DeviceTvDeny`.
+    DeviceTvApproveResp {
+        request_id: String,
+        ok: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        /// `not_found`, `expired` or `wrong_code`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    /// An Apple TV request opened, closed or expired: ask again with
+    /// `DeviceTvRequests`. Local admin clients only.
+    DeviceTvRequestsChanged {},
     DeviceRevoked {
         request_id: String,
         device_id: String,

@@ -533,9 +533,12 @@ async fn serve(
             // with no transport at all (an Apple TV, an unknown kind) is turned
             // away by `DeviceRegistry::admit`, which reads the same table.
             Some(TokenCheck::Active { id })
-                if registry
-                    .kind_of(&id)
-                    .is_some_and(|k| k.rules().transport == KindTransport::WatchHttp) =>
+                if registry.kind_of(&id).is_some_and(|k| {
+                    matches!(
+                        k.rules().transport,
+                        KindTransport::WatchHttp | KindTransport::TvHttp
+                    )
+                }) =>
             {
                 Admission::Rejected("not_paired")
             }

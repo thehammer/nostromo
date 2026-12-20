@@ -16,7 +16,7 @@ use tokio::sync::broadcast;
 use crate::ipc::act::{ActTier, ActTierChange, ACT_RAISE_TTL};
 use crate::ipc::client::{ConnectionState, DaemonClient};
 use crate::ipc::devices::{DeviceSummary, Egress, PairOutcomeKind, RevokedBy, SatelliteAdmin};
-use crate::ipc::protocol::{default_socket_path, ClientMsg, ServerMsg, Topic};
+use crate::ipc::protocol::{default_socket_path, ClientMsg, ServerMsg, Topic, TvRequestInfo};
 
 /// Ada's copy: mail, calendar and todos are not shared in this version.
 pub const MAIL_LINE: &str =
@@ -27,6 +27,9 @@ pub const LOCKED_OUT_LINE: &str =
 pub const CANCELLED_LINE: &str = "Cancelled. The code no longer works.";
 pub const FAILED_LINE: &str = "The device presented the code but the server could not save it. This code no longer works. Check the server log and run the command again.";
 pub const LOST_CONNECTION_LINE: &str = "Lost the connection to the server. This code no longer works. Run the command again when you're connected.";
+
+/// Said on a satellite, where Apple TVs are not approved.
+pub const APPROVE_ON_PRIMARY_LINE: &str = "Approve Apple TVs on the primary.";
 
 /// Exit codes.
 pub const EXIT_OK: i32 = 0;
@@ -353,6 +356,7 @@ pub fn admin_error_text(reason: &str) -> String {
         "unknown_device" => "No such device.".to_string(),
         "ambiguous_name" => "More than one device has that name; use its id.".to_string(),
         "unknown_pairing" => "No such pairing.".to_string(),
+        "tv_on_primary" => APPROVE_ON_PRIMARY_LINE.to_string(),
         "already_act" => "That device already holds Act. Run `nostromo device view <name>` first to start over.".to_string(),
         "not_a_device" => "Only a paired phone, iPad or Apple Watch can hold Act.".to_string(),
         "not_permitted_on_this_mac" | "not_permitted" => "This Mac's device-admin level does not allow that.".to_string(),
@@ -476,6 +480,161 @@ pub async fn list(client: &DaemonClient, all: bool, out: &mut impl Write) -> Res
         format_device_list(&devices, &hosts, all, Utc::now())
     )?;
     Ok(EXIT_OK)
+}
+
+/// `device list --pending`: the Apple TVs asking to pair (name and minutes
+/// left; never a code, which is on the TV's screen).
+pub fn format_tv_requests(requests: &[TvRequestInfo], now_ms: i64) -> String {
+    if requests.is_empty() {
+        return "No Apple TV is asking to pair.\n".to_string();
+    }
+    let mut rows = vec![vec!["NAME".to_string(), "EXPIRES IN".to_string()]];
+    for r in requests {
+        let minutes = ((r.expires_at_ms - now_ms).max(0) + 59_999) / 60_000;
+        rows.push(vec![r.name.clone(), format!("{minutes} min")]);
+    }
+    table(&rows)
+}
+
+/// The question `device approve` asks before it approves.
+pub fn tv_approve_prompt(names: &[String], fingerprint: Option<&str>) -> String {
+    let who = match names {
+        [one] => format!("Apple TV \"{one}\" is asking to pair."),
+        many => format!(
+            "One of these Apple TVs is asking to pair: {}.",
+            many.iter()
+                .map(|n| format!("\"{n}\""))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    };
+    let key = fingerprint.unwrap_or("(not available: this Mac has no TLS key yet)");
+    format!("{who} Its screen must show Server key {key}. Approve? [y/N] ")
+}
+
+fn tv_decision_error_text(error: &str) -> String {
+    match error {
+        "expired" => "That code expired. The Apple TV can ask again.".to_string(),
+        "wrong_code" => {
+            "No Apple TV is showing that code. Check the code on the TV's screen.".to_string()
+        }
+        "not_found" => "No Apple TV is asking to pair.".to_string(),
+        other => format!("The daemon refused: {other}."),
+    }
+}
+
+async fn tv_requests(
+    client: &DaemonClient,
+    rx: &mut broadcast::Receiver<ServerMsg>,
+) -> Result<Vec<TvRequestInfo>> {
+    let request_id = new_request_id();
+    client.send(ClientMsg::DeviceTvRequests {
+        request_id: request_id.clone(),
+    })?;
+    await_reply(rx, &request_id, |m| match m {
+        ServerMsg::DeviceTvRequestsResp {
+            request_id: id,
+            requests,
+        } if id == request_id => Some(requests),
+        _ => None,
+    })
+    .await
+}
+
+/// `nostromo device list --pending`.
+pub async fn list_pending(client: &DaemonClient, out: &mut impl Write) -> Result<i32> {
+    let mut rx = client.subscribe();
+    let requests = tv_requests(client, &mut rx).await?;
+    write!(
+        out,
+        "{}",
+        format_tv_requests(&requests, Utc::now().timestamp_millis())
+    )?;
+    Ok(EXIT_OK)
+}
+
+/// `nostromo device approve <code> [--yes]`. `fingerprint`: this primary's
+/// TLS key, for the approver to compare with the TV's screen. `answer` reads
+/// the reply to the question (a line from the terminal).
+pub async fn approve(
+    client: &DaemonClient,
+    code: &str,
+    yes: bool,
+    fingerprint: Option<&str>,
+    answer: impl FnOnce() -> String,
+    out: &mut impl Write,
+) -> Result<i32> {
+    let mut rx = client.subscribe();
+    if !yes {
+        let names: Vec<String> = tv_requests(client, &mut rx)
+            .await?
+            .into_iter()
+            .map(|r| r.name)
+            .collect();
+        if names.is_empty() {
+            writeln!(out, "{}", tv_decision_error_text("not_found"))?;
+            return Ok(EXIT_FAILED);
+        }
+        write!(out, "{}", tv_approve_prompt(&names, fingerprint))?;
+        out.flush()?;
+        if !matches!(answer().trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+            writeln!(out, "Not approved.")?;
+            return Ok(EXIT_FAILED);
+        }
+    }
+    let request_id = new_request_id();
+    client.send(ClientMsg::DeviceTvApprove {
+        request_id: request_id.clone(),
+        code: code.to_string(),
+    })?;
+    tv_decision(&mut rx, &request_id, out, |name| {
+        format!("Paired Apple TV \"{name}\" (View, read-only).")
+    })
+    .await
+}
+
+/// `nostromo device deny <code>`.
+pub async fn deny(client: &DaemonClient, code: &str, out: &mut impl Write) -> Result<i32> {
+    let mut rx = client.subscribe();
+    let request_id = new_request_id();
+    client.send(ClientMsg::DeviceTvDeny {
+        request_id: request_id.clone(),
+        code: code.to_string(),
+    })?;
+    tv_decision(&mut rx, &request_id, out, |name| {
+        format!("Denied Apple TV \"{name}\".")
+    })
+    .await
+}
+
+async fn tv_decision(
+    rx: &mut broadcast::Receiver<ServerMsg>,
+    request_id: &str,
+    out: &mut impl Write,
+    done: impl Fn(&str) -> String,
+) -> Result<i32> {
+    let (ok, name, error) = await_reply(rx, request_id, |m| match m {
+        ServerMsg::DeviceTvApproveResp {
+            request_id: id,
+            ok,
+            name,
+            error,
+            ..
+        } if id == request_id => Some((ok, name, error)),
+        _ => None,
+    })
+    .await?;
+    if ok {
+        writeln!(out, "{}", done(name.as_deref().unwrap_or("Apple TV")))?;
+        Ok(EXIT_OK)
+    } else {
+        writeln!(
+            out,
+            "{}",
+            tv_decision_error_text(error.as_deref().unwrap_or("not_found"))
+        )?;
+        Ok(EXIT_FAILED)
+    }
 }
 
 pub async fn revoke(client: &DaemonClient, who: &str, out: &mut impl Write) -> Result<i32> {
@@ -1391,6 +1550,97 @@ mod tests {
             RaiseEnd::classify(Some("something_new"), deadline, deadline),
             RaiseEnd::Lapsed
         );
+    }
+
+    fn tv_request(name: &str, expires_at_ms: i64) -> TvRequestInfo {
+        TvRequestInfo {
+            pairing_id: "pair_abcdefghij".into(),
+            name: name.into(),
+            expires_at_ms,
+        }
+    }
+
+    // Bites: the pending list printing anything but the name and the time left (a code, an id).
+    #[test]
+    fn the_pending_list_names_each_tv_and_its_minutes_left_and_never_a_code() {
+        let now_ms = 1_795_000_000_000;
+        let text = format_tv_requests(
+            &[
+                tv_request("Living Room", now_ms + 4 * 60_000 + 30_000),
+                tv_request("Den", now_ms + 60_000),
+            ],
+            now_ms,
+        );
+        let living = text.lines().find(|l| l.contains("Living Room")).unwrap();
+        assert!(
+            living.contains("5 min"),
+            "four and a half minutes is five: {text}"
+        );
+        let den = text.lines().find(|l| l.contains("Den")).unwrap();
+        assert!(den.contains("1 min"), "{text}");
+        assert!(!text.contains("pair_abcdefghij"), "{text}");
+        assert!(
+            text.split(|c: char| !c.is_ascii_digit())
+                .all(|run| run.len() < 6),
+            "a code-sized run of digits: {text}"
+        );
+    }
+
+    // Bites: minutes rounded down (a request with seconds left reading "0 min"), or negative.
+    #[test]
+    fn minutes_left_round_up_and_never_go_below_zero() {
+        let now_ms = 1_795_000_000_000;
+        for (left_ms, want) in [
+            (300_000, "5 min"),
+            (299_999, "5 min"),
+            (240_001, "5 min"),
+            (240_000, "4 min"),
+            (1, "1 min"),
+            (0, "0 min"),
+            (-5_000, "0 min"),
+        ] {
+            let text = format_tv_requests(&[tv_request("Den", now_ms + left_ms)], now_ms);
+            let row = text.lines().find(|l| l.contains("Den")).unwrap();
+            assert!(row.contains(want), "{left_ms} ms left: {text}");
+        }
+    }
+
+    // Bites: an empty list printing an empty table (the operator cannot tell nothing is asking).
+    #[test]
+    fn an_empty_pending_list_says_no_tv_is_asking() {
+        assert_eq!(
+            format_tv_requests(&[], 0),
+            "No Apple TV is asking to pair.\n"
+        );
+    }
+
+    // Bites: the prompt's wording (an approver compares this key with the TV's screen).
+    #[test]
+    fn the_approve_prompt_names_the_tv_and_the_server_key_and_asks_yes_or_no() {
+        assert_eq!(
+            tv_approve_prompt(&["Living Room".to_string()], Some("AB12 CD34")),
+            "Apple TV \"Living Room\" is asking to pair. Its screen must show Server key AB12 CD34. Approve? [y/N] "
+        );
+    }
+
+    // Bites: a prompt that names no TV when several are asking, or that hides a missing key.
+    #[test]
+    fn the_approve_prompt_names_every_tv_when_several_ask_and_says_when_there_is_no_key() {
+        let text = tv_approve_prompt(&["Living Room".to_string(), "Den".to_string()], None);
+        assert!(
+            text.contains("\"Living Room\"") && text.contains("\"Den\""),
+            "{text}"
+        );
+        assert!(text.contains("Server key"), "{text}");
+        assert!(!text.contains("None"), "{text}");
+        assert!(text.ends_with("Approve? [y/N] "), "{text}");
+    }
+
+    // Bites: a satellite's answer reaching the operator as a raw reason code.
+    #[test]
+    fn a_satellite_tells_the_operator_to_approve_apple_tvs_on_the_primary() {
+        assert_eq!(APPROVE_ON_PRIMARY_LINE, "Approve Apple TVs on the primary.");
+        assert_eq!(admin_error_text("tv_on_primary"), APPROVE_ON_PRIMARY_LINE);
     }
 
     #[test]
