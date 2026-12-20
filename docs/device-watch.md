@@ -140,9 +140,10 @@ engine runs the **same single filter** a phone's list goes through, for the watc
   watch may see; an item the companion phone may see but the watch may not is absent, and a work host's items keep
   the phone's redaction;
 * **approval items are always eligible by capability** (a watch build decodes the `approval` kind);
-* the **notification kind switches and tracked-items schedule** are those of the watch's *companion*, the phone whose
+* the **notification kind switches** are those of the watch's *companion*, the phone whose
   code paired it, when that phone has a push registration. The wrist count then equals that phone's app-icon badge at
-  the same moment. Without a companion (a Mac-minted code, a revoked phone, a phone that never registered for push) the
+  the same moment (one difference, by design: while a host's uplink is down the phone keeps the approvals it already
+  tracked from it, but the watch, which has no such history, is told none from that host until it settles). Without a companion (a Mac-minted code, a revoked phone, a phone that never registered for push) the
   defaults a fresh phone registration gets apply.
 
 The companion is recorded on the watch's `devices.json` record as `companion` (the phone's device id; absent for a Mac

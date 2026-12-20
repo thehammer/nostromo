@@ -761,9 +761,8 @@ impl PushEngine {
     /// `push_waiting` for a **watch**, which has no push registration: the same
     /// single filter as a phone's, with the watch's own id for every sharing
     /// and eligibility check, approvals always eligible by capability, and the
-    /// settings (kind switches, tracked-items schedule) of its `companion`
-    /// phone when that phone has a push record, else a fresh registration's
-    /// defaults. Read-only: nothing is put in the live map or the sent log.
+    /// kind switches of its `companion` phone when that phone has a push
+    /// record, else a fresh registration's defaults. Read-only: nothing is put in the live map or the sent log.
     pub fn waiting_for_watch(
         &self,
         watch_id: &str,
@@ -777,14 +776,15 @@ impl PushEngine {
             .and_then(|c| st.devices.get(c))
             .map(|d| d.prefs.clone())
             .unwrap_or_default();
-        let schedule = companion.and_then(|c| st.schedules.get(c));
+        // The companion's tracked-items schedule is deliberately not used: it
+        // records what *that phone* was told while a host is away, which is no
+        // evidence about what this watch may see. While a host is unsettled the
+        // watch is told no approval from it (never more than it may see).
         let caps = PushCapabilities {
             approvals: true,
             ..Default::default()
         };
-        waiting_msg_with(
-            &st, &waiting, watch_id, &eligible, now, &prefs, caps, schedule,
-        )
+        waiting_msg_with(&st, &waiting, watch_id, &eligible, now, &prefs, caps, None)
     }
 
     fn waiting_for(&self, device_id: &str, now: DateTime<Utc>) -> ServerMsg {
