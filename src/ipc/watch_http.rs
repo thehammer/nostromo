@@ -166,6 +166,10 @@ pub const WATCH_SNAPSHOT_FRAMES: &[&str] = &[
     "hosts",
     "device_act_state",
     "device_act_offer",
+    // "Waiting on you", computed for this watch by the push engine (never taken
+    // from the snapshot session, which has no push registration): appended
+    // last, exactly once, so the wrist count is the phone's app-icon badge.
+    "push_waiting",
 ];
 
 // ── routing ───────────────────────────────────────────────────────────────────
@@ -1603,7 +1607,25 @@ async fn snapshot(
         .and_then(|f| f.get("features"))
         .cloned()
         .unwrap_or_else(|| json!([]));
-    let frames: Vec<Value> = all.into_iter().filter(keep).collect();
+    // The session's own frames never include `push_waiting`; if one ever did it
+    // would be for a push-less device, so it is dropped: ours is the only one.
+    let mut frames: Vec<Value> = all
+        .into_iter()
+        .filter(|f| f.get("type").and_then(Value::as_str) != Some("push_waiting"))
+        .filter(keep)
+        .collect();
+    // Without a running push engine a phone would be told nothing either: the
+    // frame is then omitted and the watch shows "–".
+    if let Some(push) = shared.hub_slot.push() {
+        let waiting = push.waiting_for_watch(
+            device_id,
+            registry.companion_of(device_id).as_deref(),
+            chrono::Utc::now(),
+        );
+        if let Ok(frame) = serde_json::to_value(&waiting) {
+            frames.push(frame);
+        }
+    }
     // Counts only: never a frame's content.
     info!(device = %device_id, frames = frames.len(), "watch snapshot served");
     debug!(device = %device_id, "watch snapshot complete");

@@ -131,6 +131,30 @@
       "expires_at": "2026-11-30T12:10:00Z",
       "grant_id": "grant-0000000000000000",
       "type": "device_act_offer"
+    },
+    {
+      "badge": 2,
+      "items": [
+        {
+          "agent_class": "claudia",
+          "host": "kobe",
+          "item_ref": "0123456789abcdef",
+          "kind": "approval",
+          "may_answer": true,
+          "since": "2026-12-14T10:00:00Z",
+          "tag": "cody-1"
+        },
+        {
+          "agent_class": "claudia",
+          "host": "kobe",
+          "item_ref": "fedcba9876543210",
+          "kind": "decision",
+          "may_answer": true,
+          "request_id": "req-1",
+          "since": "2026-12-14T10:01:00Z"
+        }
+      ],
+      "type": "push_waiting"
     }
   ],
   "v": 1

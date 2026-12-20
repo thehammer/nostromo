@@ -32,6 +32,8 @@ use rig::*;
 mod watch;
 use nostromo::ipc::device_sharing::{MarkCode, MarkReason};
 use watch::{focus, http_pair, http_snapshot, mint_watch, phone_connect_replay, types_of};
+#[path = "support/watch_waiting.rs"]
+mod waiting;
 
 include!("support/act_world.rs");
 include!("support/approvals_helpers.rs");
@@ -622,4 +624,237 @@ async fn primary_the_primarys_job_list_in_a_snapshot_is_the_list_the_phone_was_s
     let (watch_lists, phone_lists) = (lists_of(&o.snapshot), lists_of(&o.phone));
     assert_eq!(phone_lists.len(), 1, "control: {phone_lists:#?}");
     assert_eq!(watch_lists, phone_lists);
+}
+
+// ── "Waiting on you" on the wrist: no one is shown more than they may see ─────
+//
+// The watch's `push_waiting` is computed for the watch's own device id. It is
+// never the companion phone's list lent out: what the phone may see and the
+// watch may not stays out of the watch's list. The oracle for "what a phone's
+// list would hold for this device id" is the engine's own list once the watch's
+// id is registered for push the way a phone is (read after the snapshot).
+
+mod waiting_lists {
+    use super::rig::*;
+    use super::waiting;
+    use super::watch::{snapshot_frames, ActPhone, RawSat};
+    use nostromo::ipc::devices::Egress;
+    use nostromo::ipc::protocol::ServerMsg;
+    use serde_json::{json, Value};
+    use std::sync::Arc;
+
+    struct Setup {
+        rig: Rig,
+        engine: Arc<nostromo::push::PushEngine>,
+        sat: RawSat,
+        phone: ActPhone,
+        /// Watches of the phone: one the satellite accepts, one it does not.
+        seen: Minted,
+        unseen: Minted,
+    }
+
+    async fn setup() -> Setup {
+        let rig = Rig::new().await;
+        let engine = waiting::start_engine(&rig);
+        let mut sat = RawSat::connect(&rig, waiting::SAT, Egress::Personal).await;
+        let phone = super::watch::act_phone(&rig, "iPhone");
+        let phone_id = phone.minted.device_id.clone();
+        waiting::register_for_push(&engine, &phone_id);
+        let seen = waiting::paired_watch(&rig, Some(&phone_id));
+        let unseen = waiting::paired_watch(&rig, Some(&phone_id));
+        waiting::take_to_act(&rig, &seen.device_id);
+        waiting::take_to_act(&rig, &unseen.device_id);
+        waiting::publishes_sessions(&mut sat, &[waiting::TAG]).await;
+        waiting::accepts(
+            &rig,
+            &mut sat,
+            &[phone_id.as_str(), seen.device_id.as_str()],
+        )
+        .await;
+        Setup {
+            rig,
+            engine,
+            sat,
+            phone,
+            seen,
+            unseen,
+        }
+    }
+
+    async fn watch_list(s: &Setup, watch: &Minted) -> Value {
+        let frames = snapshot_frames(s.rig.ws_port, &watch.token).await;
+        let found = waiting::push_waiting_frames(&frames);
+        assert_eq!(found.len(), 1, "{frames:?}");
+        found[0].clone()
+    }
+
+    fn phone_list(s: &Setup) -> Value {
+        serde_json::to_value(
+            s.engine
+                .waiting_at(&s.phone.minted.device_id, chrono::Utc::now()),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_approval_the_watch_may_not_see_is_absent_from_its_list_though_its_companion_may_see_it(
+    ) {
+        let mut s = setup().await;
+        waiting::holds_approval(&mut s.sat, waiting::TAG, 1).await;
+        waiting::wait_for_items(&s.engine, &s.phone.minted.device_id, 1).await;
+
+        let phone = phone_list(&s);
+        assert_eq!(phone["badge"], 1, "control: the companion is told: {phone}");
+        let seen = watch_list(&s, &s.seen).await;
+        assert_eq!(
+            seen["badge"], 1,
+            "control: a watch the host accepts is told: {seen}"
+        );
+
+        let unseen = watch_list(&s, &s.unseen).await;
+        assert_eq!(unseen["badge"], 0, "{unseen}");
+        assert!(unseen["items"].as_array().unwrap().is_empty(), "{unseen}");
+        let text = unseen.to_string();
+        assert!(
+            !text.contains(waiting::TAG) && !text.contains(waiting::SAT),
+            "the held session is named to a watch that may not see it: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_session_the_host_does_not_share_is_in_nobodys_list_the_shared_one_is() {
+        let mut s = setup().await;
+        // `held-1` is on the satellite but not in the sessions it publishes.
+        waiting::holds_approval(&mut s.sat, "held-1", 1).await;
+        waiting::holds_approval(&mut s.sat, waiting::TAG, 1).await;
+        waiting::wait_for_items(&s.engine, &s.phone.minted.device_id, 1).await;
+        // Give the unshared one the time it would need to show up.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+        for (who, list) in [
+            ("the phone", phone_list(&s)),
+            ("the watch", watch_list(&s, &s.seen).await),
+        ] {
+            assert_eq!(list["badge"], 1, "{who}: {list}");
+            assert!(
+                !list.to_string().contains("held-1"),
+                "{who} was told of an unshared session: {list}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_work_hosts_items_reach_the_watch_as_they_reach_a_phone_and_carry_none_of_its_words()
+    {
+        let mut s = setup().await;
+        let words = format!("secret-{}", uuid::Uuid::new_v4().simple());
+        let mut work = RawSat::connect(&s.rig, waiting::WORK_SAT, Egress::Work).await;
+        // What a work host publishes: metadata only (a pseudonymous tag, no text,
+        // fixed choice ids), and the closed fact that devices may answer.
+        let metadata: ServerMsg = serde_json::from_value(json!({
+            "type": "decision_request", "tag": "f-0a1b2c3d", "request_id": "req-work",
+            "prompt": "", "choices": [{"id": "c0", "label": "", "is_default": false}],
+            "host": waiting::WORK_SAT, "agent_class": "claudia", "devices_may_answer": true,
+        }))
+        .unwrap();
+        work.publish(metadata).await;
+        // A work host that sent its words: the primary drops the frame.
+        let with_words: ServerMsg = serde_json::from_value(json!({
+            "type": "decision_request", "tag": "w-1", "request_id": format!("req-{words}"),
+            "prompt": format!("prompt {words}"), "detail": format!("detail {words}"),
+            "choices": [{"id": "a", "label": format!("label {words}"), "is_default": true}],
+            "host": waiting::WORK_SAT, "agent_class": "claudia", "devices_may_answer": true,
+        }))
+        .unwrap();
+        work.publish(with_words).await;
+        // An approval held on a work host: never a device's to see.
+        waiting::holds_approval(&mut work, "f-0a1b2c3d", 1).await;
+        waiting::holds_approval(&mut s.sat, waiting::TAG, 1).await;
+        waiting::wait_for_items(&s.engine, &s.phone.minted.device_id, 2).await;
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+        let phone = phone_list(&s);
+        let on_phone = phone["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["kind"] == "decision")
+            .unwrap_or_else(|| panic!("control: the phone is told of the work decision: {phone}"))
+            .clone();
+        let watch = watch_list(&s, &s.seen).await;
+        let on_wrist = watch["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["kind"] == "decision")
+            .unwrap_or_else(|| panic!("the watch is told of the work decision: {watch}"))
+            .clone();
+
+        // What a work item is on the wrist is what it is on a phone.
+        for field in [
+            "item_ref",
+            "kind",
+            "host",
+            "agent_class",
+            "since",
+            "deadline",
+        ] {
+            assert_eq!(on_wrist.get(field), on_phone.get(field), "{field}");
+        }
+        // And none of the work host's words, nor its session's name.
+        let frames = snapshot_frames(s.rig.ws_port, &s.seen.token).await;
+        let all = serde_json::to_string(&frames).unwrap();
+        assert!(
+            !all.contains(&words),
+            "a work host's words are in a snapshot"
+        );
+        assert!(
+            !watch.to_string().contains("f-0a1b2c3d"),
+            "a work session's tag is in the waiting list: {watch}"
+        );
+        // The wrist counts what the phone counts (no approval of a work host).
+        assert_eq!(
+            watch["badge"], phone["badge"],
+            "the wrist counts what the phone counts: {watch} vs {phone}"
+        );
+        assert_eq!(waiting::kinds_of(&watch), waiting::kinds_of(&phone));
+    }
+
+    #[tokio::test]
+    async fn nothing_is_in_a_watchs_list_that_a_phone_list_for_that_device_id_would_not_hold() {
+        let mut s = setup().await;
+        s.rig
+            .server
+            .broadcast(waiting::primary_decision("req-primary"));
+        waiting::holds_approval(&mut s.sat, waiting::TAG, 1).await;
+        waiting::holds_approval(&mut s.sat, "held-1", 1).await;
+        waiting::wait_for_items(&s.engine, &s.phone.minted.device_id, 2).await;
+
+        for watch in [&s.seen, &s.unseen] {
+            // What the snapshot says, from a watch the engine has no record of ...
+            let on_wrist = watch_list(&s, watch).await;
+            // ... against the same single filter for the same device id, once the
+            // id is registered for push the way a phone is.
+            waiting::register_for_push(&s.engine, &watch.device_id);
+            let as_phone =
+                serde_json::to_value(s.engine.waiting_at(&watch.device_id, chrono::Utc::now()))
+                    .unwrap();
+            assert_eq!(
+                on_wrist["badge"], as_phone["badge"],
+                "{on_wrist} vs {as_phone}"
+            );
+            assert_eq!(
+                waiting::refs_of(&on_wrist),
+                waiting::refs_of(&as_phone),
+                "{on_wrist} vs {as_phone}"
+            );
+            assert_eq!(on_wrist["items"], as_phone["items"]);
+        }
+        // The two watches were told different things: the host accepts one only.
+        let (a, b) = (
+            watch_list(&s, &s.seen).await["badge"].as_u64().unwrap(),
+            watch_list(&s, &s.unseen).await["badge"].as_u64().unwrap(),
+        );
+        assert!(a > b, "control: the accepted watch sees more ({a} vs {b})");
+    }
 }
