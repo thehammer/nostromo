@@ -677,6 +677,13 @@ class PerGroupClassifierTests(unittest.TestCase):
                 expected = mac_needed(paths) or kit_needed(paths) or ios_needed(paths)
                 self.assertIs(swift_needed(paths), expected)
 
+    def test_an_ios_only_composer_change_selects_the_kit_group(self):
+        for path in ("iOS/Nostromo/Views/HostedChatComposer.swift", "iOS/Nostromo/Views/HostedChatView.swift"):
+            with self.subTest(path=path):
+                self.assertTrue(kit_needed([path]))
+                self.assertTrue(ios_needed([path]))
+                self.assertFalse(mac_needed([path]))
+
     def test_the_carve_out_sets_are_exactly_the_known_reads(self):
         m = _mod()
         self.assertEqual(m._MAC_READS_FROM_IOS, frozenset(["iOS/Nostromo/Views/PerriView.swift"]))
@@ -687,6 +694,8 @@ class PerGroupClassifierTests(unittest.TestCase):
                     "macOS/Nostromo/UI/MotherJobGrouping.swift",
                     "iOS/Nostromo/Views/ApprovalCardView.swift",
                     "iOS/Nostromo/Views/ApprovalReaderView.swift",
+                    "iOS/Nostromo/Views/HostedChatView.swift",
+                    "iOS/Nostromo/Views/HostedChatComposer.swift",
                 ]
             ),
         )
@@ -2624,9 +2633,10 @@ class SwiftSourcesDoNotReadPathsTheirOwnGroupSkipsTests(unittest.TestCase):
     def test_the_carve_outs_are_what_make_the_real_reads_pass(self):
         module = _mod()
         bidi_test = "Shared/NostromoKit/Tests/NostromoKitTests/ApprovalBidiTests.swift"
+        composer_test = "Shared/NostromoKit/Tests/NostromoKitTests/ComposerDraftIsolationTests.swift"
         for attr, readers in (
             ("_MAC_READS_FROM_IOS", {self.PANE_TEST}),
-            ("_KIT_READS_FROM_APPS", {self.KIT_TEST, bidi_test}),
+            ("_KIT_READS_FROM_APPS", {self.KIT_TEST, bidi_test, composer_test}),
         ):
             original = getattr(module, attr)
             setattr(module, attr, frozenset())
