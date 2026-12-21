@@ -93,9 +93,14 @@ public final class HostedChatActions: ObservableObject {
     }
 
     @Published public private(set) var messages: [OutgoingMessage] = []
-    /// The unsent text of the box. Setting it keeps it (per `(host, tag)`).
-    @Published public var draft: String {
-        didSet { if draft != oldValue { drafts?.save(host: host, tag: tag, text: draft) } }
+    /// The unsent text of the box lives in its own object, so a keystroke redraws only the composer,
+    /// not everything that observes this actions object.
+    public let composerDraft: ComposerDraft
+    /// The unsent text of the box. Setting it keeps it (per `(host, tag)`). Deliberately NOT
+    /// `@Published`: it forwards to `composerDraft`, and `objectWillChange` here stays quiet.
+    public var draft: String {
+        get { composerDraft.text }
+        set { composerDraft.text = newValue }
     }
     /// The pictures waiting for Send. Kept per focus like the draft (it survives a width-class change),
     /// in memory only: `ActDraftStore` never sees it.
@@ -205,7 +210,7 @@ public final class HostedChatActions: ObservableObject {
         self.clock = clock
         self.drafts = drafts
         self.connected = transport.connected
-        self.draft = drafts?.load(host: host, tag: tag) ?? ""
+        self.composerDraft = ComposerDraft(host: host, tag: tag, store: drafts)
         transport.framePublisher
             .receive(on: RunLoop.main)
             .sink { [weak self] frame in MainActor.assumeIsolated { self?.handle(frame) } }
@@ -1171,4 +1176,23 @@ public enum TrayProblem: Equatable {
     case notTakingPictures
     /// The host's limits went down: the pictures no longer fit them.
     case overLimits
+}
+
+/// The unsent text of one box, saved per `(host, tag)` on every change. Its own `ObservableObject`
+/// so that only the composer view observes it.
+@MainActor
+public final class ComposerDraft: ObservableObject {
+    @Published public var text: String {
+        didSet { if text != oldValue { store?.save(host: host, tag: tag, text: text) } }
+    }
+    private let host: String
+    private let tag: String
+    private let store: ActDraftStore?
+
+    public init(host: String, tag: String, store: ActDraftStore?) {
+        self.host = host
+        self.tag = tag
+        self.store = store
+        self.text = store?.load(host: host, tag: tag) ?? ""
+    }
 }

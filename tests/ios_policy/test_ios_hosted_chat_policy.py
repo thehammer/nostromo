@@ -320,8 +320,8 @@ ACTIONS_MEMBER = re.compile(r"\bactions\.(\w+)")
 ACTIONS_ALLOWED = {
     "HostedChatView.swift": {"stop", "answer", "answerInFlight", "canSend", "stopProgress", "answerProgress",
                              "messages", "isUnlocking", "primaryServesAct", "keepsCard", "approvalFeedbackSnapshot",
-                             "setScreenShown", "removeScreen"},
-    "HostedChatComposer.swift": {"send", "draft", "sendInFlight", "isUnlocking", "imageTray", "trayProblem",
+                             "setScreenShown", "removeScreen", "composerDraft"},
+    "HostedChatComposer.swift": {"send", "sendInFlight", "isUnlocking", "imageTray", "trayProblem",
                                 "sourceHostLine", "outgoingText"},
     # The picture tray (Remove is the only control) and the attach button (picture in, never a send).
     "ComposerImageTray.swift": {"imageTray", "removeImage", "trayProblem", "sourceHostLine"},
@@ -410,6 +410,13 @@ def chat_view_violations(source):
     for m in cards:
         if not re.search(r"canAnswer:\s*false\b", _call_text(code, m.end() - 1)):
             out.append("a TurnCard without canAnswer: false")
+    # Draft isolation: the chat only hands the draft OBJECT to the composer, never reads its text,
+    # so typing redraws the composer alone (the Kit's ComposerDraftIsolationTests pins the same by grep).
+    out += ["HostedChatView.swift reads the draft text: %s" % m.group(0)
+            for m in re.finditer(r"\bactions\.draft\b|\bcomposerDraft\.\w+|\$actions\.composerDraft", code)]
+    out += ["HostedChatView.swift uses actions.composerDraft other than as `draft: actions.composerDraft`"
+            for m in re.finditer(r"\bactions\.composerDraft\b", code)
+            if not code[:m.start()].endswith("draft: ")]
     return out
 
 
@@ -478,6 +485,12 @@ class ChatViewPolicyTests(unittest.TestCase):
         self.assertNotEqual(real.replace("canAnswer: false", "canAnswer: true"), real)
         self.assertTrue(chat_view_violations(real.replace("canAnswer: false", "canAnswer: true")))
         self.assertTrue(chat_view_violations(real.replace("canAnswer: false, ", "")))
+
+    def test_chat_view_bites_when_it_reads_the_draft_text(self):
+        real = _read(CHAT_VIEW)
+        for bad in ("let t = actions.draft", "let t = actions.composerDraft.text", "let d = actions.composerDraft",
+                    "TextField(\"m\", text: $actions.composerDraft.text)"):
+            self.assertTrue(chat_view_violations(real + "\n" + bad), bad)
 
     def test_chat_view_ignores_a_comment_naming_a_composer(self):
         self.assertEqual(chat_view_violations(_read(CHAT_VIEW) + "\n// no TextField here\n"), [])

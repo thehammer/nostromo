@@ -388,7 +388,7 @@ def composer_violations(source):
         out.append("sendEnabled is not ComposerRules.sendEnabled(...)")
     else:
         args = re.sub(r"\s+", " ", definition.group(1))
-        for arg in ("draft: actions.draft", "hasImages: !actions.imageTray.isEmpty",
+        for arg in ("draft: draft.text", "hasImages: !actions.imageTray.isEmpty",
                     "sendInFlight: actions.sendInFlight", "unlocking: actions.isUnlocking"):
             if arg not in args:
                 out.append("sendEnabled is not given %s" % arg)
@@ -1481,8 +1481,8 @@ class ComposerGatingBitesTests(unittest.TestCase):
         self.assertTrue(composer_gating_violations(mutated))
 
     def test_bites_when_the_composer_moves_out_of_the_branch(self):
-        mutated = mutate(CHAT_VIEW, "        if kind == .box {\n            HostedChatComposer(actions: actions, host: host, hostEgress: hostEgress,\n                               onFocusChange: { composerFocused = $0 })\n        }",
-                         "        HostedChatComposer(actions: actions, host: host, hostEgress: hostEgress,\n                               onFocusChange: { composerFocused = $0 })\n        if kind == .box {\n        }")
+        mutated = mutate(CHAT_VIEW, "        if kind == .box {\n            HostedChatComposer(actions: actions, draft: actions.composerDraft, host: host, hostEgress: hostEgress,\n                               onFocusChange: { composerFocused = $0 })",
+                         "        HostedChatComposer(actions: actions, draft: actions.composerDraft, host: host, hostEgress: hostEgress,\n                               onFocusChange: { composerFocused = $0 })\n        if kind == .box {")
         self.assertTrue(composer_gating_violations(mutated))
 
     def test_bites_when_the_composer_is_in_the_else_branch_or_the_test_is_inverted(self):
@@ -1597,7 +1597,7 @@ class ComposerBitesTests(unittest.TestCase):
         real = _read(COMPOSER)
         for old, new in (("sendInFlight: actions.sendInFlight", "sendInFlight: false"),
                          ("unlocking: actions.isUnlocking", "unlocking: false"),
-                         ("draft: actions.draft", 'draft: "x"')):
+                         ("draft: draft.text", 'draft: "x"')):
             self.assertIn(old, real)
             self.assertTrue(composer_violations(real.replace(old, new)), old)
         self.assertTrue(composer_violations(real.replace("ComposerRules.sendEnabled(", "ComposerRules.canSend(")))
