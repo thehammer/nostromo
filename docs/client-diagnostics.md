@@ -1,0 +1,141 @@
+# Client diagnostics: performance snapshot, schema v1
+
+A phone app measures its own performance (main-thread stalls, composer latency, view render counts) and can
+report it to the Mac daemon as a `client_diagnostics_report` frame. Numbers and closed values only: no free
+text, no names, no content. Swift types: `ClientDiagSnapshot` and `ClientDiagnosticsReport` in NostromoKit.
+Golden fixtures (the daemon's decoder, CD1, reads the same files): `tests/fixtures/client_diag/`.
+
+Measuring is off until the operator turns it on. The Apple TV never measures or reports (the whole
+`Diagnostics/` folder and the report frame are compiled out for tvOS).
+
+## Frame
+
+```json
+{"type":"client_diagnostics_report","seq":7,"snapshot":{ ... }}
+```
+
+`seq` is a `UInt32` the sender counts up. `snapshot` is the object below.
+
+## Schema v1 (S1-S9)
+
+### S1: encoding rules
+
+- Compact JSON, keys sorted, snake_case, integers and booleans only (no floats), so Swift and Rust agree byte for byte.
+- A snapshot is at most 16 KiB encoded (`ClientDiagSnapshot.maxEncodedBytes`).
+- Time is a duration, never a clock reading: the snapshot says how long, not when.
+- Decoding ignores keys it does not know, at every level, and re-encoding drops them.
+
+### S2: top level
+
+| Key | Type | Meaning |
+| --- | --- | --- |
+| `schema` | int | `1` |
+| `reason` | `periodic` \| `manual` | Why it was taken. |
+| `window_s` | uint | Seconds the window has been measuring, at most 300. |
+| `bucket_s` | uint | Seconds per `series` bucket: `5`. |
+| `metrickit` | object \| `null` | S9. |
+
+### S3: `app`, `os`, `device`
+
+`app`:
+
+| Key | Type | Rule |
+| --- | --- | --- |
+| `version` | string | `^[0-9]{1,4}(\.[0-9]{1,4}){0,3}$`, else `unknown`. |
+| `build` | string | `^[0-9]{1,6}(\.[0-9]{1,4}){0,2}$`, else `unknown`. |
+| `commit` | string | 7-40 lowercase hex characters (`BuildIdentity.isValidCommit`), else `unknown`. |
+| `dirty` | bool | Uncommitted edits at build time; `false` when the commit is `unknown`. |
+
+`os`:
+
+| Key | Type | Rule |
+| --- | --- | --- |
+| `family` | `ios` \| `ipados` \| `unknown` | Other values read as `unknown`. |
+| `version` | string | Same pattern as `app.version`, else `unknown`. |
+
+`device`:
+
+| Key | Type | Rule |
+| --- | --- | --- |
+| `model` | string | `^(iPhone\|iPad)[0-9]{1,3},[0-9]{1,2}$`, `simulator`, or `unknown`. Never the device's name. |
+
+Decoding validates these again, so a snapshot that arrives from anywhere holds only closed values or `unknown`.
+The fields are `public private(set)`: app code cannot change them after validation.
+
+**Commit exception.** The commit check is hex only, so a 10-digit number (such as a phone number) passes as a
+commit. This is deliberate and pinned by `DiagPrivacyTests`: the commit is written by the build script
+(`scripts/build-identity.sh`), never typed by a person or read from the phone, and a real short git hash can be
+all digits, so the validator is not tightened to require a letter.
+
+### S4: `state`
+
+| Key | Type | Meaning |
+| --- | --- | --- |
+| `thermal` | `nominal` \| `fair` \| `serious` \| `critical` \| `unknown` | Thermal state at snapshot time. |
+| `low_power` | bool | Low Power Mode. |
+| `memory_footprint_mb` | uint | The app's memory footprint. |
+| `memory_available_mb` | uint | Memory the app may still use. |
+| `foreground_s` | uint | Seconds in the foreground while measuring, in the window. |
+
+### S5: `main_thread`
+
+A watchdog stamps the main queue and records how long it took to run.
+
+| Key | Meaning |
+| --- | --- |
+| `probes` | Stamps recorded. |
+| `hangs_100ms`, `hangs_250ms` | Stamps that took more than 100 ms, more than 250 ms. |
+| `max_ms` | Exact maximum. |
+| `p50_ms`, `p95_ms` | Percentiles (see Decisions). |
+
+### S6: `composer`
+
+| Key | Meaning |
+| --- | --- |
+| `keystrokes` | Keystrokes measured. |
+| `frame_p50_ms`, `frame_p95_ms`, `frame_max_ms` | Keystroke to next frame. |
+| `update_p95_ms`, `update_max_ms` | Time spent in the update for a keystroke. |
+
+### S7: `renders`
+
+An array of at most 16 rows, one per view that rendered at least once, in a fixed order. Empty when nothing rendered.
+
+| Key | Meaning |
+| --- | --- |
+| `view` | `chat_content`, `transcript_rows`, `composer`, `waiting_list`, `queue_list`, `focus_list`, `root_tabs` or `other`. An unknown value decodes as `other`. |
+| `count` | Body runs in the window. |
+| `peak_per_s` | Most runs of this view in any one second. |
+| `mean_per_s_x10` | Runs per foreground second, times ten. |
+
+### S8: `series`
+
+Five equal-length arrays (60 values in v1), one value per `bucket_s` seconds, oldest first: `hangs_100ms`,
+`main_max_ms`, `keystrokes`, `key_frame_max_ms`, `renders` (all views summed).
+
+### S9: `metrickit`
+
+The numbers MetricKit delivers (about daily), or `null` if none has arrived. When present it always writes every
+key; a missing value is `null`: `period_h`, `hang_count`, `hang_max_ms`, `hang_total_ms`, `cpu_time_s`,
+`launch_p50_ms`, `resume_p50_ms`, `scroll_hitch_ms_per_s`.
+
+## Decisions worth knowing
+
+- **Series values are `UInt16` and saturate per 5 s bucket.** Five series of 60 values at `UInt32` would not fit
+  the 16 KiB bound with room to spare, and a 5-second bucket never nears 65535 of anything measured here. A
+  saturated bucket reads as 65535, not as a wrapped small number.
+- **A percentile is the top of a log-spaced bin.** Bins end at 0, 1, 2, 4, ... 4096 ms plus an overflow bin, and a
+  percentile is the upper bound of the bin holding the nearest-rank sample, capped at the exact max. So `p50` and
+  `p95` can read up to about 2x high (a 90 ms sample reports as 128). `max_*` is exact. The answer is
+  deterministic for a given set of samples.
+- **`mean_per_s_x10` counts renders made in the background but divides only by foreground seconds.** A view that
+  keeps rendering while the app is backgrounded raises the mean; it is `0` when there were no foreground seconds.
+- **`metrickit` always writes every key, `null` for a missing value,** so the shape never varies.
+- **Unknown enum values.** `DiagReason` throws on an unknown value; the other enums fall back (`DiagThermal` and
+  `DiagOSFamily` to `unknown`, `DiagView` to `other`). The daemon (CD1) will treat an unknown `reason` as `invalid`.
+- **A clock that steps back** reads as an empty elapsed window (`window_s` 0), never a crash.
+
+## Privacy
+
+No string in a snapshot is free text: each is a closed enum value or one of the four validated identifiers in S3
+(`version`, `build`, `commit`, `model`). `DiagRecorder`'s public API takes numbers and enums only. The privacy
+tests plant marker text in each identity slot, and in decoded input, and check it never comes out.

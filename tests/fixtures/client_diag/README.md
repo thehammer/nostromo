@@ -1,5 +1,7 @@
 # Client diagnostics fixtures
 
+Schema and decisions: [`docs/client-diagnostics.md`](../../../docs/client-diagnostics.md).
+
 Written by the Swift types (`ClientDiagSnapshot`, `ClientDiagnosticsReport` in NostromoKit) and decoded by the
 Rust daemon (CD1). Compact JSON, sorted keys, integers only, no trailing newline.
 
