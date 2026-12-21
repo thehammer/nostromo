@@ -5754,7 +5754,7 @@ pub enum ServerMsg {
         device_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
-        /// `not_found`, `expired` or `wrong_code`.
+        /// `not_found`, `expired`, `wrong_code` or `save_failed`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },

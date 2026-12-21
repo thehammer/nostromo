@@ -179,6 +179,8 @@ pub struct DeviceHub {
     admission_gate: OnceLock<AdmissionGate>,
     /// `[devices] require_tls`: refuse plaintext from the network (426).
     require_tls: std::sync::atomic::AtomicBool,
+    /// `[devices.tv] names_hosts`: satellites an Apple TV shows by name by default.
+    tv_names_hosts: Mutex<Vec<String>>,
     /// Tests only: judge a loopback peer as if it came from the network.
     loopback_is_network: std::sync::atomic::AtomicBool,
     /// Token rotation requests per device id (the rate limit), in memory.
@@ -362,6 +364,7 @@ impl DeviceHub {
             tls: OnceLock::new(),
             admission_gate: OnceLock::new(),
             require_tls: std::sync::atomic::AtomicBool::new(false),
+            tv_names_hosts: Mutex::default(),
             loopback_is_network: std::sync::atomic::AtomicBool::new(false),
             rotate_hits: Mutex::new(HashMap::new()),
         })
@@ -396,6 +399,15 @@ impl DeviceHub {
     /// `[devices] require_tls`: refuse plaintext from the network with 426.
     pub fn set_require_tls(&self, on: bool) {
         self.require_tls.store(on, Ordering::SeqCst);
+    }
+
+    /// `[devices.tv] names_hosts`, read once at startup.
+    pub fn set_tv_names_hosts(&self, hosts: Vec<String>) {
+        *self.tv_names_hosts.lock().unwrap() = hosts;
+    }
+
+    pub fn tv_names_hosts(&self) -> Vec<String> {
+        self.tv_names_hosts.lock().unwrap().clone()
     }
 
     pub fn require_tls(&self) -> bool {
@@ -585,7 +597,15 @@ impl DeviceHub {
     /// Tell the local admin clients to re-ask for the open TV requests, when
     /// one opened, closed or expired since they last were told.
     fn notify_tv_requests_changed(&self) {
-        let changed = self.pairing.lock().unwrap().take_tv_changed();
+        let (changed, orphans) = {
+            let mut table = self.pairing.lock().unwrap();
+            (table.take_tv_changed(), table.take_tv_orphans())
+        };
+        // An approved request that expired before the TV took its token left a
+        // record nobody holds the token of: it ends with the request.
+        for id in orphans {
+            self.revoke_uncollected_tv(&id);
+        }
         if changed {
             if let Some(tx) = self.broadcast.get() {
                 let _ = tx.send(ServerMsg::DeviceTvRequestsChanged {});
@@ -873,6 +893,18 @@ impl DeviceHub {
             name: redeemed.name,
             server_id: self.registry.server_id(),
             replaced: redeemed.replaced,
+        }
+    }
+
+    /// End the record an approval minted for a TV that never collected its
+    /// token (the request expired, or the answer could not be written).
+    pub fn revoke_uncollected_tv(&self, device_id: &str) {
+        match self.registry.revoke(device_id, RevokedBy::Operator) {
+            Ok(_) => {
+                info!(device = %device_id, "an Apple TV approval was never collected; its record was revoked");
+                self.broadcast_devices();
+            }
+            Err(e) => warn!(device = %device_id, "uncollected Apple TV record not revoked: {e:?}"),
         }
     }
 

@@ -694,6 +694,9 @@ async fn main() -> Result<()> {
                     setup
                         .hub
                         .set_require_tls(config.devices.require_tls.is_on());
+                    setup
+                        .hub
+                        .set_tv_names_hosts(config.devices.tv.names_hosts.clone());
                     match config.transport_startup_line(setup.bound, fingerprint.as_deref()) {
                         Some((nostromo::config::StartupLevel::Info, line)) => info!("{line}"),
                         Some((nostromo::config::StartupLevel::Warn, line)) => warn!("{line}"),

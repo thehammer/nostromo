@@ -1405,15 +1405,14 @@ async fn a_phone_a_watch_or_a_satellite_token_on_the_tv_route_is_403_not_a_tv_an
     assert_eq!((resp.status, resp.error().as_str()), (401, "unknown"));
 }
 
-// Bites: the wall route being served (or answered differently) before it exists.
+// Bites: an unknown or near-miss TV path being served (the wall itself is `tests/tv_wall.rs`).
 #[tokio::test]
-async fn the_tv_wall_route_is_reserved_and_answers_404_with_or_without_a_token() {
+async fn an_unknown_tv_path_answers_404_with_or_without_a_token() {
     let rig = Rig::new().await;
     let mut admin = admin(&rig).await;
     let tv = pair_tv(&rig, &mut admin, None).await;
     let phone = rig.mint_device("iPhone");
     for path in [
-        "/v1/tv/wall",
         "/v1/tv/wall/",
         "/v1/tv/",
         "/v1/tv/pair",
@@ -2269,5 +2268,401 @@ async fn a_daemon_that_is_not_a_primary_answers_every_tv_verb_tv_on_the_primary(
     assert_eq!(
         device_cli::APPROVE_ON_PRIMARY_LINE,
         "Approve Apple TVs on the primary."
+    );
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// TP1 review follow-ups: `--yes` shows the key, a token nobody holds is revoked,
+// a record that cannot be saved is its own refusal
+// ═════════════════════════════════════════════════════════════════════════════
+
+const WALL: &str = "/v1/tv/wall";
+
+/// The registry's record of `device_id`.
+fn record_of(rig: &Rig, device_id: &str) -> DeviceSummary {
+    rig.registry
+        .summaries(|_| false)
+        .0
+        .into_iter()
+        .find(|d| d.id == device_id)
+        .unwrap_or_else(|| panic!("no record of {device_id}"))
+}
+
+/// Put something where the registry's file goes, so the next save fails whoever runs
+/// the tests (a read-only directory would not stop root). `heal` puts the disk right.
+fn break_the_disk(rig: &Rig) {
+    let _ = std::fs::remove_file(&rig.registry_path);
+    std::fs::create_dir(&rig.registry_path).expect("a directory where the registry file goes");
+}
+
+fn heal_the_disk(rig: &Rig) {
+    std::fs::remove_dir(&rig.registry_path).expect("remove the directory in the registry's place");
+}
+
+// ── `device approve --yes` ────────────────────────────────────────────────────
+
+// Bites: `--yes` approving silently (an operator who scripts it never sees which key the
+// Apple TV's screen must show, the only defence against a machine in the middle).
+#[tokio::test]
+async fn device_approve_yes_says_which_server_key_the_tvs_screen_must_show_before_it_approves() {
+    let rig = Rig::new().await;
+    let ask = start(&rig, Some("Lobby Display")).await;
+    let client = DaemonClient::connect(&rig.socket_path).await.unwrap();
+
+    let fingerprint = "AB12 CD34 EF56 7890";
+    let mut out = Vec::new();
+    let code = device_cli::approve(
+        &client,
+        &ask.code,
+        true,
+        Some(fingerprint),
+        || panic!("--yes must not ask"),
+        &mut out,
+    )
+    .await
+    .unwrap();
+    let text = String::from_utf8(out).unwrap();
+    assert_eq!(code, device_cli::EXIT_OK, "{text}");
+    assert!(text.contains(fingerprint), "{text}");
+    assert!(
+        text.contains("Approving without asking"),
+        "it says it did not ask: {text}"
+    );
+    assert!(
+        text.contains(&format!("Server key {fingerprint}")),
+        "the key is named as what the TV's screen must show: {text}"
+    );
+    // The statement comes before the result, not after it.
+    let said = text.find("Approving without asking").unwrap();
+    let paired = text.find("Paired Apple TV").expect("the result is printed");
+    assert!(said < paired, "{text}");
+    assert_eq!(tvs(&rig).len(), 1);
+}
+
+// Bites: `--yes` hiding that this Mac has no TLS key to compare (the operator would think
+// the check passed), or printing an empty key.
+#[tokio::test]
+async fn device_approve_yes_says_so_when_this_mac_has_no_server_key_to_show() {
+    let rig = Rig::new().await;
+    let ask = start(&rig, Some("Lobby Display")).await;
+    let client = DaemonClient::connect(&rig.socket_path).await.unwrap();
+
+    let mut out = Vec::new();
+    let code = device_cli::approve(&client, &ask.code, true, None, || panic!("no"), &mut out)
+        .await
+        .unwrap();
+    let text = String::from_utf8(out).unwrap();
+    assert_eq!(code, device_cli::EXIT_OK, "{text}");
+    assert!(text.contains("Approving without asking"), "{text}");
+    assert!(text.contains("not available"), "{text}");
+    assert!(!text.contains("Server key \n"), "no empty key: {text}");
+    assert_eq!(tvs(&rig).len(), 1);
+}
+
+// Bites: the key line being printed for a `--yes` that then fails to approve anything
+// differently from the success path, or `--yes` printing it only on success.
+#[tokio::test]
+async fn device_approve_yes_with_a_wrong_code_still_said_it_would_not_ask_and_approves_nothing() {
+    let rig = Rig::new().await;
+    let ask = start(&rig, Some("Lobby Display")).await;
+    let client = DaemonClient::connect(&rig.socket_path).await.unwrap();
+
+    let mut out = Vec::new();
+    let code = device_cli::approve(
+        &client,
+        &some_other_code(&[&ask.code]),
+        true,
+        Some("AB12 CD34"),
+        || panic!("--yes must not ask"),
+        &mut out,
+    )
+    .await
+    .unwrap();
+    let text = String::from_utf8(out).unwrap();
+    assert_ne!(code, device_cli::EXIT_OK, "{text}");
+    assert!(text.contains("Server key AB12 CD34"), "{text}");
+    assert!(no_tv_in_the_registry(&rig));
+}
+
+// Bites: the question being reworded, or the "without asking" line leaking into the
+// ordinary prompt path (the operator would be told twice, or told it was not asked).
+#[tokio::test]
+async fn without_yes_the_question_is_the_only_thing_said_before_the_answer() {
+    let rig = Rig::new().await;
+    let ask = start(&rig, Some("Lobby Display")).await;
+    let client = DaemonClient::connect(&rig.socket_path).await.unwrap();
+
+    let mut out = Vec::new();
+    device_cli::approve(
+        &client,
+        &ask.code,
+        false,
+        Some("AB12 CD34"),
+        || "n\n".to_string(),
+        &mut out,
+    )
+    .await
+    .unwrap();
+    let text = String::from_utf8(out).unwrap();
+    let prompt = device_cli::tv_approve_prompt(&["Lobby Display".to_string()], Some("AB12 CD34"));
+    assert_eq!(text, format!("{prompt}Not approved.\n"));
+    assert!(!text.contains("without asking"), "{text}");
+}
+
+// ── an approval nobody collected ──────────────────────────────────────────────
+
+// Bites: an approved request that expires uncollected leaving its record active (a device
+// with a token nobody holds, listed as a paired Apple TV for ever), or revoking it as the
+// device itself rather than the operator.
+#[tokio::test]
+async fn an_approval_the_tv_never_collects_is_revoked_by_the_operator_when_the_request_expires() {
+    let rig = Rig::with_ttl(Duration::from_millis(1_200)).await;
+    let mut admin = admin(&rig).await;
+    let ask = start(&rig, Some("Living Room")).await;
+    let decision = approve(&mut admin, &ask.code).await;
+    assert!(decision.ok, "{decision:?}");
+    let device_id = decision.device_id.expect("the device it made");
+    // Control: right after the approval the record is active; nothing revokes early.
+    assert!(record_of(&rig, &device_id).revoked_at.is_none());
+
+    // The TV never polls. The request runs out on its own.
+    Rig::wait_until("the uncollected approval's record to be revoked", || {
+        record_of(&rig, &device_id).revoked_at.is_some()
+    })
+    .await;
+    let record = record_of(&rig, &device_id);
+    assert_eq!(record.revoked_by, Some(RevokedBy::Operator));
+
+    // The approver's device list is told (the Mac app drops the row), and `device list`
+    // shows it as revoked, not active.
+    admin
+        .next_matching("the device list with the TV revoked", |m| {
+            matches!(m, ServerMsg::Devices { devices, .. }
+                if devices.iter().any(|d| d.id == device_id && d.revoked_at.is_some()))
+        })
+        .await;
+    let (devices, _) = admin.device_list().await;
+    let listed = devices.iter().find(|d| d.id == device_id).expect("listed");
+    assert!(listed.revoked_at.is_some(), "{listed:?}");
+
+    // A TV that turns up late is told expired and is given nothing.
+    let late = poll(&rig, &ask).await;
+    assert_eq!(late.status, 410, "{}", late.text());
+    assert_eq!(late.error(), "expired");
+}
+
+// Bites: the sweep revoking an approval whose TV did collect its token, or one whose
+// request is merely still open, or a neighbour; a paired TV must outlive its request's time.
+#[tokio::test]
+async fn a_collected_approval_stays_active_past_the_requests_lifetime_and_its_token_keeps_working()
+{
+    let rig = Rig::with_ttl(Duration::from_millis(1_200)).await;
+    let mut admin = admin(&rig).await;
+    // One TV that collects, one whose approval nobody collects: only the second goes.
+    let collected = pair_tv(&rig, &mut admin, Some("Living Room")).await;
+    let ask = start(&rig, Some("Den")).await;
+    let decision = approve(&mut admin, &ask.code).await;
+    let uncollected = decision.device_id.expect("the device it made");
+
+    Rig::wait_until("the uncollected approval to be revoked", || {
+        record_of(&rig, &uncollected).revoked_at.is_some()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let kept = record_of(&rig, &collected.device_id);
+    assert!(kept.revoked_at.is_none(), "{kept:?}");
+    assert_eq!(kept.revoked_by, None);
+    let resp = exchange(rig.ws_port, &post(WALL, Some(&collected.token), "{}")).await;
+    assert_eq!(resp.status, 200, "{}", resp.text());
+}
+
+// Bites: a request that expires pending or denied revoking something (there is no record
+// to revoke; a stray revoke would hit whichever device the table last named).
+#[tokio::test]
+async fn a_request_that_expires_without_an_approval_revokes_nobody() {
+    let rig = Rig::with_ttl(Duration::from_millis(1_000)).await;
+    let mut admin = admin(&rig).await;
+    let paired = pair_tv(&rig, &mut admin, Some("Living Room")).await;
+    let _pending = start(&rig, Some("Den")).await;
+    let denied = start(&rig, Some("Kitchen")).await;
+    assert!(deny(&mut admin, &denied.code).await.ok);
+
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    admin.sync().await;
+
+    let (devices, _) = rig.registry.summaries(|_| false);
+    assert_eq!(
+        devices.iter().filter(|d| d.revoked_at.is_some()).count(),
+        0,
+        "{devices:?}"
+    );
+    assert!(record_of(&rig, &paired.device_id).revoked_at.is_none());
+}
+
+// Bites: an approved poll answer that could not be written leaving the record active (the
+// token existed only in that answer, so a TV that never received it is paired to nobody).
+// A reset the moment the request is sent, so the answer's write finds a dead socket.
+#[tokio::test]
+async fn an_approval_whose_answer_could_not_be_written_to_the_tv_is_revoked() {
+    use tokio::io::AsyncWriteExt;
+    let rig = Rig::new().await;
+    let mut admin = admin(&rig).await;
+    let other = pair_tv(&rig, &mut admin, Some("Den")).await;
+    let ask = start(&rig, Some("Living Room")).await;
+    let decision = approve(&mut admin, &ask.code).await;
+    assert!(decision.ok, "{decision:?}");
+    let device_id = decision.device_id.expect("the device it made");
+    assert!(record_of(&rig, &device_id).revoked_at.is_none());
+
+    // The TV asks and is gone before the daemon can answer: it sends the poll and closes
+    // with a reset, never reading.
+    let body = json!({ "request_id": ask.request_id, "poll_secret": ask.poll_secret });
+    let mut stream = TcpStream::connect(("127.0.0.1", rig.ws_port))
+        .await
+        .unwrap();
+    stream
+        .write_all(&post(POLL, None, &body.to_string()))
+        .await
+        .unwrap();
+    #[allow(deprecated)]
+    stream.set_linger(Some(Duration::ZERO)).unwrap();
+    drop(stream);
+
+    Rig::wait_until("the record the lost answer carried to be revoked", || {
+        record_of(&rig, &device_id).revoked_at.is_some()
+    })
+    .await;
+    assert_eq!(
+        record_of(&rig, &device_id).revoked_by,
+        Some(RevokedBy::Operator)
+    );
+    // The request was closed by that poll: the TV cannot collect it again.
+    let again = poll(&rig, &ask).await;
+    assert_ne!(again.json()["state"], "approved", "{}", again.text());
+    // A TV paired the ordinary way is untouched.
+    assert!(record_of(&rig, &other.device_id).revoked_at.is_none());
+}
+
+// ── a record that cannot be saved ─────────────────────────────────────────────
+
+// Bites: a failed save reported as `not_found`/`wrong_code`/`expired` (or as success), a
+// request closed by the failed attempt, or a retry after the disk is right not pairing.
+#[tokio::test]
+async fn an_approval_that_cannot_save_the_record_says_save_failed_leaves_the_request_open_and_a_retry_pairs(
+) {
+    let rig = Rig::new().await;
+    let mut admin = admin(&rig).await;
+    let ask = start(&rig, Some("Living Room")).await;
+
+    break_the_disk(&rig);
+    let failed = approve(&mut admin, &ask.code).await;
+    assert!(!failed.ok, "{failed:?}");
+    assert_eq!(failed.error.as_deref(), Some("save_failed"), "{failed:?}");
+    assert_eq!(failed.device_id, None);
+    assert_eq!(failed.name, None);
+
+    // The TV is still waiting and the approver still sees it.
+    assert_eq!(poll_state(&rig, &ask).await, "pending");
+    assert_eq!(open_names(&mut admin).await, ["Living Room"]);
+
+    // The disk comes right; the same code, the same request, now pairs.
+    heal_the_disk(&rig);
+    let decision = approve(&mut admin, &ask.code).await;
+    assert!(decision.ok, "{decision:?}");
+    let resp = poll(&rig, &ask).await;
+    assert_eq!(resp.status, 200, "{}", resp.text());
+    assert_eq!(resp.json()["state"], "approved");
+    let token = resp.json()["token"].as_str().unwrap().to_string();
+    let wall = exchange(rig.ws_port, &post(WALL, Some(&token), "{}")).await;
+    assert_eq!(wall.status, 200, "{}", wall.text());
+}
+
+// Bites: a refused save leaving an Apple TV in the device list that "was not approved"
+// (an active record whose token nobody holds that the next successful save would persist),
+// or a retry then being given a numbered name for it.
+#[tokio::test]
+async fn an_approval_that_could_not_be_saved_leaves_no_apple_tv_behind_and_the_retry_keeps_the_name(
+) {
+    let rig = Rig::new().await;
+    let mut admin = admin(&rig).await;
+    let ask = start(&rig, Some("Living Room")).await;
+
+    break_the_disk(&rig);
+    let failed = approve(&mut admin, &ask.code).await;
+    assert_eq!(failed.error.as_deref(), Some("save_failed"), "{failed:?}");
+    assert!(
+        no_tv_in_the_registry(&rig),
+        "nothing was approved, so no TV is listed: {:?}",
+        tvs(&rig)
+    );
+    let (devices, _) = admin.device_list().await;
+    assert!(
+        devices.iter().all(|d| d.kind != DeviceKind::AppleTv),
+        "{devices:?}"
+    );
+
+    heal_the_disk(&rig);
+    let decision = approve(&mut admin, &ask.code).await;
+    assert!(decision.ok, "{decision:?}");
+    assert_eq!(
+        decision.name.as_deref(),
+        Some("Living Room"),
+        "{decision:?}"
+    );
+    assert_eq!(tvs(&rig).len(), 1);
+}
+
+// Bites: the CLI answering a failed save with "No Apple TV is asking to pair." (the
+// operator would go looking for a request that is open) or an unexplained "refused".
+#[tokio::test]
+async fn device_approve_tells_the_operator_the_disk_is_the_trouble_when_the_record_cannot_be_saved()
+{
+    let rig = Rig::new().await;
+    let ask = start(&rig, Some("Lobby Display")).await;
+    let client = DaemonClient::connect(&rig.socket_path).await.unwrap();
+
+    break_the_disk(&rig);
+    for yes in [true, false] {
+        let mut out = Vec::new();
+        let code = device_cli::approve(
+            &client,
+            &ask.code,
+            yes,
+            Some("AB12 CD34"),
+            || "y\n".to_string(),
+            &mut out,
+        )
+        .await
+        .unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, device_cli::EXIT_FAILED, "yes={yes}: {text}");
+        assert!(
+            text.contains(
+                "Could not save the new device, so nothing was approved. Check the disk and try again."
+            ),
+            "yes={yes}: {text}"
+        );
+        assert!(
+            !text.contains("No Apple TV is asking to pair"),
+            "yes={yes}: {text}"
+        );
+        assert!(!text.contains("save_failed"), "no wire name: {text}");
+    }
+
+    // The request is still open for the retry, and `device list --pending` says so.
+    let mut out = Vec::new();
+    device_cli::list_pending(&client, &mut out).await.unwrap();
+    assert!(String::from_utf8(out).unwrap().contains("Lobby Display"));
+    heal_the_disk(&rig);
+    let mut out = Vec::new();
+    let code = device_cli::approve(&client, &ask.code, true, None, || panic!("no"), &mut out)
+        .await
+        .unwrap();
+    assert_eq!(
+        code,
+        device_cli::EXIT_OK,
+        "{}",
+        String::from_utf8_lossy(&out)
     );
 }

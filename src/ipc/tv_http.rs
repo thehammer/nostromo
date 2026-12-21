@@ -94,18 +94,24 @@ pub(super) fn pair_poll(hub: &DeviceHub, body: &[u8], secure: bool) -> Reply {
         TvPoll::Denied => Reply::ok(json!({ "state": "denied" })),
         TvPoll::Expired => Reply::error(410, "expired"),
         TvPoll::NotFound => Reply::error(404, "not_found"),
-        TvPoll::Approved { device_id, token } => Reply::ok(json!(PollApproved {
-            state: "approved".to_string(),
-            device_id,
-            token,
-            primary: PrimaryInfo {
-                name: primary_name(),
-                port: hub.ws_port(),
-                addresses: hub.watch_addresses(),
-            },
-            // Information only: the TV took the pin on its first contact.
-            pin: hub.tls_pin(),
-        })),
+        TvPoll::Approved { device_id, token } => {
+            let revoke_id = device_id.clone();
+            Reply::ok(json!(PollApproved {
+                state: "approved".to_string(),
+                device_id,
+                token,
+                primary: PrimaryInfo {
+                    name: primary_name(),
+                    port: hub.ws_port(),
+                    addresses: hub.watch_addresses(),
+                },
+                // Information only: the TV took the pin on its first contact.
+                pin: hub.tls_pin(),
+            }))
+            // The token is handed over once: if this answer is lost, the record
+            // it was minted for is revoked rather than left with a token nobody has.
+            .revoke_if_unsent(&revoke_id)
+        }
     }
 }
 

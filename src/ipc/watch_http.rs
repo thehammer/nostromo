@@ -113,7 +113,7 @@ const PATH_VOICE_SUMMARY: &str = "/v1/voice/summary";
 const PATH_TV_PAIR_START: &str = "/v1/tv/pair/start";
 const PATH_TV_PAIR_POLL: &str = "/v1/tv/pair/poll";
 const PATH_TV_UNPAIR: &str = "/v1/tv/unpair";
-// `/v1/tv/wall` is reserved: it answers 404 until the wall route lands.
+const PATH_TV_WALL: &str = "/v1/tv/wall";
 
 /// The frame types an attach keeps: what a phone's routed attach with
 /// `approval_cards` is sent about the focus's held requests and questions, and
@@ -376,6 +376,8 @@ pub struct WatchHttp {
     attach_lease: Duration,
     /// The attaches watches hold open, by (device id, host, tag).
     leases: Mutex<HashMap<LeaseKey, Lease>>,
+    /// The wall each Apple TV was last built, for [`TV_WALL_CACHE`].
+    tv_walls: Mutex<TvWallCache>,
     /// How long a reply may take to write: a peer that never reads cannot hold
     /// the connection open.
     write_timeout: Duration,
@@ -398,6 +400,7 @@ impl WatchHttp {
             act_limit: limits.watch_act_limit,
             attach_lease: limits.watch_attach_lease,
             leases: Mutex::default(),
+            tv_walls: Mutex::default(),
             write_timeout: limits.handshake_timeout,
         }
     }
@@ -514,6 +517,9 @@ pub(super) struct Reply {
     status: u16,
     body: Value,
     retry_after: Option<u64>,
+    /// The Apple TV record this reply carries the only copy of the token of:
+    /// revoked when the reply could not be written.
+    revoke_if_unsent: Option<String>,
 }
 
 impl Reply {
@@ -522,6 +528,7 @@ impl Reply {
             status: 200,
             body,
             retry_after: None,
+            revoke_if_unsent: None,
         }
     }
 
@@ -530,6 +537,7 @@ impl Reply {
             status,
             body: json!({ "error": error }),
             retry_after: None,
+            revoke_if_unsent: None,
         }
     }
 
@@ -538,7 +546,14 @@ impl Reply {
             status: 429,
             body: json!({ "error": "rate_limited" }),
             retry_after: Some(retry_after),
+            revoke_if_unsent: None,
         }
+    }
+
+    /// Mark the reply as the only copy of `device_id`'s token.
+    pub(super) fn revoke_if_unsent(mut self, device_id: &str) -> Self {
+        self.revoke_if_unsent = Some(device_id.to_string());
+        self
     }
 
     fn bytes(&self) -> Vec<u8> {
@@ -578,13 +593,19 @@ impl Reply {
 }
 
 /// Write `reply` and close, within `limit`: a peer that never reads is cut.
-async fn write_reply<W: AsyncWriteExt + Unpin>(stream: &mut W, reply: &Reply, limit: Duration) {
-    let _ = tokio::time::timeout(limit, async {
-        let _ = stream.write_all(&reply.bytes()).await;
-        let _ = stream.flush().await;
+/// `true` when the whole reply was written and flushed.
+async fn write_reply<W: AsyncWriteExt + Unpin>(
+    stream: &mut W,
+    reply: &Reply,
+    limit: Duration,
+) -> bool {
+    tokio::time::timeout(limit, async {
+        let sent = stream.write_all(&reply.bytes()).await.is_ok() && stream.flush().await.is_ok();
         let _ = stream.shutdown().await;
+        sent
     })
-    .await;
+    .await
+    .unwrap_or(false)
 }
 
 // ── serving ───────────────────────────────────────────────────────────────────
@@ -652,7 +673,10 @@ pub(super) async fn serve_http(
     )
     .await;
     let Some(reply) = reply else { return Ok(()) };
-    write_reply(&mut stream, &reply, watch.write_timeout).await;
+    let sent = write_reply(&mut stream, &reply, watch.write_timeout).await;
+    if let (false, Some(device_id)) = (sent, &reply.revoke_if_unsent) {
+        hub.revoke_uncollected_tv(device_id);
+    }
     Ok(())
 }
 
@@ -689,6 +713,7 @@ async fn handle(
             | PATH_TV_PAIR_START
             | PATH_TV_PAIR_POLL
             | PATH_TV_UNPAIR
+            | PATH_TV_WALL
     ) {
         return Some(Reply::error(404, "not_found"));
     }
@@ -769,7 +794,7 @@ async fn handle(
         }
     };
     let kind = hub.registry().kind_of(&id);
-    if head.target == PATH_TV_UNPAIR {
+    if matches!(head.target.as_str(), PATH_TV_UNPAIR | PATH_TV_WALL) {
         // The Apple TV paths are for Apple TVs only.
         if kind.map(|k| k.rules().transport) != Some(KindTransport::TvHttp) {
             return Some(Reply::error(403, "not_a_tv"));
@@ -793,7 +818,7 @@ async fn handle(
     let budget = match head.target.as_str() {
         PATH_ACT => Budget::Act,
         PATH_VOICE_SUMMARY => Budget::Voice,
-        PATH_TV_UNPAIR => Budget::Tv,
+        PATH_TV_UNPAIR | PATH_TV_WALL => Budget::Tv,
         _ => Budget::Read,
     };
     if let Err(secs) = watch.allow(&id, budget, Instant::now()) {
@@ -816,6 +841,7 @@ async fn handle(
         PATH_ACT => act(hub, shared, watch, &id, body).await,
         PATH_VOICE_SUMMARY => voice_summary(hub, shared, watch, &id, &body).await,
         PATH_TV_UNPAIR => super::tv_http::unpair(hub, &id),
+        PATH_TV_WALL => tv_wall(hub, shared, watch, &id, &body).await,
         _ => snapshot(hub, shared, watch, &id).await,
     })
 }
@@ -1579,6 +1605,116 @@ fn keep(frame: &Value) -> bool {
     true
 }
 
+// ── the Apple TV wall ─────────────────────────────────────────────────────────
+
+/// How long a built wall answers the same TV's next polls (the TV asks about
+/// once a second; a profile change must still show within two seconds).
+const TV_WALL_CACHE: Duration = Duration::from_millis(500);
+
+/// The last wall built per (device id, privacy), and when.
+type TvWallCache = HashMap<(String, bool), (Instant, Arc<super::tv_wall::TvWall>)>;
+
+/// `POST /v1/tv/wall`: the wall for one Apple TV (`docs/device-tv.md` T5).
+/// Read-only. The body is `{"after"?, "privacy"?}` and nothing else is read: the
+/// TV's level for any host comes from its own record on the primary, never from
+/// the request.
+async fn tv_wall(
+    hub: &Arc<DeviceHub>,
+    shared: &Arc<WsShared>,
+    watch: &WatchHttp,
+    device_id: &str,
+    body: &Value,
+) -> Reply {
+    // A TV may only ask for less: anything but an explicit `false` is `true`.
+    let privacy = !matches!(
+        body.get("privacy"),
+        None | Some(Value::Null | Value::Bool(false))
+    );
+    let after = body.get("after").and_then(Value::as_str);
+    let key = (device_id.to_string(), privacy);
+    let cached = {
+        let mut walls = watch.tv_walls.lock().unwrap();
+        walls.retain(|_, (at, _)| at.elapsed() < TV_WALL_CACHE);
+        walls.get(&key).map(|(_, wall)| Arc::clone(wall))
+    };
+    let wall = match cached {
+        Some(wall) => wall,
+        None => match build_tv_wall(hub, shared, watch, device_id, privacy).await {
+            Ok(wall) => {
+                let wall = Arc::new(wall);
+                let mut walls = watch.tv_walls.lock().unwrap();
+                walls.insert(key, (Instant::now(), Arc::clone(&wall)));
+                wall
+            }
+            Err(reply) => return reply,
+        },
+    };
+    // Counts only: never a name, a frame or a body.
+    debug!(device = %device_id, hosts = wall.hosts.len(), "tv wall served");
+    if after == Some(wall.rev.as_str()) {
+        return match serde_json::to_value(super::tv_wall::Unchanged {
+            v: wall.v,
+            rev: wall.rev.clone(),
+            as_of_ms: wall.as_of_ms,
+            unchanged: true,
+        }) {
+            Ok(body) => Reply::ok(body),
+            Err(_) => Reply::error(503, "wall_unavailable"),
+        };
+    }
+    match serde_json::to_value(&*wall) {
+        Ok(body) => Reply::ok(body),
+        Err(_) => Reply::error(503, "wall_unavailable"),
+    }
+}
+
+/// Collect the TV's own view and build its wall from it.
+async fn build_tv_wall(
+    hub: &Arc<DeviceHub>,
+    shared: &Arc<WsShared>,
+    watch: &WatchHttp,
+    device_id: &str,
+    privacy: bool,
+) -> Result<super::tv_wall::TvWall, Reply> {
+    let Some(tv) = hub.registry().tv_wall_key(device_id) else {
+        return Err(Reply::error(401, "revoked"));
+    };
+    let view = collect_device_view(
+        hub,
+        shared,
+        device_id,
+        watch.snapshot_limit,
+        watch.snapshot_buffer,
+        "wall_unavailable",
+    )
+    .await?;
+    let local_host = shared.hub_slot.push().map_or_else(
+        || super::chat_safe::local_host().to_string(),
+        |push| push.local_host().to_string(),
+    );
+    let states = super::tv_wall::HostStates {
+        primary: local_host,
+        satellites: hub
+            .registry()
+            .satellite_last_seen()
+            .into_iter()
+            .map(|s| super::tv_wall::SatelliteState {
+                host: s.host,
+                last_seen: s.last_seen,
+            })
+            .collect(),
+        names_hosts: hub.tv_names_hosts(),
+    };
+    Ok(super::tv_wall::build(
+        &view,
+        &states,
+        &tv.profile,
+        privacy,
+        &tv.salt,
+        chrono::Utc::now(),
+    ))
+}
+
 /// `POST /v1/watch/snapshot`: run the device's ordinary paired session in its
 /// snapshot-only mode (the same `handle_client` the WebSocket bridge uses, under
 /// `PeerTrust::Paired` for this device id, so its replay passes the same
@@ -1654,7 +1790,7 @@ async fn snapshot(
 /// a voice summary share; each keeps only what it names.
 ///
 /// `unavailable` is the error code when `limit` passes first.
-async fn collect_device_view(
+pub(super) async fn collect_device_view(
     hub: &Arc<DeviceHub>,
     shared: &Arc<WsShared>,
     device_id: &str,
@@ -2029,7 +2165,7 @@ mod tests {
             client_side.read_to_end(&mut got).await.unwrap();
             got
         };
-        let ((), got) = tokio::join!(writer, reader);
+        let (_, got) = tokio::join!(writer, reader);
         assert_eq!(got, want);
     }
 }

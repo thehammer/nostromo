@@ -1,0 +1,75 @@
+{
+  "v": 1,
+  "rev": "16414b3ba408e1f9",
+  "as_of_ms": 1797249600000,
+  "privacy": true,
+  "summary": {
+    "state": "red",
+    "now": 3,
+    "waiting": 4
+  },
+  "hosts": [
+    {
+      "host": "host-a",
+      "level": "counts",
+      "primary": true,
+      "online": true,
+      "dot": "red",
+      "counts": {
+        "blocked": 1,
+        "problem": 0,
+        "waiting": 0,
+        "working": 1,
+        "idle": 0
+      }
+    },
+    {
+      "host": "host-b",
+      "level": "counts",
+      "primary": false,
+      "online": true,
+      "dot": "red",
+      "counts": {
+        "blocked": 0,
+        "problem": 1,
+        "waiting": 1,
+        "working": 0,
+        "idle": 0
+      }
+    },
+    {
+      "host": "host-c",
+      "level": "counts",
+      "primary": false,
+      "online": true,
+      "dot": "red",
+      "counts": {
+        "blocked": 0,
+        "problem": 1,
+        "waiting": 1,
+        "working": 0,
+        "idle": 0
+      }
+    },
+    {
+      "host": "host-d",
+      "level": "counts",
+      "primary": false,
+      "online": false,
+      "offline_since_ms": 1797243300000,
+      "dot": "grey",
+      "counts": {
+        "blocked": 0,
+        "problem": 0,
+        "waiting": 0,
+        "working": 0,
+        "idle": 0
+      }
+    }
+  ],
+  "mother": {
+    "running": 2,
+    "awaiting": 1,
+    "failed": 1
+  }
+}

@@ -1,0 +1,164 @@
+{
+  "v": 1,
+  "rev": "15eed7dfa62a1164",
+  "as_of_ms": 1797249600000,
+  "privacy": false,
+  "summary": {
+    "state": "red",
+    "now": 3,
+    "waiting": 4
+  },
+  "hosts": [
+    {
+      "host": "host-a",
+      "level": "names",
+      "primary": true,
+      "online": true,
+      "dot": "red",
+      "counts": {
+        "blocked": 1,
+        "problem": 0,
+        "waiting": 0,
+        "working": 1,
+        "idle": 0
+      },
+      "tiles": [
+        {
+          "id": "j1ppgVl1HYyl0E6l",
+          "section": "now",
+          "state": "blocked",
+          "name": "A session in Project One",
+          "waiting_items": {
+            "approvals": 1,
+            "decisions": 0,
+            "tracker": 0
+          },
+          "focus_level": "names"
+        },
+        {
+          "id": "zyUgWnYzWoHYaPCq",
+          "section": "working",
+          "state": "working",
+          "name": "A session in Project Two",
+          "waiting_items": {
+            "approvals": 0,
+            "decisions": 0,
+            "tracker": 0
+          },
+          "focus_level": "names"
+        }
+      ]
+    },
+    {
+      "host": "host-b",
+      "level": "names",
+      "primary": false,
+      "online": true,
+      "dot": "red",
+      "counts": {
+        "blocked": 0,
+        "problem": 1,
+        "waiting": 1,
+        "working": 0,
+        "idle": 0
+      },
+      "tiles": [
+        {
+          "id": "3mj9LcBS1FPqaamu",
+          "section": "now",
+          "state": "problem",
+          "problem": "crashed",
+          "name": "A session in Project Three",
+          "waiting_items": {
+            "approvals": 0,
+            "decisions": 0,
+            "tracker": 0
+          },
+          "focus_level": "names"
+        },
+        {
+          "id": "8V6BAd7NQjYONReN",
+          "section": "waiting",
+          "state": "waiting",
+          "name": "A session in Project Four",
+          "waiting_items": {
+            "approvals": 0,
+            "decisions": 1,
+            "tracker": 0
+          },
+          "focus_level": "names"
+        }
+      ]
+    },
+    {
+      "host": "host-c",
+      "level": "counts",
+      "primary": false,
+      "online": true,
+      "dot": "red",
+      "counts": {
+        "blocked": 0,
+        "problem": 1,
+        "waiting": 1,
+        "working": 0,
+        "idle": 0
+      },
+      "tiles": [
+        {
+          "id": "XpsALK-dhwNPm5ux",
+          "section": "waiting",
+          "state": "waiting",
+          "name": "A session in Project Five",
+          "waiting_items": {
+            "approvals": 0,
+            "decisions": 0,
+            "tracker": 1
+          },
+          "focus_level": "details",
+          "label": "PORT-12",
+          "summary": "Port the importer to the new queue"
+        }
+      ]
+    },
+    {
+      "host": "host-d",
+      "level": "counts",
+      "primary": false,
+      "online": false,
+      "offline_since_ms": 1797243300000,
+      "dot": "grey",
+      "counts": {
+        "blocked": 0,
+        "problem": 0,
+        "waiting": 0,
+        "working": 0,
+        "idle": 0
+      }
+    }
+  ],
+  "mother": {
+    "running": 2,
+    "awaiting": 1,
+    "failed": 1,
+    "jobs": [
+      {
+        "id": "NdqItmo4xJVTJF9I",
+        "host": "host-a",
+        "state": "awaiting",
+        "name": "Review the migration"
+      },
+      {
+        "id": "YOoRSlDq10-SEW9N",
+        "host": "host-b",
+        "state": "failed",
+        "name": "Build the exporter"
+      },
+      {
+        "id": "4wNDpyYKRT1cJtC6",
+        "host": "host-a",
+        "state": "running",
+        "name": "Import the fixtures"
+      }
+    ]
+  }
+}

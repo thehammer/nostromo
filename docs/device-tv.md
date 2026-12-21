@@ -67,7 +67,9 @@ Local admin clients on the primary, never a device, never relayed by a satellite
   {request_id, requests:[{pairing_id, name, expires_at_ms}]}`. The **code is never
   listed**: approving requires the code read off the TV.
 - `ClientMsg::DeviceTvApprove {request_id, code}` → `ServerMsg::DeviceTvApproveResp
-  {request_id, ok, device_id?, name?, error?: "not_found"|"expired"|"wrong_code"}`.
+  {request_id, ok, device_id?, name?, error?: "not_found"|"expired"|"wrong_code"|
+  "save_failed"}` (`save_failed`: the code was right but the new record could not be
+  saved; nothing was approved and the request stays open).
   Five wrong codes against open TV requests close them all.
 - `ClientMsg::DeviceTvDeny {request_id, code}` → same response shape; the TV's poll
   then answers `denied`.
@@ -80,9 +82,14 @@ Local admin clients on the primary, never a device, never relayed by a satellite
   daemon the verbs are answered `DeviceAdminError tv_on_primary`.
 - CLI: `nostromo device approve <code> [--yes]` prints `Apple TV "<name>" is asking
   to pair. Its screen must show Server key <fingerprint>. Approve? [y/N]` then
-  `Paired Apple TV "<name>" (View, read-only).`; `nostromo device deny <code>`;
+  `Paired Apple TV "<name>" (View, read-only).`; with `--yes` the question is skipped
+  but the fingerprint is still printed (`Server key …`), as it is the only defence on
+  first contact; `nostromo device deny <code>`;
   `nostromo device list --pending` lists open TV requests (name, minutes left). On a
   satellite the commands say `Approve Apple TVs on the primary.` and exit 1.
+
+An approval whose TV never collects its token (the request expires, or the answer
+cannot be written to the TV) revokes the record it minted.
 
 A TV code is redeemable by the approver alone: never by a WebSocket `PairCheck` or
 `Pair`, `/v1/watch/pair` or a token rotation, and no other code approves as a TV.
@@ -97,7 +104,7 @@ pinned by a test); label "Apple TV"; names unique like the watch ("Apple TV",
 `/v1/tv/wall` and `/v1/tv/unpair`. On the WebSocket listener it is refused
 (`Unauthorized not_paired`, close 4001); on `/v1/watch/*` → `403 not_a_watch`; on
 `/v1/voice/*` → `403 not_a_phone`; other tokens on `/v1/tv/wall` or `/v1/tv/unpair`
-→ `403 not_a_tv`. Until the wall route lands (TP2), `/v1/tv/wall` answers `404`.
+→ `403 not_a_tv`. `/v1/tv/wall` is T5.
 
 A TV record also carries a `tile_salt` (32 random bytes, base64url) that keys the
 opaque tile ids of T5. An older daemon rewriting `devices.json` drops it, which
@@ -108,46 +115,90 @@ only re-keys the ids.
 `POST /v1/tv/wall {"after"?: "<rev>", "privacy"?: bool}` →
 `200 {"v":1,"rev","as_of_ms","privacy","summary","hosts","mother"}`, or
 `200 {"v":1,"rev","as_of_ms","unchanged":true}` when `after` equals the current
-`rev`. Fields:
+`rev`. Nothing else in the body is read: a TV's levels come from its own record
+on the primary, never from the request. Fields:
 
+- `rev`: the first 16 hex characters of SHA-256 over the serialised answer without
+  `rev` and `as_of_ms`. Any change to what the answer says changes it; time alone
+  does not.
 - `summary`: `{"state":"red"|"amber"|"green","now":n,"waiting":n}` over hosts that
-  are shown (not Hidden) and online. The primary never sends `grey`: grey is the
-  TV's own judgement (no answer for 2 minutes, or unreachable).
+  are shown (not Hidden) and online. `now` counts focuses that are blocked or have a
+  problem; `waiting` counts waiting focuses plus Mother jobs awaiting or failed. The
+  primary never sends `grey`: grey is the TV's own judgement (no answer for 2
+  minutes, or unreachable).
 - `hosts[]`, in a fixed order (primary first, then satellites by name), Hidden
   hosts absent entirely: `{"host","level":"counts"|"names"|"details","primary":bool,
   "online":bool,"offline_since_ms"?,"dot":"red"|"amber"|"green"|"grey","counts":
   {"blocked","problem","waiting","working","idle"},"tiles"?:[…],"more"?:n}`. `tiles`
-  present only at Names and Details, at most 50 per host, `more` = the rest.
+  present only when the host (or one of its focuses) is at Names or Details, at most
+  50 per host ordered by section (now, waiting, working) then `since_ms`; `more` =
+  the rest, omitted when 0. An offline satellite keeps its column: `online:false`,
+  `offline_since_ms` (when it was last seen), `dot:"grey"`, zero counts, no tiles.
 - tile: `{"id","section":"now"|"waiting"|"working","state":"blocked"|"problem"|
-  "waiting"|"working","problem"?:"crashed"|"stopped"|"errored"|"held"|"no_reply",
-  "since_ms","last_activity_ms"?,"name","waiting_items":{"approvals","decisions",
-  "jobs"},"focus_level","label"?,"summary"?}`. `id` is opaque and stable for this TV
-  (derived with a per-TV secret salt; never the tag). `label` and `summary` only
-  when the tile's effective level is Details, exactly as `disclosable_text`
-  produced them. Idle focuses are counted, never tiled.
+  "waiting"|"working","problem"?:"crashed"|"errored"|"held"|"no_reply","since_ms"?,
+  "name","waiting_items":{"approvals","decisions","tracker"},"focus_level","label"?,
+  "summary"?}`. `id` is opaque and stable for this TV: HMAC-SHA256 keyed with the
+  TV's secret `tile_salt` over `host 0x00 tag`, the first 12 bytes, base64url; never
+  the tag. `name` is `<Agent> in <Repo>` (or the agent alone), never the label.
+  `label` and `summary` only when the tile's effective level is Details, exactly as
+  `disclosable_text` produced them. `since_ms` is absent for a focus: the view
+  carries no time for a pending approval, a decision or a session problem. A stopped
+  session (the operator's own stop) is not a problem. Idle focuses are counted,
+  never tiled.
 - `mother`: `{"running","awaiting","failed","jobs"?:[{"id","host","state":
-  "running"|"awaiting"|"failed","name"?,"progress"?:{"done","total"},
-  "status_line"?}]}`; a job follows its host's level (Counts: counted only; Names:
-  `name`; Details: `status_line`). Never a failure reason, a cost or a work-derived
-  job.
-- `privacy: true` in the request lowers every host to at most Counts for that
-  answer (the TV may only ask for less).
+  "running"|"awaiting"|"failed","name"?,"status_line"?}]}` over shown, online hosts.
+  `failed` is a failure in the last 24 hours. A job follows its host's level (Counts:
+  counted only; Names: `name`; Details: `status_line`); at most 20 rows, awaiting
+  first. Never a failure reason, a cost, a pull request or a work-derived job.
+- `privacy: true` in the request lowers every host (and every focus override) to at
+  most Counts for that answer. The TV may only ask for less: any value of `privacy`
+  that is not `false` or absent is read as `true`.
 - **Never in any TV answer:** transcript, pane content, activity stream, message or
-  queue text, approval or decision content, command text, file or project paths, a
-  tag, PR data, budget, anything withheld from phones.
+  queue text, approval or decision content (a command, a question, its options),
+  file or project paths, a tag, PR data, budget, a Fred or Teri focus, anything
+  withheld from phones.
+
+### How it is built, and why it polls
+
+The primary collects the TV's own device view (the frames its paired session would
+write, at the View tier, so everything withheld from phones is already withheld) and
+builds the answer from an allowlist of frame types (`mother_jobs`,
+`session_list_resp`, `focus_list_resp`, `focus_registry_updated`, `approval_pending`,
+`decision_request`, `decision_resolved`, `tracker_summary`, `hosts`) and only the
+fields above. There is no frame stream and no second per-TV filter: a frame type the
+builder never reads cannot leak, which is how a modified TV app holding a valid token
+still receives nothing beyond its profile.
+
+The TV polls about once a second with `after`; an unchanged wall answers a few bytes.
+A built answer is kept for 500 ms per TV, so a profile change reaches the TV within 2
+seconds and a revocation answers `401 revoked` on the next poll.
 
 ## T6. Levels and defaults (TP2)
 
 Levels `hidden < counts < names < details`. Host default: the primary → `names`; a
 satellite named in `[devices.tv] names_hosts` (primary config, default empty) →
-`names`; every other host, including new ones → `counts`. A per-focus override can
-raise or lower one focus (TP3). Summary classes: **now** = a pending approval on
-the focus, or a session problem (`agent_problems`/`last_problem`), exactly the
-Mac's red bar (`sidebar-badges.md`, slot 1); **waiting** = the Mac's amber reasons
-that reach a device view (tracker needs-you, Mother hold / awaiting / attention
-including failed jobs) **plus open decisions**; PR attention is excluded;
-**working** = mid-turn; **idle** = the rest. An offline satellite's last-known state
-never counts.
+`names`; every other host, including one first seen after the TV paired → `counts`.
+A work laptop's host therefore shows counts only (its red still turns the wall red,
+with no words) unless the operator names it. A host the profile sets to Hidden is
+removed before anything is counted, whatever its focuses say; otherwise a per-focus
+override (TP3) raises or lowers one focus.
+
+```toml
+[devices.tv]
+names_hosts = ["host-b"]
+```
+
+The summary rule is one function, shared with the voice summary
+(`src/ipc/glance.rs`). Per focus, in this order: **blocked** = a pending approval
+(the Mac's red bar, slot 1); **problem** = the session crashed or a turn failed (the
+same red bar, `last_problem`); **waiting** = an open decision on the focus, or a
+tracker item marked needs-you (the Mac's amber bar, slot 2, reasons that reach a
+device view); **working** = mid-turn; **idle** = the rest. A Mother job held, awaiting
+or failed in the last day is waiting too. PR attention is excluded. A decision is
+*waiting* on the wall (as on the Mac, where it is in neither bar); the Siri summary
+keeps its own mapping of decisions (its D5), which is an open question in
+`tv-index.md`. An offline satellite's last-known state never counts, and it does
+not stop the wall going green (it greys its own column).
 
 ## T7. Profile control (TP3)
 
