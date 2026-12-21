@@ -17,7 +17,7 @@ final class TvOSSurfaceTests: XCTestCase {
         "Push/DenyTarget.swift", "NeedsYou/NeedsYouNotifier.swift",
         "NeedsYou/ApprovalsNeedsYou.swift", "Store/DaemonStore.swift",
         "Images/ScreenshotOffer.swift", "Images/SendChooser.swift", "Act/ActViewModels.swift",
-        "Act/DenyAllModel.swift", "Act/DecisionCardModel.swift", "Push/PushModel.swift",
+        "Act/DenyAllModel.swift", "Push/PushModel.swift",
     ]
 
     /// Files where only the trailing `extension DaemonStore { ... }` is guarded.

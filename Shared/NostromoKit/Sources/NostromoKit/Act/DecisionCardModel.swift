@@ -1,6 +1,3 @@
-#if !os(tvOS)
-// Not compiled for tvOS: the Apple TV is read-only (no Secure Enclave key, no push, no state-changing sender).
-// Pinned by Tests/NostromoKitTests/TvOSSurfaceTests.swift.
 // NostromoKit — DecisionCardModel.swift
 //
 // What the decision card shows and may do, decided here so the view only draws it. One value per
@@ -54,7 +51,10 @@ public struct DecisionCard: Equatable {
 public struct DecisionRef: Equatable, Identifiable {
     public let host: String?
     public let requestId: String
-    public var id: String { DecisionActions.key(host: host, requestId: requestId) }
+    public var id: String { Self.key(host: host, requestId: requestId) }
+
+    /// The key one decision goes by in the stores (`DecisionActions.key` is the same rule).
+    public nonisolated static func key(host: String?, requestId: String) -> String { "\(host ?? "")|\(requestId)" }
 
     public init(host: String?, requestId: String) {
         self.host = host
@@ -450,4 +450,3 @@ extension DeviceDecideAnswer {
         }
     }
 }
-#endif

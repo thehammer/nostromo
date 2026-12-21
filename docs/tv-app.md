@@ -14,7 +14,7 @@ Secure Enclave or LocalAuthentication, push and notification APIs, or send a sta
 - the Act key store and signing session (`Act/ActKeyStore.swift`, `Act/ActSession.swift`, `Act/DeviceActStore.swift`,
   `Act/DeviceActClient.swift`), the senders (`Act/DecisionActions.swift`, `Act/PerriQueueActions.swift`,
   `Act/HostedChatActions.swift`) and the view models and helpers that only compile with them
-  (`Act/ActViewModels.swift`, `Act/DenyAllModel.swift`, `Act/DecisionCardModel.swift`, `Images/ScreenshotOffer.swift`,
+  (`Act/ActViewModels.swift`, `Act/DenyAllModel.swift`, `Images/ScreenshotOffer.swift`,
   `Images/SendChooser.swift`);
 - push and notification code (`Push/NotificationActions.swift`, `Push/NotificationEnricher.swift`,
   `Push/NotificationContentComposer.swift`, `Push/DenyTarget.swift`, `Push/PushModel.swift`,
