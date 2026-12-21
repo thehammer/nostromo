@@ -1,3 +1,6 @@
+#if !os(tvOS)
+// Not compiled for tvOS: the Apple TV is read-only (no Secure Enclave key, no push, no state-changing sender).
+// Pinned by Tests/NostromoKitTests/TvOSSurfaceTests.swift.
 // NostromoKit — DenyTarget.swift
 //
 // Which session a notification's Deny may open on (N1). A tap may GUESS where to navigate (`ApprovalRoute`:
@@ -39,3 +42,4 @@ public enum DenyTarget: Equatable, Sendable {
         return .awaiting   // the host or the session may not be in the store yet; the caller bounds the wait
     }
 }
+#endif

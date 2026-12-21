@@ -653,6 +653,15 @@ class PerGroupClassifierTests(unittest.TestCase):
         self.assertIs(ios_needed(["macOS/NostromoTests/ATests.swift"]), False)
         self.assertIs(ios_needed(["iOS/Nostromo/A.swift"]), True)
 
+    def test_the_tvos_app_target_is_a_swift_change_for_the_ios_gate_only(self):
+        # `tvos-simulator-build` is gated on `ios`: iOS/NostromoTV/** must run it and nothing else Swift.
+        for path in ("iOS/NostromoTV/NostromoTVApp.swift", "iOS/NostromoTV/Info.plist",
+                     "iOS/NostromoTV/Assets.xcassets/Contents.json", "iOS/NostromoTV/NostromoTV.entitlements"):
+            with self.subTest(path=path):
+                self.assertIs(ios_needed([path]), True)
+                self.assertIs(mac_needed([path]), False)
+                self.assertIs(kit_needed([path]), False)
+
     def test_shared_and_other_areas_run_every_group(self):
         for path in ("Shared/A2UI/Package.swift", "Shared/x.swift", "tests/fixtures/a.json", ".github/workflows/ci.yml",
                      "scripts/x.py", "bin/x", "Makefile", "README.md", "dist/x", "infra/x",

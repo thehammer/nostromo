@@ -1,3 +1,6 @@
+#if !os(tvOS)
+// Not compiled for tvOS: the Apple TV is read-only (no Secure Enclave key, no push, no state-changing sender).
+// Pinned by Tests/NostromoKitTests/TvOSSurfaceTests.swift.
 // NostromoKit — DeviceActStore.swift
 //
 // Where this device's own Act grant stands, and the grant's confirmation (step 2 of three):
@@ -415,3 +418,4 @@ public final class DeviceActStore: ObservableObject {
             .eraseToAnyPublisher()
     }
 }
+#endif

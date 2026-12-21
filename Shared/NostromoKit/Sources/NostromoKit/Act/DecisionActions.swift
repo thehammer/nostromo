@@ -1,3 +1,6 @@
+#if !os(tvOS)
+// Not compiled for tvOS: the Apple TV is read-only (no Secure Enclave key, no push, no state-changing sender).
+// Pinned by Tests/NostromoKitTests/TvOSSurfaceTests.swift.
 // NostromoKit — DecisionActions.swift
 //
 // What the operator answers a decision with from this device, and where each answer stands: the
@@ -300,3 +303,4 @@ public final class DecisionActions: ObservableObject {
         sends = [:]
     }
 }
+#endif

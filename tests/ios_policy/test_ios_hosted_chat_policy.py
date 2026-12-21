@@ -640,6 +640,8 @@ ACT_CLIENT_HOME = KIT + "Act/DeviceActClient.swift"
 #   - Transport/WebSocketClient.swift: `OutboundPolicy.actDeviceTypes` LISTS the type strings the
 #     transport lets through. The ClientDeviceAct* types are not named there.
 #   - Wire/ActWire.swift: DECODES the server's inbound frames (device_act_offer / _state / _result).
+#   - Act/ActEnvelope.swift: the value holding one signed frame (`ActEnvelope.Message` wraps the
+#     ClientDeviceAct* types) so the send-state models can keep it on tvOS; it builds and sends nothing.
 # Everything else (the stores, HostedChatStore, HostedChatActions, the views) reaches Act only
 # through DeviceActClient and so names neither.
 ACT_WIRE_ALLOWLIST = {
@@ -647,6 +649,7 @@ ACT_WIRE_ALLOWLIST = {
     KIT + "Wire/ClientMsg.swift": frozenset({"client", "wire"}),
     KIT + "Transport/WebSocketClient.swift": frozenset({"wire"}),
     KIT + "Wire/ActWire.swift": frozenset({"wire"}),
+    KIT + "Act/ActEnvelope.swift": frozenset({"client"}),
 }
 
 
@@ -800,7 +803,7 @@ class ActWireNamePolicyTests(unittest.TestCase):
     def test_the_allowlist_is_small_and_names_no_store_or_view(self):
         self.assertEqual(set(ACT_WIRE_ALLOWLIST), {
             ACT_CLIENT_HOME, KIT + "Wire/ClientMsg.swift",
-            KIT + "Transport/WebSocketClient.swift", KIT + "Wire/ActWire.swift"})
+            KIT + "Transport/WebSocketClient.swift", KIT + "Wire/ActWire.swift", KIT + "Act/ActEnvelope.swift"})
         self.assertEqual(ACT_WIRE_ALLOWLIST[KIT + "Transport/WebSocketClient.swift"], frozenset({"wire"}))
         self.assertEqual(ACT_WIRE_ALLOWLIST[KIT + "Wire/ActWire.swift"], frozenset({"wire"}))
 
@@ -846,7 +849,8 @@ class ActWireNamePolicyTests(unittest.TestCase):
                  (KIT + "Wire/ClientMsg.swift", "struct ClientDeviceActSend {}"),
                  (KIT + "Transport/WebSocketClient.swift", '"device_act_send"')]
         stale = stale_act_wire_entries(files)
-        self.assertEqual(len(stale), 2, stale)  # DeviceActClient names nothing, ActWire.swift is gone
+        # DeviceActClient names nothing, ActWire.swift and ActEnvelope.swift are gone
+        self.assertEqual(len(stale), 3, stale)
         self.assertEqual(stale_act_wire_entries(files, {KIT + "Wire/ClientMsg.swift": frozenset({"client"})}), [])
 
 

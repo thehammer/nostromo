@@ -1,3 +1,6 @@
+#if !os(tvOS)
+// Not compiled for tvOS: the Apple TV is read-only (no Secure Enclave key, no push, no state-changing sender).
+// Pinned by Tests/NostromoKitTests/TvOSSurfaceTests.swift.
 // NostromoKit — SendChooser.swift
 //
 // What the "Send this screen" chooser shows, as one pure answer: a loading line while the session
@@ -101,3 +104,4 @@ public enum SendChooser {
         return .destinations(all, preselected: preselected)
     }
 }
+#endif

@@ -1,3 +1,6 @@
+#if !os(tvOS)
+// Not compiled for tvOS: the Apple TV is read-only (no Secure Enclave key, no push, no state-changing sender).
+// Pinned by Tests/NostromoKitTests/TvOSSurfaceTests.swift.
 // NostromoKit — ScreenshotOffer.swift
 //
 // The offer the app makes when the operator takes an iOS screenshot while Nostromo is in front
@@ -291,3 +294,4 @@ public enum ScreenshotOfferCopy {
     public static let settingTitle = "Offer to send screenshots"
     public static let settingFooter = "When you take a screenshot in Nostromo, offer to send that screen to a session."
 }
+#endif

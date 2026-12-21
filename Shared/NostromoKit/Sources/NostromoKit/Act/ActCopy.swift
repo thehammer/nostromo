@@ -241,3 +241,11 @@ extension ActCopy {
         }
     }
 }
+
+/// Why the pictures waiting in the tray cannot go as they are.
+public enum TrayProblem: Equatable {
+    /// The primary or the host no longer takes pictures.
+    case notTakingPictures
+    /// The host's limits went down: the pictures no longer fit them.
+    case overLimits
+}

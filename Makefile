@@ -155,7 +155,7 @@ qa-selftest:
 ## Run CI (.github/workflows/ci.yml) on a pushed branch and report the failing jobs and
 ## tests, instead of running xcodebuild locally. Dispatches a `workflow_dispatch` run,
 ## waits for it, and prints `FAILED <job>: <test>` lines. See docs/ci.md.
-##   make ci-remote [BRANCH=<branch, default: current>] [ONLY=all|rust|python|swift|mac|kit|ios]
+##   make ci-remote [BRANCH=<branch, default: current>] [ONLY=all|rust|python|swift|mac|kit|ios|tv]
 ##   make ci-remote RUN=<run id>   # attach to an existing run (e.g. a PR's CI run); no dispatch
 ci-remote:
 	python3 scripts/ci_remote.py $(if $(BRANCH),--branch $(BRANCH)) $(if $(ONLY),--only $(ONLY)) $(if $(RUN),--run-id $(RUN)) $(if $(DISPATCH),--dispatch)
@@ -382,7 +382,7 @@ else
 IOS_TEST_DERIVED ?= iOS/build/ios-test-derived
 endif
 
-.PHONY: mac mac-test mac-load-test mac-run mac-kill mac-icon mac-release mac-install mac-pin mac-verify-install kit-test ios-build ios-test ios-install kit-build-watchos ios-install-ipad ios-install-all mac-smoke mac-smoke-validate
+.PHONY: mac mac-test mac-load-test mac-run mac-kill mac-icon mac-release mac-install mac-pin mac-verify-install kit-test ios-build ios-test ios-install kit-build-watchos kit-build-tvos tv-build ios-install-ipad ios-install-all mac-smoke mac-smoke-validate
 
 # Release build uses an explicit derived-data path so the product location is
 # predictable (no DerivedData hash dependency). Ad-hoc signed so the arm64
@@ -492,6 +492,25 @@ kit-build-watchos:
 	@dd="$${RUNNER_TEMP:-/Volumes/Scratch}/kit-watchos"; \
 	cd Shared/NostromoKit && \
 	xcodebuild -scheme NostromoKit -destination 'generic/platform=watchOS Simulator' -derivedDataPath "$$dd" build; \
+	rc=$$?; rm -rf "$$dd"; exit $$rc
+
+## Build NostromoKit for tvOS (the read-only Apple TV wall reuses its models, wire and pairing). The Act key
+## store, push and every state-changing sender are not compiled there. Derived data goes to scratch and is
+## removed afterwards, pass or fail.
+kit-build-tvos:
+	@dd="$${RUNNER_TEMP:-/Volumes/Scratch}/kit-tvos"; \
+	cd Shared/NostromoKit && \
+	xcodebuild -scheme NostromoKit -destination 'generic/platform=tvOS Simulator' -derivedDataPath "$$dd" build; \
+	rc=$$?; rm -rf "$$dd"; exit $$rc
+
+## Build the tvOS app (`NostromoTV`) for the tvOS Simulator. No signing. Derived data goes to RUNNER_TEMP on CI,
+## else /Volumes/Scratch when present, else $TMPDIR, and is removed afterwards, pass or fail.
+tv-build:
+	@if [ -n "$$RUNNER_TEMP" ]; then base="$$RUNNER_TEMP"; elif [ -d /Volumes/Scratch ]; then base=/Volumes/Scratch; else base="$${TMPDIR:-/tmp}"; fi; \
+	dd="$$base/nostromo-tv"; \
+	cd iOS && \
+	xcodebuild -project Nostromo.xcodeproj -scheme NostromoTV -destination 'generic/platform=tvOS Simulator' \
+	  -derivedDataPath "$$dd" CODE_SIGNING_ALLOWED=NO build; \
 	rc=$$?; rm -rf "$$dd"; exit $$rc
 
 ## Build the iOS app for a paired device (release, device code signing).

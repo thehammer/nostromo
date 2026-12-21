@@ -9,6 +9,10 @@ let package = Package(
         // watchOS: the watch app reuses the Kit's models, digest and signing. Hudson and A2UI are
         // display layers for the Mac and phone; HudsonSwiftUI and A2UI are not linked there (see conditions below).
         .watchOS(.v10),
+        // tvOS: the read-only Apple TV wall reuses the Kit's models, wire and pairing. Like watchOS it links no
+        // HudsonSwiftUI or A2UI, and the Act key store, push and every state-changing sender are not compiled
+        // there (`!os(tvOS)` guards, pinned by TvOSSurfaceTests).
+        .tvOS(.v17),
     ],
     products: [
         .library(

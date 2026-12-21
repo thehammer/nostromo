@@ -1,3 +1,6 @@
+#if !os(tvOS)
+// Not compiled for tvOS: the Apple TV is read-only (no Secure Enclave key, no push, no state-changing sender).
+// Pinned by Tests/NostromoKitTests/TvOSSurfaceTests.swift.
 // NostromoKit — ActSession.swift
 //
 // The Act session: the span in which the operator has passed Face ID or the passcode and the phone
@@ -257,3 +260,4 @@ public final class ActSession: ObservableObject {
         }
     }
 }
+#endif

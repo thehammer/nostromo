@@ -1,3 +1,6 @@
+#if !os(tvOS)
+// Not compiled for tvOS: the Apple TV is read-only (no Secure Enclave key, no push, no state-changing sender).
+// Pinned by Tests/NostromoKitTests/TvOSSurfaceTests.swift.
 // NostromoKit — DecisionCardModel.swift
 //
 // What the decision card shows and may do, decided here so the view only draws it. One value per
@@ -447,3 +450,4 @@ extension DeviceDecideAnswer {
         }
     }
 }
+#endif

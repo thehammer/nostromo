@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run Nostromo's GitHub PR checks on a pushed branch and report what failed.
 
-    make ci-remote [BRANCH=<branch>] [ONLY=all|rust|python|swift|mac|kit|ios]
+    make ci-remote [BRANCH=<branch>] [ONLY=all|rust|python|swift|mac|kit|ios|tv]
     make ci-remote RUN=<run id>       # attach to an existing run, no dispatch
     make ci-remote DISPATCH=1         # force a fresh workflow_dispatch run
 
@@ -68,7 +68,7 @@ import sys
 import time
 
 WORKFLOW = "ci.yml"
-ONLY_CHOICES = ("all", "rust", "python", "swift", "mac", "kit", "ios")
+ONLY_CHOICES = ("all", "rust", "python", "swift", "mac", "kit", "ios", "tv")
 UNPARSED_TAG = "[unparsed] "
 UNPARSED_TAIL_LINES = 30
 GOOD_CONCLUSIONS = ("success", "skipped")
@@ -83,6 +83,7 @@ _GROUP_JOBS = {
     "mac": ("Swift tests (Mac app)",),
     "kit": ("Swift tests (NostromoKit)",),
     "ios": ("iOS simulator build",),
+    "tv": ("tvOS simulator build",),
 }
 _MAC_SHARD = re.compile(r"^Mac tests shard \d+/\d+$")
 # Keep equal to scripts/ci_mac_aggregate.py:SHARD_COUNT (a test asserts it).
@@ -169,7 +170,7 @@ def job_in_group(job_name, only):
     name = _strip_dispatch(job_name)
     if only == "all" or name == CHANGES_JOB:
         return True
-    groups = ("mac", "kit", "ios") if only == "swift" else (only,)
+    groups = ("mac", "kit", "ios", "tv") if only == "swift" else (only,)
     for group in groups:
         if name in _GROUP_JOBS.get(group, ()):
             return True
@@ -181,7 +182,7 @@ def job_in_group(job_name, only):
 def expected_group_jobs(only):
     """Base names of the jobs `ONLY=<only>` waits for (always `Detect changed paths`)."""
     names = [CHANGES_JOB]
-    groups = ("mac", "kit", "ios") if only == "swift" else (only,)
+    groups = ("mac", "kit", "ios", "tv") if only == "swift" else (only,)
     for group in groups:
         if group == "mac":
             names += ["Mac tests shard %d/%d" % (i, MAC_SHARD_COUNT) for i in range(1, MAC_SHARD_COUNT + 1)]

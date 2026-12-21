@@ -97,6 +97,9 @@
 		B10000000000000000000F22 /* DenyConfirmView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000F21 /* DenyConfirmView.swift */; };
 		B10000000000000000000B06 /* NotificationSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000B05 /* NotificationSettingsView.swift */; };
 		B10000000000000000000B08 /* SentNotificationsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000B07 /* SentNotificationsView.swift */; };
+		TV0000000000000000000002 /* NostromoTVApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = TV0000000000000000000001 /* NostromoTVApp.swift */; };
+		TV0000000000000000000006 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = TV0000000000000000000005 /* Assets.xcassets */; };
+		TV000000000000000000000B /* NostromoKit in Frameworks */ = {isa = PBXBuildFile; productRef = TV000000000000000000000C /* NostromoKit */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -225,6 +228,11 @@
 		B10000000000000000000F21 /* DenyConfirmView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DenyConfirmView.swift; sourceTree = "<group>"; };
 		B10000000000000000000B05 /* NotificationSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotificationSettingsView.swift; sourceTree = "<group>"; };
 		B10000000000000000000B07 /* SentNotificationsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SentNotificationsView.swift; sourceTree = "<group>"; };
+		TV0000000000000000000001 /* NostromoTVApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NostromoTVApp.swift; sourceTree = "<group>"; };
+		TV0000000000000000000003 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		TV0000000000000000000004 /* NostromoTV.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = NostromoTV.entitlements; sourceTree = "<group>"; };
+		TV0000000000000000000005 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		TV0000000000000000000007 /* NostromoTV.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = NostromoTV.app; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -251,6 +259,14 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		TV0000000000000000000009 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				TV000000000000000000000B /* NostromoKit in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
@@ -271,6 +287,7 @@
 				AA00000100000000000000A0 /* Nostromo.app */,
 				AC0000010000000000000005 /* NostromoTests.xctest */,
 				BP1600000000000000000005 /* NostromoNotificationService.appex */,
+				TV0000000000000000000007 /* NostromoTV.app */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -376,6 +393,7 @@
 				AA000001000000000000002B /* Nostromo */,
 				AC0000010000000000000009 /* NostromoTests */,
 				BP1600000000000000000007 /* NostromoNotificationService */,
+				TV000000000000000000000D /* NostromoTV */,
 				BT1800000000000000000001 /* Version.xcconfig */,
 				AA000001000000000000002A /* Products */,
 			);
@@ -416,6 +434,17 @@
 				B10000000000000000000102 /* PairingFlowView.swift */,
 			);
 			path = Pairing;
+			sourceTree = "<group>";
+		};
+		TV000000000000000000000D /* NostromoTV */ = {
+			isa = PBXGroup;
+			children = (
+				TV0000000000000000000001 /* NostromoTVApp.swift */,
+				TV0000000000000000000005 /* Assets.xcassets */,
+				TV0000000000000000000003 /* Info.plist */,
+				TV0000000000000000000004 /* NostromoTV.entitlements */,
+			);
+			path = NostromoTV;
 			sourceTree = "<group>";
 		};
 /* End PBXGroup section */
@@ -481,6 +510,26 @@
 			productReference = BP1600000000000000000005 /* NostromoNotificationService.appex */;
 			productType = "com.apple.product-type.app-extension";
 		};
+		TV000000000000000000000E /* NostromoTV */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = TV000000000000000000000F /* Build configuration list for PBXNativeTarget "NostromoTV" */;
+			buildPhases = (
+				TV0000000000000000000008 /* Sources */,
+				TV0000000000000000000009 /* Frameworks */,
+				TV000000000000000000000A /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = NostromoTV;
+			packageProductDependencies = (
+				TV000000000000000000000C /* NostromoKit */,
+			);
+			productName = NostromoTV;
+			productReference = TV0000000000000000000007 /* NostromoTV.app */;
+			productType = "com.apple.product-type.application";
+		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
@@ -495,6 +544,9 @@
 						CreatedOnToolsVersion = 16.0;
 					};
 					BP160000000000000000000C = {
+						CreatedOnToolsVersion = 16.0;
+					};
+					TV000000000000000000000E = {
 						CreatedOnToolsVersion = 16.0;
 					};
 					AC000001000000000000000A = {
@@ -522,6 +574,7 @@
 				AA000001000000000000003A /* Nostromo */,
 				AC000001000000000000000A /* NostromoTests */,
 				BP160000000000000000000C /* NostromoNotificationService */,
+				TV000000000000000000000E /* NostromoTV */,
 			);
 		};
 /* End PBXProject section */
@@ -542,6 +595,14 @@
 				5318BC5A2FD5A28A00957D5C /* Assets.xcassets in Resources */,
 				GI0000000000000000000002 /* AppIcon.icon in Resources */,
 				BT1800000000000000000004 /* PrivacyInfo.xcprivacy in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		TV000000000000000000000A /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				TV0000000000000000000006 /* Assets.xcassets in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -675,6 +736,14 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		TV0000000000000000000008 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				TV0000000000000000000002 /* NostromoTVApp.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */
@@ -695,6 +764,7 @@
 			isa = XCBuildConfiguration;
 			baseConfigurationReference = BT1800000000000000000001 /* Version.xcconfig */;
 			buildSettings = {
+				APP_BUNDLE_IDENTIFIER = com.hammer.nostromo.ios;
 				ALWAYS_SEARCH_USER_PATHS = NO;
 				ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS = YES;
 				CLANG_ANALYZER_NONNULL = YES;
@@ -761,6 +831,7 @@
 			isa = XCBuildConfiguration;
 			baseConfigurationReference = BT1800000000000000000001 /* Version.xcconfig */;
 			buildSettings = {
+				APP_BUNDLE_IDENTIFIER = com.hammer.nostromo.ios;
 				ALWAYS_SEARCH_USER_PATHS = NO;
 				ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS = YES;
 				CLANG_ANALYZER_NONNULL = YES;
@@ -839,7 +910,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				PRODUCT_BUNDLE_IDENTIFIER = com.hammer.nostromo.ios;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(APP_BUNDLE_IDENTIFIER)";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
@@ -873,7 +944,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				PRODUCT_BUNDLE_IDENTIFIER = com.hammer.nostromo.ios;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(APP_BUNDLE_IDENTIFIER)";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
@@ -970,6 +1041,54 @@
 			};
 			name = Release;
 		};
+		TV0000000000000000000010 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = "App Icon & Top Shelf Image";
+				CODE_SIGN_ENTITLEMENTS = NostromoTV/NostromoTV.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = NostromoTV/Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = Nostromo;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = "$(APP_BUNDLE_IDENTIFIER)";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = appletvos;
+				SUPPORTED_PLATFORMS = "appletvos appletvsimulator";
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 5.9;
+				TARGETED_DEVICE_FAMILY = 3;
+				TVOS_DEPLOYMENT_TARGET = 17.0;
+			};
+			name = Debug;
+		};
+		TV0000000000000000000011 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = "App Icon & Top Shelf Image";
+				CODE_SIGN_ENTITLEMENTS = NostromoTV/NostromoTV.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = NostromoTV/Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = Nostromo;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = "$(APP_BUNDLE_IDENTIFIER)";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = appletvos;
+				SUPPORTED_PLATFORMS = "appletvos appletvsimulator";
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 5.9;
+				TARGETED_DEVICE_FAMILY = 3;
+				TVOS_DEPLOYMENT_TARGET = 17.0;
+			};
+			name = Release;
+		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -1009,6 +1128,15 @@
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;
 		};
+		TV000000000000000000000F /* Build configuration list for PBXNativeTarget "NostromoTV" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				TV0000000000000000000010 /* Debug */,
+				TV0000000000000000000011 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
 /* End XCConfigurationList section */
 
 /* Begin XCLocalSwiftPackageReference section */
@@ -1025,6 +1153,11 @@
 			productName = NostromoKit;
 		};
 		BP160000000000000000000B /* NostromoKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = AA00000100000000000000A9 /* XCLocalSwiftPackageReference "../Shared/NostromoKit" */;
+			productName = NostromoKit;
+		};
+		TV000000000000000000000C /* NostromoKit */ = {
 			isa = XCSwiftPackageProductDependency;
 			package = AA00000100000000000000A9 /* XCLocalSwiftPackageReference "../Shared/NostromoKit" */;
 			productName = NostromoKit;

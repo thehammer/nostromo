@@ -1,3 +1,6 @@
+#if !os(tvOS)
+// Not compiled for tvOS: the Apple TV is read-only (no Secure Enclave key, no push, no state-changing sender).
+// Pinned by Tests/NostromoKitTests/TvOSSurfaceTests.swift.
 // NostromoKit — ApprovalsNeedsYou.swift
 //
 // Permission approvals as a producer into the app-wide "needs you" source (`NeedsYou.swift`).
@@ -82,3 +85,4 @@ public struct ApprovalsNeedsYouContentBuilder: NeedsYouContentBuilder {
         "unzip", "wc", "wget", "xcodebuild", "xcrun", "yarn", "zsh",
     ]
 }
+#endif

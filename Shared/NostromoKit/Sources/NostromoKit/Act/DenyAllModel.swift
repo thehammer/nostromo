@@ -1,3 +1,6 @@
+#if !os(tvOS)
+// Not compiled for tvOS: the Apple TV is read-only (no Secure Enclave key, no push, no state-changing sender).
+// Pinned by Tests/NostromoKitTests/TvOSSurfaceTests.swift.
 // NostromoKit — DenyAllModel.swift
 //
 // The state behind the Deny-only confirm (N1) that an approval notification's "Deny" action opens.
@@ -377,3 +380,4 @@ public final class DenyAllModel: ObservableObject {
         }
     }
 }
+#endif
