@@ -1392,6 +1392,7 @@ pub fn classify_server_msg(msg: &ServerMsg) -> ServerClass<'_> {
         // clients on the primary only.
         ServerMsg::DeviceTvRequestsResp { .. }
         | ServerMsg::DeviceTvApproveResp { .. }
+        | ServerMsg::DeviceTvProfileResp { .. }
         | ServerMsg::DeviceTvRequestsChanged { .. } => ServerClass::LocalOnly,
 
         // Device administration: local peers only.
@@ -2031,6 +2032,8 @@ pub fn network_policy(msg: &ClientMsg) -> NetworkPolicy {
         | ClientMsg::DeviceTvRequests { .. }
         | ClientMsg::DeviceTvApprove { .. }
         | ClientMsg::DeviceTvDeny { .. }
+        | ClientMsg::DeviceTvSetLevel { .. }
+        | ClientMsg::DeviceTvProfile { .. }
         // Act tier (slice 1). The confirm is a paired phone's, handled by
         // `DeviceHub::act_dispatch` for `(Paired, Some(device_id))` only.
         | ClientMsg::DeviceActConfirm { .. }
@@ -2163,6 +2166,8 @@ pub fn targets_sensitive_session(msg: &ClientMsg, tags: &SensitiveTags) -> bool 
         | ClientMsg::DeviceTvRequests { .. }
         | ClientMsg::DeviceTvApprove { .. }
         | ClientMsg::DeviceTvDeny { .. }
+        | ClientMsg::DeviceTvSetLevel { .. }
+        | ClientMsg::DeviceTvProfile { .. }
         // None of the five Act verbs names a session.
         | ClientMsg::DeviceActConfirm { .. }
         | ClientMsg::DeviceSetTier { .. }
@@ -4343,6 +4348,17 @@ mod tests {
                 request_id: "r".into(),
                 code: "123456".into(),
             },
+            ClientMsg::DeviceTvSetLevel {
+                request_id: "r".into(),
+                device: "d".into(),
+                host: "h".into(),
+                tag: Some("t".into()),
+                level: Some(crate::ipc::devices::Level::Names),
+            },
+            ClientMsg::DeviceTvProfile {
+                request_id: "r".into(),
+                device: "d".into(),
+            },
             ClientMsg::DeviceActConfirm {
                 grant_id: "g".into(),
                 public_key: "k".into(),
@@ -4817,7 +4833,7 @@ mod tests {
     /// number, bump this, and add a fixture to `every_client_msg()`; the test below fails
     /// otherwise, so a verb can't be added to the Allowed arm of `network_policy` without the
     /// fixture list (and so the exactness test) covering it.
-    const CLIENT_MSG_VARIANTS: usize = 161;
+    const CLIENT_MSG_VARIANTS: usize = 163;
 
     /// Wildcard-free: a new `ClientMsg` variant does not compile until it gets an ordinal.
     fn ordinal(msg: &ClientMsg) -> usize {
@@ -4986,6 +5002,8 @@ mod tests {
             ClientMsg::DeviceTvRequests { .. } => 158,
             ClientMsg::DeviceTvApprove { .. } => 159,
             ClientMsg::DeviceTvDeny { .. } => 160,
+            ClientMsg::DeviceTvSetLevel { .. } => 161,
+            ClientMsg::DeviceTvProfile { .. } => 162,
         }
     }
 
@@ -5055,8 +5073,9 @@ mod tests {
         // 157 with the device's signed Perri queue verb (Q2c), the Act hook's alone.
         // 158 with `VisualShow` (agent visuals V-S1), a paired iPhone or iPad's alone.
         // 161 with the three Apple TV pairing verbs (local admin clients only).
-        assert_eq!(CLIENT_MSG_VARIANTS, 161);
-        assert_eq!(every_client_msg().len(), 161);
+        // 163 with the two Apple TV profile verbs (local admin clients only).
+        assert_eq!(CLIENT_MSG_VARIANTS, 163);
+        assert_eq!(every_client_msg().len(), 163);
     }
 
     #[test]
@@ -5160,6 +5179,8 @@ mod tests {
         "DeviceTvRequests",
         "DeviceTvApprove",
         "DeviceTvDeny",
+        "DeviceTvSetLevel",
+        "DeviceTvProfile",
     ];
 
     #[test]

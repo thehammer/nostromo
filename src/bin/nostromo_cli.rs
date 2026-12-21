@@ -222,6 +222,20 @@ enum Device {
         /// The six digits on the TV.
         code: String,
     },
+    /// Set the level an Apple TV shows a host or one focus (primary only).
+    TvLevel {
+        /// The Apple TV's name or id.
+        device: String,
+        /// `<host>` or `<host>/<focus tag>`.
+        target: String,
+        /// hidden, counts, names, details, or default (remove the override).
+        level: String,
+    },
+    /// Show what an Apple TV shows of each host and the focus overrides.
+    TvProfile {
+        /// The Apple TV's name or id.
+        device: String,
+    },
     /// Revoke a device by name or id.
     Revoke { device: String },
     /// Raise a phone or iPad to Act, then wait for it to confirm on the device
@@ -318,6 +332,12 @@ async fn run(device: Device) -> anyhow::Result<i32> {
             .await
         }
         Device::Deny { code } => device_cli::deny(&client, &code, &mut out).await,
+        Device::TvLevel {
+            device,
+            target,
+            level,
+        } => device_cli::tv_level(&client, &device, &target, &level, &mut out).await,
+        Device::TvProfile { device } => device_cli::tv_profile(&client, &device, &mut out).await,
         Device::Revoke { device } => device_cli::revoke(&client, &device, &mut out).await,
         Device::Act { device } => device_cli::act(&client, &device, &mut out).await,
         Device::View { device } => device_cli::watch(&client, &device, &mut out).await,

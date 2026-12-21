@@ -15,8 +15,12 @@ use tokio::sync::broadcast;
 
 use crate::ipc::act::{ActTier, ActTierChange, ACT_RAISE_TTL};
 use crate::ipc::client::{ConnectionState, DaemonClient};
-use crate::ipc::devices::{DeviceSummary, Egress, PairOutcomeKind, RevokedBy, SatelliteAdmin};
-use crate::ipc::protocol::{default_socket_path, ClientMsg, ServerMsg, Topic, TvRequestInfo};
+use crate::ipc::devices::{
+    DeviceSummary, Egress, Level, PairOutcomeKind, RevokedBy, SatelliteAdmin,
+};
+use crate::ipc::protocol::{
+    default_socket_path, ClientMsg, ServerMsg, Topic, TvFocusLevel, TvHostLevel, TvRequestInfo,
+};
 
 /// Ada's copy: mail, calendar and todos are not shared in this version.
 pub const MAIL_LINE: &str =
@@ -30,6 +34,9 @@ pub const LOST_CONNECTION_LINE: &str = "Lost the connection to the server. This 
 
 /// Said on a satellite, where Apple TVs are not approved.
 pub const APPROVE_ON_PRIMARY_LINE: &str = "Approve Apple TVs on the primary.";
+
+/// Said on a satellite, where Apple TV levels are not set.
+pub const LEVELS_ON_PRIMARY_LINE: &str = "Set Apple TV levels on the primary.";
 
 /// Exit codes.
 pub const EXIT_OK: i32 = 0;
@@ -358,6 +365,10 @@ pub fn admin_error_text(reason: &str) -> String {
         "ambiguous_name" => "More than one device has that name; use its id.".to_string(),
         "unknown_pairing" => "No such pairing.".to_string(),
         "tv_on_primary" => APPROVE_ON_PRIMARY_LINE.to_string(),
+        "tv_levels_on_primary" => LEVELS_ON_PRIMARY_LINE.to_string(),
+        "not_found" => "No such Apple TV.".to_string(),
+        "not_a_tv" => "That device is not an Apple TV.".to_string(),
+        "invalid" => "Unknown host, or a focus tag that is not valid.".to_string(),
         "already_act" => "That device already holds Act. Run `nostromo device view <name>` first to start over.".to_string(),
         "not_a_device" => "Only a paired phone, iPad or Apple Watch can hold Act.".to_string(),
         "not_permitted_on_this_mac" | "not_permitted" => "This Mac's device-admin level does not allow that.".to_string(),
@@ -648,6 +659,123 @@ async fn tv_decision(
         )?;
         Ok(EXIT_FAILED)
     }
+}
+
+/// What `device tv-level` takes after the device: `host` or `host/tag`.
+pub fn parse_level_target(target: &str) -> Result<(&str, Option<&str>), String> {
+    match target.split_once('/') {
+        None => Ok((target, None)),
+        Some((host, tag)) if !host.is_empty() && !tag.is_empty() && !tag.contains('/') => {
+            Ok((host, Some(tag)))
+        }
+        Some(_) => Err("Name a host or host/focus, like host-a or host-a/api.".to_string()),
+    }
+}
+
+/// `hidden|counts|names|details|default` (`default`: no override).
+pub fn parse_level(word: &str) -> Result<Option<Level>, String> {
+    match word.to_ascii_lowercase().as_str() {
+        "hidden" => Ok(Some(Level::Hidden)),
+        "counts" => Ok(Some(Level::Counts)),
+        "names" => Ok(Some(Level::Names)),
+        "details" => Ok(Some(Level::Details)),
+        "default" => Ok(None),
+        _ => Err("Level is one of hidden, counts, names, details, default.".to_string()),
+    }
+}
+
+fn level_word(level: Level) -> &'static str {
+    match level {
+        Level::Hidden => "hidden",
+        Level::Counts => "counts",
+        Level::Names => "names",
+        Level::Details => "details",
+    }
+}
+
+/// The `device tv-profile` table: a row per host, then the focus overrides.
+pub fn format_tv_profile(hosts: &[TvHostLevel], focuses: &[TvFocusLevel]) -> String {
+    let mut out = String::new();
+    for h in hosts {
+        let note = if h.default { " (default)" } else { "" };
+        out.push_str(&format!("{:<18} {}{note}\n", h.host, level_word(h.level)));
+    }
+    if !focuses.is_empty() {
+        out.push_str("\nFocus overrides:\n");
+        for f in focuses {
+            out.push_str(&format!(
+                "{:<18} {}\n",
+                format!("{}/{}", f.host, f.tag),
+                level_word(f.level)
+            ));
+        }
+    }
+    out
+}
+
+async fn tv_profile_reply(
+    client: &DaemonClient,
+    msg: ClientMsg,
+    request_id: String,
+    out: &mut impl Write,
+) -> Result<i32> {
+    let mut rx = client.subscribe();
+    client.send(msg)?;
+    let (hosts, focuses) = await_reply(&mut rx, &request_id, |m| match m {
+        ServerMsg::DeviceTvProfileResp {
+            request_id: id,
+            hosts,
+            focuses,
+            ..
+        } if id == request_id => Some((hosts, focuses)),
+        _ => None,
+    })
+    .await?;
+    write!(out, "{}", format_tv_profile(&hosts, &focuses))?;
+    Ok(EXIT_OK)
+}
+
+/// `nostromo device tv-level <device> <host>[/<tag>] <level>`.
+pub async fn tv_level(
+    client: &DaemonClient,
+    device: &str,
+    target: &str,
+    level: &str,
+    out: &mut impl Write,
+) -> Result<i32> {
+    let (host, tag) = match parse_level_target(target) {
+        Ok(t) => t,
+        Err(e) => {
+            writeln!(out, "{e}")?;
+            return Ok(EXIT_FAILED);
+        }
+    };
+    let level = match parse_level(level) {
+        Ok(l) => l,
+        Err(e) => {
+            writeln!(out, "{e}")?;
+            return Ok(EXIT_FAILED);
+        }
+    };
+    let request_id = new_request_id();
+    let msg = ClientMsg::DeviceTvSetLevel {
+        request_id: request_id.clone(),
+        device: device.to_string(),
+        host: host.to_string(),
+        tag: tag.map(str::to_string),
+        level,
+    };
+    tv_profile_reply(client, msg, request_id, out).await
+}
+
+/// `nostromo device tv-profile <device>`.
+pub async fn tv_profile(client: &DaemonClient, device: &str, out: &mut impl Write) -> Result<i32> {
+    let request_id = new_request_id();
+    let msg = ClientMsg::DeviceTvProfile {
+        request_id: request_id.clone(),
+        device: device.to_string(),
+    };
+    tv_profile_reply(client, msg, request_id, out).await
 }
 
 pub async fn revoke(client: &DaemonClient, who: &str, out: &mut impl Write) -> Result<i32> {
@@ -1650,6 +1778,25 @@ mod tests {
     }
 
     // Bites: a satellite's answer reaching the operator as a raw reason code.
+    #[test]
+    fn tv_level_arguments_parse_and_a_satellite_says_to_set_levels_on_the_primary() {
+        assert_eq!(parse_level_target("host-a"), Ok(("host-a", None)));
+        assert_eq!(
+            parse_level_target("host-a/api"),
+            Ok(("host-a", Some("api")))
+        );
+        assert!(parse_level_target("host-a/").is_err());
+        assert!(parse_level_target("/api").is_err());
+        assert!(parse_level_target("a/b/c").is_err());
+        assert_eq!(parse_level("Details"), Ok(Some(Level::Details)));
+        assert_eq!(parse_level("default"), Ok(None));
+        assert!(parse_level("loud").is_err());
+        assert_eq!(
+            admin_error_text("tv_levels_on_primary"),
+            "Set Apple TV levels on the primary."
+        );
+    }
+
     #[test]
     fn a_satellite_tells_the_operator_to_approve_apple_tvs_on_the_primary() {
         assert_eq!(APPROVE_ON_PRIMARY_LINE, "Approve Apple TVs on the primary.");

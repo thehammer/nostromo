@@ -1265,8 +1265,9 @@ fn every_server_msg_variant_is_named_in_the_uplink_redaction_match() {
         // (`visual_data`, `visual_unavailable`: a Show's answer to one paired
         // device, dropped on the work path), then the three Apple TV pairing
         // frames (`device_tv_requests_resp`, `device_tv_approve_resp`,
-        // `device_tv_requests_changed`: LocalOnly, dropped too)
-        169,
+        // `device_tv_requests_changed`: LocalOnly, dropped too), then
+        // `device_tv_profile_resp` (LocalOnly, dropped too)
+        170,
         "ServerMsg gained or lost a variant: decide whether it may leave a work host, \
          add it to redact_for_uplink_metadata, then update this count"
     );
