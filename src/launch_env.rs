@@ -33,7 +33,9 @@ pub fn app_launch_path(home: &str) -> String {
     .join(":")
 }
 
-/// Set `PATH` when the app launched this process. Call before any thread reads the environment.
+/// Set `PATH` when the app launched this process. Call early in `main`: under `#[tokio::main]` worker threads
+/// already exist, so this narrows the window in which another thread could read the environment but does not
+/// close it.
 pub fn apply_app_launch_env() {
     if !launched_by_app(std::env::var(LAUNCHED_BY_ENV).ok().as_deref()) {
         return;

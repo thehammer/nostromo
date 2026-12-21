@@ -4,8 +4,8 @@ import Foundation
 enum PublicDefaultConfig {
     /// Where the daemon reads its config: `ProjectDirs::from("", "", "nostromo")` in `src/config.rs`, which on
     /// macOS is `~/Library/Application Support/nostromo/config.toml`.
-    static func configURL(home: URL) -> URL {
-        home.appendingPathComponent("Library/Application Support/nostromo/config.toml")
+    static func configURL(applicationSupport: URL) -> URL {
+        applicationSupport.appendingPathComponent("nostromo/config.toml")
     }
 
     static func bundledTemplate(_ bundle: Bundle = .main) -> String? {

@@ -98,6 +98,7 @@ final class FirstRunStateTests: XCTestCase {
     func testEnabledButNotAnsweringYetIsRunningWithoutAReport() {
         let item = FakeLoginItem(status: .enabled)
         let m = model(item, report: nil)
+        m.refresh()
         XCTAssertEqual(m.state, .running(nil))
         XCTAssertFalse(m.needsFirstRun)
     }
@@ -125,9 +126,11 @@ final class FirstRunStateTests: XCTestCase {
         XCTAssertEqual(m.state, .requiresApproval)
     }
 
-    func testClaudeCodeMissingOrSignedOutIsReportedAndTheDaemonStillRuns() {
+    func testClaudeCodeMissingOrSignedOutIsReportedAndTheDaemonStillRuns() async {
         for claude in [ClaudeCodeStatus.missing, .signedOut] {
             let m = model(FakeLoginItem(status: .enabled), claude: claude)
+            m.refresh()
+            await m.claudeTask?.value
             XCTAssertEqual(m.claude, claude)
             XCTAssertEqual(m.state, .running(DaemonReport(version: "0.1.0 (abc)", flavor: "distributed")))
         }
@@ -156,4 +159,37 @@ final class FirstRunStateTests: XCTestCase {
         XCTAssertEqual(item.registerCalls, 0)
         if case .failed = m.state {} else { XCTFail("\(m.state)") }
     }
+
+    func testConstructingTheModelProbesNothing() {
+        let probes = ProbeCounter()
+        _ = FirstRunModel(loginItem: FakeLoginItem(status: .enabled), configURL: dir.appendingPathComponent("c.toml"),
+                          configTemplate: { nil },
+                          daemonProbe: { probes.daemon += 1; return nil },
+                          claudeProbe: { probes.claude += 1; return .ready })
+        XCTAssertEqual(probes.daemon, 0)
+        XCTAssertEqual(probes.claude, 0)
+    }
+
+    func testTheClaudeCheckRunsOnceNoMatterHowOftenTheTimerRefreshes() async {
+        let probes = ProbeCounter()
+        let m = FirstRunModel(loginItem: FakeLoginItem(status: .enabled), configURL: dir.appendingPathComponent("c.toml"),
+                              configTemplate: { nil }, daemonProbe: { nil },
+                              claudeProbe: { probes.claude += 1; return .ready })
+        for _ in 0..<5 { m.refresh() }
+        await m.claudeTask?.value
+        XCTAssertEqual(probes.claude, 1)
+    }
+
+    func testClosingTheWindowStopsTheRefreshTimer() {
+        let controller = FirstRunWindowController(model: model(FakeLoginItem(status: .enabled)), pairAPhone: {})
+        controller.startRefreshing()
+        XCTAssertTrue(controller.isRefreshing)
+        controller.window?.close()   // the red close button's path: windowWillClose, not close()
+        XCTAssertFalse(controller.isRefreshing)
+    }
+}
+
+private final class ProbeCounter: @unchecked Sendable {
+    var daemon = 0
+    var claude = 0
 }

@@ -25,20 +25,21 @@ final class FirstRunModel: ObservableObject {
     private let configURL: URL
     private let configTemplate: () -> String?
     private let daemonProbe: () -> DaemonReport?
-    private let claudeProbe: () -> ClaudeCodeStatus
+    private let claudeProbe: @Sendable () -> ClaudeCodeStatus
+    /// The one Claude Code check, run off the main actor the first time the agent is enabled.
+    private(set) var claudeTask: Task<Void, Never>?
 
     init(loginItem: DaemonLoginItem,
          configURL: URL,
          configTemplate: @escaping () -> String?,
          daemonProbe: @escaping () -> DaemonReport?,
-         claudeProbe: @escaping () -> ClaudeCodeStatus) {
+         claudeProbe: @escaping @Sendable () -> ClaudeCodeStatus) {
         self.loginItem = loginItem
         self.configURL = configURL
         self.configTemplate = configTemplate
         self.daemonProbe = daemonProbe
         self.claudeProbe = claudeProbe
         self.state = .ready
-        refresh()
     }
 
     /// Whether the window should be shown at launch: the bundled agent is not registered and enabled.
@@ -62,12 +63,19 @@ final class FirstRunModel: ObservableObject {
 
     func openLoginItemsSettings() { loginItem.openLoginItemsSettings() }
 
-    /// Re-read the login item's status and the daemon. Never registers.
+    /// Re-read the login item's status and the daemon. Never registers. Construction does not probe, so call
+    /// this once the window is going to be shown.
     func refresh() {
         switch loginItem.status {
         case .enabled:
             state = .running(daemonProbe())
-            claude = claudeProbe()
+            if claudeTask == nil {
+                let probe = claudeProbe
+                claudeTask = Task.detached { [weak self] in
+                    let status = probe()
+                    await MainActor.run { self?.claude = status }
+                }
+            }
         case .requiresApproval:
             state = .requiresApproval
         case .notRegistered:

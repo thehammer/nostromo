@@ -51,7 +51,7 @@ enum DaemonStatusProbe {
         return run("/usr/bin/pgrep", ["-f", path]) != nil
     }
 
-    static func claudeCode(home: String = NSHomeDirectory()) -> ClaudeCodeStatus {
+    static func claudeCode(home: String = NostromoHome.userHome.path) -> ClaudeCodeStatus {
         let dirs = ["\(home)/bin", "\(home)/.local/bin", "\(home)/.cargo/bin", "\(home)/.claude/bin",
                     "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"]
         guard let claude = dirs.map({ "\($0)/claude" }).first(where: { FileManager.default.isExecutableFile(atPath: $0) })

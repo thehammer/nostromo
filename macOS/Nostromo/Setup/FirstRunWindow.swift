@@ -3,9 +3,12 @@ import SwiftUI
 
 /// Shown once, in a distributed build, while the bundled daemon is not registered. All rules are in
 /// `FirstRunModel`; this only draws its state.
-final class FirstRunWindowController: NSWindowController {
+final class FirstRunWindowController: NSWindowController, NSWindowDelegate {
     private let model: FirstRunModel
     private var timer: Timer?
+
+    /// Whether the status-refresh timer is running (it stops when the window closes, by any path).
+    var isRefreshing: Bool { timer?.isValid == true }
 
     init(model: FirstRunModel, pairAPhone: @escaping () -> Void) {
         self.model = model
@@ -14,6 +17,7 @@ final class FirstRunWindowController: NSWindowController {
         window.title = "Welcome to Nostromo"
         window.isReleasedWhenClosed = false
         super.init(window: window)
+        window.delegate = self
         window.contentView = NSHostingView(rootView: FirstRunView(model: model, pairAPhone: pairAPhone))
         window.center()
     }
@@ -26,11 +30,12 @@ final class FirstRunWindowController: NSWindowController {
         guard DaemonLoginItemConstants.isDistributedBuild() else { return nil }
         let model = FirstRunModel(
             loginItem: SMAppServiceLoginItem(),
-            configURL: PublicDefaultConfig.configURL(home: FileManager.default.homeDirectoryForCurrentUser),
+            configURL: PublicDefaultConfig.configURL(applicationSupport: NostromoHome.applicationSupportDirectory),
             configTemplate: { PublicDefaultConfig.bundledTemplate() },
             daemonProbe: { DaemonStatusProbe.report() },
             claudeProbe: { DaemonStatusProbe.claudeCode() })
         guard model.needsFirstRun else { return nil }
+        model.refresh()
         return FirstRunWindowController(model: model, pairAPhone: pairAPhone)
     }
 
@@ -40,6 +45,10 @@ final class FirstRunWindowController: NSWindowController {
         window?.makeKeyAndOrderFront(nil)
         ActivationAudit.note("firstrun:activate")
         NSApp.activate(ignoringOtherApps: true)
+        startRefreshing()
+    }
+
+    func startRefreshing() {
         // Reads status only (never registers): picks up the approval and the daemon coming up.
         timer?.invalidate()
         timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
@@ -47,9 +56,9 @@ final class FirstRunWindowController: NSWindowController {
         }
     }
 
-    override func close() {
+    func windowWillClose(_ notification: Notification) {
         timer?.invalidate()
-        super.close()
+        timer = nil
     }
 }
 

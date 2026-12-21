@@ -3,7 +3,8 @@
 #
 # Runs only when NOSTROMO_BUNDLE_DAEMON=1 (the distributed build: M4's release job and CI's bundle check).
 # A from-source build (`make mac`, `make mac-install`, a plain Debug or Release build) leaves the variable
-# unset and this script does nothing, so it needs no prebuilt binaries and the app stays a from-source app.
+# unset and this script does nothing, so it needs no prebuilt binaries and the app carries no daemon or helper. (The launch agent plist is copied by an
+# unconditional Copy Files phase; it is inert without the helper, and only the distributed app registers it.)
 #
 # It copies prebuilt binaries from $NOSTROMO_TARGET_DIR/release/ (default: <repo>/target, or CARGO_TARGET_DIR
 # like the Makefile) into Contents/Helpers/, signs each with the app's identity (ad hoc when there is none)

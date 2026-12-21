@@ -18,7 +18,7 @@ final class PublicDefaultConfigTests: XCTestCase {
     }
 
     func testTheConfigLivesWhereTheDaemonReadsIt() {
-        XCTAssertEqual(PublicDefaultConfig.configURL(home: URL(fileURLWithPath: "/Users/pat")).path,
+        XCTAssertEqual(PublicDefaultConfig.configURL(applicationSupport: URL(fileURLWithPath: "/Users/pat/Library/Application Support")).path,
                        "/Users/pat/Library/Application Support/nostromo/config.toml")
     }
 

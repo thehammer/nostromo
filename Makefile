@@ -382,7 +382,7 @@ else
 IOS_TEST_DERIVED ?= iOS/build/ios-test-derived
 endif
 
-.PHONY: mac-bundle-check mac mac-testmac-load-test mac-run mac-kill mac-icon mac-release mac-install mac-pin mac-verify-install kit-test ios-build ios-test ios-install kit-build-watchos ios-install-ipad ios-install-all mac-smoke mac-smoke-validate
+.PHONY: mac-bundle-check mac mac-test mac-load-test mac-run mac-kill mac-icon mac-release mac-install mac-pin mac-verify-install kit-test ios-build ios-test ios-install kit-build-watchos ios-install-ipad ios-install-all mac-smoke mac-smoke-validate
 
 # Release build uses an explicit derived-data path so the product location is
 # predictable (no DerivedData hash dependency). Ad-hoc signed so the arm64
