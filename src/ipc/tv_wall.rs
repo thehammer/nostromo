@@ -256,7 +256,7 @@ pub fn build(
 
     for (host, last_seen) in host_order(&glance, hosts, &primary) {
         let is_primary = host == primary;
-        let default = default_level(&host, is_primary, hosts);
+        let default = default_level(&host, is_primary, &hosts.names_hosts);
         let level = effective_level(profile, privacy, &host, None, default);
         if level == Level::Hidden {
             continue;
@@ -332,8 +332,8 @@ fn host_order(
 
 /// A host's level when the TV's profile says nothing (T6): the primary and the
 /// hosts `[devices.tv] names_hosts` lists are named, the rest counted.
-fn default_level(host: &str, is_primary: bool, hosts: &HostStates) -> Level {
-    if is_primary || hosts.names_hosts.iter().any(|h| host_label(h) == host) {
+pub fn default_level(host: &str, is_primary: bool, names_hosts: &[String]) -> Level {
+    if is_primary || names_hosts.iter().any(|h| host_label(h) == host) {
         Level::Names
     } else {
         Level::Counts

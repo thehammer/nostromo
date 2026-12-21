@@ -207,6 +207,22 @@ pub struct TvRequestInfo {
     pub expires_at_ms: i64,
 }
 
+/// One host's level on an Apple TV; `default` when no override is set.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TvHostLevel {
+    pub host: String,
+    pub level: crate::ipc::devices::Level,
+    pub default: bool,
+}
+
+/// One focus override on an Apple TV.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TvFocusLevel {
+    pub host: String,
+    pub tag: String,
+    pub level: crate::ipc::devices::Level,
+}
+
 /// What the daemon's replay rings hold (see [`crate::ipc::seq`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReplayUsage {
@@ -3566,6 +3582,25 @@ pub enum ClientMsg {
         request_id: String,
         code: String,
     },
+    /// Set the level an Apple TV shows a host (no `tag`) or one focus (`tag`);
+    /// `level` absent restores the default (host) or clears the override
+    /// (focus). Local admin clients on the primary only; a TV never sends it.
+    /// Answered with `DeviceTvProfileResp`.
+    DeviceTvSetLevel {
+        request_id: String,
+        device: String,
+        host: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tag: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        level: Option<crate::ipc::devices::Level>,
+    },
+    /// An Apple TV's disclosure profile. Same rules; answered with
+    /// `DeviceTvProfileResp`.
+    DeviceTvProfile {
+        request_id: String,
+        device: String,
+    },
     /// Step 3: this satellite's human accepts (or withdraws acceptance of) a
     /// device, pinning the key with `key_id`. Answered by the satellite's own
     /// daemon, for the verified operator app only; never relayed.
@@ -5757,6 +5792,15 @@ pub enum ServerMsg {
         /// `not_found`, `expired`, `wrong_code` or `save_failed`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
+    },
+    /// The reply to `DeviceTvSetLevel` and `DeviceTvProfile`: the TV's
+    /// effective level per known host and its focus overrides. Refusals are
+    /// `DeviceAdminError` (`not_found`, `not_a_tv`, `invalid`, `not_saved`).
+    DeviceTvProfileResp {
+        request_id: String,
+        device: String,
+        hosts: Vec<TvHostLevel>,
+        focuses: Vec<TvFocusLevel>,
     },
     /// An Apple TV request opened, closed or expired: ask again with
     /// `DeviceTvRequests`. Local admin clients only.

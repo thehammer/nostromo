@@ -17,8 +17,8 @@ use tracing::{info, warn};
 
 use super::act::{ActAlert, ActTierChange};
 use super::devices::{
-    ActGrantError, ConfirmOutcome, DeviceKind, DeviceRegistry, Egress, KindTransport,
-    PairRefusedReason, RevokeError, RevokedBy, SatelliteAdmin, Secret,
+    ActGrantError, ConfirmOutcome, DeviceKind, DeviceRegistry, Egress, KindTransport, Level,
+    PairRefusedReason, RevokeError, RevokedBy, SatelliteAdmin, Secret, TvProfile, TvProfileError,
 };
 use super::pairing::{
     CheckAnswer, PairingTable, RotationClass, RotationRefused, TvDecisionError, TvPoll, TvStarted,
@@ -678,6 +678,121 @@ impl DeviceHub {
         }
     }
 
+    // ── Apple TV profile (T7) ─────────────────────────────────────────────────
+
+    /// Set the level an Apple TV shows a host or one focus (the verb of a local
+    /// admin client). The one validation: the device is an active Apple TV, the
+    /// host is this primary or an enrolled satellite (clearing needs only a
+    /// well-formed label, so a stale override can always be removed), and a tag
+    /// is well formed. It need not name a focus that exists now.
+    fn tv_set_level(
+        &self,
+        request_id: &str,
+        device: &str,
+        host: &str,
+        tag: Option<&str>,
+        level: Option<Level>,
+    ) -> ServerMsg {
+        let (_, current) = match self.registry.tv_profile_of(device) {
+            Ok(found) => found,
+            Err(e) => return admin_error(request_id, tv_profile_reason(e)),
+        };
+        let well_formed = crate::push::vocab::host_label(host) == host
+            && tag.is_none_or(crate::mother::notices::peer_traffic::valid_tag);
+        // An override left on a host that is gone may always be cleared.
+        let known = self.tv_hosts().iter().any(|(h, _)| h == host)
+            || (level.is_none()
+                && (current.hosts.contains_key(host)
+                    || current
+                        .focuses
+                        .keys()
+                        .any(|k| k.split_once('/').is_some_and(|(h, _)| h == host))));
+        if !well_formed || !known {
+            return admin_error(request_id, "invalid");
+        }
+        match self
+            .registry
+            .edit_tv_profile(device, |p| p.set_level(host, tag, level))
+        {
+            Ok((id, profile)) => {
+                info!(device = %id, "an Apple TV's profile changed");
+                self.tv_profile_resp(request_id, id, &profile)
+            }
+            Err(e) => admin_error(request_id, tv_profile_reason(e)),
+        }
+    }
+
+    fn tv_profile_msg(&self, request_id: &str, device: &str) -> ServerMsg {
+        match self.registry.tv_profile_of(device) {
+            Ok((id, profile)) => self.tv_profile_resp(request_id, id, &profile),
+            Err(e) => admin_error(request_id, tv_profile_reason(e)),
+        }
+    }
+
+    /// Every host a TV may be given a level for: this primary first, then the
+    /// enrolled satellites. `true` marks the primary.
+    fn tv_hosts(&self) -> Vec<(String, bool)> {
+        let primary = super::chat_safe::local_host().to_string();
+        let mut hosts = vec![(primary.clone(), true)];
+        let mut satellites: Vec<String> = self
+            .registry
+            .satellite_last_seen()
+            .into_iter()
+            .map(|s| crate::push::vocab::host_label(&s.host).to_string())
+            .filter(|h| *h != primary)
+            .collect();
+        satellites.sort();
+        satellites.dedup();
+        hosts.extend(satellites.into_iter().map(|h| (h, false)));
+        hosts
+    }
+
+    /// The profile as the operator reads it: every known host (and any host
+    /// with an override) at the level the wall shows it, then the focus overrides.
+    fn tv_profile_resp(
+        &self,
+        request_id: &str,
+        device_id: String,
+        profile: &TvProfile,
+    ) -> ServerMsg {
+        let names_hosts = self.tv_names_hosts();
+        let mut hosts = self.tv_hosts();
+        for h in profile.hosts.keys() {
+            if !hosts.iter().any(|(known, _)| known == h) {
+                hosts.push((h.clone(), false));
+            }
+        }
+        ServerMsg::DeviceTvProfileResp {
+            request_id: request_id.to_string(),
+            device: device_id,
+            hosts: hosts
+                .into_iter()
+                .map(|(host, is_primary)| {
+                    let set = profile.hosts.get(&host).copied();
+                    super::protocol::TvHostLevel {
+                        level: set.unwrap_or_else(|| {
+                            super::tv_wall::default_level(&host, is_primary, &names_hosts)
+                        }),
+                        default: set.is_none(),
+                        host,
+                    }
+                })
+                .collect(),
+            focuses: profile
+                .focuses
+                .iter()
+                .filter_map(|(key, level)| {
+                    let (host, tag) = key.split_once('/')?;
+                    Some(super::protocol::TvFocusLevel {
+                        host: host.to_string(),
+                        tag: tag.to_string(),
+                        level: *level,
+                    })
+                })
+                .collect(),
+        }
+    }
+
     pub fn registry(&self) -> &Arc<DeviceRegistry> {
         &self.registry
     }
@@ -1125,6 +1240,8 @@ impl DeviceHub {
             ClientMsg::DeviceTvRequests { .. } => "device_tv_requests",
             ClientMsg::DeviceTvApprove { .. } => "device_tv_approve",
             ClientMsg::DeviceTvDeny { .. } => "device_tv_deny",
+            ClientMsg::DeviceTvSetLevel { .. } => "device_tv_set_level",
+            ClientMsg::DeviceTvProfile { .. } => "device_tv_profile",
             _ => return Dispatched::NotHandled,
         };
         info!(?trust, verb, "device admin verb");
@@ -1187,6 +1304,16 @@ impl DeviceHub {
                 self.tv_decide(request_id, code, true)
             }
             ClientMsg::DeviceTvDeny { request_id, code } => self.tv_decide(request_id, code, false),
+            ClientMsg::DeviceTvSetLevel {
+                request_id,
+                device,
+                host,
+                tag,
+                level,
+            } => self.tv_set_level(request_id, device, host, tag.as_deref(), *level),
+            ClientMsg::DeviceTvProfile { request_id, device } => {
+                self.tv_profile_msg(request_id, device)
+            }
             ClientMsg::DeviceRevoke { request_id, device } => match self.registry.resolve(device) {
                 Err(e) => admin_error(request_id, revoke_reason(e)),
                 Ok(target) => {
@@ -2219,6 +2346,15 @@ fn revoke_reason(e: RevokeError) -> &'static str {
         RevokeError::Unknown => "unknown_device",
         RevokeError::Ambiguous => "ambiguous_name",
         RevokeError::NotSaved => "not_saved",
+    }
+}
+
+fn tv_profile_reason(e: TvProfileError) -> &'static str {
+    match e {
+        TvProfileError::NotFound => "not_found",
+        TvProfileError::Ambiguous => "ambiguous_name",
+        TvProfileError::NotATv => "not_a_tv",
+        TvProfileError::NotSaved => "not_saved",
     }
 }
 

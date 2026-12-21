@@ -390,6 +390,7 @@ pub fn server_msg_tag(msg: &ServerMsg) -> MsgTag<'_> {
         | ServerMsg::DevicePairOutcome { .. }
         | ServerMsg::DeviceTvRequestsResp { .. }
         | ServerMsg::DeviceTvApproveResp { .. }
+        | ServerMsg::DeviceTvProfileResp { .. }
         | ServerMsg::DeviceTvRequestsChanged { .. }
         | ServerMsg::Devices { .. }
         | ServerMsg::DeviceRevoked { .. }

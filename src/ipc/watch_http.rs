@@ -1612,7 +1612,8 @@ fn keep(frame: &Value) -> bool {
 const TV_WALL_CACHE: Duration = Duration::from_millis(500);
 
 /// The last wall built per (device id, privacy), and when.
-type TvWallCache = HashMap<(String, bool), (Instant, Arc<super::tv_wall::TvWall>)>;
+/// The profile version it was built under rides along: a changed profile makes it stale.
+type TvWallCache = HashMap<(String, bool), (Instant, u64, Arc<super::tv_wall::TvWall>)>;
 
 /// `POST /v1/tv/wall`: the wall for one Apple TV (`docs/device-tv.md` T5).
 /// Read-only. The body is `{"after"?, "privacy"?}` and nothing else is read: the
@@ -1635,16 +1636,17 @@ async fn tv_wall(
     let key = (device_id.to_string(), privacy);
     let cached = {
         let mut walls = watch.tv_walls.lock().unwrap();
-        walls.retain(|_, (at, _)| at.elapsed() < TV_WALL_CACHE);
-        walls.get(&key).map(|(_, wall)| Arc::clone(wall))
+        let version = hub.registry().tv_profile_version();
+        walls.retain(|_, (at, built_at, _)| at.elapsed() < TV_WALL_CACHE && *built_at == version);
+        walls.get(&key).map(|(_, _, wall)| Arc::clone(wall))
     };
     let wall = match cached {
         Some(wall) => wall,
         None => match build_tv_wall(hub, shared, watch, device_id, privacy).await {
-            Ok(wall) => {
+            Ok((wall, version)) => {
                 let wall = Arc::new(wall);
                 let mut walls = watch.tv_walls.lock().unwrap();
-                walls.insert(key, (Instant::now(), Arc::clone(&wall)));
+                walls.insert(key, (Instant::now(), version, Arc::clone(&wall)));
                 wall
             }
             Err(reply) => return reply,
@@ -1682,7 +1684,7 @@ async fn build_tv_wall(
     watch: &WatchHttp,
     device_id: &str,
     privacy: bool,
-) -> Result<super::tv_wall::TvWall, Reply> {
+) -> Result<(super::tv_wall::TvWall, u64), Reply> {
     let Some(tv) = hub.registry().tv_wall_key(device_id) else {
         return Err(Reply::error(401, "revoked"));
     };
@@ -1713,14 +1715,15 @@ async fn build_tv_wall(
         names_hosts: hub.tv_names_hosts(),
         repos: repo_rule(shared.hub_slot.push()),
     };
-    Ok(super::tv_wall::build(
+    let wall = super::tv_wall::build(
         &view,
         &states,
         &tv.profile,
         privacy,
         &tv.salt,
         chrono::Utc::now(),
-    ))
+    );
+    Ok((wall, tv.version))
 }
 
 /// `POST /v1/watch/snapshot`: run the device's ordinary paired session in its

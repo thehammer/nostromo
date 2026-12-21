@@ -218,14 +218,39 @@ not stop the wall going green (it greys its own column).
 
 ## T7. Profile control (TP3)
 
+What an Apple TV shows is the operator's choice, made on the primary, never on the TV.
+**The TV cannot raise its own level**: no `/v1/tv/*` route writes its profile, a TV's
+paired connection is refused both verbs, and a satellite's uplink is refused them too.
+
+Each host (the primary and every enrolled satellite) is shown at one level:
+`hidden` (no column, nothing counted, none of its words), `counts` (numbers and a dot),
+`names` (focus names as tiles) or `details` (also a label and a one-line summary). With
+no override a host has its default (T6): the primary and the hosts in
+`[devices.tv] names_hosts` show `names`, every other host `counts`. A **focus override**
+(`host/tag`) raises or lowers one focus against its host, except under a Hidden host,
+which stays hidden whatever its focuses say. A focus override need not name a focus
+that exists now: it applies when the focus starts.
+
 Local admin only: `ClientMsg::DeviceTvSetLevel {request_id, device, host, tag?,
 level?}` (`level` absent with `tag` clears that focus override; `level` absent
 without `tag` restores the host default) → `ServerMsg::DeviceTvProfileResp
 {request_id, device, hosts:[{host, level, default:bool}], focuses:[{host, tag,
-level}]}`; `ClientMsg::DeviceTvProfile {request_id, device}` → the same response. A
-TV never sends these (local-only). CLI: `nostromo device tv-level <device>
-<host>[/<tag>] hidden|counts|names|details|default`, `nostromo device tv-profile
-<device>`. A change reaches the TV's next poll (within 2 s).
+level}]}`; `ClientMsg::DeviceTvProfile {request_id, device}` → the same response.
+`device` is an id or an exact name. Refusals are `DeviceAdminError`: `not_found` (no
+such device, or revoked), `not_a_tv`, `invalid` (a host that is neither this primary
+nor an enrolled satellite, or a malformed tag; clearing an override only needs a
+well-formed host), `not_saved`. A revoked TV's profile is left as it was. The profile
+is kept in `devices.json`; a record without one reads as all defaults.
+
+```
+nostromo device tv-level <device> <host>[/<tag>] hidden|counts|names|details|default
+nostromo device tv-profile <device>
+```
+
+`tv-profile` prints a row per host (`host-a  names (default)`) and then the focus
+overrides. On a satellite both commands say `Set Apple TV levels on the primary.` and
+exit 1. A change reaches the TV's next poll, within 2 seconds: the 500 ms cache of a
+built wall is dropped when any profile changes.
 
 ## T8. Unpair and revocation
 

@@ -1,0 +1,34 @@
+{
+  "type": "device_tv_profile_resp",
+  "request_id": "req-1",
+  "device": "dev_abcdefghijkl",
+  "hosts": [
+    {
+      "host": "host-a",
+      "level": "names",
+      "default": true
+    },
+    {
+      "host": "host-b",
+      "level": "details",
+      "default": false
+    },
+    {
+      "host": "host-c",
+      "level": "hidden",
+      "default": false
+    }
+  ],
+  "focuses": [
+    {
+      "host": "host-b",
+      "tag": "focus-1",
+      "level": "counts"
+    },
+    {
+      "host": "host-b",
+      "tag": "focus-2",
+      "level": "names"
+    }
+  ]
+}

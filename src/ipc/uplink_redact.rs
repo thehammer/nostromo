@@ -795,6 +795,7 @@ pub fn redact_for_uplink_metadata(
         | ServerMsg::DevicePairOutcome { .. }
         | ServerMsg::DeviceTvRequestsResp { .. }
         | ServerMsg::DeviceTvApproveResp { .. }
+        | ServerMsg::DeviceTvProfileResp { .. }
         | ServerMsg::DeviceTvRequestsChanged { .. }
         | ServerMsg::Devices { .. }
         | ServerMsg::DeviceRevoked { .. }

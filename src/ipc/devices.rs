@@ -430,6 +430,35 @@ impl TvProfile {
     pub fn is_empty(&self) -> bool {
         self.hosts.is_empty() && self.focuses.is_empty()
     }
+
+    /// The one setter: `host` (no `tag`) or the focus `host/tag`. `None` removes
+    /// the override, which restores the default of T6.
+    pub fn set_level(&mut self, host: &str, tag: Option<&str>, level: Option<Level>) {
+        let (map, key) = match tag {
+            Some(tag) => (&mut self.focuses, format!("{host}/{tag}")),
+            None => (&mut self.hosts, host.to_string()),
+        };
+        match level {
+            Some(level) => {
+                map.insert(key, level);
+            }
+            None => {
+                map.remove(&key);
+            }
+        }
+    }
+}
+
+/// Why an Apple TV's profile could not be read or changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TvProfileError {
+    /// No such device, or it is revoked.
+    NotFound,
+    Ambiguous,
+    /// The device is not an Apple TV.
+    NotATv,
+    /// In effect in memory, but not written to disk.
+    NotSaved,
 }
 
 /// What the wall needs of one TV record: its tile-id key and its profile.
@@ -437,6 +466,8 @@ impl TvProfile {
 pub struct TvWallKey {
     pub salt: Vec<u8>,
     pub profile: TvProfile,
+    /// [`DeviceRegistry::tv_profile_version`] when this was read.
+    pub version: u64,
 }
 
 // ── records ───────────────────────────────────────────────────────────────────
@@ -844,6 +875,9 @@ pub struct DeviceRegistry {
     act_raises: Mutex<HashMap<String, ActRaise>>,
     /// Milliseconds an Act raise waits for the device; tests shorten it.
     act_raise_ttl_ms: std::sync::atomic::AtomicU64,
+    /// Moves on every change to any TV's profile, so the wall's short cache
+    /// can tell a build made before the change from one made after it.
+    tv_profile_version: std::sync::atomic::AtomicU64,
 }
 
 /// `last_seen_at` is kept in memory on every connect and disconnect but written
@@ -903,6 +937,7 @@ impl DeviceRegistry {
             touch_save_every: TOUCH_SAVE_EVERY,
             act_raises: Mutex::new(HashMap::new()),
             act_raise_ttl_ms: std::sync::atomic::AtomicU64::new(ACT_RAISE_TTL.as_millis() as u64),
+            tv_profile_version: std::sync::atomic::AtomicU64::new(0),
         };
         if minted {
             registry.save(&registry.state.lock().unwrap())?;
@@ -1419,7 +1454,62 @@ impl DeviceRegistry {
         Some(TvWallKey {
             salt: salt.as_bytes().to_vec(),
             profile: d.tv_profile.clone(),
+            version: self.tv_profile_version(),
         })
+    }
+
+    /// Moves whenever any TV's profile changes.
+    pub fn tv_profile_version(&self) -> u64 {
+        self.tv_profile_version
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// An active Apple TV's id and profile, by id or exact name.
+    pub fn tv_profile_of(&self, selector: &str) -> Result<(String, TvProfile), TvProfileError> {
+        let state = self.state.lock().unwrap();
+        let rec = Self::active_tv(&state, selector)?;
+        Ok((rec.id.clone(), rec.tv_profile.clone()))
+    }
+
+    /// Change an active Apple TV's profile in place (by id or exact name) and
+    /// write it. The change is in effect even when it could not be saved
+    /// (`NotSaved`). A revoked TV's profile is never touched.
+    pub fn edit_tv_profile(
+        &self,
+        selector: &str,
+        edit: impl FnOnce(&mut TvProfile),
+    ) -> Result<(String, TvProfile), TvProfileError> {
+        let mut state = self.state.lock().unwrap();
+        let idx = Self::active_tv_index(&state, selector)?;
+        let rec = &mut state.devices[idx];
+        edit(&mut rec.tv_profile);
+        let done = (rec.id.clone(), rec.tv_profile.clone());
+        self.tv_profile_version
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.save(&state).map_err(|_| TvProfileError::NotSaved)?;
+        Ok(done)
+    }
+
+    fn active_tv_index(state: &RegistryFile, selector: &str) -> Result<usize, TvProfileError> {
+        let idx = Self::index_of(state, selector).map_err(|e| match e {
+            RevokeError::Ambiguous => TvProfileError::Ambiguous,
+            _ => TvProfileError::NotFound,
+        })?;
+        let rec = &state.devices[idx];
+        if !rec.active() {
+            return Err(TvProfileError::NotFound);
+        }
+        if rec.kind != DeviceKind::AppleTv {
+            return Err(TvProfileError::NotATv);
+        }
+        Ok(idx)
+    }
+
+    fn active_tv<'a>(
+        state: &'a RegistryFile,
+        selector: &str,
+    ) -> Result<&'a DeviceRecord, TvProfileError> {
+        Self::active_tv_index(state, selector).map(|i| &state.devices[i])
     }
 
     /// Replace an active Apple TV's profile (what TP3's admin verbs write). A
@@ -1434,6 +1524,8 @@ impl DeviceRegistry {
             return Ok(false);
         };
         rec.tv_profile = profile;
+        self.tv_profile_version
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.save(&state)?;
         Ok(true)
     }
