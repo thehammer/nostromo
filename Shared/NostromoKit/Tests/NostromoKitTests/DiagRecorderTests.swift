@@ -84,7 +84,7 @@ final class DiagRecorderTests: XCTestCase {
         XCTAssertEqual(s.composer.keystrokes, 0)
         XCTAssertEqual(s.renders, [])
         XCTAssertEqual(s.windowS, 300)
-        XCTAssertEqual(s.state.foregroundS, 300)  // idle in the foreground still counts, capped at the window
+        XCTAssertEqual(s.state.foregroundS, 299)  // idle foreground time counts, capped at the window (the head second has not run yet)
         XCTAssertEqual(s.series.mainMaxMs, [UInt16](repeating: 0, count: 60))
     }
 
@@ -127,7 +127,7 @@ final class DiagRecorderTests: XCTestCase {
         clock.advance(seconds: 5)
         let s = snap()
         XCTAssertEqual(s.state.foregroundS, 15)
-        XCTAssertEqual(s.renders[0].meanPerSX10, 133)  // 20 renders / 15 s = 1.33 per second
+        XCTAssertEqual(s.renders[0].meanPerSX10, 13)  // 20 renders / 15 s = 1.33 per second, times ten, rounded
     }
 
     func testTurningMeasuringOnStartsAFreshWindow() {

@@ -82,7 +82,7 @@ final class DiagSnapshotGoldenTests: XCTestCase {
         r.setPhoneState(thermal: .fair, lowPower: false, footprintMB: 300, availableMB: 1200)
         r.recordMainProbe(delayMs: 120)
         r.recordKeystroke(updateMs: 2, frameMs: 20)
-        r.recordRender(.root_tabs_fallback)
+        r.recordRender(.other)
         clock.advance(seconds: 10)
         let s = r.snapshot(reason: .periodic, identity: diagTestIdentity)
         XCTAssertEqual(s.schema, 1)

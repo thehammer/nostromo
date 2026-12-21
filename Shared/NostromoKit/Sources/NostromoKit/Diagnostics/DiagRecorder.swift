@@ -119,7 +119,7 @@ public final class DiagRecorder: @unchecked Sendable {
                     frameP50Ms: total.frame.percentile(50), frameP95Ms: total.frame.percentile(95),
                     frameMaxMs: total.frame.max,
                     updateP95Ms: total.update.percentile(95), updateMaxMs: total.update.max),
-                renders: DiagView.allCases.enumerated().compactMap { i, view in
+                renders: DiagView.allCases.enumerated().compactMap { (i, view) -> ClientDiagSnapshot.RenderRow? in
                     let count = total.renders[i]
                     guard count > 0 else { return nil }
                     return .init(
