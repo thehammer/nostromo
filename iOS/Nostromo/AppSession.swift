@@ -37,10 +37,10 @@ final class AppSession: ObservableObject, PairingSideEffects {
     @Published var pendingLink: PairLink?
     /// Set when a pairing link was malformed. Nothing was sent.
     @Published var linkError: String?
-    /// Where an Approval notification or `nostromo://approval` link asked to go, until the Queue tab
+    /// Where an Approval notification or `nostromo://approval` link asked to go, until the Sessions tab
     /// has opened it. Never carries request text: the chat's own card shows that.
     @Published var approvalChat: ApprovalChatTarget?
-    /// An approval route that asks only for the Queue tab.
+    /// An approval route that asks only for the Sessions list.
     @Published var approvalQueueRequested = false
     /// What the pending route was asked for, and when: resolved again when it fires (after a hold).
     private(set) var approvalHeld: ApprovalRoute.Held?
@@ -56,7 +56,7 @@ final class AppSession: ObservableObject, PairingSideEffects {
     @Published var denyPending: DenyRequest?
     @Published var denyRequest: DenyRequest?
     private var denyWatch: AnyCancellable?
-    /// Bumped when a notification asks for the Waiting on you list: the app shows the Queue tab.
+    /// Bumped when a notification asks for the Waiting on you list: the app shows the first waiting home's tab.
     @Published private(set) var waitingListTick = 0
     private var tapWatches: [AnyCancellable] = []
     /// "Paired as <name>" is up until the first Mother frame arrives, or 1.5 s, whichever is later.
@@ -331,7 +331,7 @@ final class AppSession: ObservableObject, PairingSideEffects {
     }
 
     /// A tapped Approval notification: ask the primary where it waits (the app, never the extension),
-    /// then open that session's chat on that host or the Queue tab. A host the phone does not know (yet)
+    /// then open that session's chat on that host (on the Sessions tab) or the Sessions list. A host the phone does not know (yet)
     /// gets a few seconds to appear; after that the item sheet says the machines are unreachable. The
     /// route NEVER falls back to the primary's own chat. `approvalOpening` is the "Opening…" state.
     func routeApproval(_ payload: PushPayload) async {

@@ -6,14 +6,16 @@
 // request's words are shown only on the card in the chat the route opens.
 //
 //   - the primary names the session (`waiting` with a valid `tag`): that session's chat when the store
-//     lists it; when it does not list it YET, the Queue tab (the app waits a few seconds first). Never
+//     lists it; when it does not list it YET, the Sessions list (the app waits a few seconds first). Never
 //     another session: the no-tag rules below apply only when the primary named NO tag;
 //   - otherwise, by the store's approval rows on the payload's host: exactly one session: its chat;
-//     several: the Queue tab (never a guess); none and connected: the Queue tab; not connected: unavailable;
-//   - a withdrawal ("no longer needs you"): the Queue tab.
+//     several: the Sessions list (never a guess); none and connected: the Sessions list; not connected: unavailable;
+//   - a withdrawal ("no longer needs you"): the Sessions list.
+// `.queue` is the "show the Sessions list" route: approvals live on the Sessions tab, so `TabRoute.approval`
+// maps it to the Sessions tab at its root. The case keeps its name.
 //
 // A tap or a link (which ANY app on the phone can open) only NAVIGATES, and only to a chat the person
-// could open by hand: a session on a PERSONAL satellite that is not a built-in (the Queue's approval
+// could open by hand: a session on a PERSONAL satellite that is not a built-in (the Sessions tab's approval
 // rows and the Sessions list's rules, see `Context.make`). A host the phone does not know, a work
 // host, the primary, a built-in or an invented tag is not a route: `unavailable`, which says nothing
 // about whether such a session exists. A route never falls back to the primary's chat (tags collide
@@ -153,7 +155,7 @@ public enum ApprovalRoute: Equatable, Sendable {
     }
 
     /// True when the primary named a valid tag for this item and host that the store does not list (yet):
-    /// the app waits a few seconds for it to appear. The route meanwhile is the Queue, never another session.
+    /// the app waits a few seconds for it to appear. The route meanwhile is the Sessions list, never another session.
     public static func awaitsNamedTag(payload: PushPayload, detail: PushDetailWire?, context: Context) -> Bool {
         guard !payload.resolved, let tag = namedTag(payload: payload, detail: detail) else { return false }
         let session = Session(host: payload.host, tag: tag)
@@ -173,7 +175,7 @@ public enum ApprovalRoute: Equatable, Sendable {
     public static func resolve(payload: PushPayload, detail: PushDetailWire?, context: Context) -> ApprovalRoute {
         if payload.resolved { return .queue }
         if let tag = namedTag(payload: payload, detail: detail) {
-            // The primary named a session: that one or the Queue, never another session.
+            // The primary named a session: that one or the Sessions list, never another session.
             if isListed(Session(host: payload.host, tag: tag), context) { return .chat(host: payload.host, tag: tag) }
             return context.knows(payload.host) ? .queue : .unavailable
         }
