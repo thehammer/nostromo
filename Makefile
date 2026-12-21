@@ -498,7 +498,8 @@ kit-build-watchos:
 ## store, push and every state-changing sender are not compiled there. Derived data goes to scratch and is
 ## removed afterwards, pass or fail.
 kit-build-tvos:
-	@dd="$${RUNNER_TEMP:-/Volumes/Scratch}/kit-tvos"; \
+	@if [ -n "$$RUNNER_TEMP" ]; then base="$$RUNNER_TEMP"; elif [ -d /Volumes/Scratch ]; then base=/Volumes/Scratch; else base="$${TMPDIR:-/tmp}"; fi; \
+	dd="$$base/kit-tvos"; \
 	cd Shared/NostromoKit && \
 	xcodebuild -scheme NostromoKit -destination 'generic/platform=tvOS Simulator' -derivedDataPath "$$dd" build; \
 	rc=$$?; rm -rf "$$dd"; exit $$rc

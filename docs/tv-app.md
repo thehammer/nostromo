@@ -23,9 +23,14 @@ Secure Enclave or LocalAuthentication, push and notification APIs, or send a sta
   in `Store/WaitingList.swift` and `Store/SessionNeedsYou.swift`.
 
 Wire and pure model types in `Act/`, `Push/` and `NeedsYou/` stay on tvOS. `TvOSSurfaceTests` (runs on macOS)
-pins the explicit list above and fails when any other Kit file that tvOS compiles mentions Secure Enclave,
-LocalAuthentication, `UNUserNotificationCenter` or push registration, or constructs a state-changing `ClientMsg`
-sender, so a new file cannot slip in.
+pins the explicit list above (plus `Store/TranscriptStore.swift` and `Store/HostedChatStore.swift`, which send
+session attach/detach/send/control/spawn) and fails when any other Kit file that tvOS compiles, or any file under
+`iOS/NostromoTV`, mentions Secure Enclave, LocalAuthentication, `UNUserNotificationCenter` or push registration.
+It also checks senders against an allowlist mirroring the daemon's Apple TV list (`kind_allows` in
+`src/ipc/peer.rs`: Hello, Subscribe, Ping, SessionList, FocusList, DeviceUnpairSelf) plus the pairing messages
+(`ClientPairCheck`, `ClientPair`): any other `Client…(` construction in tvOS code fails. Two Kit files are
+excepted in the test with a written reason: `Transport/DeviceSecurer.swift` and
+`Transport/WebSocketPushDetailTransport.swift`.
 
 `DaemonStore` is not available on tvOS. The TV jobs after this one (pairing, the wall) need either a read-only
 store that holds the same published state without the Act key store and the senders, or a split of `DaemonStore`
