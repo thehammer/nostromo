@@ -238,8 +238,8 @@ without `tag` restores the host default) → `ServerMsg::DeviceTvProfileResp
 level}]}`; `ClientMsg::DeviceTvProfile {request_id, device}` → the same response.
 `device` is an id or an exact name. Refusals are `DeviceAdminError`: `not_found` (no
 such device, or revoked), `not_a_tv`, `invalid` (a host that is neither this primary
-nor an enrolled satellite, or a malformed tag; clearing an override only needs a
-well-formed host), `not_saved`. A revoked TV's profile is left as it was. The profile
+nor an enrolled satellite, or a malformed tag; clearing an override on a host that
+is gone is allowed only while this TV still has a host or focus override for it), `not_saved`. A revoked TV's profile is left as it was. The profile
 is kept in `devices.json`; a record without one reads as all defaults.
 
 ```
