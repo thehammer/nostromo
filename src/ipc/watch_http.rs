@@ -1625,7 +1625,8 @@ async fn tv_wall(
     device_id: &str,
     body: &Value,
 ) -> Reply {
-    // A TV may only ask for less: anything but an explicit `false` is `true`.
+    // A TV may only ask for less: anything but an explicit `false` (or an
+    // absent or `null` value) is `true`.
     let privacy = !matches!(
         body.get("privacy"),
         None | Some(Value::Null | Value::Bool(false))

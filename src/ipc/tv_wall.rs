@@ -268,7 +268,7 @@ pub fn build(
 
         let seen = glance.hosts.get(&host).unwrap_or(&empty);
         let focuses = read_focuses(seen, profile, privacy, &host, default, salt, &hosts.repos);
-        let jobs = read_jobs(&seen.jobs, level, &host, salt);
+        let jobs = read_jobs(&seen.jobs, level, &host, salt, &hosts.repos);
         mother.running += jobs.running;
         mother.awaiting += jobs.awaiting;
         mother.failed += jobs.failed;
@@ -430,7 +430,13 @@ struct JobColumn {
     rows: Vec<JobRow>,
 }
 
-fn read_jobs(jobs: &[JobGlance], level: Level, host: &str, salt: &[u8]) -> JobColumn {
+fn read_jobs(
+    jobs: &[JobGlance],
+    level: Level,
+    host: &str,
+    salt: &[u8],
+    repos: &RepoRule,
+) -> JobColumn {
     let mut out = JobColumn {
         running: 0,
         awaiting: 0,
@@ -453,7 +459,8 @@ fn read_jobs(jobs: &[JobGlance], level: Level, host: &str, salt: &[u8]) -> JobCo
             }
             JobClass::Other => continue,
         };
-        if level >= Level::Names {
+        // A PHI or work job is counted, never named.
+        if level >= Level::Names && repos.job_shown(&j.job) {
             out.rows.push(job_row(j, state, level, host, salt));
         }
     }
@@ -513,16 +520,16 @@ fn tile_of(
         FocusState::Idle => return None,
     };
     let who = agent_name(focus.agent);
-    let repo = focus
-        .meta
-        .as_ref()
-        .and_then(|m| repos.shown(m))
-        .and_then(|r| disclosable_text(r, NAME_MAX_CHARS));
+    let shown = focus.meta.as_ref().and_then(|m| repos.shown(m));
+    let repo_shown = shown.is_some();
+    let repo = shown.and_then(|r| disclosable_text(r, NAME_MAX_CHARS));
     let name = match repo {
         Some(repo) => format!("{who} in {repo}"),
         None => who.to_string(),
     };
-    let details = level >= Level::Details;
+    // The label and summary can carry what the repo name is withheld for (a
+    // ticket key, a doc title, the repo name itself): they follow it.
+    let details = level >= Level::Details && repo_shown;
     let text = |pick: fn(&FocusMeta) -> Option<&str>| {
         focus
             .meta

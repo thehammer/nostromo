@@ -265,15 +265,26 @@ impl PhiScope {
             o.focus
                 .as_deref()
                 .is_some_and(|t| !self.known.contains_key(t) || self.phi.contains(t))
-                || o.focus_name.as_deref().is_some_and(|n| self.name_is_phi(n))
         });
+        self.job_text_is_phi(job) || origin_phi
+    }
+
+    /// The registry-free half of [`PhiScope::job_is_phi`]: the job's repo, plan
+    /// path, pull-request URL or the name of the focus that queued it. For a
+    /// surface with no focus registry (the TV wall), which cannot tell whether
+    /// a queuing focus's tag is known.
+    pub(crate) fn job_text_is_phi(&self, job: &crate::mother::MotherJob) -> bool {
         self.path_is_phi(&job.repo)
             || job
                 .plan_path
                 .as_deref()
                 .is_some_and(|p| self.path_is_phi(p))
             || job.pr_url.as_deref().is_some_and(|u| self.path_is_phi(u))
-            || origin_phi
+            || job
+                .origin
+                .as_ref()
+                .and_then(|o| o.focus_name.as_deref())
+                .is_some_and(|n| self.name_is_phi(n))
     }
 
     /// Is this focus PHI, by its tag in the registry or by its own fields?

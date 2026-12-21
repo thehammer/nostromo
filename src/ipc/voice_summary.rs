@@ -416,8 +416,11 @@ impl World {
         }
         // A focus the view does not list is not one the device may see by name.
         let focus = self.focus(host, tag)?;
-        if let Some(name) = focus.label.as_deref().and_then(|l| spoken(false, l)) {
-            return Some(name);
+        // The label follows the repo name's rule: withheld with it.
+        if self.repos.shown(focus).is_some() {
+            if let Some(name) = focus.label.as_deref().and_then(|l| spoken(false, l)) {
+                return Some(name);
+            }
         }
         let class = agent.unwrap_or_else(|| AgentClass::from_agent_name(&focus.agent_name));
         let who = agent_name(class);
@@ -429,6 +432,9 @@ impl World {
     }
 
     fn job_name(&self, host: &str, job: &MotherJob) -> Option<String> {
+        if !self.repos.job_shown(job) {
+            return None;
+        }
         spoken(self.is_work(host), &job.title)
     }
 

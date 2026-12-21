@@ -141,12 +141,16 @@ on the primary, never from the request. Fields:
   "summary"?}`. `id` is opaque and stable for this TV: HMAC-SHA256 keyed with the
   TV's secret `tile_salt` over `host 0x00 tag`, the first 12 bytes, base64url; never
   the tag. `name` is `<Agent> in <Repo>` (or the agent alone), never the label. The
-  repo is the one rule push uses for a repository name: the focus's `org` must be
-  known and not a work owner (Carefeed is always one; `push.work_owners` adds more),
-  and the repo must not be in `phi_repos`. An unknown or work org, or a PHI repo,
-  gives the agent alone. The voice summary's focus names follow the same rule.
-  `label` and `summary` only when the tile's effective level is Details, exactly as
-  `disclosable_text` produced them. `since_ms` is absent for a focus: the view
+  repo follows push's work-owner and PHI rules for a repository name, but the owner
+  is `FocusMeta.org`, the sidebar org (git remote or user-set), not push's remote
+  owner: it must be known and not a work owner (Carefeed is always one;
+  `push.work_owners` adds more), and the repo must not be in `phi_repos`. An unknown
+  or work org, or a PHI repo, gives the agent alone, and then `label` and `summary`
+  are withheld too (they can carry a ticket key, a doc title or the repo name). The
+  wall relies on profile levels for host choice: a work laptop shows Counts unless
+  the profile lists it. The voice summary's focus names follow the same rule.
+  `label` and `summary` only when the tile's effective level is Details and the repo
+  is shown, exactly as `disclosable_text` produced them. `since_ms` is absent for a focus: the view
   carries no time for a pending approval, a decision or a session problem. A stopped
   session is a problem (`"problem":"stopped"`), as it is red on the Mac. Idle focuses are counted,
   never tiled.
@@ -154,7 +158,11 @@ on the primary, never from the request. Fields:
   "running"|"awaiting"|"failed","name"?,"status_line"?}]}` over shown, online hosts.
   `failed` is a failure in the last 24 hours. A job follows its host's level (Counts:
   counted only; Names: `name`; Details: `status_line`); at most 20 rows, awaiting
-  first. Never a failure reason, a cost, a pull request or a work-derived job.
+  first. Never a failure reason, a cost, a pull request or a work-derived job. A job
+  that is PHI (its repo, plan path, pull-request URL or queuing focus name matches
+  `phi_repos`) or whose pull request's owner is a work owner (or does not parse) is
+  counted only: no `name`, no `status_line`, no row. The voice summary follows the
+  same rule.
 - `privacy: true` in the request lowers every host (and every focus override) to at
   most Counts for that answer. The TV may only ask for less: any value of `privacy`
   that is not `false` or absent is read as `true`, except `null`, which is read as

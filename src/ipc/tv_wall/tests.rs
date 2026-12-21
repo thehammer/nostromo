@@ -1371,7 +1371,8 @@ fn leaky_view(text: bool) -> Vec<Value> {
             "id": format!("job-never-{i}"), "state": "awaiting", "title": title,
             "question": mk("Q", i), "failure_reason": mk("FAIL", i),
             "plan_path": format!("/tmp/x/{}", mk("PLAN", i)),
-            "pr_url": mk("PRURL", i), "adherence_notes": mk("NOTES", i),
+            "pr_url": format!("https://github.com/personal-owner/{}/pull/1", mk("PRURL", i)),
+            "adherence_notes": mk("NOTES", i),
             "current_activity": mk("CURACT", i), "actual_cost_usd": 7.31994137,
         });
         if text {
@@ -2508,4 +2509,101 @@ fn a_hidden_override_removes_a_fred_focus_from_the_red_count() {
     );
     let w = make(&v, &hs, &p);
     assert_eq!((w.summary.state, w.summary.now), (Dot::Green, 0));
+}
+
+// Bites: a PHI or work-owned job's title or status line reaching the wall; a personal job
+// losing its title; a withheld job not still being counted.
+#[test]
+fn a_phi_or_work_job_is_counted_but_never_named_and_a_personal_job_still_shows() {
+    let job = |id: &str, title: &str, repo: &str, pr: Option<&str>| {
+        let mut j = json!({"id": id, "state": "awaiting", "title": title,
+                           "status_line": format!("{title}-STATUS"), "repo": repo});
+        if let Some(pr) = pr {
+            j["pr_url"] = json!(pr);
+        }
+        j
+    };
+    let jobs = vec![
+        job("j1", "MARK-PHI-REPO", "secret-repo", None),
+        job(
+            "j2",
+            "MARK-PHI-PR",
+            "x",
+            Some("https://github.com/personal/secret-repo/pull/3"),
+        ),
+        job(
+            "j3",
+            "MARK-WORK-OWNER",
+            "x",
+            Some("https://github.com/Acme-Corp/tool/pull/3"),
+        ),
+        job("j4", "MARK-BAD-PR", "x", Some("not a url")),
+        job(
+            "j5",
+            "MARK-PERSONAL",
+            "tool",
+            Some("https://github.com/personal/tool/pull/3"),
+        ),
+    ];
+    let mut hs = repo_states();
+    hs.repos = RepoRule::from_config(&crate::config::PushConfig {
+        work_owners: vec!["Acme-Corp".to_string()],
+        phi_repos: vec!["secret-repo".to_string()],
+        ..Default::default()
+    });
+    let w = make(
+        &[jobs_frame(None, jobs)].into_iter().collect::<Vec<_>>(),
+        &hs,
+        &all_at(Level::Details),
+    );
+    let text = text_of(&w);
+    for never in [
+        "MARK-PHI-REPO",
+        "MARK-PHI-PR",
+        "MARK-WORK-OWNER",
+        "MARK-BAD-PR",
+    ] {
+        assert!(!text.contains(never), "{never}: {text}");
+    }
+    assert!(text.contains("MARK-PERSONAL"), "{text}");
+    assert!(text.contains("MARK-PERSONAL-STATUS"), "{text}");
+    assert_eq!(w.mother.awaiting, 5);
+}
+
+// Bites: a focus's label or summary reaching the wall at Details while its repo name is
+// withheld (work or unknown org, PHI repo); a personal focus losing them.
+#[test]
+fn a_focus_label_and_summary_follow_the_repo_name_rule() {
+    let cases = [
+        (Some("Acme Corp"), "proj-a", false),
+        (None, "proj-b", false),
+        (Some("Personal"), "secret-repo", false),
+        (Some("Personal"), "proj-c", true),
+    ];
+    for (org, project, shown) in cases {
+        let f = with_org(
+            fx(None, "a")
+                .project(project)
+                .label("MARK-LABEL")
+                .summary("MARK-SUMMARY")
+                .working(),
+            org,
+        );
+        let w = make(
+            &view(&[], &[f], vec![]),
+            &repo_states(),
+            &all_at(Level::Details),
+        );
+        let text = text_of(&w);
+        assert_eq!(
+            text.contains("MARK-LABEL"),
+            shown,
+            "{org:?} {project}: {text}"
+        );
+        assert_eq!(
+            text.contains("MARK-SUMMARY"),
+            shown,
+            "{org:?} {project}: {text}"
+        );
+    }
 }

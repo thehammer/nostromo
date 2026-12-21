@@ -30,6 +30,7 @@ use super::stream_json::SessionState;
 use super::uplink::PhiScope;
 use crate::config::PushConfig;
 use crate::mother::MotherJob;
+use crate::push::owner::parse_github_url;
 use crate::push::vocab::{host_label, is_work_owner};
 use crate::push::wire::AgentClass;
 
@@ -131,7 +132,7 @@ pub fn is_sensitive_agent(class: AgentClass) -> bool {
 
 // ── repository names ──────────────────────────────────────────────────────────
 
-/// Which repository names a shared surface may show: the rule push uses. An
+/// Which repository names a shared surface may show: push's work-owner and PHI rules, with the owner read from the focus's `org` (see `docs/device-tv.md`). An
 /// unknown or work owner gives no name ([`is_work_owner`]; Carefeed is always
 /// one), and neither does a PHI repository.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -155,6 +156,21 @@ impl RepoRule {
         }
         let repo = meta.project_name.as_deref()?;
         (!PhiScope::new(self.phi_repos.clone()).name_is_phi(repo)).then_some(repo)
+    }
+
+    /// May a shared surface show this Mother job's title and status line? Not
+    /// when the job is PHI by its repo, plan path, pull-request URL or queuing
+    /// focus name ([`PhiScope::job_text_is_phi`]), nor when its pull request's
+    /// owner is a work owner (a pull-request URL that does not parse counts as
+    /// one). A job with no pull request is judged by the PHI check alone.
+    pub fn job_shown(&self, job: &MotherJob) -> bool {
+        if PhiScope::new(self.phi_repos.clone()).job_text_is_phi(job) {
+            return false;
+        }
+        job.pr_url.as_deref().is_none_or(|url| {
+            let owner = parse_github_url(url).map(|r| r.owner);
+            !is_work_owner(owner.as_deref(), &self.work_owners)
+        })
     }
 }
 

@@ -1527,3 +1527,33 @@ fn a_focus_name_carries_its_repo_only_for_a_known_personal_owner_and_never_a_phi
         );
     }
 }
+
+// Bites: a work-owned PR's job title, or a work-org focus's label, being spoken on a personal host.
+#[test]
+fn a_work_owned_job_and_a_work_org_focus_label_are_not_spoken() {
+    let mut focus = focuses(Some("kobe"), &[("cody-1", Some("MARK-LABEL"))]);
+    focus["focuses"][0]["org"] = json!("Carefeed");
+    let mut work_job = held_job("job-1", "MARK-WORK-TITLE", "user", "2026-12-14T09:00:00Z");
+    work_job["pr_url"] = json!("https://github.com/Carefeed/tool/pull/1");
+    let mut own_job = held_job("job-2", "MARK-OWN-TITLE", "user", "2026-12-14T09:00:00Z");
+    own_job["pr_url"] = json!("https://github.com/personal/tool/pull/1");
+    let view = vec![
+        hosts(&[("kobe", "personal")]),
+        focus,
+        approval_pending(Some("kobe"), "cody-1", 1),
+        jobs(Some("kobe"), vec![work_job, own_job]),
+    ];
+    let s = summarize(
+        &view,
+        Some(waiting(vec![
+            w_approval("kobe", "cody-1", AgentClass::Claudia, Some(at(10, 0)), 1),
+            w_mother("kobe", "job-1", "user", Some(at(9, 0))),
+            w_mother("kobe", "job-2", "user", Some(at(9, 0))),
+        ])),
+    );
+    let text = serde_json::to_string(&s).unwrap();
+    for never in ["MARK-LABEL", "MARK-WORK-TITLE"] {
+        assert!(!text.contains(never), "{never}: {text}");
+    }
+    assert!(text.contains("MARK-OWN-TITLE"), "{text}");
+}
