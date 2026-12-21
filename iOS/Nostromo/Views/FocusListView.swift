@@ -3,12 +3,12 @@
 // Shows the focuses of every Mac in the selected scope: the primary's first, then each satellite's
 // (W11 slice 2), each grouped by org with live state badges joined to session state by tag. Tapping
 // a personal focus (the paired machine's or a personal Mac's) opens the one focus screen
-// (`FocusScreen`); a focus on a work Mac (or one of unknown egress) opens a small card that says to
+// (`FocusScreen`, pushed onto the Sessions tab's own stack); a focus on a work Mac (or one of unknown egress) opens a small card that says to
 // open it on that Mac; a built-in opens nothing. `FocusEntry` decides. Everything is keyed by (host, tag).
 //
 // The Sessions tab is the home of a session that needs the operator (`TabBadges.home`): its row says
 // "Decision waiting" or the approval count, and carries an Answer button when this phone may answer
-// (`SessionNeedsYou`). A needing item that matches no row is listed under "Also needs you", never dropped.
+// (`SessionNeedsYou`); Answer opens the approval on this tab's own stack. A needing item that matches no row is listed under "Also needs you", never dropped.
 
 import SwiftUI
 import NostromoKit
@@ -18,8 +18,9 @@ struct FocusListView: View {
     @EnvironmentObject var session: AppSession
     /// A satellite's focus the operator tapped: read-only, so it opens a small card, not the focus.
     @State private var hostedSelection: HostedFocusSelection?
-    /// A personal focus the operator tapped: opens the one focus screen.
-    @State private var focusScreen: FocusScreenSelection?
+    /// Pushes the one focus screen onto the Sessions tab's stack (the closure is the tab's, so no path is
+    /// touched in a view).
+    let openFocus: (FocusScreenSelection) -> Void
 
     var body: some View {
         let sections = store.focusSections(primaryName: HostNames.primary)
@@ -44,7 +45,7 @@ struct FocusListView: View {
             HostedFocusSheet(selection: selection)
         }
         .appCover(hostedSelection != nil)
-        .navigationDestination(item: $focusScreen) { selection in
+        .navigationDestination(for: FocusScreenSelection.self) { selection in
             FocusScreen(host: selection.host, tag: selection.tag, label: selection.label, arrival: .sessionsRow)
         }
     }
@@ -163,8 +164,8 @@ struct FocusListView: View {
             switch entry {
             case .focusScreen:
                 Button {
-                    focusScreen = FocusScreenSelection(host: section.host.isPrimary ? nil : section.host.name,
-                                                       tag: meta.tag, label: label)
+                    openFocus(FocusScreenSelection(host: section.host.isPrimary ? nil : section.host.name,
+                                                   tag: meta.tag, label: label))
                 } label: {
                     content
                 }
@@ -364,18 +365,19 @@ private struct FocusRow: View {
     /// one is activity. The colour is the primary label colour (white in dark mode, black in light);
     /// the height carries the meaning.
     private var markerSlot: some View {
-        ZStack(alignment: .leading) {
-            if case .bar(let extent, _) = marker {
-                Capsule()
-                    .fill(Color.primary)
-                    .frame(width: 4)
-                    .frame(maxHeight: .infinity)
-                    .scaleEffect(x: 1, y: extent == .full ? 1 : 0.5, anchor: .center)
+        Color.clear
+            .frame(width: 8)
+            .frame(maxHeight: .infinity)
+            .background(alignment: .leading) {
+                if case .bar(let extent, _) = marker {
+                    Capsule()
+                        .fill(Color.primary)
+                        .frame(width: 4)
+                        .frame(maxHeight: .infinity)
+                        .scaleEffect(x: 1, y: extent == .full ? 1 : 0.5, anchor: .center)
+                }
             }
-        }
-        .frame(width: 8)
-        .frame(maxHeight: .infinity)
-        .accessibilityHidden(true)
+            .accessibilityHidden(true)
     }
 
     private var rowContent: some View {
@@ -429,14 +431,11 @@ private struct FocusRow: View {
 
     @ViewBuilder
     private var stateBadge: some View {
-        ZStack {
-            Circle()
-                .fill(badgeColor.opacity(0.18))
-                .frame(width: 40, height: 40)
-            Image(systemName: badgeIcon)
-                .font(.system(size: 18, weight: .medium))
-                .foregroundStyle(badgeColor)
-        }
+        Image(systemName: badgeIcon)
+            .font(.system(size: 18, weight: .medium))
+            .foregroundStyle(badgeColor)
+            .frame(width: 40, height: 40)
+            .background(Circle().fill(badgeColor.opacity(0.18)))
     }
 
     private var badgeColor: Color {
@@ -466,7 +465,7 @@ private struct FocusRow: View {
 
 #Preview {
     NavigationStack {
-        FocusListView()
+        FocusListView(openFocus: { _ in })
             .environmentObject({
                 let client = NetworkClient(host: "127.0.0.1", port: 47100)
                 return DaemonStore(client: client)

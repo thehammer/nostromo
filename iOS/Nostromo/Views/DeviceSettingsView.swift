@@ -83,6 +83,8 @@ struct DeviceSettingsView: View {
             } message: {
                 Text("It will forget Nostromo's content and need to pair again.")
             }
+            .appCover(securing != nil)
+            .appCover(confirmUnpair)
         }
     }
 

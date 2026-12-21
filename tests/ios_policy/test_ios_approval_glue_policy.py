@@ -1,4 +1,4 @@
-"""Source policy for the iOS approval glue (device approvals, slice 2c): four scans over the app's sources.
+"""Source policy for the iOS approval glue (device approvals, slice 2c): five scans over the app's sources.
 
 A tapped approval notification only NAVIGATES, and only to a chat the person could open by hand. The
 rules live in Kit's `ApprovalRoute`; the app must not route around them. Checkable as text:
@@ -8,7 +8,13 @@ rules live in Kit's `ApprovalRoute`; the app must not route around them. Checkab
    presents the item sheet itself.
 3. `AppSession` builds its route context only through `ApprovalRoute.Context.make(` (never from raw
    `hostedFocuses` / `store.focuses`) and has no `onPrimary` (no "this one is on the primary" shortcut).
-4. The Queue tab's approval chat opens only `HostedChatView(host: target.host` and never `DynamicFocusView`.
+4. A session's chat is only ever pushed onto the SESSIONS tab's own stack, never the Queue's:
+   a. in `struct SessionsTab` the approval chat opens only `HostedChatView(host: target.host` and never
+      `DynamicFocusView`;
+   b. `struct QueueTab` names no `ApprovalChatTarget`, `HostedChatView(` or `FocusScreen(` at all (the Queue
+      is where Mother jobs live).
+5. `NostromoApp.swift` builds `ApprovalChatTarget(` only inside `apply(` (the one place a route is carried
+   out), and nothing assigns `queuePath = NavigationPath([...])`.
 
 Each check is a plain function over source text returning violations (empty == pass), with a companion
 "bites" test on synthetic input. Comments are stripped first. This suite must never report a skip.
@@ -123,17 +129,65 @@ def session_context_violations(source):
     return violations
 
 
-def queue_chat_violations(source):
-    src = _strip_comments(source)
-    m = re.search(r"struct\s+QueueTab\b[^{]*\{", src)
+def _struct_body(src, name):
+    m = re.search(r"struct\s+%s\b[^{]*\{" % re.escape(name), src)
     if not m:
-        return ["no QueueTab in NostromoApp.swift"]
-    body = _balanced(src, m.end() - 1, "{", "}") or ""
+        return None
+    return _balanced(src, m.end() - 1, "{", "}") or ""
+
+
+def sessions_chat_violations(source):
+    src = _strip_comments(source)
+    body = _struct_body(src, "SessionsTab")
+    if body is None:
+        return ["no SessionsTab in NostromoApp.swift"]
     violations = []
     if "HostedChatView(host: target.host" not in body:
-        violations.append("QueueTab chat does not open HostedChatView(host: target.host")
+        violations.append("SessionsTab chat does not open HostedChatView(host: target.host")
     if re.search(r"\bDynamicFocusView\b", body):
-        violations.append("QueueTab opens DynamicFocusView for an approval target")
+        violations.append("SessionsTab opens DynamicFocusView for an approval target")
+    return violations
+
+
+def queue_no_chat_violations(source):
+    src = _strip_comments(source)
+    body = _struct_body(src, "QueueTab")
+    if body is None:
+        return ["no QueueTab in NostromoApp.swift"]
+    violations = []
+    if re.search(r"\bApprovalChatTarget\b", body):
+        violations.append("QueueTab names ApprovalChatTarget")
+    if re.search(r"\bHostedChatView\s*\(", body):
+        violations.append("QueueTab opens HostedChatView(")
+    if re.search(r"\bFocusScreen\s*\(", body):
+        violations.append("QueueTab opens FocusScreen(")
+    return violations
+
+
+def chat_target_violations(source):
+    src = _strip_comments(source)
+    violations = []
+    apply_bodies = []
+    for m in re.finditer(r"func\s+apply\s*(?:<[^>\n]*>)?\(", src):
+        params = _balanced(src, m.end() - 1) or ""
+        brace = src.find("{", m.end() - 1 + len(params))
+        body_start = brace
+        if brace >= 0:
+            body = _balanced(src, brace, "{", "}")
+            if body is not None:
+                apply_bodies.append((brace, brace + len(body)))
+    if not apply_bodies:
+        violations.append("no func apply( in NostromoApp.swift (the one place a route is carried out)")
+    builds = [m.start() for m in re.finditer(r"\bApprovalChatTarget\s*\(", src)]
+    if apply_bodies and not any(a <= b < z for b in builds for a, z in apply_bodies):
+        violations.append("apply( never builds an ApprovalChatTarget(")
+    for b in builds:
+        if not any(a <= b < z for a, z in apply_bodies):
+            line = src[src.rfind("\n", 0, b) + 1 : src.find("\n", b)]
+            violations.append("ApprovalChatTarget( built outside apply(: " + line.strip())
+    for m in re.finditer(r"\bqueuePath\s*=\s*NavigationPath\(\s*\[", src):
+        line = src[src.rfind("\n", 0, m.start()) + 1 : src.find("\n", m.end())]
+        violations.append("queuePath is seeded with a chat: " + line.strip())
     return violations
 
 
@@ -147,8 +201,14 @@ class ApprovalGluePolicyTests(unittest.TestCase):
     def test_app_session_builds_its_route_context_only_through_the_kit(self):
         self.assertEqual(session_context_violations(_read(APP_SESSION)), [])
 
-    def test_queue_tab_approval_chat_is_always_the_hosted_chat(self):
-        self.assertEqual(queue_chat_violations(_read(APP_MAIN)), [])
+    def test_sessions_tab_approval_chat_is_always_the_hosted_chat(self):
+        self.assertEqual(sessions_chat_violations(_read(APP_MAIN)), [])
+
+    def test_queue_tab_owns_no_session_chat(self):
+        self.assertEqual(queue_no_chat_violations(_read(APP_MAIN)), [])
+
+    def test_an_approval_chat_target_is_built_only_where_a_route_is_applied(self):
+        self.assertEqual(chat_target_violations(_read(APP_MAIN)), [])
 
 
 class ApprovalGluePolicyBiteTests(unittest.TestCase):
@@ -184,11 +244,39 @@ class ApprovalGluePolicyBiteTests(unittest.TestCase):
         self.assertTrue(session_context_violations(ok + "\nlet f = store.hostedFocuses.flatMap { $0 }"))
         self.assertTrue(session_context_violations("let c = 1"))
 
-    def test_queue_chat_bites(self):
-        ok = "struct QueueTab: View { func chat(_ target: T) -> some View { HostedChatView(host: target.host, tag: t) } }"
-        self.assertEqual(queue_chat_violations(ok), [])
-        self.assertTrue(queue_chat_violations(ok.replace("HostedChatView(host: target.host", "HostedChatView(host: h")))
-        self.assertTrue(queue_chat_violations(ok.replace("} }", "DynamicFocusView(tag: t) } }")))
+    def test_sessions_chat_bites(self):
+        ok = "struct SessionsTab: View { func chat(_ target: T) -> some View { HostedChatView(host: target.host, tag: t) } }"
+        self.assertEqual(sessions_chat_violations(ok), [])
+        self.assertTrue(sessions_chat_violations(ok.replace("HostedChatView(host: target.host", "HostedChatView(host: h")))
+        self.assertTrue(sessions_chat_violations(ok.replace("} }", "DynamicFocusView(tag: t) } }")))
+        self.assertTrue(sessions_chat_violations("struct QueueTab: View { HostedChatView(host: target.host, tag: t) }"))
+        self.assertTrue(sessions_chat_violations("// struct SessionsTab: View { HostedChatView(host: target.host) }"))
+
+    def test_queue_no_chat_bites(self):
+        ok = "struct QueueTab: View { var body: some View { MotherQueueView() } }\nstruct SessionsTab: View { HostedChatView(host: target.host, tag: t) }"
+        self.assertEqual(queue_no_chat_violations(ok), [])
+        for named in ("ApprovalChatTarget", "HostedChatView(host: h, tag: t)", "FocusScreen(tag: t)"):
+            bad = ok.replace("MotherQueueView()", "MotherQueueView().navigationDestination(for: " + named + ")")
+            self.assertTrue(queue_no_chat_violations(bad), named)
+        self.assertTrue(queue_no_chat_violations("struct SessionsTab: View {}"))
+
+    def test_chat_target_bites(self):
+        ok = ("struct ApprovalChatTarget: Hashable { let host: String }\n"
+              "struct ContentView: View {\n"
+              "    private func apply(_ route: TabRoute) {\n"
+              "        sessionsPath = NavigationPath([ApprovalChatTarget(host: h)])\n"
+              "    }\n"
+              "}")
+        self.assertEqual(chat_target_violations(ok), [])
+        outside = ok.replace("    }\n}", "    }\n    private func open() { x = ApprovalChatTarget(host: h) }\n}")
+        self.assertTrue(chat_target_violations(outside))
+        self.assertTrue(chat_target_violations(ok + "\nlet t = ApprovalChatTarget(host: h)"))
+        self.assertTrue(chat_target_violations(ok.replace("sessionsPath =", "queuePath =")))
+        self.assertTrue(chat_target_violations(ok + "\nfunc f() { queuePath = NavigationPath([x]) }"))
+        self.assertTrue(chat_target_violations(ok.replace("func apply(", "func carryOut(")))
+        self.assertTrue(chat_target_violations(ok.replace("ApprovalChatTarget(host: h)", "x")))
+        self.assertTrue(chat_target_violations(ok.replace("    }\n}", "    }\n}") + "\n// apply( builds it"
+                                               + "\nfunc g() { queuePath = NavigationPath([ApprovalChatTarget(host: h)]) }"))
 
 
 if __name__ == "__main__":

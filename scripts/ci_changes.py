@@ -300,6 +300,8 @@ _KIT_READS_FROM_APPS = frozenset(
         "iOS/Nostromo/Views/ApprovalCardView.swift",  # ApprovalBidiTests: no request text drawn unforced
         "iOS/Nostromo/Views/ApprovalReaderView.swift",  # ApprovalBidiTests
         "iOS/NostromoTV",  # TvOSSurfaceTests: scans this whole directory (the TV target) for senders
+        "iOS/Nostromo/Views/HostedChatView.swift",  # ComposerDraftIsolationTests: source-scan guard
+        "iOS/Nostromo/Views/HostedChatComposer.swift",  # ComposerDraftIsolationTests
     )
 )
 # Rust files a Kit test reads by path, to pin the phone's rules against the daemon's

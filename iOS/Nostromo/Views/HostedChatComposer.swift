@@ -17,6 +17,8 @@ import GameController
 
 struct HostedChatComposer: View {
     @ObservedObject var actions: HostedChatActions
+    /// Only this view observes the draft, so typing does not redraw the chat above.
+    @ObservedObject var draft: ComposerDraft
     let host: String
     /// What the host last said it may do with content: pictures are offered only on a personal one.
     let hostEgress: HostEgress?
@@ -34,7 +36,7 @@ struct HostedChatComposer: View {
     @State private var attachNotice: String?
 
     var body: some View {
-        let sendEnabled = ComposerRules.sendEnabled(draft: actions.draft,
+        let sendEnabled = ComposerRules.sendEnabled(draft: draft.text,
                                                     hasImages: !actions.imageTray.isEmpty,
                                                     picturesSendable: actions.trayProblem == nil,
                                                     sendInFlight: actions.sendInFlight,
@@ -47,12 +49,12 @@ struct HostedChatComposer: View {
             HStack(alignment: .bottom, spacing: 8) {
                 ComposerAttachButton(actions: actions, hostEgress: hostEgress, notice: $attachNotice)
                     .disabled(suspended)
-                TextField("Message", text: $actions.draft, axis: .vertical)
+                TextField("Message", text: $draft.text, axis: .vertical)
                     .lineLimit(1...6)
                     .textFieldStyle(.roundedBorder)
                     .focused($focused)
                 Button {
-                    _ = actions.send(text: actions.draft)
+                    _ = actions.send(text: draft.text)
                 } label: {
                     Label("Send", systemImage: "arrow.up.circle.fill")
                         .labelStyle(.iconOnly)
