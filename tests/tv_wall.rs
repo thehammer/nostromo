@@ -180,20 +180,29 @@ fn from_json(v: Value) -> ServerMsg {
     serde_json::from_value(v).expect("a ServerMsg")
 }
 
+/// The owner the fixtures' repository has: not a work owner, so a shared surface
+/// may name the repository.
+const PERSONAL_ORG: &str = "someone-personal";
+
 /// A focus a personal satellite may publish (no label, summary or path: the
-/// network filter admits nothing else from a host).
-fn plain_focus(tag: &str, project: &str) -> FocusMeta {
+/// network filter admits nothing else from a host). `org` is the repository's
+/// owner; a shared surface names the repository only for a personal one.
+fn focus_owned_by(tag: &str, project: &str, org: Option<&str>) -> FocusMeta {
     serde_json::from_value(json!({
         "tag": tag, "agent_name": "cody", "display_name": "Cody in Somewhere Else",
-        "project_name": project, "is_built_in": false,
+        "project_name": project, "is_built_in": false, "org": org,
     }))
     .expect("a FocusMeta")
 }
 
 async fn publish_focus(sat: &mut RawSat, tag: &str, project: &str) {
+    publish_focus_owned_by(sat, tag, project, Some(PERSONAL_ORG)).await;
+}
+
+async fn publish_focus_owned_by(sat: &mut RawSat, tag: &str, project: &str, org: Option<&str>) {
     let host = sat.name.clone();
     sat.publish(ServerMsg::FocusRegistryUpdated {
-        focuses: vec![plain_focus(tag, project)],
+        focuses: vec![focus_owned_by(tag, project, org)],
         host: Some(host),
     })
     .await;
@@ -700,6 +709,51 @@ async fn a_satellite_that_joins_after_the_tv_paired_is_a_counts_column_that_says
     assert_eq!(primary(&body)["level"], "names");
 }
 
+// Bites: a shared surface naming the repository of a focus whose owner is a work owner or
+// unknown (the name would leave the work org's boundary).
+#[tokio::test]
+async fn a_focus_owned_by_a_work_or_unknown_org_is_not_named_with_its_repository() {
+    for org in [Some("carefeed"), Some("Carefeed"), None] {
+        let rig = Rig::new().await;
+        rig.hub.set_tv_names_hosts(vec!["host-b".into()]);
+        let mut sat = RawSat::connect(&rig, "host-b", Egress::Personal).await;
+        publish_focus_owned_by(&mut sat, "cody-1", "Project One", org).await;
+        let tv = new_tv(&rig, "Living Room");
+        let resp = ask(rig.ws_port, &tv.token, &json!({})).await;
+        assert_eq!(resp.status, 200, "{}", resp.text());
+        assert!(
+            !resp.text().contains("Project One"),
+            "{org:?}: the repository reached the TV: {}",
+            resp.text()
+        );
+    }
+}
+
+// Bites: a shared surface listing a job whose pull request a work owner holds, or whose URL
+// does not parse (the title would leave the work org's boundary).
+#[tokio::test]
+async fn a_job_with_a_work_owned_or_unparseable_pull_request_is_not_listed() {
+    for url in ["https://github.com/carefeed/some-repo/pull/1", "not a url"] {
+        let rig = Rig::new().await;
+        rig.hub.set_tv_names_hosts(vec!["host-b".into()]);
+        let mut sat = RawSat::connect(&rig, "host-b", Egress::Personal).await;
+        sat.publish(from_json(json!({
+            "type": "mother_jobs", "host": "host-b",
+            "jobs": [{"id": "job-1", "state": "awaiting", "title": "Port the importer",
+                      "pr_url": url, "activity": "gate_hold"}],
+        })))
+        .await;
+        let tv = new_tv(&rig, "Living Room");
+        let resp = ask(rig.ws_port, &tv.token, &json!({})).await;
+        assert_eq!(resp.status, 200, "{}", resp.text());
+        assert!(
+            !resp.text().contains("Port the importer"),
+            "{url}: the title reached the TV: {}",
+            resp.text()
+        );
+    }
+}
+
 // Bites: names_hosts not read for the TV route, or a named host's tile and job not naming
 // what the satellite said ("<Agent> in <Project>", the job's title) and nothing else.
 #[tokio::test]
@@ -1036,13 +1090,25 @@ const M_QUESTION: &str = "MARK-JOB-QUESTION-5a60";
 const M_FAILURE: &str = "MARK-JOB-FAILURE-b813";
 const M_PLAN: &str = "MARK-JOB-PLAN-27ee";
 const M_NOTES: &str = "MARK-JOB-NOTES-0f35";
-const M_PRURL: &str = "MARK-JOB-PRURL-c9a4";
+// A pull-request URL a personal owner holds (a shared surface withholds a job whose URL is
+// a work owner's or does not parse), carrying the marker in its repository segment.
+const M_PRURL_MARK: &str = "MARK-JOB-PRURL-c9a4";
+const M_PRURL: &str = "https://github.com/someone-personal/MARK-JOB-PRURL-c9a4/pull/1";
 const M_PATH: &str = "MARK-FOCUS-PATH-68b1";
 const M_LABEL: &str = "MARK-FOCUS-LABEL-d3f0";
 const M_SUMMARY: &str = "MARK-FOCUS-SUMMARY-7712";
 const M_COMMAND: &str = "MARK-APPROVAL-COMMAND-a5e9";
 const MARKERS: &[&str] = &[
-    M_DECISION, M_OPTION, M_QUESTION, M_FAILURE, M_PLAN, M_NOTES, M_PRURL, M_PATH, M_COMMAND,
+    M_DECISION,
+    M_OPTION,
+    M_QUESTION,
+    M_FAILURE,
+    M_PLAN,
+    M_NOTES,
+    M_PRURL,
+    M_PRURL_MARK,
+    M_PATH,
+    M_COMMAND,
 ];
 
 /// What a personal satellite and the primary itself feed a view with, every

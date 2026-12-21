@@ -128,6 +128,11 @@ fn norm(name: &str) -> String {
 }
 
 impl PhiScope {
+    /// The protected repositories this scope judges by, normalised.
+    pub fn repos(&self) -> &[String] {
+        &self.repos
+    }
+
     pub fn new(repos: Vec<String>) -> Self {
         Self {
             repos: repos.iter().map(|r| norm(r)).collect(),

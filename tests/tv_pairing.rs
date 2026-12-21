@@ -2413,9 +2413,10 @@ async fn without_yes_the_question_is_the_only_thing_said_before_the_answer() {
 
 // Bites: an approved request that expires uncollected leaving its record active (a device
 // with a token nobody holds, listed as a paired Apple TV for ever), or revoking it as the
-// device itself rather than the operator.
+// device itself, or attributing the revoke to the operator, who did not do it (it is the
+// system's).
 #[tokio::test]
-async fn an_approval_the_tv_never_collects_is_revoked_by_the_operator_when_the_request_expires() {
+async fn an_approval_the_tv_never_collects_is_revoked_by_the_system_when_the_request_expires() {
     let rig = Rig::with_ttl(Duration::from_millis(1_200)).await;
     let mut admin = admin(&rig).await;
     let ask = start(&rig, Some("Living Room")).await;
@@ -2431,7 +2432,7 @@ async fn an_approval_the_tv_never_collects_is_revoked_by_the_operator_when_the_r
     })
     .await;
     let record = record_of(&rig, &device_id);
-    assert_eq!(record.revoked_by, Some(RevokedBy::Operator));
+    assert_eq!(record.revoked_by, Some(RevokedBy::System));
 
     // The approver's device list is told (the Mac app drops the row), and `device list`
     // shows it as revoked, not active.
@@ -2535,7 +2536,7 @@ async fn an_approval_whose_answer_could_not_be_written_to_the_tv_is_revoked() {
     .await;
     assert_eq!(
         record_of(&rig, &device_id).revoked_by,
-        Some(RevokedBy::Operator)
+        Some(RevokedBy::System)
     );
     // The request was closed by that poll: the TV cannot collect it again.
     let again = poll(&rig, &ask).await;

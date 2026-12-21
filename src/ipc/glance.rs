@@ -135,17 +135,26 @@ pub fn is_sensitive_agent(class: AgentClass) -> bool {
 /// Which repository names a shared surface may show: push's work-owner and PHI rules, with the owner read from the focus's `org` (see `docs/device-tv.md`). An
 /// unknown or work owner gives no name ([`is_work_owner`]; Carefeed is always
 /// one), and neither does a PHI repository.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct RepoRule {
     work_owners: Vec<String>,
-    phi_repos: Vec<String>,
+    phi: PhiScope,
 }
+
+/// Two rules are equal when they name the same work owners and PHI repositories.
+impl PartialEq for RepoRule {
+    fn eq(&self, other: &Self) -> bool {
+        self.work_owners == other.work_owners && self.phi.repos() == other.phi.repos()
+    }
+}
+
+impl Eq for RepoRule {}
 
 impl RepoRule {
     pub fn from_config(cfg: &PushConfig) -> Self {
         Self {
             work_owners: cfg.resolved_work_owners(),
-            phi_repos: cfg.resolved_phi_repos(),
+            phi: PhiScope::new(cfg.resolved_phi_repos()),
         }
     }
 
@@ -155,7 +164,7 @@ impl RepoRule {
             return None;
         }
         let repo = meta.project_name.as_deref()?;
-        (!PhiScope::new(self.phi_repos.clone()).name_is_phi(repo)).then_some(repo)
+        (!self.phi.name_is_phi(repo)).then_some(repo)
     }
 
     /// May a shared surface show this Mother job's title and status line? Not
@@ -164,7 +173,7 @@ impl RepoRule {
     /// owner is a work owner (a pull-request URL that does not parse counts as
     /// one). A job with no pull request is judged by the PHI check alone.
     pub fn job_shown(&self, job: &MotherJob) -> bool {
-        if PhiScope::new(self.phi_repos.clone()).job_text_is_phi(job) {
+        if self.phi.job_text_is_phi(job) {
             return false;
         }
         job.pr_url.as_deref().is_none_or(|url| {

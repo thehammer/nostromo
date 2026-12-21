@@ -715,8 +715,8 @@ fn from_json(v: Value) -> ServerMsg {
 
 fn focus_meta(tag: &str, label: &str, summary: &str, path: &str) -> FocusMeta {
     serde_json::from_value(json!({
-        "tag": tag, "agent_name": "cody", "display_name": "Cody in Admin Portal",
-        "project_name": "Admin Portal", "is_built_in": false, "label": label,
+        "tag": tag, "agent_name": "cody", "display_name": "Cody in Project One",
+        "project_name": "Project One", "org": "someone-personal", "is_built_in": false, "label": label,
         "session_summary": summary, "project_path": path,
     }))
     .expect("a FocusMeta")
@@ -815,8 +815,8 @@ async fn estate() -> Estate {
     // leaves alone (no label, summary or path): anything else is not admitted.
     kobe.publish(ServerMsg::FocusRegistryUpdated {
         focuses: vec![serde_json::from_value(json!({
-            "tag": waiting::TAG, "display_name": "Cody in Admin Portal", "agent_name": "cody",
-            "project_name": "Admin Portal", "is_built_in": false,
+            "tag": waiting::TAG, "display_name": "Cody in Project One", "agent_name": "cody",
+            "project_name": "Project One", "org": "someone-personal", "is_built_in": false,
         }))
         .expect("a FocusMeta")],
         host: Some("kobe".into()),
@@ -941,7 +941,7 @@ async fn the_real_route_gives_a_phone_that_may_answer_its_approvals_as_named_now
         .iter()
         .find(|i| i["host"] == "kobe" && i["kind"] == "approval")
         .unwrap_or_else(|| panic!("kobe's approval: {body}"));
-    assert_eq!(kobe["name"], "Claudia in Admin Portal");
+    assert_eq!(kobe["name"], "Claudia in Project One");
     assert_eq!(kobe["approvals"], 2);
     assert_eq!(kobe["work"], false);
     assert_eq!(kobe["agent"], "claudia");
@@ -1020,8 +1020,8 @@ async fn without_a_push_engine_the_badge_is_null_and_the_view_alone_gives_the_gr
     kobe.publish(ServerMsg::FocusRegistryUpdated {
         // Only a focus the network filter leaves alone is admitted from a host.
         focuses: vec![serde_json::from_value(json!({
-            "tag": "cody-1", "display_name": "Cody in Admin Portal", "agent_name": "cody",
-            "project_name": "Admin Portal", "is_built_in": false,
+            "tag": "cody-1", "display_name": "Cody in Project One", "agent_name": "cody",
+            "project_name": "Project One", "org": "someone-personal", "is_built_in": false,
         }))
         .expect("a FocusMeta")],
         host: Some("kobe".into()),
@@ -1080,7 +1080,7 @@ async fn without_a_push_engine_the_badge_is_null_and_the_view_alone_gives_the_gr
         .unwrap()
         .iter()
         .any(|i| i["host"] == "kobe"
-            && i["name"] == "A session in Admin Portal"
+            && i["name"] == "A session in Project One"
             && i["approvals"] == 2));
     // (A satellite's decision is not part of a phone's replay, so the
     // decisions group is built from decision frames in the unit tests.)
