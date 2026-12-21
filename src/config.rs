@@ -534,6 +534,19 @@ pub struct DevicesConfig {
     /// other value is **on** with a startup error (a security switch fails
     /// safe). Read once at startup. See `docs/device-tls.md`.
     pub require_tls: RequireTls,
+    /// `[devices.tv]`: how the Apple TV wall treats hosts.
+    pub tv: DevicesTvConfig,
+}
+
+/// `[devices.tv]` in `config.toml` (`docs/device-tv.md` T6).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DevicesTvConfig {
+    /// Satellites whose focus names an Apple TV shows by default (the
+    /// primary's own always are). Every other host, including one first seen
+    /// after a TV paired, shows counts only until a TV's profile says more.
+    /// Default empty.
+    pub names_hosts: Vec<String>,
 }
 
 /// `[devices] require_tls`, failing closed: anything but `true` or `false`

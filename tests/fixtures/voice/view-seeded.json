@@ -131,13 +131,13 @@
       "host": "kobe",
       "focuses": [
         {
-          "tag": "cody-1", "agent_name": "cody", "display_name": "Cody in Admin Portal", "project_name": "Admin Portal",
+          "tag": "cody-1", "agent_name": "cody", "display_name": "Cody in Project One", "project_name": "Project One", "org": "someone-personal",
           "is_built_in": false, "label": "PORT-12",
           "session_summary": "SEED-SUM-a1b2 refactoring the importer",
           "project_path": "/Users/SEED-PATH-5f5f/proj"
         },
         {
-          "tag": "cody-2", "agent_name": "cody", "display_name": "Cody in Exporter", "project_name": "Exporter",
+          "tag": "cody-2", "agent_name": "cody", "display_name": "Cody in Exporter", "project_name": "Exporter", "org": "someone-personal",
           "is_built_in": false, "label": "EXPORT-3"
         }
       ]

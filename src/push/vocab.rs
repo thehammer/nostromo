@@ -155,16 +155,20 @@ pub fn shown_repo<'a>(
     if ctx.hosts.get(host).copied().unwrap_or_default() != HostClass::Personal {
         return None;
     }
-    let owner = owner?;
-    if ctx
-        .work_owners
-        .iter()
-        .any(|w| w.eq_ignore_ascii_case(owner))
-    {
+    if is_work_owner(owner, ctx.work_owners) {
         return None;
     }
     let repo = repo?;
     valid_repo_name(repo).then_some(repo)
+}
+
+/// Is `owner` a work owner? An unknown owner counts as one: a repository whose
+/// owner is not known is never named. The owner half of [`shown_repo`].
+pub(crate) fn is_work_owner(owner: Option<&str>, work_owners: &[String]) -> bool {
+    match owner {
+        Some(owner) => work_owners.iter().any(|w| w.eq_ignore_ascii_case(owner)),
+        None => true,
+    }
 }
 
 /// Does `repo` have the shape a notification may show (1 to 40 letters,

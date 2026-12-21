@@ -768,6 +768,11 @@ impl PushEngine {
             .collect()
     }
 
+    /// Which repository names a shared surface may show, from the current config.
+    pub fn repo_rule(&self) -> crate::ipc::glance::RepoRule {
+        crate::ipc::glance::RepoRule::from_config(&(self.config)())
+    }
+
     /// The primary's own host label, as its items carry it.
     pub fn local_host(&self) -> &str {
         &self.local_host

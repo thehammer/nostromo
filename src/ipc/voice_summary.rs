@@ -11,10 +11,9 @@ use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::focus_activity::ProblemKind;
+use super::glance::{self, list, str_of, JobClass, Problem, RepoRule};
 use super::peer::disclosable_text;
 use super::protocol::{FocusMeta, SessionInfo};
-use super::stream_json::SessionState;
 use crate::mother::MotherJob;
 use crate::push::items::mother_items;
 use crate::push::vocab::{agent_name, host_label};
@@ -158,7 +157,30 @@ pub fn build(
     day_start_ms: Option<i64>,
     now: DateTime<Utc>,
 ) -> VoiceSummary {
-    let world = World::read(view, local_host);
+    build_with(
+        view,
+        waiting,
+        registry_satellites,
+        local_host,
+        day_start_ms,
+        now,
+        RepoRule::default(),
+    )
+}
+
+/// [`build`] with the repository-name rule the daemon's config gives: a focus
+/// name carries its repository only when `repos` allows it.
+pub fn build_with(
+    view: &[Value],
+    waiting: Option<VoiceWaiting>,
+    registry_satellites: &[RegistrySatellite],
+    local_host: &str,
+    day_start_ms: Option<i64>,
+    now: DateTime<Utc>,
+    repos: RepoRule,
+) -> VoiceSummary {
+    let mut world = World::read(view, local_host);
+    world.repos = repos;
     let day_start = day_start_ms.filter(|ms| *ms >= 0).map_or_else(
         || (now - Duration::hours(24)).timestamp_millis(),
         // A midnight in the future must not empty `failed_today`.
@@ -228,7 +250,9 @@ enum Colour {
 }
 
 /// The one place an item is given its colour: an open decision is purple,
-/// never red.
+/// never red. (The Apple TV wall maps an open decision to *waiting* instead,
+/// TV D5, matching the Mac; the two settled decisions differ on purpose, see
+/// `glance` and `docs/device-tv.md` T6. This mapping stays.)
 fn group_of(kind: ItemKind) -> Colour {
     match kind {
         ItemKind::Approval | ItemKind::SessionProblem => Colour::Red,
@@ -262,10 +286,6 @@ fn agent_code(class: AgentClass) -> &'static str {
     }
 }
 
-fn is_sensitive_agent(class: Option<AgentClass>) -> bool {
-    matches!(class, Some(AgentClass::Fred | AgentClass::Teri))
-}
-
 /// The one place that decides whether text may be spoken as a name: only for
 /// a personal host, and only once it is disclosable (redacted, one line,
 /// bounded).
@@ -285,6 +305,8 @@ fn ms(t: DateTime<Utc>) -> i64 {
 /// What a view says, reduced to the fields the summary names.
 struct World {
     local_host: String,
+    /// Which repository names a focus name may carry.
+    repos: RepoRule,
     /// Connected hosts and whether each is a work host.
     hosts: BTreeMap<String, bool>,
     /// Jobs by host label (the latest frame of each host wins).
@@ -301,6 +323,7 @@ impl World {
     fn read(view: &[Value], local_host: &str) -> Self {
         let mut w = World {
             local_host: host_label(local_host).to_string(),
+            repos: RepoRule::default(),
             hosts: BTreeMap::new(),
             jobs: BTreeMap::new(),
             sessions: BTreeMap::new(),
@@ -393,12 +416,15 @@ impl World {
         }
         // A focus the view does not list is not one the device may see by name.
         let focus = self.focus(host, tag)?;
-        if let Some(name) = focus.label.as_deref().and_then(|l| spoken(false, l)) {
-            return Some(name);
+        // The label follows the repo name's rule: withheld with it.
+        if self.repos.shown(focus).is_some() {
+            if let Some(name) = focus.label.as_deref().and_then(|l| spoken(false, l)) {
+                return Some(name);
+            }
         }
         let class = agent.unwrap_or_else(|| AgentClass::from_agent_name(&focus.agent_name));
         let who = agent_name(class);
-        let repo = focus.project_name.as_deref().and_then(|r| spoken(false, r));
+        let repo = self.repos.shown(focus).and_then(|r| spoken(false, r));
         Some(match repo {
             Some(repo) => format!("{who} in {repo}"),
             None => who.to_string(),
@@ -406,6 +432,9 @@ impl World {
     }
 
     fn job_name(&self, host: &str, job: &MotherJob) -> Option<String> {
+        if !self.repos.job_shown(job) {
+            return None;
+        }
         spoken(self.is_work(host), &job.title)
     }
 
@@ -456,7 +485,7 @@ impl World {
         };
         // An asking agent that is Fred or Teri, or a sensitive focus or job,
         // makes the item private.
-        if (w.sensitive || is_sensitive_agent(w.agent)) && !work {
+        if (w.sensitive || w.agent.is_some_and(glance::is_sensitive_agent)) && !work {
             let mut item = private_item(kind, reason);
             item.since_ms = since_ms;
             return item;
@@ -498,7 +527,7 @@ impl World {
                     continue;
                 };
                 let class = AgentClass::from_agent_name(&s.agent_name);
-                if is_sensitive_agent(Some(class)) {
+                if glance::is_sensitive_agent(class) {
                     out.push(private_item(ItemKind::SessionProblem, reason));
                     continue;
                 }
@@ -522,7 +551,7 @@ impl World {
         self.sessions
             .values()
             .flatten()
-            .filter(|s| s.state == SessionState::MidTurn)
+            .filter(|s| glance::is_mid_turn(s))
             .count()
     }
 
@@ -545,10 +574,10 @@ impl World {
                     reason: mother_reason_code(j).to_string(),
                     since_ms: since.map(ms),
                 };
-                if j.is_awaiting() || j.is_held_for_operator() {
-                    held.push(job(j.paused_at));
-                } else if j.is_failed() && j.finished_at.is_some_and(|t| ms(t) >= day_start) {
-                    failed.push(job(j.finished_at));
+                match glance::job_class(j, day_start) {
+                    JobClass::Waiting => held.push(job(j.paused_at)),
+                    JobClass::Failed => failed.push(job(j.finished_at)),
+                    JobClass::Running | JobClass::Other => {}
                 }
             }
         }
@@ -582,23 +611,17 @@ impl World {
     }
 }
 
-/// Why a session is red, if it is: a crash, or a turn that failed.
+/// Why a session is red, if it is: the one rule is `glance::problem_of`.
 fn problem_reason(s: &SessionInfo) -> Option<&'static str> {
-    match (s.state, s.last_problem) {
-        (SessionState::Crashed, _)
-        | (_, Some(ProblemKind::Crashed | ProblemKind::CrashLoopGuard)) => Some("crashed"),
-        (_, Some(ProblemKind::Stopped) | None) => None,
-        (_, Some(_)) => Some("problem"),
-    }
+    glance::problem_of(s).map(|p| match p {
+        Problem::Crashed => "crashed",
+        Problem::Errored | Problem::Held | Problem::NoReply | Problem::Stopped => "problem",
+    })
 }
 
 fn frame_type(frame: &Value) -> Option<&str> {
     let kind = frame.get("type")?.as_str()?;
     VOICE_VIEW_FRAMES.contains(&kind).then_some(kind)
-}
-
-fn str_of<'a>(frame: &'a Value, key: &str) -> Option<&'a str> {
-    frame.get(key)?.as_str()
 }
 
 fn has_remote_host(frame: &Value) -> bool {
@@ -607,19 +630,6 @@ fn has_remote_host(frame: &Value) -> bool {
 
 fn agent_of(frame: &Value) -> Option<AgentClass> {
     serde_json::from_value(frame.get("agent_class")?.clone()).ok()
-}
-
-/// The entries of `frame[key]` that decode; one that does not is skipped.
-fn list<T: serde::de::DeserializeOwned>(frame: &Value, key: &str) -> Vec<T> {
-    frame
-        .get(key)
-        .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(|v| serde_json::from_value(v.clone()).ok())
-                .collect()
-        })
-        .unwrap_or_default()
 }
 
 // ── tests ─────────────────────────────────────────────────────────────────────

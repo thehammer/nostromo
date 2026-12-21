@@ -235,6 +235,7 @@ pub fn format_device_list(
                 let note = match d.revoked_by {
                     Some(RevokedBy::Replaced) => "Replaced by re-pairing".to_string(),
                     Some(RevokedBy::Device) => "Removed from the device".to_string(),
+                    Some(RevokedBy::System) => "Never collected".to_string(),
                     _ => String::new(),
                 };
                 vec![d.name.clone(), kind_name(d).to_string(), when, note]
@@ -519,6 +520,10 @@ fn tv_decision_error_text(error: &str) -> String {
             "No Apple TV is showing that code. Check the code on the TV's screen.".to_string()
         }
         "not_found" => "No Apple TV is asking to pair.".to_string(),
+        "save_failed" => {
+            "Could not save the new device, so nothing was approved. Check the disk and try again."
+                .to_string()
+        }
         other => format!("The daemon refused: {other}."),
     }
 }
@@ -565,7 +570,15 @@ pub async fn approve(
     out: &mut impl Write,
 ) -> Result<i32> {
     let mut rx = client.subscribe();
-    if !yes {
+    if yes {
+        // `--yes` skips the question, never the fingerprint: it is the only
+        // defence against a machine in the middle on first contact.
+        writeln!(
+            out,
+            "Approving without asking. The Apple TV's screen must show Server key {}.",
+            fingerprint.unwrap_or("(not available: this Mac has no TLS key yet)")
+        )?;
+    } else {
         let names: Vec<String> = tv_requests(client, &mut rx)
             .await?
             .into_iter()

@@ -218,6 +218,9 @@ pub enum TvDecisionError {
     Expired,
     /// Requests are open and none has this code (a wrong try).
     WrongCode,
+    /// The code was right but the new device's record could not be saved: the
+    /// request stays open, nothing was approved.
+    SaveFailed,
 }
 
 impl TvDecisionError {
@@ -226,6 +229,7 @@ impl TvDecisionError {
             Self::NotFound => "not_found",
             Self::Expired => "expired",
             Self::WrongCode => "wrong_code",
+            Self::SaveFailed => "save_failed",
         }
     }
 }
@@ -255,6 +259,9 @@ pub struct PairingTable {
     /// Set whenever an Apple TV request opens, closes or expires; the hub
     /// reads and clears it ([`Self::take_tv_changed`]) to tell the approvers.
     tv_changed: bool,
+    /// Devices an approval minted whose request then expired before the TV
+    /// collected its token: the hub revokes them ([`Self::take_tv_orphans`]).
+    tv_orphans: Vec<String>,
 }
 
 impl Default for PairingTable {
@@ -284,6 +291,7 @@ impl PairingTable {
             tombstones: Vec::new(),
             tv_gone: Vec::new(),
             tv_changed: false,
+            tv_orphans: Vec::new(),
         }
     }
 
@@ -488,6 +496,9 @@ impl PairingTable {
             if let Some(tv) = &o.tv {
                 self.tv_gone.push((o.id.clone(), tv.poll_secret_hash, now));
                 self.tv_changed = true;
+                if let TvState::Approved { device_id, .. } = &tv.state {
+                    self.tv_orphans.push(device_id.clone());
+                }
             }
             o.finish(PairOutcomeKind::Expired, None);
         }
@@ -587,7 +598,7 @@ impl PairingTable {
             return Err(TvDecisionError::NotFound);
         };
         let name = tv.name.clone();
-        let (device_id, token) = mint(&name).ok_or(TvDecisionError::NotFound)?;
+        let (device_id, token) = mint(&name).ok_or(TvDecisionError::SaveFailed)?;
         tv.state = TvState::Approved {
             device_id: device_id.clone(),
             token,
@@ -635,6 +646,12 @@ impl PairingTable {
         };
         self.open.remove(i);
         decided
+    }
+
+    /// The devices of approved requests that expired uncollected since the last
+    /// call: their records exist with a token nobody holds.
+    pub fn take_tv_orphans(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.tv_orphans)
     }
 
     /// Did an Apple TV request open, close or expire since the last call?
@@ -1626,7 +1643,11 @@ mod tests {
     fn an_approval_whose_record_could_not_be_saved_leaves_the_request_open_and_the_tv_unpaired() {
         let (mut table, now) = tv_table();
         let ask = table.start_tv("Living Room", now).unwrap();
-        assert!(table.approve_tv(&ask.code, now, |_| None).is_err());
+        assert_eq!(
+            table.approve_tv(&ask.code, now, |_| None),
+            Err(TvDecisionError::SaveFailed),
+            "the refusal says the record was not saved, not that no request is open"
+        );
         assert_eq!(
             table.poll_tv(&ask.pairing_id, &ask.poll_secret, now),
             TvPoll::Pending
@@ -1635,6 +1656,119 @@ mod tests {
             table.approve_tv(&ask.code, now, mint_ok).is_ok(),
             "it can be tried again"
         );
+    }
+
+    // Bites: a failed save being reported under another name (the approver would be told
+    // "no Apple TV is asking to pair" when the disk is the trouble), or the name changing.
+    #[test]
+    fn a_failed_save_has_its_own_wire_name_distinct_from_every_other_refusal() {
+        let names: Vec<&str> = [
+            TvDecisionError::NotFound,
+            TvDecisionError::Expired,
+            TvDecisionError::WrongCode,
+            TvDecisionError::SaveFailed,
+        ]
+        .into_iter()
+        .map(TvDecisionError::as_str)
+        .collect();
+        assert_eq!(names, ["not_found", "expired", "wrong_code", "save_failed"]);
+    }
+
+    // Bites: an approved request that expires uncollected leaving no trace for the hub to
+    // revoke (a device record whose token nobody holds stays active forever).
+    #[test]
+    fn an_approved_request_that_expires_uncollected_hands_its_device_to_the_hub_once() {
+        let (mut table, now) = tv_table();
+        let ask = table.start_tv("Living Room", now).unwrap();
+        let (device_id, _) = table.approve_tv(&ask.code, now, mint_ok).unwrap();
+        assert!(
+            table.take_tv_orphans().is_empty(),
+            "an approval waiting for its TV is not an orphan yet"
+        );
+        table.sweep(now + Duration::from_secs(299));
+        assert!(
+            table.take_tv_orphans().is_empty(),
+            "still within its lifetime"
+        );
+
+        table.sweep(now + Duration::from_secs(301));
+        assert_eq!(table.take_tv_orphans(), [device_id]);
+        assert!(table.take_tv_orphans().is_empty(), "handed over once");
+        // The TV, late, hears expired and never gets the token.
+        assert_eq!(
+            table.poll_tv(
+                &ask.pairing_id,
+                &ask.poll_secret,
+                now + Duration::from_secs(302)
+            ),
+            TvPoll::Expired
+        );
+    }
+
+    // Bites: only an explicit sweep noticing the orphan (a poll or an approver's question
+    // that happens to expire the request must hand the device over as well).
+    #[test]
+    fn an_orphan_is_handed_over_when_the_late_poll_is_what_expires_the_request() {
+        let (mut table, now) = tv_table();
+        let ask = table.start_tv("Living Room", now).unwrap();
+        let (device_id, _) = table.approve_tv(&ask.code, now, mint_ok).unwrap();
+        let later = now + Duration::from_secs(301);
+        assert_eq!(
+            table.poll_tv(&ask.pairing_id, &ask.poll_secret, later),
+            TvPoll::Expired
+        );
+        assert_eq!(table.take_tv_orphans(), [device_id]);
+    }
+
+    // Bites: revoking a device whose TV did collect its token (the TV would be unpaired a
+    // moment after it was paired).
+    #[test]
+    fn a_collected_approval_is_never_an_orphan() {
+        let (mut table, now) = tv_table();
+        let ask = table.start_tv("Living Room", now).unwrap();
+        let (device_id, _) = table.approve_tv(&ask.code, now, mint_ok).unwrap();
+        match table.poll_tv(&ask.pairing_id, &ask.poll_secret, now) {
+            TvPoll::Approved { device_id: got, .. } => assert_eq!(got, device_id),
+            other => panic!("{other:?}"),
+        }
+        table.sweep(now + Duration::from_secs(600));
+        assert!(table.take_tv_orphans().is_empty());
+    }
+
+    // Bites: a request that never produced a device (pending, denied, or whose save failed)
+    // naming one to revoke.
+    #[test]
+    fn a_request_that_expires_pending_or_denied_or_unsaved_has_no_orphan() {
+        let (mut table, now) = tv_table();
+        let _pending = table.start_tv("Pending", now).unwrap();
+        let denied = table.start_tv("Denied", now).unwrap();
+        table.deny_tv(&denied.code, now).unwrap();
+        let unsaved = table.start_tv("Unsaved", now).unwrap();
+        assert_eq!(
+            table.approve_tv(&unsaved.code, now, |_| None),
+            Err(TvDecisionError::SaveFailed)
+        );
+        table.sweep(now + Duration::from_secs(301));
+        assert!(table.take_tv_orphans().is_empty());
+    }
+
+    // Bites: orphans being attributed to the wrong request (a collected neighbour revoked,
+    // or the uncollected one missed).
+    #[test]
+    fn only_the_uncollected_approval_among_several_is_an_orphan() {
+        let (mut table, now) = tv_table();
+        let a = table.start_tv("Living Room", now).unwrap();
+        let b = table.start_tv("Den", now).unwrap();
+        let _still_pending = table.start_tv("Kitchen", now).unwrap();
+        let (id_a, _) = table.approve_tv(&a.code, now, mint_ok).unwrap();
+        let (id_b, _) = table.approve_tv(&b.code, now, mint_ok).unwrap();
+        assert_ne!(id_a, id_b, "the control needs two different devices");
+        assert!(matches!(
+            table.poll_tv(&a.pairing_id, &a.poll_secret, now),
+            TvPoll::Approved { .. }
+        ));
+        table.sweep(now + Duration::from_secs(301));
+        assert_eq!(table.take_tv_orphans(), [id_b]);
     }
 
     // Bites: a poll that answers for the id alone, or whose wrong try spends the answer.

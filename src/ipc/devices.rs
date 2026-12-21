@@ -9,7 +9,7 @@
 //! The registry is one small JSON file written atomically (a `.tmp` beside it,
 //! then a rename) with mode 0600.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Instant;
@@ -293,6 +293,8 @@ pub enum RevokedBy {
     Device,
     /// The same phone paired again (D6).
     Replaced,
+    /// The daemon itself ended the record (an Apple TV approval nobody collected).
+    System,
 }
 
 /// One device as listed to an admin client. Never a token or a hash.
@@ -401,6 +403,42 @@ pub enum PairOutcomeKind {
 /// What the daemon calls every watch (made unique like any name).
 pub const WATCH_NAME: &str = "Apple Watch";
 
+// ── the TV's disclosure profile ───────────────────────────────────────────────
+
+/// How much of a host or a focus the Apple TV wall may tell one TV
+/// (`docs/device-tv.md` T6). Ordered: `hidden < counts < names < details`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Level {
+    Hidden,
+    Counts,
+    Names,
+    Details,
+}
+
+/// What an Apple TV's operator chose to show on it: a level per host and per
+/// focus (`host/tag`). Absent means the default of T6. Written by TP3.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TvProfile {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub hosts: BTreeMap<String, Level>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub focuses: BTreeMap<String, Level>,
+}
+
+impl TvProfile {
+    pub fn is_empty(&self) -> bool {
+        self.hosts.is_empty() && self.focuses.is_empty()
+    }
+}
+
+/// What the wall needs of one TV record: its tile-id key and its profile.
+#[derive(Debug, Clone)]
+pub struct TvWallKey {
+    pub salt: Vec<u8>,
+    pub profile: TvProfile,
+}
+
 // ── records ───────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -443,6 +481,8 @@ struct DeviceRecord {
     /// ids the wall sends this TV. An older daemon rewriting `devices.json`
     /// drops it, which only re-keys the ids.
     tile_salt: Option<String>,
+    /// An Apple TV only: what the wall may tell this TV (`docs/device-tv.md` T6).
+    tv_profile: TvProfile,
 }
 
 /// How many replaced token hashes a record remembers.
@@ -491,6 +531,8 @@ struct RecordWire {
     companion: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tile_salt: Option<String>,
+    #[serde(default, skip_serializing_if = "TvProfile::is_empty")]
+    tv_profile: TvProfile,
 }
 
 impl From<RecordWire> for DeviceRecord {
@@ -521,6 +563,7 @@ impl From<RecordWire> for DeviceRecord {
             old_token_seen_at: w.old_token_seen_at,
             companion: w.companion,
             tile_salt: w.tile_salt,
+            tv_profile: w.tv_profile,
         }
     }
 }
@@ -553,6 +596,7 @@ impl From<DeviceRecord> for RecordWire {
             old_token_seen_at: r.old_token_seen_at,
             companion: r.companion,
             tile_salt: r.tile_salt,
+            tv_profile: r.tv_profile,
         }
     }
 }
@@ -1287,8 +1331,14 @@ impl DeviceRegistry {
                     .then(|| companion.map(str::to_string))
                     .flatten(),
                 tile_salt: (kind == DeviceKind::AppleTv).then(random_token),
+                tv_profile: TvProfile::default(),
             });
-            self.save(&state)?;
+            if let Err(e) = self.save(&state) {
+                // Not saved is not paired: the record must not linger in memory
+                // (and reach the disk with the next save) with a token nobody holds.
+                state.devices.retain(|d| d.id != device_id);
+                return Err(e);
+            }
             (device_id, final_name, replaced)
         };
         if replaced {
@@ -1355,6 +1405,37 @@ impl DeviceRegistry {
                 work: d.egress.unwrap_or_default() == Egress::Work,
             })
             .collect()
+    }
+
+    /// An active Apple TV's tile-id key and profile. A record without a salt (an
+    /// older daemon rewrote it) is keyed by its token hash, which is as secret.
+    pub fn tv_wall_key(&self, device_id: &str) -> Option<TvWallKey> {
+        let state = self.state.lock().unwrap();
+        let d = state
+            .devices
+            .iter()
+            .find(|d| d.id == device_id && d.active() && d.kind == DeviceKind::AppleTv)?;
+        let salt = d.tile_salt.as_deref().unwrap_or(&d.token_hash);
+        Some(TvWallKey {
+            salt: salt.as_bytes().to_vec(),
+            profile: d.tv_profile.clone(),
+        })
+    }
+
+    /// Replace an active Apple TV's profile (what TP3's admin verbs write). A
+    /// device that is not an active TV is refused (`false`).
+    pub fn set_tv_profile(&self, device_id: &str, profile: TvProfile) -> Result<bool> {
+        let mut state = self.state.lock().unwrap();
+        let Some(rec) = state
+            .devices
+            .iter_mut()
+            .find(|d| d.id == device_id && d.active() && d.kind == DeviceKind::AppleTv)
+        else {
+            return Ok(false);
+        };
+        rec.tv_profile = profile;
+        self.save(&state)?;
+        Ok(true)
     }
 
     /// The kind of any record (active or not), for the admin arm that must

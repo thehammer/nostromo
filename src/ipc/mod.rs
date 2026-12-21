@@ -39,6 +39,7 @@ pub mod device_sharing;
 pub mod devices;
 pub mod drawn_reports;
 pub mod focus_activity;
+pub mod glance;
 pub mod hidden_sync;
 pub mod memory_pressure;
 pub mod orphans;
@@ -63,6 +64,7 @@ pub mod task_output;
 pub mod tasks;
 pub mod tls;
 pub mod tv_http;
+pub mod tv_wall;
 pub mod uplink;
 #[cfg(test)]
 mod uplink_gate_tests;
