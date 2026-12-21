@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256};
 
 use super::devices::{Level, TvProfile};
 use super::glance::{
-    self, FocusGlance, FocusState, Glance, HostGlance, JobClass, JobGlance, Problem,
+    self, FocusGlance, FocusState, Glance, HostGlance, JobClass, JobGlance, Problem, RepoRule,
 };
 use super::peer::disclosable_text;
 use super::protocol::FocusMeta;
@@ -69,6 +69,7 @@ pub enum TileProblem {
     Errored,
     Held,
     NoReply,
+    Stopped,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -197,6 +198,8 @@ pub struct HostStates {
     pub satellites: Vec<SatelliteState>,
     /// `[devices.tv] names_hosts`.
     pub names_hosts: Vec<String>,
+    /// Which repository names a tile may carry.
+    pub repos: RepoRule,
 }
 
 /// The level a host (`tag` none) or one of its focuses is shown at: the one
@@ -264,7 +267,7 @@ pub fn build(
         }
 
         let seen = glance.hosts.get(&host).unwrap_or(&empty);
-        let focuses = read_focuses(seen, profile, privacy, &host, default, salt);
+        let focuses = read_focuses(seen, profile, privacy, &host, default, salt, &hosts.repos);
         let jobs = read_jobs(&seen.jobs, level, &host, salt);
         mother.running += jobs.running;
         mother.awaiting += jobs.awaiting;
@@ -372,8 +375,12 @@ fn read_focuses(
     host: &str,
     default: Level,
     salt: &[u8],
+    repos: &RepoRule,
 ) -> FocusColumn {
     let mut counts = Counts::default();
+    // Fred's and Teri's trouble counts, with no name, host or agent.
+    counts.blocked += seen.private_blocked;
+    counts.problem += seen.private_problem;
     let mut tiles: Vec<Tile> = Vec::new();
     let mut any_tiles = effective_level(profile, privacy, host, None, default) >= Level::Names;
     for focus in seen.focuses.values() {
@@ -391,7 +398,7 @@ fn read_focuses(
         }
         if focus_level >= Level::Names {
             any_tiles = true;
-            if let Some(tile) = tile_of(focus, state, focus_level, host, salt) {
+            if let Some(tile) = tile_of(focus, state, focus_level, host, salt, repos) {
                 tiles.push(tile);
             }
         }
@@ -488,6 +495,7 @@ fn tile_of(
     level: Level,
     host: &str,
     salt: &[u8],
+    repos: &RepoRule,
 ) -> Option<Tile> {
     let (section, tile_state) = match state {
         FocusState::Blocked => (Section::Now, TileState::Blocked),
@@ -500,7 +508,7 @@ fn tile_of(
     let repo = focus
         .meta
         .as_ref()
-        .and_then(|m| m.project_name.as_deref())
+        .and_then(|m| repos.shown(m))
         .and_then(|r| disclosable_text(r, NAME_MAX_CHARS));
     let name = match repo {
         Some(repo) => format!("{who} in {repo}"),
@@ -524,6 +532,7 @@ fn tile_of(
             Problem::Errored => TileProblem::Errored,
             Problem::Held => TileProblem::Held,
             Problem::NoReply => TileProblem::NoReply,
+            Problem::Stopped => TileProblem::Stopped,
         }),
         since_ms: None,
         name,

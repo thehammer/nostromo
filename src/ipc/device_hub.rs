@@ -899,7 +899,7 @@ impl DeviceHub {
     /// End the record an approval minted for a TV that never collected its
     /// token (the request expired, or the answer could not be written).
     pub fn revoke_uncollected_tv(&self, device_id: &str) {
-        match self.registry.revoke(device_id, RevokedBy::Operator) {
+        match self.registry.revoke(device_id, RevokedBy::System) {
             Ok(_) => {
                 info!(device = %device_id, "an Apple TV approval was never collected; its record was revoked");
                 self.broadcast_devices();

@@ -79,7 +79,7 @@ fn session_json(tag: &str, agent: &str, state: &str, problem: Option<&str>) -> V
 fn meta_json(tag: &str, agent: &str, project: Option<&str>) -> Value {
     let mut f = json!({
         "tag": tag, "agent_name": agent, "display_name": "Some Display Name",
-        "is_built_in": false,
+        "is_built_in": false, "org": "Personal",
     });
     if let Some(p) = project {
         f["project_name"] = json!(p);
@@ -158,6 +158,7 @@ struct Fx {
     tag: String,
     agent: &'static str,
     project: Option<String>,
+    org: Option<&'static str>,
     state: &'static str,
     problem: Option<&'static str>,
     label: Option<String>,
@@ -171,6 +172,7 @@ fn fx(host: Option<&'static str>, tag: &str) -> Fx {
         tag: tag.to_string(),
         agent: "cody",
         project: Some("Project One".to_string()),
+        org: Some("Personal"),
         state: "idle",
         problem: None,
         label: None,
@@ -226,6 +228,12 @@ impl Fx {
 
     fn meta(&self) -> Value {
         let mut m = meta_json(&self.tag, self.agent, self.project.as_deref());
+        match self.org {
+            Some(org) => m["org"] = json!(org),
+            None => {
+                m.as_object_mut().unwrap().remove("org");
+            }
+        }
         if let Some(l) = &self.label {
             m["label"] = json!(l);
         }
@@ -269,6 +277,7 @@ fn states(sats: &[&str], names: &[&str]) -> HostStates {
         primary: PRIMARY.to_string(),
         satellites: sats.iter().map(|h| sat(h)).collect(),
         names_hosts: names.iter().map(|h| h.to_string()).collect(),
+        ..Default::default()
     }
 }
 
@@ -406,12 +415,13 @@ fn a_crashed_session_or_a_failed_last_turn_is_red_and_a_stop_is_not() {
         &[fx(Some("host-b"), "cody-1").problem("stopped")],
         vec![],
     );
+    // A stopped session is red on the Mac ("crashed or was stopped"), so it is red here.
     let s = summary_of(&stopped, &hs, &plain());
     assert_eq!(
         s,
         Summary {
-            state: Dot::Green,
-            now: 0,
+            state: Dot::Red,
+            now: 1,
             waiting: 0
         }
     );
@@ -828,7 +838,7 @@ fn a_tile_says_how_many_approvals_decisions_and_tracker_items_it_waits_on() {
     );
 }
 
-// Bites: a problem kind mapped to another tile problem, a stop tiled, or `problem` set on a
+// Bites: a problem kind mapped to another tile problem, a stop not tiled as stopped, or `problem` set on a
 // tile that has none.
 #[test]
 fn a_problem_tile_says_which_kind_and_other_tiles_say_none() {
@@ -853,15 +863,16 @@ fn a_problem_tile_says_which_kind_and_other_tiles_say_none() {
             Some(TileProblem::NoReply),
             Some(TileProblem::Crashed),
             Some(TileProblem::Errored),
+            Some(TileProblem::Stopped),
             None, // h, working
         ]
     );
     assert_eq!(
         col(&w, "host-a").counts,
         Counts {
-            problem: 6,
+            problem: 7,
             working: 1,
-            idle: 1,
+            idle: 0,
             ..zero()
         }
     );
@@ -902,7 +913,7 @@ fn a_focus_the_registry_lists_with_no_session_is_idle_and_counted() {
 fn a_tile_is_named_agent_in_project_and_never_by_display_name_label_or_summary() {
     let f = [
         fx(None, "a-both")
-            .project("Admin Portal")
+            .project("Project Zero")
             .label("LABEL-MARK")
             .summary("SUMMARY-MARK"),
         fx(None, "b-agent-only").no_project().agent("claudia"),
@@ -921,7 +932,7 @@ fn a_tile_is_named_agent_in_project_and_never_by_display_name_label_or_summary()
     assert_eq!(
         tile_names(&w, "host-a"),
         vec![
-            "A session in Admin Portal".to_string(),
+            "A session in Project Zero".to_string(),
             "Claudia".to_string(),
             "Perri in Project Two".to_string()
         ]
@@ -1441,8 +1452,9 @@ fn at_counts_the_bytes_hold_no_name_tag_label_summary_or_job_name() {
         assert!(c.tiles.is_none() && c.more.is_none(), "{h}");
         assert_eq!(
             c.counts,
+            // The visible focus, and Fred's approval counted with no name.
             Counts {
-                blocked: 1,
+                blocked: 2,
                 ..zero()
             },
             "{h}"
@@ -1525,15 +1537,15 @@ fn nothing_the_wall_does_not_name_is_sent_at_any_level_including_details() {
     }
 }
 
-// Bites: a Fred or Teri focus, or a work-send job, shown, counted or named once the view has them.
+// Bites: a Fred or Teri focus shown or named, or a work-send job shown or counted.
 #[test]
-fn fred_and_teri_focuses_and_work_send_jobs_are_neither_shown_nor_counted() {
+fn fred_and_teri_focuses_are_never_named_and_work_send_jobs_are_neither_shown_nor_counted() {
     let w = make(&leaky_view(false), &leaky_states(), &all_at(Level::Details));
     for h in ["host-a", "host-b", "host-c"] {
         let c = col(&w, h);
         assert_eq!(
-            c.counts.blocked, 1,
-            "{h}: only the visible focus, not Fred's approval"
+            c.counts.blocked, 2,
+            "{h}: the visible focus, and Fred's approval counted with no name"
         );
         assert_eq!(
             c.counts.working, 0,
@@ -1564,7 +1576,7 @@ fn a_hidden_host_is_absent_from_hosts_the_summary_the_mother_counts_and_the_byte
     let v = leaky_view(true);
     let all = make(&v, &leaky_states(), &all_at(Level::Details));
     // Control: shown, the three hosts make the summary red with 3 jobs.
-    assert_eq!(all.summary.now, 3, "{:?}", all.summary);
+    assert_eq!(all.summary.now, 6, "{:?}", all.summary);
     assert_eq!(all.mother.awaiting, 3);
 
     let p = profile(
@@ -1580,7 +1592,10 @@ fn a_hidden_host_is_absent_from_hosts_the_summary_the_mother_counts_and_the_byte
         hosts_of(&w),
         vec!["host-a".to_string(), "host-c".to_string()]
     );
-    assert_eq!(w.summary.now, 2);
+    assert_eq!(
+        w.summary.now, 4,
+        "each shown host: the visible focus and Fred's approval"
+    );
     assert_eq!(w.mother.awaiting, 2);
     assert_eq!(jobs_of(&w).len(), 2);
     assert!(jobs_of(&w).iter().all(|j| j.host != "host-b"));
@@ -1745,6 +1760,7 @@ fn an_offline_satellite_never_seen_has_no_offline_since() {
             last_seen: None,
         }],
         names_hosts: vec![],
+        ..Default::default()
     };
     let w = make(&[], &hs, &plain());
     let b = col(&w, "host-b");
@@ -2347,4 +2363,130 @@ fn a_counts_host_with_sixty_focuses_has_no_tiles_and_no_more() {
         }
     );
     assert!(c.tiles.is_none() && c.more.is_none());
+}
+
+// ── repository names and anonymous red ────────────────────────────────────────
+
+fn with_org(mut f: Fx, org: Option<&'static str>) -> Fx {
+    f.org = org;
+    f
+}
+
+fn repo_states() -> HostStates {
+    let cfg = crate::config::PushConfig {
+        work_owners: vec!["Acme Corp".to_string()],
+        phi_repos: vec!["secret-repo".to_string()],
+        ..Default::default()
+    };
+    HostStates {
+        primary: PRIMARY.to_string(),
+        repos: RepoRule::from_config(&cfg),
+        ..Default::default()
+    }
+}
+
+// Bites: a work org's, an unknown org's or a PHI repo's name reaching the wall at Names or
+// Details (the PRD's "never shown whatever the profile"); a personal org losing its name.
+#[test]
+fn a_repo_name_is_shown_only_for_a_known_personal_owner_and_never_for_a_phi_repo() {
+    for level in [Level::Names, Level::Details] {
+        let cases = [
+            (Some("Carefeed"), "MARKER-WORK-DEFAULT", false),
+            (Some("carefeed"), "MARKER-WORK-CASE", false),
+            (Some("Acme Corp"), "MARKER-WORK-CONFIG", false),
+            (None, "MARKER-UNKNOWN", false),
+            (Some("Personal"), "MARKER-PERSONAL", true),
+            (Some("Personal"), "secret-repo", false),
+            (Some("Personal"), "Secret Repo", false),
+            (Some("Personal"), "admin-portal-feat-x", false),
+        ];
+        for (org, project, shown) in cases {
+            let f = with_org(fx(None, "a").project(project).working(), org);
+            let w = make(&view(&[], &[f], vec![]), &repo_states(), &all_at(level));
+            let name = tile_names(&w, "host-a").remove(0);
+            assert_eq!(
+                name.contains(project),
+                shown,
+                "{level:?} {org:?} {project}: {name}"
+            );
+            assert_eq!(
+                text_of(&w).contains(project),
+                shown,
+                "{level:?} {org:?} {project}: the bytes"
+            );
+            if shown {
+                assert!(name.ends_with(&format!(" in {project}")), "{name}");
+            }
+        }
+    }
+}
+
+// Bites: Fred's or Teri's trouble not counting (the wall green while the Mac's bar is red), or
+// counting with a name, a host, a tag or an agent.
+#[test]
+fn a_fred_or_teri_approval_or_problem_turns_the_wall_red_with_a_count_and_no_text() {
+    let hs = states(&["host-b"], &[]);
+    for agent in ["fred", "teri"] {
+        let marked = |f: Fx| f.project("MARKER-PRIVATE-PROJ").agent(agent);
+        let approval_view = view(
+            &["host-b"],
+            &[marked(fx(Some("host-b"), "MARKER-PRIVATE-TAG"))],
+            vec![approval(Some("host-b"), "MARKER-PRIVATE-TAG", 1)],
+        );
+        let problem_view = view(
+            &["host-b"],
+            &[marked(fx(Some("host-b"), "MARKER-PRIVATE-TAG")).crashed()],
+            vec![],
+        );
+        for (what, v, blocked, problem) in [
+            ("approval", approval_view, 1, 0),
+            ("problem", problem_view, 0, 1),
+        ] {
+            let w = make(&v, &hs, &all_at(Level::Details));
+            assert_eq!(w.summary.state, Dot::Red, "{agent} {what}");
+            assert_eq!(w.summary.now, 1, "{agent} {what}");
+            let c = col(&w, "host-b");
+            assert_eq!(c.dot, Dot::Red);
+            assert_eq!((c.counts.blocked, c.counts.problem), (blocked, problem));
+            assert!(tiles(&w, "host-b").is_empty(), "{agent} {what}");
+            let text = text_of(&w);
+            for secret in ["MARKER-PRIVATE", agent, "Fred", "Teri"] {
+                assert!(!text.contains(secret), "{agent} {what}: {secret} in {text}");
+            }
+        }
+    }
+}
+
+// Bites: a stopped session counted as no problem on the wall while it is red on the Mac.
+#[test]
+fn a_stopped_session_is_red_with_a_tile_that_says_stopped() {
+    let f = fx(None, "a").problem("stopped");
+    let w = make(&view(&[], &[f], vec![]), &states(&[], &[]), &plain());
+    assert_eq!((w.summary.state, w.summary.now), (Dot::Red, 1));
+    assert_eq!(tiles(&w, "host-a")[0].problem, Some(TileProblem::Stopped));
+}
+
+// RFC 4231 test cases 1, 2, 3 and 6 (a key longer than the block size), HMAC-SHA-256.
+#[test]
+fn hmac_sha256_matches_the_rfc_4231_vectors() {
+    let hex = |b: [u8; 32]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    assert_eq!(
+        hex(hmac_sha256(&[0x0b; 20], b"Hi There")),
+        "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+    );
+    assert_eq!(
+        hex(hmac_sha256(b"Jefe", b"what do ya want for nothing?")),
+        "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+    );
+    assert_eq!(
+        hex(hmac_sha256(&[0xaa; 20], &[0xdd; 50])),
+        "773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe"
+    );
+    assert_eq!(
+        hex(hmac_sha256(
+            &[0xaa; 131],
+            b"Test Using Larger Than Block-Size Key - Hash Key First"
+        )),
+        "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+    );
 }

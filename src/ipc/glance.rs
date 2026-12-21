@@ -10,8 +10,10 @@
 //!
 //! **The bands differ on purpose.** The wall maps an open decision to
 //! *waiting* (TV D5, as on the Mac, where a decision is in neither bar); Siri's
-//! settled D5 maps decisions to its own "now" group. That divergence is an open
-//! question in `tv-index.md`; the voice summary's mapping is left as it is.
+//! settled D5 maps decisions to its own "now" group. The wall also counts a
+//! stopped session as red (as the Mac's red bar does), which the voice summary
+//! does not ([`problem_of`] leaves it out; the wall uses [`wall_problem_of`]).
+//! Both divergences are deliberate and listed in `docs/device-tv.md` T6.
 //!
 //! Only an allowlist of frame types is read ([`GLANCE_VIEW_FRAMES`]) and only
 //! the fields named here. No text of any frame is kept but a focus's names and
@@ -25,8 +27,10 @@ use serde_json::Value;
 use super::focus_activity::ProblemKind;
 use super::protocol::{FocusMeta, SessionInfo};
 use super::stream_json::SessionState;
+use super::uplink::PhiScope;
+use crate::config::PushConfig;
 use crate::mother::MotherJob;
-use crate::push::vocab::host_label;
+use crate::push::vocab::{host_label, is_work_owner};
 use crate::push::wire::AgentClass;
 
 /// The frame types [`Glance::read`] reads from a device's view.
@@ -44,8 +48,7 @@ pub const GLANCE_VIEW_FRAMES: &[&str] = &[
 
 // ── the rules ─────────────────────────────────────────────────────────────────
 
-/// Why a session is a problem (red on the Mac), if it is. An operator's own
-/// stop is never one.
+/// Why a session is a problem (red on the Mac), if it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Problem {
     /// The process crashed, or the crash-loop guard gave up on it.
@@ -56,6 +59,8 @@ pub enum Problem {
     Held,
     /// A turn finished without a reply.
     NoReply,
+    /// The session was stopped. Only [`wall_problem_of`] gives this one.
+    Stopped,
 }
 
 /// The problem a session has, if any: a crash, or a turn that failed.
@@ -67,6 +72,15 @@ pub fn problem_of(s: &SessionInfo) -> Option<Problem> {
         (_, Some(ProblemKind::LoginHold | ProblemKind::SendRefused)) => Some(Problem::Held),
         (_, Some(ProblemKind::NoText)) => Some(Problem::NoReply),
         (_, Some(_)) => Some(Problem::Errored),
+    }
+}
+
+/// The problem a session has for the wall: [`problem_of`], and also a stopped
+/// session, which is red on the Mac ("crashed or was stopped").
+pub fn wall_problem_of(s: &SessionInfo) -> Option<Problem> {
+    match (problem_of(s), s.last_problem) {
+        (None, Some(ProblemKind::Stopped)) => Some(Problem::Stopped),
+        (problem, _) => problem,
     }
 }
 
@@ -113,6 +127,43 @@ pub fn failed_since(now: DateTime<Utc>) -> i64 {
 /// An agent whose focus is never shown by a shared surface: Fred and Teri.
 pub fn is_sensitive_agent(class: AgentClass) -> bool {
     matches!(class, AgentClass::Fred | AgentClass::Teri)
+}
+
+// ── repository names ──────────────────────────────────────────────────────────
+
+/// Which repository names a shared surface may show: the rule push uses. An
+/// unknown or work owner gives no name ([`is_work_owner`]; Carefeed is always
+/// one), and neither does a PHI repository.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoRule {
+    work_owners: Vec<String>,
+    phi_repos: Vec<String>,
+}
+
+impl RepoRule {
+    pub fn from_config(cfg: &PushConfig) -> Self {
+        Self {
+            work_owners: cfg.resolved_work_owners(),
+            phi_repos: cfg.resolved_phi_repos(),
+        }
+    }
+
+    /// The project name of `meta` if a shared surface may name it.
+    pub fn shown<'a>(&self, meta: &'a FocusMeta) -> Option<&'a str> {
+        if is_work_owner(meta.org.as_deref(), &self.work_owners) {
+            return None;
+        }
+        let repo = meta.project_name.as_deref()?;
+        (!PhiScope::new(self.phi_repos.clone()).name_is_phi(repo)).then_some(repo)
+    }
+}
+
+/// The strictest rule: the defaults only (Carefeed is work, the built-in PHI
+/// repositories).
+impl Default for RepoRule {
+    fn default() -> Self {
+        Self::from_config(&PushConfig::default())
+    }
 }
 
 // ── the view, classified ──────────────────────────────────────────────────────
@@ -173,6 +224,10 @@ pub struct JobGlance {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct HostGlance {
     pub focuses: BTreeMap<String, FocusGlance>,
+    /// Fred and Teri focuses with a pending approval: counted, never named.
+    pub private_blocked: u32,
+    /// Fred and Teri focuses with a session problem (and no pending approval).
+    pub private_problem: u32,
     pub jobs: Vec<JobGlance>,
 }
 
@@ -283,7 +338,7 @@ impl Raw {
                     Some(AgentClass::from_agent_name(&s.agent_name)),
                     true,
                 );
-                f.problem = problem_of(&s);
+                f.problem = wall_problem_of(&s);
                 f.mid_turn = is_mid_turn(&s);
             }
         }
@@ -312,9 +367,23 @@ impl Raw {
                 })
                 .collect();
         }
-        // Fred and Teri are never on a shared surface, whatever the view held.
+        // Fred and Teri are never on a shared surface, whatever the view held;
+        // their trouble still counts, anonymously, so red stays the Mac's red.
         for host in out.values_mut() {
-            host.focuses.retain(|_, f| !is_sensitive_agent(f.agent));
+            let (mut blocked, mut problem) = (0, 0);
+            host.focuses.retain(|_, f| {
+                if !is_sensitive_agent(f.agent) {
+                    return true;
+                }
+                match f.state() {
+                    FocusState::Blocked => blocked += 1,
+                    FocusState::Problem => problem += 1,
+                    _ => {}
+                }
+                false
+            });
+            host.private_blocked = blocked;
+            host.private_problem = problem;
         }
         out
     }

@@ -479,7 +479,12 @@ fn a_session_list_gives_each_focus_its_problem_and_its_mid_turn_flag() {
         focus_of(&g, "host-b", "c").unwrap().problem,
         Some(Problem::Held)
     );
-    assert_eq!(state("d"), FocusState::Idle, "a stop is not a problem");
+    assert_eq!(
+        focus_of(&g, "host-b", "d").unwrap().problem,
+        Some(Problem::Stopped),
+        "the wall counts a stop as red, as the Mac does"
+    );
+    assert_eq!(state("d"), FocusState::Problem);
 }
 
 // Bites: a decision_resolved not clearing its request (an answered question stays amber).
@@ -886,7 +891,8 @@ fn a_crashed_session_and_a_failed_job_are_the_same_fact_for_the_voice_summary_an
         .iter()
         .filter(|j| j.class == JobClass::Failed)
         .count();
-    assert_eq!((problems, failed), (2, 1), "the wall's rule");
+    // The wall also counts the stopped session; the voice summary does not.
+    assert_eq!((problems, failed), (3, 1), "the wall's rule");
 
     let voice = voice_json(&view, no_waiting());
     let kinds: Vec<&str> = voice["now"]["items"]
@@ -896,7 +902,7 @@ fn a_crashed_session_and_a_failed_job_are_the_same_fact_for_the_voice_summary_an
         .filter(|i| i["kind"] == "session_problem")
         .map(|i| i["reason"].as_str().unwrap())
         .collect();
-    assert_eq!(kinds.len(), problems, "{voice}");
+    assert_eq!(kinds.len(), problems - 1, "{voice}");
     assert!(kinds.contains(&"crashed"));
     assert_eq!(voice["mother"]["failed_today"]["count"], failed, "{voice}");
 }

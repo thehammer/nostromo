@@ -76,14 +76,14 @@ fn sessions(host: Option<&str>, list: &[(&str, &str, Option<&str>)]) -> Value {
     on(json!({"type": "session_list_resp", "sessions": list}), host)
 }
 
-/// A focus list: `(tag, label)`, display name "Cody in Admin Portal".
+/// A focus list: `(tag, label)`, display name "Cody in Project One".
 fn focuses(host: Option<&str>, list: &[(&str, Option<&str>)]) -> Value {
     let list: Vec<Value> = list
         .iter()
         .map(|(tag, label)| {
             let mut f = json!({
-                "tag": tag, "agent_name": "cody", "display_name": "Cody in Admin Portal",
-                "project_name": "Admin Portal", "is_built_in": false,
+                "tag": tag, "agent_name": "cody", "display_name": "Cody in Project One",
+                "project_name": "Project One", "org": "Personal", "is_built_in": false,
             });
             if let Some(l) = label {
                 f["label"] = json!(l);
@@ -748,7 +748,7 @@ fn a_focus_with_no_label_is_named_by_its_agent_in_its_repo() {
     // display table, never the focus's own agent name.
     assert_eq!(
         s.now.items[0].name.as_deref(),
-        Some("Claudia in Admin Portal")
+        Some("Claudia in Project One")
     );
 }
 
@@ -1474,4 +1474,56 @@ fn a_future_day_start_is_capped_at_now_so_failed_today_is_not_emptied() {
     ];
     let s = build(&view, None, &[], LOCAL, Some(ms(now()) + 86_400_000), now());
     assert_eq!(s.mother.failed_today.count, 1, "{s:#?}");
+}
+
+// Bites: a work org's, an unknown org's or a PHI repo's name spoken in a focus name (the same
+// rule as the wall); a personal org losing its name.
+#[test]
+fn a_focus_name_carries_its_repo_only_for_a_known_personal_owner_and_never_a_phi_repo() {
+    let cfg = crate::config::PushConfig {
+        work_owners: vec!["Acme Corp".to_string()],
+        phi_repos: vec!["secret-repo".to_string()],
+        ..Default::default()
+    };
+    let cases = [
+        (Some("Carefeed"), "MARKER-WORK-DEFAULT", false),
+        (Some("Acme Corp"), "MARKER-WORK-CONFIG", false),
+        (None, "MARKER-UNKNOWN", false),
+        (Some("Personal"), "secret-repo", false),
+        (Some("Personal"), "MARKER-PERSONAL", true),
+    ];
+    for (org, project, shown) in cases {
+        let mut focus = focuses(Some("kobe"), &[("cody-1", None)]);
+        let entry = &mut focus["focuses"][0];
+        entry["project_name"] = json!(project);
+        match org {
+            Some(org) => entry["org"] = json!(org),
+            None => {
+                entry.as_object_mut().unwrap().remove("org");
+            }
+        }
+        let view = vec![hosts(&[("kobe", "personal")]), focus];
+        let waiting = waiting(vec![w_approval(
+            "kobe",
+            "cody-1",
+            AgentClass::Claudia,
+            Some(at(10, 0)),
+            1,
+        )]);
+        let s = build_with(
+            &view,
+            Some(waiting),
+            &[],
+            LOCAL,
+            Some(day_start()),
+            now(),
+            RepoRule::from_config(&cfg),
+        );
+        let text = serde_json::to_string(&s).unwrap();
+        assert_eq!(text.contains(project), shown, "{org:?} {project}: {text}");
+        assert!(
+            text.contains("Claudia"),
+            "control: the agent is still named: {text}"
+        );
+    }
 }

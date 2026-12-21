@@ -559,7 +559,7 @@ fn session(tag: &str, state: &str, problem: Option<&str>) -> Value {
 fn meta(tag: &str, agent: &str, project: &str) -> Value {
     json!({
         "tag": tag, "agent_name": agent, "display_name": format!("{agent} in {project}"),
-        "project_name": project, "is_built_in": false,
+        "project_name": project, "org": "Personal", "is_built_in": false,
     })
 }
 
@@ -677,6 +677,7 @@ fn wall_states() -> HostStates {
             ),
         ],
         names_hosts: vec!["host-b".to_string()],
+        ..Default::default()
     }
 }
 

@@ -123,7 +123,8 @@ on the primary, never from the request. Fields:
   does not.
 - `summary`: `{"state":"red"|"amber"|"green","now":n,"waiting":n}` over hosts that
   are shown (not Hidden) and online. `now` counts focuses that are blocked or have a
-  problem; `waiting` counts waiting focuses plus Mother jobs awaiting or failed. The
+  problem, plus Fred and Teri focuses in either state, counted anonymously (in the
+  host's `blocked` and `problem` counts, never a tile or a name); `waiting` counts waiting focuses plus Mother jobs awaiting or failed. The
   primary never sends `grey`: grey is the TV's own judgement (no answer for 2
   minutes, or unreachable).
 - `hosts[]`, in a fixed order (primary first, then satellites by name), Hidden
@@ -135,15 +136,19 @@ on the primary, never from the request. Fields:
   the rest, omitted when 0. An offline satellite keeps its column: `online:false`,
   `offline_since_ms` (when it was last seen), `dot:"grey"`, zero counts, no tiles.
 - tile: `{"id","section":"now"|"waiting"|"working","state":"blocked"|"problem"|
-  "waiting"|"working","problem"?:"crashed"|"errored"|"held"|"no_reply","since_ms"?,
+  "waiting"|"working","problem"?:"crashed"|"errored"|"held"|"no_reply"|"stopped","since_ms"?,
   "name","waiting_items":{"approvals","decisions","tracker"},"focus_level","label"?,
   "summary"?}`. `id` is opaque and stable for this TV: HMAC-SHA256 keyed with the
   TV's secret `tile_salt` over `host 0x00 tag`, the first 12 bytes, base64url; never
-  the tag. `name` is `<Agent> in <Repo>` (or the agent alone), never the label.
+  the tag. `name` is `<Agent> in <Repo>` (or the agent alone), never the label. The
+  repo is the one rule push uses for a repository name: the focus's `org` must be
+  known and not a work owner (Carefeed is always one; `push.work_owners` adds more),
+  and the repo must not be in `phi_repos`. An unknown or work org, or a PHI repo,
+  gives the agent alone. The voice summary's focus names follow the same rule.
   `label` and `summary` only when the tile's effective level is Details, exactly as
   `disclosable_text` produced them. `since_ms` is absent for a focus: the view
   carries no time for a pending approval, a decision or a session problem. A stopped
-  session (the operator's own stop) is not a problem. Idle focuses are counted,
+  session is a problem (`"problem":"stopped"`), as it is red on the Mac. Idle focuses are counted,
   never tiled.
 - `mother`: `{"running","awaiting","failed","jobs"?:[{"id","host","state":
   "running"|"awaiting"|"failed","name"?,"status_line"?}]}` over shown, online hosts.
@@ -152,7 +157,8 @@ on the primary, never from the request. Fields:
   first. Never a failure reason, a cost, a pull request or a work-derived job.
 - `privacy: true` in the request lowers every host (and every focus override) to at
   most Counts for that answer. The TV may only ask for less: any value of `privacy`
-  that is not `false` or absent is read as `true`.
+  that is not `false` or absent is read as `true`, except `null`, which is read as
+  `false`.
 - **Never in any TV answer:** transcript, pane content, activity stream, message or
   queue text, approval or decision content (a command, a question, its options),
   file or project paths, a tag, PR data, budget, a Fred or Teri focus, anything
@@ -188,16 +194,18 @@ override (TP3) raises or lowers one focus.
 names_hosts = ["host-b"]
 ```
 
-The summary rule is one function, shared with the voice summary
+The summary rule is shared with the voice summary
 (`src/ipc/glance.rs`). Per focus, in this order: **blocked** = a pending approval
-(the Mac's red bar, slot 1); **problem** = the session crashed or a turn failed (the
-same red bar, `last_problem`); **waiting** = an open decision on the focus, or a
+(the Mac's red bar, slot 1); **problem** = the session crashed, was stopped, or a turn
+failed (the same red bar, `last_problem`); **waiting** = an open decision on the focus, or a
 tracker item marked needs-you (the Mac's amber bar, slot 2, reasons that reach a
 device view); **working** = mid-turn; **idle** = the rest. A Mother job held, awaiting
 or failed in the last day is waiting too. PR attention is excluded. A decision is
 *waiting* on the wall (as on the Mac, where it is in neither bar); the Siri summary
-keeps its own mapping of decisions (its D5), which is an open question in
-`tv-index.md`. An offline satellite's last-known state never counts, and it does
+keeps its own mapping of decisions (its D5). A second divergence, also on purpose: the
+wall counts a stopped session as red (the Mac's red bar: "crashed or was stopped"),
+while the voice summary does not count one as a problem (SP1's own rule, unchanged).
+An offline satellite's last-known state never counts, and it does
 not stop the wall going green (it greys its own column).
 
 ## T7. Profile control (TP3)

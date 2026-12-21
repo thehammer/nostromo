@@ -235,6 +235,7 @@ pub fn format_device_list(
                 let note = match d.revoked_by {
                     Some(RevokedBy::Replaced) => "Replaced by re-pairing".to_string(),
                     Some(RevokedBy::Device) => "Removed from the device".to_string(),
+                    Some(RevokedBy::System) => "Never collected".to_string(),
                     _ => String::new(),
                 };
                 vec![d.name.clone(), kind_name(d).to_string(), when, note]

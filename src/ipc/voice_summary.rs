@@ -11,7 +11,7 @@ use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::glance::{self, list, str_of, JobClass, Problem};
+use super::glance::{self, list, str_of, JobClass, Problem, RepoRule};
 use super::peer::disclosable_text;
 use super::protocol::{FocusMeta, SessionInfo};
 use crate::mother::MotherJob;
@@ -157,7 +157,30 @@ pub fn build(
     day_start_ms: Option<i64>,
     now: DateTime<Utc>,
 ) -> VoiceSummary {
-    let world = World::read(view, local_host);
+    build_with(
+        view,
+        waiting,
+        registry_satellites,
+        local_host,
+        day_start_ms,
+        now,
+        RepoRule::default(),
+    )
+}
+
+/// [`build`] with the repository-name rule the daemon's config gives: a focus
+/// name carries its repository only when `repos` allows it.
+pub fn build_with(
+    view: &[Value],
+    waiting: Option<VoiceWaiting>,
+    registry_satellites: &[RegistrySatellite],
+    local_host: &str,
+    day_start_ms: Option<i64>,
+    now: DateTime<Utc>,
+    repos: RepoRule,
+) -> VoiceSummary {
+    let mut world = World::read(view, local_host);
+    world.repos = repos;
     let day_start = day_start_ms.filter(|ms| *ms >= 0).map_or_else(
         || (now - Duration::hours(24)).timestamp_millis(),
         // A midnight in the future must not empty `failed_today`.
@@ -229,7 +252,7 @@ enum Colour {
 /// The one place an item is given its colour: an open decision is purple,
 /// never red. (The Apple TV wall maps an open decision to *waiting* instead,
 /// TV D5, matching the Mac; the two settled decisions differ on purpose, see
-/// `glance` and the open question in `tv-index.md`. This mapping stays.)
+/// `glance` and `docs/device-tv.md` T6. This mapping stays.)
 fn group_of(kind: ItemKind) -> Colour {
     match kind {
         ItemKind::Approval | ItemKind::SessionProblem => Colour::Red,
@@ -282,6 +305,8 @@ fn ms(t: DateTime<Utc>) -> i64 {
 /// What a view says, reduced to the fields the summary names.
 struct World {
     local_host: String,
+    /// Which repository names a focus name may carry.
+    repos: RepoRule,
     /// Connected hosts and whether each is a work host.
     hosts: BTreeMap<String, bool>,
     /// Jobs by host label (the latest frame of each host wins).
@@ -298,6 +323,7 @@ impl World {
     fn read(view: &[Value], local_host: &str) -> Self {
         let mut w = World {
             local_host: host_label(local_host).to_string(),
+            repos: RepoRule::default(),
             hosts: BTreeMap::new(),
             jobs: BTreeMap::new(),
             sessions: BTreeMap::new(),
@@ -395,7 +421,7 @@ impl World {
         }
         let class = agent.unwrap_or_else(|| AgentClass::from_agent_name(&focus.agent_name));
         let who = agent_name(class);
-        let repo = focus.project_name.as_deref().and_then(|r| spoken(false, r));
+        let repo = self.repos.shown(focus).and_then(|r| spoken(false, r));
         Some(match repo {
             Some(repo) => format!("{who} in {repo}"),
             None => who.to_string(),
@@ -583,7 +609,7 @@ impl World {
 fn problem_reason(s: &SessionInfo) -> Option<&'static str> {
     glance::problem_of(s).map(|p| match p {
         Problem::Crashed => "crashed",
-        Problem::Errored | Problem::Held | Problem::NoReply => "problem",
+        Problem::Errored | Problem::Held | Problem::NoReply | Problem::Stopped => "problem",
     })
 }
 

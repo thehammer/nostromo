@@ -1668,6 +1668,12 @@ async fn tv_wall(
     }
 }
 
+/// The repository-name rule from the push engine's config; the strictest
+/// (defaults only) when there is no push engine.
+fn repo_rule(push: Option<&Arc<crate::push::PushEngine>>) -> super::glance::RepoRule {
+    push.map(|p| p.repo_rule()).unwrap_or_default()
+}
+
 /// Collect the TV's own view and build its wall from it.
 async fn build_tv_wall(
     hub: &Arc<DeviceHub>,
@@ -1704,6 +1710,7 @@ async fn build_tv_wall(
             })
             .collect(),
         names_hosts: hub.tv_names_hosts(),
+        repos: repo_rule(shared.hub_slot.push()),
     };
     Ok(super::tv_wall::build(
         &view,
@@ -1932,8 +1939,15 @@ async fn voice_summary(
         |push| push.local_host().to_string(),
     );
     let satellites = hub.registry().satellite_last_seen();
-    let summary =
-        super::voice_summary::build(&view, waiting, &satellites, &local_host, day_start_ms, now);
+    let summary = super::voice_summary::build_with(
+        &view,
+        waiting,
+        &satellites,
+        &local_host,
+        day_start_ms,
+        now,
+        repo_rule(push),
+    );
     // Counts and duration only: never a name, a frame or a body.
     info!(
         device = %device_id,

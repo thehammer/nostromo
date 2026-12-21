@@ -293,6 +293,8 @@ pub enum RevokedBy {
     Device,
     /// The same phone paired again (D6).
     Replaced,
+    /// The daemon itself ended the record (an Apple TV approval nobody collected).
+    System,
 }
 
 /// One device as listed to an admin client. Never a token or a hash.
