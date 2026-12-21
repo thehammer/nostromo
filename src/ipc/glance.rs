@@ -222,12 +222,12 @@ impl Glance {
                 "approval_pending" => {
                     let tag = str_of(frame, "tag").unwrap_or_default().to_string();
                     let count = u32_of(frame.get("count"));
-                    raw.approvals.insert((host, tag), count);
+                    raw.approvals.insert((host, tag), (count, agent_of(frame)));
                 }
                 "decision_request" => {
                     let id = str_of(frame, "request_id").unwrap_or_default().to_string();
                     let tag = str_of(frame, "tag").unwrap_or_default().to_string();
-                    raw.decisions.insert((host, id), tag);
+                    raw.decisions.insert((host, id), (tag, agent_of(frame)));
                 }
                 "decision_resolved" => {
                     let id = str_of(frame, "request_id").unwrap_or_default().to_string();
@@ -254,8 +254,8 @@ struct Raw {
     jobs: BTreeMap<String, Vec<MotherJob>>,
     sessions: BTreeMap<String, Vec<SessionInfo>>,
     focuses: BTreeMap<String, Vec<FocusMeta>>,
-    approvals: BTreeMap<(String, String), u32>,
-    decisions: BTreeMap<(String, String), String>,
+    approvals: BTreeMap<(String, String), (u32, Option<AgentClass>)>,
+    decisions: BTreeMap<(String, String), (String, Option<AgentClass>)>,
     tracker: BTreeMap<(String, String), u32>,
 }
 
@@ -264,28 +264,40 @@ impl Raw {
         let mut out: BTreeMap<String, HostGlance> = BTreeMap::new();
         for (host, metas) in self.focuses {
             for m in metas {
-                let f = focus_in(&mut out, &host, &m.tag, Some(&m.agent_name));
+                let f = focus_in(
+                    &mut out,
+                    &host,
+                    &m.tag,
+                    Some(AgentClass::from_agent_name(&m.agent_name)),
+                    true,
+                );
                 f.meta = Some(m);
             }
         }
         for (host, sessions) in self.sessions {
             for s in sessions {
-                let f = focus_in(&mut out, &host, &s.tag, Some(&s.agent_name));
+                let f = focus_in(
+                    &mut out,
+                    &host,
+                    &s.tag,
+                    Some(AgentClass::from_agent_name(&s.agent_name)),
+                    true,
+                );
                 f.problem = problem_of(&s);
                 f.mid_turn = is_mid_turn(&s);
             }
         }
-        for ((host, tag), count) in self.approvals {
+        for ((host, tag), (count, agent)) in self.approvals {
             if count > 0 {
-                focus_in(&mut out, &host, &tag, None).approvals = count;
+                focus_in(&mut out, &host, &tag, agent, false).approvals = count;
             }
         }
-        for ((host, _), tag) in self.decisions {
-            focus_in(&mut out, &host, &tag, None).decisions += 1;
+        for ((host, _), (tag, agent)) in self.decisions {
+            focus_in(&mut out, &host, &tag, agent, false).decisions += 1;
         }
         for ((host, tag), needs) in self.tracker {
             if needs > 0 {
-                focus_in(&mut out, &host, &tag, None).tracker_needs_you = needs;
+                focus_in(&mut out, &host, &tag, None, false).tracker_needs_you = needs;
             }
         }
         for (host, jobs) in self.jobs {
@@ -309,14 +321,15 @@ impl Raw {
 }
 
 /// The focus `tag` of `host`, added as an unknown one when the view has not
-/// listed it yet; `agent_name` (when a frame names it) sets its agent.
+/// listed it yet; `class` (when a frame names the agent) sets its agent. A
+/// sensitive agent is never overwritten by a frame that says otherwise.
 fn focus_in<'a>(
     out: &'a mut BTreeMap<String, HostGlance>,
     host: &str,
     tag: &str,
-    agent_name: Option<&str>,
+    class: Option<AgentClass>,
+    from_focus_or_session: bool,
 ) -> &'a mut FocusGlance {
-    let class = agent_name.map(AgentClass::from_agent_name);
     let f = out
         .entry(host.to_string())
         .or_default()
@@ -332,10 +345,19 @@ fn focus_in<'a>(
             problem: None,
             mid_turn: false,
         });
-    if let Some(class) = class {
-        f.agent = class;
+    // Session and registry entries name the agent; an approval's or a decision's
+    // own `agent_class` can only make a focus sensitive, never rename it.
+    match (class, from_focus_or_session) {
+        (Some(class), true) if !is_sensitive_agent(f.agent) => f.agent = class,
+        (Some(class), false) if is_sensitive_agent(class) => f.agent = class,
+        _ => {}
     }
     f
+}
+
+/// The `agent_class` a frame carries, if it decodes.
+fn agent_of(frame: &Value) -> Option<AgentClass> {
+    serde_json::from_value(frame.get("agent_class")?.clone()).ok()
 }
 
 /// A count field, saturating at `u32::MAX`; absent or not a number is 0.

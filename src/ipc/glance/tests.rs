@@ -683,6 +683,27 @@ fn a_fred_or_teri_focus_is_never_in_the_glance_whatever_frame_names_it() {
     );
 }
 
+// Bites: a decision's own `agent_class` ignored, so a Fred or Teri decision on a tag the view
+// lists no focus or session for still turns the wall amber.
+#[test]
+fn a_decision_asked_by_fred_or_teri_is_dropped_even_with_no_focus_entry() {
+    let ask = |tag: &str, id: &str, class: &str| {
+        real(on(
+            json!({"type": "decision_request", "tag": tag, "request_id": id,
+                   "prompt": "Which one?", "agent_class": class,
+                   "choices": [{"id": "a", "label": "A"}, {"id": "b", "label": "B"}]}),
+            Some("host-b"),
+        ))
+    };
+    let view = vec![
+        ask("orphan-fred", "r1", "fred"),
+        ask("orphan-teri", "r2", "teri"),
+        ask("orphan-perri", "r3", "perri"),
+    ];
+    let g = read(&view);
+    assert_eq!(tags_of(&g, "host-b"), vec!["orphan-perri".to_string()]);
+}
+
 // Bites: GLANCE_VIEW_FRAMES widened (a frame type read that the wall's contract does not name).
 #[test]
 fn the_frame_types_read_are_exactly_the_documented_allowlist() {
