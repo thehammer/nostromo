@@ -116,16 +116,24 @@ final class TvOSSurfaceTests: XCTestCase {
         XCTAssertTrue(messages[0].contains("Store/New.swift") && messages[0].contains("ClientSessionSend"), messages[0])
     }
 
+    /// A label only (a TV-target file name); no repo-path literal, so the CI path scan reads nothing extra.
+    private var tvFixturePath: String { "TVTarget/Wall.swift" }
+
+    func test_sender_scan_flags_init_and_spaced_call_forms() {
+        XCTAssertEqual(senderViolations(path: "Store/New.swift", text: "let m = ClientMotherAction.init(x: 1)").count, 1)
+        XCTAssertEqual(senderViolations(path: "Store/New.swift", text: "let m = ClientMotherAction (x: 1)").count, 1)
+    }
+
     func test_sender_scan_flags_the_public_kit_senders_from_the_TV_target() {
         for name in ["ClientMotherAction", "ClientPerriAction", "ClientDecisionAnswer", "ClientSessionInterrupt",
                      "ClientSessionControl", "ClientClosePane", "ClientSessionTaskStop"] {
-            XCTAssertEqual(senderViolations(path: "iOS/NostromoTV/Wall.swift", text: "let m = \(name)(x: 1)").count, 1, name)
+            XCTAssertEqual(senderViolations(path: tvFixturePath, text: "let m = \(name)(x: 1)").count, 1, name)
         }
     }
 
     func test_sender_scan_allows_the_read_only_and_pairing_messages() {
         for name in allowedSenders {
-            XCTAssertTrue(senderViolations(path: "iOS/NostromoTV/Wall.swift", text: "let m = \(name)(x: 1)").isEmpty, name)
+            XCTAssertTrue(senderViolations(path: tvFixturePath, text: "let m = \(name)(x: 1)").isEmpty, name)
         }
     }
 
@@ -180,7 +188,7 @@ final class TvOSSurfaceTests: XCTestCase {
         var tvSeen = 0
         for url in try enumerate(tvAppRoot) {
             tvSeen += 1
-            let relative = "iOS/NostromoTV/" + String(url.path.dropFirst(tvAppRoot.path.count + 1))
+            let relative = tvAppRoot.pathComponents.suffix(2).joined(separator: "/") + "/" + String(url.path.dropFirst(tvAppRoot.path.count + 1))
             result.append((relative, try String(contentsOf: url, encoding: .utf8)))
         }
         XCTAssertGreaterThan(tvSeen, 0, "no Swift sources found under \(tvAppRoot.path)")
@@ -200,8 +208,8 @@ final class TvOSSurfaceTests: XCTestCase {
         var messages: [String] = []
         var reported: Set<String> = []
         var range = code.startIndex..<code.endIndex
-        while let match = code.range(of: #"\bClient[A-Z]\w*\("#, options: .regularExpression, range: range) {
-            let name = String(code[match].dropLast())
+        while let match = code.range(of: #"\bClient[A-Z]\w*(\.init)?\s*\("#, options: .regularExpression, range: range) {
+            let name = String(code[match].prefix { $0.isLetter || $0.isNumber || $0 == "_" })
             range = match.upperBound..<code.endIndex
             guard !allowedSenders.contains(name), !excepted.contains(name), reported.insert(name).inserted else { continue }
             messages.append("\(path) is visible to tvOS but constructs `\(name)(`, which is not on the Apple TV allowlist; "

@@ -653,14 +653,20 @@ class PerGroupClassifierTests(unittest.TestCase):
         self.assertIs(ios_needed(["macOS/NostromoTests/ATests.swift"]), False)
         self.assertIs(ios_needed(["iOS/Nostromo/A.swift"]), True)
 
-    def test_the_tvos_app_target_is_a_swift_change_for_the_ios_gate_only(self):
-        # `tvos-simulator-build` is gated on `ios`: iOS/NostromoTV/** must run it and nothing else Swift.
+    def test_the_tvos_app_target_runs_the_ios_and_kit_gates_not_mac(self):
+        # `tvos-simulator-build` is gated on `ios`: iOS/NostromoTV/** runs ios and kit (TvOSSurfaceTests scans it), not mac.
         for path in ("iOS/NostromoTV/NostromoTVApp.swift", "iOS/NostromoTV/Info.plist",
                      "iOS/NostromoTV/Assets.xcassets/Contents.json", "iOS/NostromoTV/NostromoTV.entitlements"):
             with self.subTest(path=path):
                 self.assertIs(ios_needed([path]), True)
                 self.assertIs(mac_needed([path]), False)
-                self.assertIs(kit_needed([path]), False)
+                self.assertIs(kit_needed([path]), True)
+
+    def test_a_pr_changing_only_the_tv_target_selects_the_kit_group(self):
+        # TvOSSurfaceTests scans iOS/NostromoTV for senders, so the Kit job group must run.
+        self.assertIs(kit_needed(["iOS/NostromoTV/Wall.swift"]), True)
+        self.assertIs(swift_needed(["iOS/NostromoTV/Wall.swift"]), True)
+        self.assertIs(kit_needed(["iOS/NostromoTVOther/x.swift"]), False)
 
     def test_shared_and_other_areas_run_every_group(self):
         for path in ("Shared/A2UI/Package.swift", "Shared/x.swift", "tests/fixtures/a.json", ".github/workflows/ci.yml",
@@ -696,6 +702,7 @@ class PerGroupClassifierTests(unittest.TestCase):
                     "macOS/Nostromo/UI/MotherJobGrouping.swift",
                     "iOS/Nostromo/Views/ApprovalCardView.swift",
                     "iOS/Nostromo/Views/ApprovalReaderView.swift",
+                    "iOS/NostromoTV",
                 ]
             ),
         )
@@ -2633,9 +2640,10 @@ class SwiftSourcesDoNotReadPathsTheirOwnGroupSkipsTests(unittest.TestCase):
     def test_the_carve_outs_are_what_make_the_real_reads_pass(self):
         module = _mod()
         bidi_test = "Shared/NostromoKit/Tests/NostromoKitTests/ApprovalBidiTests.swift"
+        tv_test = "Shared/NostromoKit/Tests/NostromoKitTests/TvOSSurfaceTests.swift"
         for attr, readers in (
             ("_MAC_READS_FROM_IOS", {self.PANE_TEST}),
-            ("_KIT_READS_FROM_APPS", {self.KIT_TEST, bidi_test}),
+            ("_KIT_READS_FROM_APPS", {self.KIT_TEST, bidi_test, tv_test}),
         ):
             original = getattr(module, attr)
             setattr(module, attr, frozenset())

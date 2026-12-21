@@ -63,3 +63,6 @@ Connect record carries both (universal purchase) and a later rename changes one 
 The tvOS App Icon & Top Shelf Image stack in `iOS/NostromoTV/Assets.xcassets` uses placeholder layers (a flat dark
 back layer and an empty front layer); the shipped icon artwork (`iOS/Nostromo/AppIcon.icon`) is not rasterised
 into the layers yet.
+
+Limit of the sender scan: it matches `Client…(`, `Client….init(` and `Client… (` constructions only. A TV-defined
+`Encodable` passed straight to `send` is not caught; the daemon's `kind_allows` enforces the Apple TV allowlist.
