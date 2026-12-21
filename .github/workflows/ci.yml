@@ -696,19 +696,6 @@ jobs:
             2>&1 | tee "$RUNNER_TEMP/mac-app-build.log" | grep -E "error:|\*\* BUILD"
           if grep -q "error:" "$RUNNER_TEMP/mac-app-build.log"; then exit 1; fi
 
-      # The distributed app (DM2-1): the five daemon binaries bundled under Contents/Helpers, the launch
-      # agent plist under Contents/Library/LaunchAgents, every signature valid (ad hoc here; the release
-      # job signs with the real identity). Shard 1 only, like the compile gate above.
-      - name: Install Rust toolchain (bundle check)
-        if: needs.changes.outputs.mac == 'true' && matrix.shard == 1
-        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master 2026-11-15 (no release tags)
-        with:
-          toolchain: 1.100.0
-
-      - name: Distributed app bundle check
-        if: needs.changes.outputs.mac == 'true' && matrix.shard == 1
-        run: make mac-bundle-check
-
       - name: Upload app build log
         if: needs.changes.outputs.mac == 'true' && failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -728,6 +715,39 @@ jobs:
           path: macOS/build/Logs/Test
           if-no-files-found: warn
           retention-days: 14
+
+  # The distributed app (DM2-1): the five daemon binaries bundled under Contents/Helpers, the launch agent
+  # plist under Contents/Library/LaunchAgents, every signature valid (ad hoc here; the release job signs with
+  # the real identity). Its own job: a release build of the daemon plus a Release app build does not fit in
+  # a test shard's time box. Not part of the `swift-tests-mac` aggregate.
+  mac-bundle-check:
+    needs: [changes, rust-fmt]
+    if: ${{ !cancelled() && needs.changes.result == 'success' && (github.event_name != 'workflow_dispatch' || contains(fromJSON('["all","swift","mac"]'), inputs.only)) }}
+    name: ${{ github.event_name == 'workflow_dispatch' && 'Distributed app bundle (dispatch)' || 'Distributed app bundle' }}
+    runs-on: ${{ needs.changes.outputs.mac == 'true' && needs.rust-fmt.result != 'failure' && 'macos-26' || 'ubuntu-24.04' }}
+    timeout-minutes: 60
+    steps:
+      - name: Stop when Rust format failed
+        if: needs.rust-fmt.result == 'failure'
+        run: |
+          echo "::error::Rust format failed on this commit, so this job stopped on Linux instead of taking a macOS runner."
+          exit 1
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Select Xcode
+        if: needs.changes.outputs.mac == 'true'
+        run: sudo xcode-select -s /Applications/Xcode_26.4.1.app
+
+      - name: Install Rust toolchain
+        if: needs.changes.outputs.mac == 'true'
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master 2026-11-15 (no release tags)
+        with:
+          toolchain: 1.100.0
+
+      - name: Build the app with the daemon bundled and verify it
+        if: needs.changes.outputs.mac == 'true'
+        run: make mac-bundle-check
 
   # The `Swift tests (Mac app)` check, an aggregate of the shards (same pattern as
   # `Build & Lint`). On ubuntu, so it takes no macOS slot. `always()` makes it run (and
