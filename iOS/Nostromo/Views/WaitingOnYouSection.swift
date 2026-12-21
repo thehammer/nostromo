@@ -2,7 +2,7 @@
 //
 // "Waiting on you": the first thing in the Queue tab (Mother and generic items), and a banner on the other tabs while
 // anything waits. Its rows are exactly what the app icon's badge counts (`WaitingList`). "You can answer here" rows
-// open the decision card or the session's approval card; "Needs your Mac" rows say where to answer. An
+// open the decision card or the session's approval card (on the Sessions tab); "Needs your Mac" rows say where to answer. An
 // item leaves the moment it is answered anywhere; "Just answered" says how, for 10 minutes.
 
 import SwiftUI
