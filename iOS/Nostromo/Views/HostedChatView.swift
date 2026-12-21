@@ -242,10 +242,10 @@ private struct HostedChatContent: View {
         let availability = actions.canSend
         let kind = QuietReconnect.footer(availability: availability, quiet: store.isReconnectingQuietly)
         if kind == .box {
-            HostedChatComposer(actions: actions, host: host, hostEgress: hostEgress,
+            HostedChatComposer(actions: actions, draft: actions.composerDraft, host: host, hostEgress: hostEgress,
                                onFocusChange: { composerFocused = $0 })
         } else if kind == .suspendedBox {
-            HostedChatComposer(actions: actions, host: host, hostEgress: hostEgress, suspended: true,
+            HostedChatComposer(actions: actions, draft: actions.composerDraft, host: host, hostEgress: hostEgress, suspended: true,
                                onFocusChange: { composerFocused = $0 })
         } else if let notice = ComposerNotice.text(for: availability, phase: chat.phase,
                                                    deviceName: actStore.deviceName, host: host,
