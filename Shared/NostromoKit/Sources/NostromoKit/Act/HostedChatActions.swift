@@ -1173,14 +1173,6 @@ public final class HostedChatActions: ObservableObject {
     }
 }
 
-/// Why the pictures waiting in the tray cannot go as they are.
-public enum TrayProblem: Equatable {
-    /// The primary or the host no longer takes pictures.
-    case notTakingPictures
-    /// The host's limits went down: the pictures no longer fit them.
-    case overLimits
-}
-
 /// The unsent text of one box, saved per `(host, tag)` on every change. Its own `ObservableObject`
 /// so that only the composer view observes it.
 @MainActor
