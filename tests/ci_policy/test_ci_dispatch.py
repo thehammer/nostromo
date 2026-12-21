@@ -95,6 +95,9 @@ PY_AGGREGATE = "python-tooling"
 PY_PARTS = (PY_LINUX, PY_MACOS)
 RUST_MACOS = "rust-macos"
 FMT_JOB = "rust-fmt"
+# The distributed-app bundle check (M2): its own macOS job, which reads the classifier and waits for `rust-fmt`
+# like the five above but is not part of their per-job checks.
+BUNDLE_CHECK = "mac-bundle-check"
 # The five jobs that can take a macOS runner. Each waits for `rust-fmt` and, when it failed, stops on
 # Linux as its first step instead of starting a macOS runner.
 MACOS_JOBS = (SHARD_JOB, "swift-tests-kit", PY_MACOS, RUST_MACOS, "ios-simulator-build")
@@ -540,10 +543,10 @@ def check_swift_jobs_wait_for_the_path_classifier(text):
 def _stray_classifier_readers(blocks):
     """Only the Swift jobs (and the Mac aggregate that reads the verdict) and the four code jobs
     may read the classifier. `build` (`Build & Lint`) and every other job must not."""
-    allowed = set(SWIFT_JOBS) | set(CODE_JOBS) | {CHANGES_JOB[0], MAC_AGGREGATE, PY_MACOS, RUST_MACOS}
+    allowed = set(SWIFT_JOBS) | set(CODE_JOBS) | {CHANGES_JOB[0], MAC_AGGREGATE, PY_MACOS, RUST_MACOS, BUNDLE_CHECK}
     return [
-        "job `%s` is gated on the path classifier; only the Swift jobs, %s, `%s` and `%s` may be"
-        % (key, ", ".join("`%s`" % j for j in CODE_JOBS), PY_MACOS, RUST_MACOS)
+        "job `%s` is gated on the path classifier; only the Swift jobs, %s, `%s`, `%s` and `%s` may be"
+        % (key, ", ".join("`%s`" % j for j in CODE_JOBS), PY_MACOS, RUST_MACOS, BUNDLE_CHECK)
         for key, block in blocks.items()
         if key not in allowed and "needs.changes" in block
     ]
@@ -2288,7 +2291,7 @@ class RustFormatFailureNeverTakesAMacRunnerTests(unittest.TestCase):
         for key, block in blocks.items():
             needs = _needs_of(block) or []
             with self.subTest(job=key):
-                if key in MACOS_JOBS:
+                if key in MACOS_JOBS or key == BUNDLE_CHECK:
                     self.assertIn(FMT_JOB, needs)
                 else:
                     if key != "build":  # `Build & Lint` aggregates `rust-fmt` like every Rust part
