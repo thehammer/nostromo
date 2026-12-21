@@ -1,3 +1,4 @@
+#if !os(tvOS)
 // NostromoKit — LatencyHistogram.swift
 //
 // A fixed, log-spaced millisecond histogram: upper bounds 0, 1, 2, 4, … 4096 and an overflow bin. It gives
@@ -56,3 +57,4 @@ struct LatencyHistogram: Equatable, Sendable {
         return Swift.min(i, overflowIndex)
     }
 }
+#endif

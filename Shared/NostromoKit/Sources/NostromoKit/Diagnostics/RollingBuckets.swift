@@ -1,3 +1,4 @@
+#if !os(tvOS)
 // NostromoKit — RollingBuckets.swift
 //
 // A ring of 300 one-second buckets keyed by `nowMs / 1000`. When the clock moves on, the seconds it skipped
@@ -63,3 +64,4 @@ struct RollingBuckets<B: RollingBucket> {
 
     private static func slot(_ second: UInt64) -> Int { Int(second % UInt64(capacity)) }
 }
+#endif

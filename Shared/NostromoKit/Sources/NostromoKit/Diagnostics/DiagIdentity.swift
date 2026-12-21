@@ -1,3 +1,4 @@
+#if !os(tvOS)
 // NostromoKit — DiagIdentity.swift
 //
 // Which app and which phone a snapshot came from. The app reads its own values on the device and passes
@@ -64,3 +65,4 @@ public struct DiagIdentity: Equatable, Sendable {
         length.contains(s.utf8.count) && s.utf8.allSatisfy { $0 >= 0x30 && $0 <= 0x39 }
     }
 }
+#endif

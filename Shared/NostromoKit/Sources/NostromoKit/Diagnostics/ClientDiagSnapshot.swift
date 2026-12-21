@@ -1,3 +1,4 @@
+#if !os(tvOS)
 // NostromoKit — ClientDiagSnapshot.swift
 //
 // The performance snapshot, schema v1 (S1-S9 in `docs/client-diagnostics.md`). Snake_case keys, integers
@@ -43,20 +44,72 @@ public struct ClientDiagSnapshot: Codable, Equatable, Sendable {
         return (try? encoder.encode(self)) ?? Data()
     }
 
+    /// Decoding re-validates the text fields (`DiagIdentity`'s validators): anything else reads as `unknown`.
     public struct App: Codable, Equatable, Sendable {
-        public var version: String
-        public var build: String
-        public var commit: String
-        public var dirty: Bool
+        public private(set) var version: String
+        public private(set) var build: String
+        public private(set) var commit: String
+        public private(set) var dirty: Bool
+
+        init(version: String, build: String, commit: String, dirty: Bool) {
+            self.version = version
+            self.build = build
+            self.commit = commit
+            self.dirty = dirty
+        }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            let build = BuildIdentity(
+                commit: (try? c.decode(String.self, forKey: .commit)) ?? DiagIdentity.unknownValue,
+                date: DiagIdentity.unknownValue,
+                dirty: (try? c.decode(Bool.self, forKey: .dirty)) ?? false)
+            self.init(
+                version: Self.validated(c, .version, DiagIdentity.isValidVersion),
+                build: Self.validated(c, .build, DiagIdentity.isValidBuild),
+                commit: build.commit, dirty: build.dirty)
+        }
+
+        enum CodingKeys: String, CodingKey { case version, build, commit, dirty }
+
+        fileprivate static func validated<K: CodingKey>(
+            _ c: KeyedDecodingContainer<K>, _ key: K, _ isValid: (String) -> Bool
+        ) -> String {
+            guard let s = try? c.decode(String.self, forKey: key), isValid(s) else { return DiagIdentity.unknownValue }
+            return s
+        }
     }
 
     public struct OS: Codable, Equatable, Sendable {
-        public var family: DiagOSFamily
-        public var version: String
+        public private(set) var family: DiagOSFamily
+        public private(set) var version: String
+
+        init(family: DiagOSFamily, version: String) {
+            self.family = family
+            self.version = version
+        }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            self.init(
+                family: (try? c.decode(DiagOSFamily.self, forKey: .family)) ?? .unknown,
+                version: App.validated(c, .version, DiagIdentity.isValidVersion))
+        }
+
+        enum CodingKeys: String, CodingKey { case family, version }
     }
 
     public struct Device: Codable, Equatable, Sendable {
-        public var model: String
+        public private(set) var model: String
+
+        init(model: String) { self.model = model }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            self.init(model: App.validated(c, .model, DiagIdentity.isValidModel))
+        }
+
+        enum CodingKeys: String, CodingKey { case model }
     }
 
     public struct State: Codable, Equatable, Sendable {
@@ -213,3 +266,4 @@ extension ClientDiagSnapshot {
         try c.encode(metrickit, forKey: .metrickit)
     }
 }
+#endif

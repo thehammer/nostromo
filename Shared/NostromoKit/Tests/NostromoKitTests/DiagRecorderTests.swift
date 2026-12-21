@@ -9,6 +9,7 @@ final class ManualDiagClock: DiagClock, @unchecked Sendable {
     init(_ start: UInt64 = 1_000_000) { ms = start }
     var nowMs: UInt64 { lock.lock(); defer { lock.unlock() }; return ms }
     func advance(seconds: UInt64) { advance(ms: seconds * 1000) }
+    func rewind(ms delta: UInt64) { lock.lock(); ms -= delta; lock.unlock() }
     func advance(ms delta: UInt64) { lock.lock(); ms += delta; lock.unlock() }
 }
 
@@ -27,6 +28,15 @@ final class DiagRecorderTests: XCTestCase {
     }
 
     private func snap() -> ClientDiagSnapshot { recorder.snapshot(reason: .manual, identity: diagTestIdentity) }
+
+    func testAClockThatStepsBackDoesNotTrapAndReadsAsAnEmptyWindow() {
+        clock.advance(seconds: 10)
+        recorder.recordMainProbe(delayMs: 5)
+        clock.rewind(ms: 60_000)
+        let s = snap()
+        XCTAssertEqual(s.windowS, 0)
+        XCTAssertEqual(s.mainThread.probes, 1)
+    }
 
     func testMainProbeCountsHangsAndPercentiles() {
         for ms in [50, 120, 300, 90] { recorder.recordMainProbe(delayMs: ms) }

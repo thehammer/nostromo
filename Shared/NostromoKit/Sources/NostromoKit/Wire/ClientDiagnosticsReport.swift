@@ -1,3 +1,4 @@
+#if !os(tvOS)
 // NostromoKit — ClientDiagnosticsReport.swift
 //
 // The frame that carries a performance snapshot to the Mac daemon: `client_diagnostics_report`. Numbers and
@@ -29,3 +30,4 @@ public struct ClientDiagnosticsReport: Encodable, Equatable, Sendable {
         return (try? encoder.encode(self)) ?? Data()
     }
 }
+#endif

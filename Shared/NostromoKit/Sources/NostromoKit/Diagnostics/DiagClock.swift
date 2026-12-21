@@ -1,3 +1,4 @@
+#if !os(tvOS)
 // NostromoKit — DiagClock.swift
 //
 // The diagnostics' only source of time: monotonic milliseconds. Nothing in `Diagnostics/` reads the
@@ -15,3 +16,4 @@ public struct SystemDiagClock: DiagClock {
 
     public var nowMs: UInt64 { DispatchTime.now().uptimeNanoseconds / 1_000_000 }
 }
+#endif

@@ -5,36 +5,99 @@ import XCTest
 @testable import NostromoKit
 
 final class DiagPrivacyTests: XCTestCase {
-    private let markers = [
-        "CLIENTDIAG-MARKER-HOST studio", "Run the tests please MARKER", "someone@example.com", "4155550123",
-    ]
+    private let marker = "CLIENTDIAG-MARKER someone@example.com 4155550123"
+    private let leakNeedles = ["CLIENTDIAG", "MARKER", "someone", "example.com", "4155550123", "5550123"]
 
-    private func markerIdentity() -> DiagIdentity {
-        DiagIdentity(
-            appVersion: markers[0], build: markers[1],
-            buildIdentity: BuildIdentity(commit: markers[2], date: markers[3], dirty: true),
-            osFamily: markers[2], osVersion: markers[3], deviceModel: markers[0])
+    private enum Slot: CaseIterable { case version, build, commit, date, osFamily, osVersion, deviceModel }
+
+    /// A valid identity with the marker planted in exactly one slot.
+    private func identity(marker slot: Slot) -> DiagIdentity {
+        func pick(_ s: Slot, _ valid: String) -> String { s == slot ? marker : valid }
+        return DiagIdentity(
+            appVersion: pick(.version, "1.4"), build: pick(.build, "212"),
+            buildIdentity: BuildIdentity(commit: pick(.commit, "81f40b076db1"), date: pick(.date, "2026-12-10"), dirty: true),
+            osFamily: pick(.osFamily, "ios"), osVersion: pick(.osVersion, "18.2"), deviceModel: pick(.deviceModel, "iPhone17,2"))
     }
 
-    private func markerSnapshot() -> ClientDiagSnapshot {
+    private func snapshot(marker slot: Slot) -> ClientDiagSnapshot {
         let r = DiagRecorder(clock: ManualDiagClock(), isEnabled: true)
         r.recordMainProbe(delayMs: 5)
-        return r.snapshot(reason: .manual, identity: markerIdentity())
+        return r.snapshot(reason: .manual, identity: identity(marker: slot))
     }
 
-    func testMarkersNeverAppearAndEveryIdentityFieldIsUnknown() {
-        let snapshot = markerSnapshot()
-        let text = String(decoding: snapshot.encodedJSON(), as: UTF8.self)
-        for marker in markers + ["MARKER", "studio", "example.com", "5550123"] {
-            XCTAssertFalse(text.contains(marker), "\(marker) leaked")
+    private func markerSnapshot() -> ClientDiagSnapshot { snapshot(marker: .version) }
+
+    /// Each marker goes in each slot on its own: it never reaches the snapshot or the report frame, and the
+    /// slot it was in reads `unknown`.
+    func testMarkerInEachSlotNeverAppearsAndThatSlotIsUnknown() {
+        for slot in Slot.allCases {
+            let snapshot = snapshot(marker: slot)
+            let frame = ClientDiagnosticsReport(seq: 1, snapshot: snapshot)
+            for data in [snapshot.encodedJSON(), frame.encodedJSON()] {
+                let text = String(decoding: data, as: UTF8.self)
+                for needle in leakNeedles { XCTAssertFalse(text.contains(needle), "\(needle) leaked from \(slot)") }
+            }
+            switch slot {
+            case .version: XCTAssertEqual(snapshot.app.version, "unknown")
+            case .build: XCTAssertEqual(snapshot.app.build, "unknown")
+            case .commit:
+                XCTAssertEqual(snapshot.app.commit, "unknown")
+                XCTAssertFalse(snapshot.app.dirty)
+            case .date: XCTAssertEqual(snapshot.app.commit, "81f40b076db1")  // the date is never sent
+            case .osFamily: XCTAssertEqual(snapshot.os.family, .unknown)
+            case .osVersion: XCTAssertEqual(snapshot.os.version, "unknown")
+            case .deviceModel: XCTAssertEqual(snapshot.device.model, "unknown")
+            }
         }
-        XCTAssertEqual(snapshot.app.version, "unknown")
-        XCTAssertEqual(snapshot.app.build, "unknown")
-        XCTAssertEqual(snapshot.app.commit, "unknown")
-        XCTAssertFalse(snapshot.app.dirty)
-        XCTAssertEqual(snapshot.os.family, .unknown)
-        XCTAssertEqual(snapshot.os.version, "unknown")
-        XCTAssertEqual(snapshot.device.model, "unknown")
+    }
+
+    /// The one deliberate gap: `BuildIdentity.isValidCommit` takes any 7-40 lowercase hex characters, so a
+    /// 10-digit number is a valid commit. The commit comes from the build script, not from a person or the
+    /// phone, so this is accepted (a real short hash can be all digits). Documented in `docs/client-diagnostics.md`.
+    func testACommitThatIsAllDigitsPassesAsAKnownException() {
+        let id = DiagIdentity(
+            appVersion: "1.4", build: "212", buildIdentity: BuildIdentity(commit: "4155550123", date: "2026-12-10", dirty: false),
+            osFamily: "ios", osVersion: "18.2", deviceModel: "iPhone17,2")
+        XCTAssertEqual(id.app.commit, "4155550123")
+    }
+
+    /// Decoding re-validates: marker text in every string slot becomes `unknown` when re-encoded.
+    func testDecodingMarkerTextInEveryStringSlotReEncodesAsUnknown() throws {
+        var object = try goldenObject()
+        object["app"] = ["version": marker, "build": marker, "commit": marker, "dirty": true] as [String: Any]
+        object["os"] = ["family": marker, "version": marker] as [String: Any]
+        object["device"] = ["model": marker] as [String: Any]
+        let decoded = try JSONDecoder().decode(ClientDiagSnapshot.self, from: JSONSerialization.data(withJSONObject: object))
+        let out = try XCTUnwrap(try JSONSerialization.jsonObject(with: decoded.encodedJSON()) as? [String: Any])
+        XCTAssertEqual(out["app"] as? [String: AnyHashable], ["version": "unknown", "build": "unknown", "commit": "unknown", "dirty": false])
+        XCTAssertEqual(out["os"] as? [String: String], ["family": "unknown", "version": "unknown"])
+        XCTAssertEqual(out["device"] as? [String: String], ["model": "unknown"])
+        let text = String(decoding: decoded.encodedJSON(), as: UTF8.self)
+        for needle in leakNeedles { XCTAssertFalse(text.contains(needle), needle) }
+    }
+
+    /// Keys this version does not know are dropped on decode, at the top level and inside nested objects.
+    func testDecodingDropsUnknownKeysAtEveryLevel() throws {
+        var object = try goldenObject()
+        object["extra_top"] = marker
+        for key in ["app", "os", "device", "state", "main_thread", "composer", "series", "metrickit"] {
+            var nested = try XCTUnwrap(object[key] as? [String: Any])
+            nested["extra_nested"] = marker
+            object[key] = nested
+        }
+        var rows = try XCTUnwrap(object["renders"] as? [[String: Any]])
+        for i in rows.indices { rows[i]["extra_row"] = marker }
+        object["renders"] = rows
+        let decoded = try JSONDecoder().decode(ClientDiagSnapshot.self, from: JSONSerialization.data(withJSONObject: object))
+        let text = String(decoding: decoded.encodedJSON(), as: UTF8.self)
+        XCTAssertFalse(text.contains("extra_"))
+        for needle in leakNeedles { XCTAssertFalse(text.contains(needle), needle) }
+        XCTAssertEqual(decoded, DiagSnapshotGoldenTests.fullSnapshot())
+    }
+
+    private func goldenObject() throws -> [String: Any] {
+        let data = DiagSnapshotGoldenTests.fullSnapshot().encodedJSON()
+        return try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any])
     }
 
     func testValidatorsAcceptTheirPatternsOnly() {

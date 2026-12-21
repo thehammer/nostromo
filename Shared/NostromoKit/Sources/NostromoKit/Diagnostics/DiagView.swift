@@ -1,3 +1,4 @@
+#if !os(tvOS)
 // NostromoKit — DiagView.swift
 //
 // The closed set of views whose body runs are counted. A view is named by one of these, never by a tag,
@@ -42,3 +43,4 @@ public enum DiagOSFamily: String, Codable, CaseIterable, Sendable {
         self = DiagOSFamily(rawValue: raw) ?? .unknown
     }
 }
+#endif

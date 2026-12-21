@@ -1,3 +1,4 @@
+#if !os(tvOS)
 // NostromoKit — DiagRecorder.swift
 //
 // The one thread-safe sink for performance numbers. Its API takes numbers and enums only: there is no
@@ -102,7 +103,7 @@ public final class DiagRecorder: @unchecked Sendable {
             return ClientDiagSnapshot(
                 schema: ClientDiagSnapshot.schemaVersion,
                 reason: reason,
-                windowS: UInt32(min(UInt64(RollingBuckets<DiagBucket>.capacity), (now - windowStartMs) / 1000)),
+                windowS: UInt32(min(UInt64(RollingBuckets<DiagBucket>.capacity), (now > windowStartMs ? now - windowStartMs : 0) / 1000)),
                 bucketS: ClientDiagSnapshot.bucketSeconds,
                 app: identity.app,
                 os: identity.os,
@@ -230,3 +231,4 @@ struct DiagBucket: RollingBucket {
         foregroundMs += other.foregroundMs
     }
 }
+#endif
