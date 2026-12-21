@@ -1,0 +1,91 @@
+import Combine
+import Foundation
+
+/// The first-run window's state machine. It holds every rule; the view only draws `state`.
+///
+/// `register()` is called once per click on Start Nostromo or Try again and never otherwise (B4): the
+/// periodic `refresh()` only reads the login item's status.
+@MainActor
+final class FirstRunModel: ObservableObject {
+    enum State: Equatable {
+        /// The agent is not registered: show the explanation and Start Nostromo.
+        case ready
+        /// Registered, but the user has not approved it in System Settings: the daemon is not running.
+        case requiresApproval
+        /// Registered. `report` is nil until the daemon answers.
+        case running(DaemonReport?)
+        /// Registering failed and the agent is still not registered.
+        case failed(String)
+    }
+
+    @Published private(set) var state: State
+    @Published private(set) var claude: ClaudeCodeStatus = .ready
+
+    private let loginItem: DaemonLoginItem
+    private let configURL: URL
+    private let configTemplate: () -> String?
+    private let daemonProbe: () -> DaemonReport?
+    private let claudeProbe: () -> ClaudeCodeStatus
+
+    init(loginItem: DaemonLoginItem,
+         configURL: URL,
+         configTemplate: @escaping () -> String?,
+         daemonProbe: @escaping () -> DaemonReport?,
+         claudeProbe: @escaping () -> ClaudeCodeStatus) {
+        self.loginItem = loginItem
+        self.configURL = configURL
+        self.configTemplate = configTemplate
+        self.daemonProbe = daemonProbe
+        self.claudeProbe = claudeProbe
+        self.state = .ready
+        refresh()
+    }
+
+    /// Whether the window should be shown at launch: the bundled agent is not registered and enabled.
+    var needsFirstRun: Bool { loginItem.status != .enabled }
+
+    /// Start Nostromo: seed the config if there is none, then register the agent. One `register()` call.
+    func start() {
+        do {
+            if let template = configTemplate() {
+                try PublicDefaultConfig.writeIfAbsent(template, to: configURL)
+            }
+        } catch {
+            state = .failed("Could not write the starting settings: \(error.localizedDescription)")
+            return
+        }
+        register()
+    }
+
+    /// Try again, after approving in System Settings. One `register()` call.
+    func tryAgain() { register() }
+
+    func openLoginItemsSettings() { loginItem.openLoginItemsSettings() }
+
+    /// Re-read the login item's status and the daemon. Never registers.
+    func refresh() {
+        switch loginItem.status {
+        case .enabled:
+            state = .running(daemonProbe())
+            claude = claudeProbe()
+        case .requiresApproval:
+            state = .requiresApproval
+        case .notRegistered:
+            if case .failed = state { return }
+            state = .ready
+        }
+    }
+
+    private func register() {
+        do {
+            try loginItem.register()
+        } catch {
+            // Registering can throw while the status has still moved to requires-approval or enabled.
+            if loginItem.status == .notRegistered {
+                state = .failed("Nostromo could not start its daemon: \(error.localizedDescription)")
+                return
+            }
+        }
+        refresh()
+    }
+}

@@ -38,6 +38,35 @@ fn the_cli_reports_the_commit_with_its_version() {
     );
 }
 
+// ── the build flavor ──────────────────────────────────────────────────────────
+
+#[test]
+fn a_build_from_a_checkout_is_the_source_flavor() {
+    // NOSTROMO_BUILD_FLAVOR is set only by the app's build phase.
+    if std::env::var("NOSTROMO_BUILD_FLAVOR").is_err() {
+        assert_eq!(nostromo::build_info::FLAVOR, "source");
+    }
+    assert!(["source", "distributed"].contains(&nostromo::build_info::FLAVOR));
+}
+
+#[test]
+fn both_binaries_print_the_flavor_with_their_version() {
+    for (bin, name) in [
+        (env!("CARGO_BIN_EXE_nostromd"), "nostromd"),
+        (env!("CARGO_BIN_EXE_nostromo"), "nostromo"),
+    ] {
+        let out = Command::new(bin).arg("--version").output().expect(name);
+        assert!(out.status.success(), "{name}: {out:?}");
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            said.contains(&nostromo::build_info::version_line()),
+            "`{name} --version` said {said:?}, expected {:?}",
+            nostromo::build_info::version_line()
+        );
+        assert!(said.trim_end().ends_with(nostromo::build_info::FLAVOR));
+    }
+}
+
 // ── the commit follows the checkout, whatever moves it ────────────────────────
 //
 // `build.rs` is built here, for real, in a scratch crate with a scratch git

@@ -63,6 +63,13 @@ async fn main() -> Result<()> {
     // `nostromd remote-shells [--json]`: a client of the running daemon for the
     // controlled-restart guard. It starts nothing, so it comes before logging.
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // `nostromd --version`: the version, the commit and the build flavor.
+    if matches!(args.first().map(String::as_str), Some("--version" | "-V")) {
+        println!("nostromd {}", nostromo::build_info::version_line());
+        return Ok(());
+    }
+    // A daemon the app launched builds its own PATH (a bundled plist cannot name $HOME).
+    nostromo::launch_env::apply_app_launch_env();
     if args.first().map(String::as_str) == Some("remote-shells") {
         let code = nostromo::terminal::restart_guard::run(
             &args[1..],
@@ -97,6 +104,7 @@ async fn main() -> Result<()> {
         pid = std::process::id(),
         version = env!("CARGO_PKG_VERSION"),
         commit = nostromo::build_info::GIT_COMMIT,
+        flavor = nostromo::build_info::FLAVOR,
         "nostromd starting"
     );
 

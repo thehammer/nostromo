@@ -696,6 +696,19 @@ jobs:
             2>&1 | tee "$RUNNER_TEMP/mac-app-build.log" | grep -E "error:|\*\* BUILD"
           if grep -q "error:" "$RUNNER_TEMP/mac-app-build.log"; then exit 1; fi
 
+      # The distributed app (DM2-1): the five daemon binaries bundled under Contents/Helpers, the launch
+      # agent plist under Contents/Library/LaunchAgents, every signature valid (ad hoc here; the release
+      # job signs with the real identity). Shard 1 only, like the compile gate above.
+      - name: Install Rust toolchain (bundle check)
+        if: needs.changes.outputs.mac == 'true' && matrix.shard == 1
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master 2026-11-15 (no release tags)
+        with:
+          toolchain: 1.100.0
+
+      - name: Distributed app bundle check
+        if: needs.changes.outputs.mac == 'true' && matrix.shard == 1
+        run: make mac-bundle-check
+
       - name: Upload app build log
         if: needs.changes.outputs.mac == 'true' && failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

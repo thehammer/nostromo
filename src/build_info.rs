@@ -11,3 +11,12 @@ pub const GIT_DATE: &str = env!("NOSTROMO_GIT_DATE");
 pub fn describe() -> String {
     format!("{} ({GIT_COMMIT})", env!("CARGO_PKG_VERSION"))
 }
+
+/// `distributed` (built into Nostromo.app, `NOSTROMO_BUILD_FLAVOR=distributed`) or `source`
+/// (the default: anything built from a checkout).
+pub const FLAVOR: &str = env!("NOSTROMO_BUILD_FLAVOR");
+
+/// `0.1.0 (abc1234567) source`: what `nostromd --version` and `nostromo --version` print.
+pub fn version_line() -> String {
+    format!("{} {FLAVOR}", describe())
+}
