@@ -583,7 +583,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, MainMe
     @objc func showPairDevice(_ sender: Any?) { pairDeviceWindow.present() }
 
     /// App menu ▸ Uninstall Nostromo… (distributed builds only): confirm, stop the bundled daemon, say what to drag.
-    @objc func uninstallNostromo(_ sender: Any?) { UninstallCommand.run() }
+    @objc func uninstallNostromo(_ sender: Any?) { MainActor.assumeIsolated { UninstallCommand.run() } }
 
     private var firstRunWindow: FirstRunWindowController?
 
@@ -591,10 +591,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, MainMe
     /// build (no `NostromoBuildFlavor` in its Info.plist) never does.
     private func showFirstRunIfNeeded() {
         guard firstRunWindow == nil else { return }
-        firstRunWindow = FirstRunWindowController.makeIfNeeded(pairAPhone: { [weak self] in
-            self?.showPairDevice(nil)
-        })
-        firstRunWindow?.present()
+        MainActor.assumeIsolated {
+            firstRunWindow = FirstRunWindowController.makeIfNeeded(pairAPhone: { [weak self] in
+                self?.showPairDevice(nil)
+            })
+            firstRunWindow?.present()
+        }
     }
 
     /// App menu ▸ Devices…: no shortcut.
