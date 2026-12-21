@@ -2490,3 +2490,22 @@ fn hmac_sha256_matches_the_rfc_4231_vectors() {
         "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
     );
 }
+
+// Bites: a Fred focus the profile hides (host or focus override) still counted.
+#[test]
+fn a_hidden_override_removes_a_fred_focus_from_the_red_count() {
+    let hs = states(&["host-b"], &[]);
+    let v = view(
+        &["host-b"],
+        &[fx(Some("host-b"), "fred-1").agent("fred")],
+        vec![approval(Some("host-b"), "fred-1", 1)],
+    );
+    let open = make(&v, &hs, &all_at(Level::Names));
+    assert_eq!(open.summary.now, 1, "control: counted when shown");
+    let p = profile(
+        &[("host-b", Level::Names)],
+        &[("host-b/fred-1", Level::Hidden)],
+    );
+    let w = make(&v, &hs, &p);
+    assert_eq!((w.summary.state, w.summary.now), (Dot::Green, 0));
+}

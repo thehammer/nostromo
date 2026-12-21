@@ -224,10 +224,9 @@ pub struct JobGlance {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct HostGlance {
     pub focuses: BTreeMap<String, FocusGlance>,
-    /// Fred and Teri focuses with a pending approval: counted, never named.
-    pub private_blocked: u32,
-    /// Fred and Teri focuses with a session problem (and no pending approval).
-    pub private_problem: u32,
+    /// Fred and Teri focuses that are blocked or have a problem: `(tag, state)`.
+    /// Counted, never named; the tag is only for the profile's Hidden check.
+    pub private_red: Vec<(String, FocusState)>,
     pub jobs: Vec<JobGlance>,
 }
 
@@ -370,20 +369,17 @@ impl Raw {
         // Fred and Teri are never on a shared surface, whatever the view held;
         // their trouble still counts, anonymously, so red stays the Mac's red.
         for host in out.values_mut() {
-            let (mut blocked, mut problem) = (0, 0);
-            host.focuses.retain(|_, f| {
+            let mut red = Vec::new();
+            host.focuses.retain(|tag, f| {
                 if !is_sensitive_agent(f.agent) {
                     return true;
                 }
-                match f.state() {
-                    FocusState::Blocked => blocked += 1,
-                    FocusState::Problem => problem += 1,
-                    _ => {}
+                if matches!(f.state(), FocusState::Blocked | FocusState::Problem) {
+                    red.push((tag.clone(), f.state()));
                 }
                 false
             });
-            host.private_blocked = blocked;
-            host.private_problem = problem;
+            host.private_red = red;
         }
         out
     }

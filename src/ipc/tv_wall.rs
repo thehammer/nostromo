@@ -378,9 +378,17 @@ fn read_focuses(
     repos: &RepoRule,
 ) -> FocusColumn {
     let mut counts = Counts::default();
-    // Fred's and Teri's trouble counts, with no name, host or agent.
-    counts.blocked += seen.private_blocked;
-    counts.problem += seen.private_problem;
+    // Fred's and Teri's trouble counts, with no name, host or agent (a Hidden
+    // override still removes one).
+    for (tag, state) in &seen.private_red {
+        if effective_level(profile, privacy, host, Some(tag), default) == Level::Hidden {
+            continue;
+        }
+        match state {
+            FocusState::Blocked => counts.blocked += 1,
+            _ => counts.problem += 1,
+        }
+    }
     let mut tiles: Vec<Tile> = Vec::new();
     let mut any_tiles = effective_level(profile, privacy, host, None, default) >= Level::Names;
     for focus in seen.focuses.values() {
