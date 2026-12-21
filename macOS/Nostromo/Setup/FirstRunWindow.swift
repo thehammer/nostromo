@@ -36,8 +36,9 @@ final class FirstRunWindowController: NSWindowController {
 
     @MainActor
     func present() {
-        showWindow(nil)
+        ActivationAudit.note("firstrun:makeKeyAndOrderFront")
         window?.makeKeyAndOrderFront(nil)
+        ActivationAudit.note("firstrun:activate")
         NSApp.activate(ignoringOtherApps: true)
         // Reads status only (never registers): picks up the approval and the daemon coming up.
         timer?.invalidate()
