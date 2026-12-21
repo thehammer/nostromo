@@ -84,6 +84,11 @@ public struct MotherJobRow: View {
     }
 
     public var body: some View {
+        #if os(tvOS)
+        // tvOS has no swipe actions (and the TV is read-only): the row only shows.
+        styledContent
+            .contextMenu { contextMenuItems }
+        #else
         styledContent
             .swipeActions(edge: .trailing, allowsFullSwipe: true) {
                 if model.isDone {
@@ -97,6 +102,7 @@ public struct MotherJobRow: View {
                 }
             }
             .contextMenu { contextMenuItems }
+        #endif
     }
 
     @ViewBuilder
