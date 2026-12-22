@@ -6,17 +6,21 @@ Nothing here builds, signs or uploads: --dry-run prints and runs nothing, and --
 git repo whose `origin` is a local bare directory (no network).
 """
 import os
+import plistlib
 import re
 import tempfile
 import unittest
 
-from _helpers import SCRIPT, SENTINEL_ID, SENTINEL_PROFILE, clean_env, git, run
+from _helpers import CREDS, SCRIPT, SENTINEL_ID, SENTINEL_PROFILE, clean_env, git, run
 
 
-def make_app(root, helpers=("nostromd", "nostromo-guard", "fake-helper")):
+def make_app(root, helpers=("nostromd", "nostromo-guard", "fake-helper"), version=None):
     app = os.path.join(root, "Nostromo.app")
     hdir = os.path.join(app, "Contents", "Helpers")
     os.makedirs(hdir)
+    if version is not None:
+        with open(os.path.join(app, "Contents", "Info.plist"), "wb") as f:
+            plistlib.dump({"CFBundleShortVersionString": version}, f)
     for h in helpers:
         p = os.path.join(hdir, h)
         with open(p, "w") as f:
@@ -94,13 +98,33 @@ class DryRunTests(unittest.TestCase):
 
     def test_dry_run_never_prints_credential_values(self):
         app = make_app(self.tmp.name)
-        r = self.dry_run(app, NOSTROMO_DEVELOPER_ID=SENTINEL_ID, NOSTROMO_NOTARY_PROFILE=SENTINEL_PROFILE)
+        r = self.dry_run(app, **CREDS)
         self.assertEqual(r.returncode, 0, r.stderr)
         combined = r.stdout + r.stderr
         self.assertNotIn(SENTINEL_ID, combined)
         self.assertNotIn(SENTINEL_PROFILE, combined)
         self.assertIn("$NOSTROMO_DEVELOPER_ID", combined)
         self.assertIn("$NOSTROMO_NOTARY_PROFILE", combined)
+
+    def test_dry_run_passes_when_the_built_app_has_the_release_version(self):
+        app = make_app(self.tmp.name, version="1.2.3")
+        r = self.dry_run(app)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("CFBundleShortVersionString", r.stdout)
+
+    def test_dry_run_stops_when_the_built_app_has_another_version(self):
+        app = make_app(self.tmp.name, version="0.1.0")
+        r = self.dry_run(app)
+        self.assertNotEqual(r.returncode, 0)
+        combined = r.stdout + r.stderr
+        self.assertIn("0.1.0", combined)
+        self.assertIn("1.2.3", combined)
+        self.assertNotIn("notarytool", combined, "the version gate must stop the run before signing and notarizing")
+
+    def test_dry_run_creates_no_output_directory(self):
+        app = make_app(self.tmp.name)
+        self.assertEqual(self.dry_run(app).returncode, 0)
+        self.assertFalse(os.path.exists(self.out))
 
     def test_dry_run_without_version_or_tag_fails(self):
         r = run(["bash", SCRIPT, "--dry-run"], self.env())
@@ -115,6 +139,45 @@ class DryRunTests(unittest.TestCase):
         r = run(["bash", SCRIPT, "--dry-run", "--version", "1.2.3", "--frobnicate"], self.env())
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("--frobnicate", r.stdout + r.stderr)
+
+
+class RealRunTagTests(unittest.TestCase):
+    """A real run releases what is tagged at HEAD. Nothing here builds: both runs stop before any step."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.home = os.path.join(self.tmp.name, "home")
+        self.repo = os.path.join(self.tmp.name, "repo")
+        os.makedirs(self.home)
+        os.makedirs(self.repo)
+        e = clean_env(self.home)
+        git(["init", "-b", "main"], self.repo, e)
+        with open(os.path.join(self.repo, "f.txt"), "w") as f:
+            f.write("x\n")
+        git(["add", "f.txt"], self.repo, e)
+        git(["commit", "-m", "init"], self.repo, e)
+        git(["tag", "v1.2.3"], self.repo, e)
+        self.out = os.path.join(self.tmp.name, "out")
+
+    def real_run(self, version):
+        env = clean_env(self.home, NOSTROMO_REPO=self.repo, NOSTROMO_RELEASE_OUT=self.out)
+        return run(["bash", SCRIPT, "--version", version], env)
+
+    def test_a_version_that_is_not_the_tag_at_head_is_refused(self):
+        r = self.real_run("9.9.9")
+        self.assertNotEqual(r.returncode, 0)
+        combined = r.stdout + r.stderr
+        self.assertIn("not the tag", combined)
+        self.assertNotIn("precondition", combined)
+
+    def test_the_tag_version_gets_past_the_tag_gate(self):
+        r = self.real_run("1.2.3")
+        self.assertNotEqual(r.returncode, 0)  # no credentials in the clean environment
+        combined = r.stdout + r.stderr
+        self.assertNotIn("not the tag", combined)
+        self.assertIn("precondition", combined)
+        self.assertFalse(os.path.exists(self.out))
 
 
 class CheckTests(unittest.TestCase):
@@ -146,7 +209,7 @@ class CheckTests(unittest.TestCase):
         return run(["bash", SCRIPT, "--check"], self.env(**extra))
 
     def test_check_reports_ok_and_fail_lines_and_exits_nonzero_when_something_is_missing(self):
-        r = self.check(NOSTROMO_DEVELOPER_ID=SENTINEL_ID, NOSTROMO_NOTARY_PROFILE=SENTINEL_PROFILE)
+        r = self.check(**CREDS)
         # No vX.Y.Z tag and no GitHub origin in the fixture: at least two preconditions fail.
         self.assertNotEqual(r.returncode, 0)
         lines = r.stdout.splitlines()
@@ -156,7 +219,7 @@ class CheckTests(unittest.TestCase):
         self.assertTrue(any(ln.startswith("OK") and "NOSTROMO_NOTARY_PROFILE" in ln for ln in lines), r.stdout)
 
     def test_check_never_prints_credential_values(self):
-        r = self.check(NOSTROMO_DEVELOPER_ID=SENTINEL_ID, NOSTROMO_NOTARY_PROFILE=SENTINEL_PROFILE)
+        r = self.check(**CREDS)
         combined = r.stdout + r.stderr
         self.assertNotIn(SENTINEL_ID, combined)
         self.assertNotIn(SENTINEL_PROFILE, combined)
@@ -171,7 +234,7 @@ class CheckTests(unittest.TestCase):
     def test_check_passes_the_git_preconditions_for_a_tagged_clean_up_to_date_head(self):
         git(["tag", "v1.2.3"], self.repo, clean_env(self.home))
         r = self.check(NOSTROMO_GITHUB_REPO="owner/repo",
-                       NOSTROMO_DEVELOPER_ID=SENTINEL_ID, NOSTROMO_NOTARY_PROFILE=SENTINEL_PROFILE)
+                       **CREDS)
         ok = [ln for ln in r.stdout.splitlines() if ln.startswith("OK")]
         fail = [ln for ln in r.stdout.splitlines() if ln.startswith("FAIL")]
         self.assertTrue(any("tag" in ln for ln in ok), r.stdout)

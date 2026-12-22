@@ -40,9 +40,17 @@ Nothing in this repo or its agents does these. Each is yours.
    `brew uninstall --cask nostromo` leaves no process and no listening port; `brew uninstall --zap --cask nostromo`
    leaves none of the paths listed below.
 
+### The app's version
+
+The script stops if the built app's `CFBundleShortVersionString` differs from the release version, and a real run
+refuses a `--version` that is not the `vX.Y.Z` tag at HEAD. The app's version lives in `macOS/Nostromo/Info.plist`:
+set `CFBundleShortVersionString` to `X.Y.Z`, commit and merge it to `main`, and only then tag `vX.Y.Z` (step 4).
+If the two disagree the script stops after the build; fix the plist and re-tag.
+
 ## What the script does
 
-`--dry-run` prints this sequence (credentials as `$NOSTROMO_DEVELOPER_ID`, never their values) and runs none of it:
+`--dry-run` prints this sequence (credentials as `$NOSTROMO_DEVELOPER_ID`, never their values; a real run does print the certificate name, because
+`xcodebuild`, `codesign` and `spctl` echo it) and runs none of it:
 
 1. `cargo build --release` with `NOSTROMO_BUILD_FLAVOR=distributed` for the helpers; `xcodebuild` Release with the
    identity, hardened runtime and `--timestamp` (a secure timestamp, required for notarization; `make mac-install`'s
@@ -52,6 +60,11 @@ Nothing in this repo or its agents does these. Each is yours.
    (only after stapling), then re-zip so the ticket is inside the download, and the SHA-256.
 4. With `--previous-zip`, `check-signing-stability.sh old new`; a mismatch stops the release.
 5. Render `dist/homebrew/nostromo.rb.template` into `dist/homebrew/out/nostromo.rb` (git-ignored).
+
+**First real run: a known risk.** The `xcodebuild` step uses manual signing with a Developer ID identity and no team
+id, which Xcode may refuse. If it does, build ad hoc (`CODE_SIGN_IDENTITY=-`) and let the script's own `codesign`
+steps sign everything afterwards: they sign every helper and the app regardless. The build flags are untested without a
+real certificate, so they have not been changed here.
 
 `--check` runs no build: it reports, per line, whether HEAD is `origin/main`, the tree is clean, a `vX.Y.Z` tag is at
 HEAD, the environment variables are set and `xcrun notarytool` exists. It never prints a value.
@@ -73,6 +86,13 @@ Today it is:
 - `~/Library/Caches/dev.nostromo.mac`
 - `~/Library/HTTPStorages/dev.nostromo.mac`
 - `~/Library/Saved Application State/dev.nostromo.mac.savedState`
+- `~/Library/WebKit/dev.nostromo.mac`
+
+`~/Library/WebKit/dev.nostromo.mac` holds the browser pane's saved sign-ins (the persistent
+`WKWebsiteDataStore(forIdentifier:)` in `BrowserProfile.swift`). The exact folder name is confirmed during DM4-7 on a real Mac.
+
+`~/.claude/activity.jsonl` is written by the bundled `nostromo-activity-hook`. It is intentionally **not** zapped: it
+lives in Claude Code's own folder, not Nostromo's.
 
 `~/.nostromo-spaces` holds the working folders of conversations that have no codebase, so `--zap` deletes that work.
 `uninstall` (without `--zap`) stops the bundled launch agent (`dev.nostromo.nostromd.app`) and quits the app

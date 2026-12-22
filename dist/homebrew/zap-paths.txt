@@ -13,3 +13,4 @@
 ~/Library/Caches/dev.nostromo.mac
 ~/Library/HTTPStorages/dev.nostromo.mac
 ~/Library/Saved Application State/dev.nostromo.mac.savedState
+~/Library/WebKit/dev.nostromo.mac

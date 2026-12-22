@@ -135,12 +135,15 @@ class ZapCoversWhatTheCodeWritesTests(unittest.TestCase):
         ("~/.nostromo", "src/config.rs", '".nostromo"'),
         ("~/.config/nostromo", "src/config.rs", ".config/nostromo"),
         ("~/.cache/nostromo", "src/config.rs", ".cache/nostromo"),
-        ("~/.cache/nostromd", "src/bin/nostromd.rs", "nostromd"),
+        ("~/.cache/nostromd", "src/bin/nostromd.rs", '.join(".cache")\n        .join("nostromd")\n        .join("log")'),
         ("~/.nostromo-spaces", "src/conversations/mod.rs", 'SPACES_DIR_NAME: &str = ".nostromo-spaces"'),
         ("~/Library/Application Support/nostromo", "macOS/Nostromo/Setup/FirstRunWindow.swift", "PublicDefaultConfig.configURL"),
         ("~/Library/Application Support/Nostromo", "macOS/Nostromo/Data/TranscriptDiagnostics.swift", "NostromoHome.applicationSupportDirectory"),
         ("~/Library/Preferences/dev.nostromo.mac.plist", "macOS/Nostromo.xcodeproj/project.pbxproj", "dev.nostromo.mac"),
+        ("~/Library/WebKit/dev.nostromo.mac", "macOS/Nostromo/UI/ReviewPane/BrowserProfile.swift", "WKWebsiteDataStore(forIdentifier: workIdentifier)"),
     ]
+    # Written but intentionally NOT zapped: ~/.claude/activity.jsonl, appended by the bundled nostromo-activity-hook.
+    # It lives in Claude Code's own folder, so the cask leaves it (docs/release-mac.md says so).
 
     def test_zap_list_covers_every_path_the_code_writes(self):
         listed = zap_lines()

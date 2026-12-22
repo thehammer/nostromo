@@ -8,13 +8,15 @@
 #   scripts/release/mac-release.sh --check                                                  one OK/FAIL line per precondition
 #   (make mac-notarized-release-check and make mac-notarized-release wrap these; ARGS= passes flags through)
 #
-#   --version      the release version; by default the vX.Y.Z tag at HEAD
+#   --version      the release version; by default the vX.Y.Z tag at HEAD. A real run requires it to equal that tag
+#                (--dry-run accepts any X.Y.Z). The built app's CFBundleShortVersionString must equal it too.
 #   --previous-zip the previous release's zip: run check-signing-stability.sh old vs new and stop on a mismatch
 #   --app          the app bundle to sign (default: the Release build product; --dry-run reads its Helpers if it exists)
 #   --dry-run      print each command (credentials as $NAME, never their values); run no build, signature or upload
 #   --check        report preconditions; prints OK/FAIL and never a value; exit 0 only when none is FAIL
 #
-# Credentials come from the environment and are never committed, printed or logged:
+# Credentials come from the environment and are never committed; this script never prints their values (--dry-run shows
+# $NAME). A real run does print the certificate name, because xcodebuild, codesign and spctl echo it:
 #   NOSTROMO_DEVELOPER_ID      the Developer ID Application certificate's common name
 #   NOSTROMO_NOTARY_PROFILE    a `xcrun notarytool store-credentials` keychain profile name
 #   NOSTROMO_GITHUB_REPO       owner/repo that hosts the release (default: parsed from origin)
@@ -22,6 +24,7 @@
 # Tracing stays off throughout.
 
 set +x
+set -eo pipefail
 set -u
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -41,7 +44,7 @@ version_from_tag() {
 github_repo() {
   local r="${NOSTROMO_GITHUB_REPO:-}"
   if [ -z "$r" ]; then
-    r="$(git -C "$REPO" remote get-url origin 2>/dev/null | sed -E 's#^(git@github\.com:|https://github\.com/)##; s#\.git$##')"
+    r="$(git -C "$REPO" remote get-url origin 2>/dev/null | sed -E 's#^(git@github\.com:|https://github\.com/)##; s#\.git$##')" || r=""
   fi
   [[ "$r" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || return 1
   echo "$r"
@@ -55,8 +58,8 @@ run_check() {
 
   if git -C "$REPO" rev-parse --verify --quiet HEAD >/dev/null 2>&1; then
     git -C "$REPO" fetch --quiet origin main >/dev/null 2>&1 || bad "cannot fetch origin/main (offline?); behind-ness is unknown"
-    head_sha="$(git -C "$REPO" rev-parse HEAD)"
-    main_sha="$(git -C "$REPO" rev-parse --verify --quiet origin/main 2>/dev/null)"
+    head_sha="$(git -C "$REPO" rev-parse HEAD)" || head_sha=""
+    main_sha="$(git -C "$REPO" rev-parse --verify --quiet origin/main 2>/dev/null)" || main_sha=""
     if [ -z "$main_sha" ]; then
       bad "there is no origin/main here"
     elif [ "$head_sha" = "$main_sha" ]; then
@@ -64,7 +67,7 @@ run_check() {
     else
       bad "HEAD is not origin/main: check out and pull main"
     fi
-    names="$(git -C "$REPO" status --porcelain --untracked-files=no 2>/dev/null | cut -c4- | tr '\n' ' ')"
+    names="$(git -C "$REPO" status --porcelain --untracked-files=no 2>/dev/null | cut -c4- | tr '\n' ' ')" || names=""
     if [ -z "$names" ]; then ok "no tracked edits"; else bad "tracked edits in: ${names% }"; fi
     if [ -n "$(version_from_tag)" ]; then ok "a vX.Y.Z tag is at HEAD"; else bad "no vX.Y.Z tag at HEAD: git tag vX.Y.Z"; fi
     if github_repo >/dev/null; then ok "the GitHub owner/repo is known"; else bad "NOSTROMO_GITHUB_REPO is not set and origin is not a GitHub remote"; fi
@@ -104,11 +107,15 @@ if [ "$check" = 1 ]; then
 fi
 
 app="${app:-$DEFAULT_APP}"
-[ -n "$version" ] || version="$(version_from_tag)"
+[ -n "$version" ] || version="$(version_from_tag)" || version=""
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "no version: pass --version X.Y.Z or tag HEAD vX.Y.Z"
+if [ "$dry" = 0 ]; then
+  tag_version="$(version_from_tag)" || tag_version=""
+  [ "$version" = "$tag_version" ] || die "--version $version is not the tag at HEAD (${tag_version:+v$tag_version}${tag_version:-none}); release what is tagged"
+fi
 
 if [ "$dry" = 0 ]; then
-  run_check >/dev/null 2>&1 || { run_check >&2; die "a precondition failed (above); see $DOCS"; }
+  run_check >/dev/null 2>&1 || { run_check >&2 || :; die "a precondition failed (above); see $DOCS"; }
 else
   echo "dry-run: preconditions are not checked (run --check); no command below is executed"
 fi
@@ -133,7 +140,7 @@ if [ ${#helpers[@]} -eq 0 ]; then
   helpers=($BINARIES)
 fi
 
-mkdir -p "$OUT" 2>/dev/null || die "cannot create $OUT"
+[ "$dry" = 1 ] || mkdir -p "$OUT" 2>/dev/null || die "cannot create $OUT"
 
 # 2. Build. The helpers must be the `distributed` flavor; the app build bundles them (macOS/scripts/bundle-daemon.sh).
 step "NOSTROMO_BUILD_FLAVOR=distributed cargo build --release --bin nostromd --bin nostromo-guard --bin nostromo-mcp-bridge --bin nostromo-activity-hook --bin nostromo" \
@@ -144,6 +151,18 @@ step "xcodebuild -project macOS/Nostromo.xcodeproj -scheme Nostromo -configurati
   xcodebuild -project "$REPO/macOS/Nostromo.xcodeproj" -scheme Nostromo -configuration Release \
   -derivedDataPath "$REPO/macOS/build" CODE_SIGN_IDENTITY="${NOSTROMO_DEVELOPER_ID:-}" CODE_SIGN_STYLE=Manual \
   ENABLE_HARDENED_RUNTIME=YES OTHER_CODE_SIGN_FLAGS=--timestamp CODE_SIGNING_ALLOWED=YES build
+
+# The app must say it is the version being released (Info.plist's CFBundleShortVersionString, set in
+# macOS/Nostromo/Info.plist before tagging). Read from the built bundle; a --dry-run checks a bundle only if one exists.
+app_version() {
+  python3 -I -c 'import plistlib,sys; print(plistlib.load(open(sys.argv[1],"rb")).get("CFBundleShortVersionString",""))' \
+    "$app/Contents/Info.plist" 2>/dev/null
+}
+if [ "$dry" = 0 ] || [ -f "$app/Contents/Info.plist" ]; then
+  echo "+ check CFBundleShortVersionString of \"$app\" is $version"
+  built_version="$(app_version)" || built_version=""
+  [ "$built_version" = "$version" ] || die "the built app is version '${built_version:-unreadable}' but the release is $version: set CFBundleShortVersionString in macOS/Nostromo/Info.plist, commit and re-tag"
+fi
 
 # 3. Sign inside-out: every helper, then the app. `--timestamp` (a secure timestamp) is required for notarization.
 for h in "${helpers[@]}"; do
