@@ -1,3 +1,6 @@
+#if !os(tvOS)
+// Not compiled for tvOS: the Apple TV is read-only (no Secure Enclave key, no push, no state-changing sender).
+// Pinned by Tests/NostromoKitTests/TvOSSurfaceTests.swift.
 // NostromoKit — ActViewModels.swift
 //
 // What the iPhone and iPad's Act views decide, as pure functions of Kit state, so `swift test` can
@@ -383,3 +386,4 @@ public struct ActGrantSheetModel: Equatable {
     public var showsDone: Bool { phase == .sent }
     public var showsNotNow: Bool { phase != .sent }
 }
+#endif

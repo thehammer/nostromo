@@ -1,3 +1,6 @@
+#if !os(tvOS)
+// Not compiled for tvOS: the Apple TV is read-only (no Secure Enclave key, no push, no state-changing sender).
+// Pinned by Tests/NostromoKitTests/TvOSSurfaceTests.swift.
 // NostromoKit — NeedsYouNotifier.swift
 //
 // Turns the app-wide "needs you" snapshot into macOS (and, later, iOS) notifications:
@@ -289,3 +292,4 @@ public final class NeedsYouNotifier {
         center.add(request: UNNotificationRequest(identifier: item.id, content: content, trigger: nil))
     }
 }
+#endif

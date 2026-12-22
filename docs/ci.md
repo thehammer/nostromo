@@ -437,6 +437,19 @@ When the watchOS build fails, read the compiler errors with `gh run view <run-id
 log is the `swift-tests-kit-log` artifact (`kit-build-watchos.log`) for 14 days. The tests for the script
 and the wiring are `tests/ci_policy/test_watchos_ci.py`.
 
+#### tvOS
+
+`tvos-simulator-build` (`tvOS simulator build`) builds the read-only Apple TV app for the tvOS Simulator. Build
+only: Kit's tests stay on macOS, and `TvOSSurfaceTests` (a source scan that runs there) pins what tvOS must not
+compile. The job is gated on the same Swift-change output as the iOS job (`ios`; `iOS/NostromoTV/**` and
+`Shared/**` both count), uses the same runner choice and `Rust format` fallback, and `needs` `ios-simulator-build`
+so the Swift jobs keep sharing one macOS slot at a time. Steps: `scripts/ci_watchos_sdk.sh --check --platform tvOS`
+(the same check and one `-downloadPlatform tvOS` attempt as the watchOS one, for the `appletvos` and
+`appletvsimulator` SDKs), `make kit-build-tvos`, then `make tv-build` (`xcodebuild -scheme NostromoTV
+-destination 'generic/platform=tvOS Simulator'`, no signing). Both logs are the `tvos-simulator-build-log`
+artifact on failure, for 14 days. Marking the job required in GitHub settings is a human step. See
+[tv-app.md](tv-app.md).
+
 ### Where the time goes (measured 2026-10-28)
 
 From main run 40720495299 (`40f95ba4`) and the same source after the Rust split
@@ -1233,10 +1246,11 @@ own `permissions:` stay `contents: read`).
 | `all` (default) | every job |
 | `rust` | `Build & Lint` and its four parts (`Rust format`, `Rust clippy`, `Rust tests`, `Rust macOS (platform code)`) |
 | `python` | `Python tooling tests`, `Python tooling tests (Linux)`, `Python tooling tests (macOS-only set)` |
-| `swift` | `Swift tests (Mac app)` (and its three shards), `Swift tests (NostromoKit)`, `iOS simulator build` (a dispatch never path-gates them: `ONLY` alone selects) |
+| `swift` | `Swift tests (Mac app)` (and its three shards), `Swift tests (NostromoKit)`, `iOS simulator build`, `tvOS simulator build` (a dispatch never path-gates them: `ONLY` alone selects) |
 | `mac` | `Swift tests (Mac app)` (and its three shards) |
 | `kit` | `Swift tests (NostromoKit)` |
 | `ios` | `iOS simulator build` (compile and the hosted L5 tests) |
+| `tv` | `tvOS simulator build` (Kit and the `NostromoTV` app for the tvOS Simulator) |
 
 Push and pull-request events always run every job (on a pull request the Swift jobs still start but skip their work when `Detect changed paths` says so; a dispatch never skips them).
 

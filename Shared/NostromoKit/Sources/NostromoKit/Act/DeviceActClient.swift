@@ -1,3 +1,6 @@
+#if !os(tvOS)
+// Not compiled for tvOS: the Apple TV is read-only (no Secure Enclave key, no push, no state-changing sender).
+// Pinned by Tests/NostromoKitTests/TvOSSurfaceTests.swift.
 // NostromoKit — DeviceActClient.swift
 //
 // The only client that may send the Act verbs. It is the one file in NostromoKit and the iOS app
@@ -16,40 +19,6 @@
 // call is the consequence of an operator's tap (or a Retry tap) in the caller.
 
 import Foundation
-
-/// A signed action, as it goes onto the wire. Re-sending it re-sends the same bytes: the same
-/// action id, the same `created_at_ms`, the same signature.
-public struct ActEnvelope: Equatable {
-    public let kind: ActKind
-    public let host: String
-    public let tag: String
-    public let actionId: String
-    public let createdAtMs: UInt64
-    let message: Message
-
-    /// Whether the envelope still holds picture bytes (only while the message may be retried).
-    public var carriesImageData: Bool {
-        if case .send(let send) = message { return send.images?.isEmpty == false }
-        return false
-    }
-
-    /// The same envelope without picture bytes: what stays once nothing can be re-sent.
-    public func withoutImageData() -> ActEnvelope {
-        guard case .send(var send) = message, send.images != nil else { return self }
-        send.images = nil
-        return ActEnvelope(kind: kind, host: host, tag: tag, actionId: actionId, createdAtMs: createdAtMs,
-                           message: .send(send))
-    }
-
-    enum Message: Equatable {
-        case send(ClientDeviceActSend)
-        case stop(ClientDeviceActStop)
-        case answer(ClientDeviceActAnswer)
-        case approve(ClientDeviceActApprove)
-        case decide(ClientDeviceActDecide)
-        case perriQueue(ClientDeviceActPerriQueue)
-    }
-}
 
 /// Why nothing was transmitted.
 public enum ActTransmitRefusal: Equatable {
@@ -283,3 +252,4 @@ public struct QuestionOption: Equatable {
         self.label = label
     }
 }
+#endif

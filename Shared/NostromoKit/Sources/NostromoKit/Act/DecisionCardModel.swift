@@ -51,7 +51,10 @@ public struct DecisionCard: Equatable {
 public struct DecisionRef: Equatable, Identifiable {
     public let host: String?
     public let requestId: String
-    public var id: String { DecisionActions.key(host: host, requestId: requestId) }
+    public var id: String { Self.key(host: host, requestId: requestId) }
+
+    /// The key one decision goes by in the stores (`DecisionActions.key` is the same rule).
+    public nonisolated static func key(host: String?, requestId: String) -> String { "\(host ?? "")|\(requestId)" }
 
     public init(host: String?, requestId: String) {
         self.host = host

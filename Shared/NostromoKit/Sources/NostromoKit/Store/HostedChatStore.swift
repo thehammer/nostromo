@@ -1,3 +1,6 @@
+#if !os(tvOS)
+// Not compiled for tvOS: the Apple TV is read-only (no Secure Enclave key, no push, no state-changing sender).
+// Pinned by Tests/NostromoKitTests/TvOSSurfaceTests.swift.
 // NostromoKit — HostedChatStore.swift
 //
 // A read-only view of one Claude conversation hosted on a personal satellite: the phone attaches to
@@ -475,12 +478,4 @@ public final class HostedChatStore: ObservableObject {
         return AnyCancellable { task.cancel() }
     }
 }
-
-/// A tool-permission prompt of the attached focus, as the host told it. Read-only.
-public struct ApprovalStall: Equatable, Identifiable {
-    public let stallId: String
-    public let tool: String
-    public let target: String
-    public let state: StallState
-    public var id: String { stallId }
-}
+#endif

@@ -1,3 +1,6 @@
+#if !os(tvOS)
+// Not compiled for tvOS: the Apple TV is read-only (no Secure Enclave key, no push, no state-changing sender).
+// Pinned by Tests/NostromoKitTests/TvOSSurfaceTests.swift.
 // NostromoKit — DaemonStore.swift
 //
 // @MainActor ObservableObject that owns a NetworkClient and routes ServerMsg
@@ -1920,3 +1923,4 @@ private final class SessionListRequester: SessionListRequesting {
         MainActor.assumeIsolated { owner?.requestSessionLists() }
     }
 }
+#endif

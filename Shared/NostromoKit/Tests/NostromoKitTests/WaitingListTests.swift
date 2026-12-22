@@ -430,4 +430,26 @@ final class WaitingListTests: XCTestCase {
         let row = try XCTUnwrap(WaitingList.make(waiting: [item], departed: [], now: t0).answerHere.first)
         XCTAssertEqual(row.target, .nothing)
     }
+
+    // MARK: - hasContent(now:): the section emits nothing when this is false
+
+    func testNothingWaitingMeansNoContentSoNoBlankCard() {
+        XCTAssertFalse(WaitingList.hasContent(home: .queue, waiting: [], departed: [], now: t0))
+    }
+
+    func testOnlyOtherHomesItemsMeansNoContentOnTheQueueHome() {
+        XCTAssertFalse(WaitingList.hasContent(home: .queue, waiting: [decision("d"), review("r")], departed: [], now: t0))
+    }
+
+    func testAWaitingQueueItemIsContent() {
+        XCTAssertTrue(WaitingList.hasContent(home: .queue, waiting: [job("j")], departed: [], now: t0))
+    }
+
+    func testAnEndedItemIsContentUntilItExpiresBetweenFrames() {
+        let gone = [left(job("j"), at: t0)]
+        XCTAssertTrue(WaitingList.hasContent(home: .queue, waiting: [], departed: gone,
+                                             now: at(WaitingList.endedRetention - 1)))
+        XCTAssertFalse(WaitingList.hasContent(home: .queue, waiting: [], departed: gone,
+                                              now: at(WaitingList.endedRetention + 1)))
+    }
 }

@@ -307,6 +307,50 @@ class CheckModeTests(unittest.TestCase):
         self.assertIn("Xcode 27.2", lines[0])
 
 
+class TvosCheckModeTests(unittest.TestCase):
+    """`--check --platform tvOS` looks for the `appletvos` and `appletvsimulator` SDKs, nothing else."""
+
+    TV = "\ttvOS 27.2                    \t-sdk appletvos27.2\n\tSimulator - tvOS 27.2         \t-sdk appletvsimulator27.2\n"
+    TV_NO_SIM = "\ttvOS 27.2                    \t-sdk appletvos27.2\n"
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = Path(self._tmp.name)
+        self.marker = self.tmp / "download-ran"
+
+    def run_check(self, sdks, extra_args=("--platform", "tvOS")):
+        state = self.tmp / "sdks.txt"
+        state.write_text(sdks)
+        env = {
+            "CI_WATCHOS_SHOWSDKS_CMD": "cat '%s'" % state,
+            "CI_WATCHOS_VERSION_CMD": "echo Xcode 27.2",
+            "CI_WATCHOS_DOWNLOAD_CMD": "touch '%s'" % self.marker,
+            "CI_WATCHOS_XCODE_PATH_CMD": "echo /Applications/Xcode_27.2.app/Contents/Developer",
+        }
+        return run_script(["--check"] + list(extra_args), env)
+
+    def test_both_tvos_sdks_present_succeeds_without_downloading(self):
+        r = self.run_check(self.TV)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(self.marker.exists())
+
+    def test_watchos_sdks_alone_do_not_satisfy_the_tvos_check(self):
+        r = self.run_check(sdk_text())
+        self.assertEqual(r.returncode, 1)
+        self.assertTrue(self.marker.exists(), "one download attempt is made")
+        self.assertIn("tvOS platform is not installed on this runner image", r.stderr)
+
+    def test_a_missing_simulator_sdk_fails(self):
+        self.assertEqual(self.run_check(self.TV_NO_SIM).returncode, 1)
+
+    def test_tvos_sdks_do_not_satisfy_the_default_watchos_check(self):
+        self.assertEqual(self.run_check(self.TV, extra_args=()).returncode, 1)
+
+    def test_an_unknown_platform_is_a_usage_error(self):
+        self.assertEqual(self.run_check(self.TV, extra_args=("--platform", "visionOS")).returncode, 2)
+
+
 class KitDecisionTests(unittest.TestCase):
     NONE_LINE = "NostromoKit does not declare watchOS yet (no .watchOS in Package.swift); watchOS build not run"
     PLAIN_PKG = "// swift-tools-version: 6.0\nlet package = Package(platforms: [.macOS(.v15), .iOS(.v18)])\n"

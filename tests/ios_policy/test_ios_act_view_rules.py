@@ -388,7 +388,7 @@ def composer_violations(source):
         out.append("sendEnabled is not ComposerRules.sendEnabled(...)")
     else:
         args = re.sub(r"\s+", " ", definition.group(1))
-        for arg in ("draft: actions.draft", "hasImages: !actions.imageTray.isEmpty",
+        for arg in ("draft: draft.text", "hasImages: !actions.imageTray.isEmpty",
                     "sendInFlight: actions.sendInFlight", "unlocking: actions.isUnlocking"):
             if arg not in args:
                 out.append("sendEnabled is not given %s" % arg)
@@ -486,12 +486,25 @@ def row_violations(source):
 def pasteboard_violations(files):
     """`files`: (name, source). The pasteboard is named only in OutgoingMessageRow.swift, inside
     `copyText()`, which only the Copy button calls, and in PerriLinkCopy.swift, inside `copyLink(_ url: URL)`
-    (a pull request's public GitHub address from the Perri tab's menu, never a message)."""
+    (a pull request's public GitHub address from the Perri tab's menu, never a message), and in
+    DiagController.swift, inside `SystemDiagPasteboard.copy(_:expiresAfter:)`, which writes only the
+    performance snapshot's text (numbers only, from "Copy snapshot")."""
     out = []
     for name, source in files:
         code = code_of(source)
         hits = list(PASTEBOARD.finditer(code))
         if not hits:
+            continue
+        if name == "DiagController.swift":
+            func = re.search(r"func copy\(_ text: String, expiresAfter: TimeInterval\)\s*\{", code)
+            if not func:
+                out.append("DiagController.swift names the pasteboard with no copy(_ text: String, expiresAfter:)")
+                continue
+            body_end = balanced(code, func.end() - 1)
+            out += ["the pasteboard is named outside copy(_:expiresAfter:): %r" % m.group(0) for m in hits
+                    if not (func.end() <= m.start() < body_end)]
+            if not re.search(r"UIPasteboard\.general\.setItems\(\s*\[\[UTType\.utf8PlainText\.identifier: text\]\]", code):
+                out.append("copy(_:expiresAfter:) writes something other than its text")
             continue
         if name == "PerriLinkCopy.swift":
             func = re.search(r"func copyLink\(_ url: URL\)\s*\{", code)
@@ -750,7 +763,10 @@ SCOPE_PROTOCOLS = {"View", "ViewModifier", "App", "Scene"}
 # These are drawn in a VStack above or inside content, so they push content and cover nothing. A banner
 # drawn OVER content (an overlay, a ZStack) must register with `.appCover(...)` like any presentation.
 IN_FLOW_BANNERS = {"ConnectionBanner", "PushDeliveryBanner", "ActAlarmBanner", "MissedUpdatesBanner",
-                  "WaitingBanner"}
+                  "WaitingBanner",
+                  # Drawn inside a VStack (Views/Pairing/PairingFlowView.swift:129-131): it pushes the
+                  # content down and covers nothing.
+                  "PairingErrorBanner"}
 _CONDITION_WORDS = {"if", "else", "let", "var", "case", "nil", "true", "false", "self", "in", "guard"}
 
 
@@ -783,8 +799,11 @@ def app_cover_scope(files, root="HostedChatView"):
     (c) BESIDE THE CHAT: pragmatic, not general: the view types named in `ContentView`'s `body` before
         `tabs` (its VStack of banners above the tab view, which stay on screen beside a pushed chat), and
         transitively the view types those name (ActAlarmBanner -> WithdrawButton);
-    (d) the Queue tab's root view and its list: two levels of view types named by the view that owns the
-        `NavigationStack(path:` the chat is pushed onto."""
+    (d) THE PUSHING STACKS: every tab whose `NavigationStack(path:` a chat is pushed onto (the Sessions tab's;
+        the Queue tab's while it has one), and its root view and list (SessionsTab -> FocusListView ->
+        HostScopePicker; QueueTab -> MotherQueueView -> MergedQueueList): two levels of view types named by each
+        view that owns such a stack. The owners are every in-scope type that owns one, plus every type
+        `ContentView` names that owns one (a tab that no longer names the chat is still the stack's owner)."""
     spans, codes = _type_spans(files)
     text = {t: codes[f][s:e] for t, (f, s, e, _p) in spans.items()}
     words = {t: set(re.findall(r"(?<![\w.])[A-Za-z_]\w*", x)) for t, x in text.items()}
@@ -832,8 +851,13 @@ def app_cover_scope(files, root="HostedChatView"):
             code = code[:m.start()] + " " + code[_group_extent(code, m.end() - 1):]
         return set(re.findall(r"(?<![\w.])[A-Za-z_]\w*", code)) & set(spans)
 
-    level = {n for t in sorted(scope) if re.search(r"\bNavigationStack\s*\(\s*path\s*:", text[t])
-             for n in named_outside_links(t) if n != root and n != t}
+    def owns_stack(t):
+        return re.search(r"\bNavigationStack\s*\(\s*path\s*:", text[t]) is not None
+
+    owners = {t for t in scope if owns_stack(t)}
+    owners |= {t for t in words.get("ContentView", set()) & set(spans) if t != root and owns_stack(t)}
+    scope |= owners
+    level = {n for t in sorted(owners) for n in named_outside_links(t) if n != root and n != t}
     for _ in range(2):
         scope |= level
         level = {n for t in level for n in named_outside_links(t) if n != root and n != t} - scope
@@ -1118,7 +1142,8 @@ class RealTreeTests(unittest.TestCase):
         files = app_view_sources()
         types = {t for _f, t, _s, _e in app_cover_scope(files)}
         for needed in ("NostromoApp", "RootView", "PushGate", "ContentView", "SessionsTab", "QueueTab", "FocusListView",
-                       "MotherQueueView", "MergedQueueList", "ActGrantPresenter", "ActAlarmBanner", "WithdrawButton"):
+                       "MotherQueueView", "MergedQueueList", "ActGrantPresenter", "ActAlarmBanner", "WithdrawButton",
+                       "HostScopePicker", "DeviceSettingsView"):
             self.assertIn(needed, types, "the scope walk is stale")
         for inside_the_chat in ("HostedChatView", "HostedChatComposer", "ComposerAttachButton", "ApprovalCardView",
                                 "OutgoingMessageRow"):
@@ -1469,8 +1494,8 @@ class ComposerGatingBitesTests(unittest.TestCase):
         self.assertTrue(composer_gating_violations(mutated))
 
     def test_bites_when_the_composer_moves_out_of_the_branch(self):
-        mutated = mutate(CHAT_VIEW, "        if kind == .box {\n            HostedChatComposer(actions: actions, host: host, hostEgress: hostEgress,\n                               onFocusChange: { composerFocused = $0 })\n        }",
-                         "        HostedChatComposer(actions: actions, host: host, hostEgress: hostEgress,\n                               onFocusChange: { composerFocused = $0 })\n        if kind == .box {\n        }")
+        mutated = mutate(CHAT_VIEW, "        if kind == .box {\n            HostedChatComposer(actions: actions, draft: actions.composerDraft, host: host, hostEgress: hostEgress,\n                               onFocusChange: { composerFocused = $0 })",
+                         "        HostedChatComposer(actions: actions, draft: actions.composerDraft, host: host, hostEgress: hostEgress,\n                               onFocusChange: { composerFocused = $0 })\n        if kind == .box {")
         self.assertTrue(composer_gating_violations(mutated))
 
     def test_bites_when_the_composer_is_in_the_else_branch_or_the_test_is_inverted(self):
@@ -1585,7 +1610,7 @@ class ComposerBitesTests(unittest.TestCase):
         real = _read(COMPOSER)
         for old, new in (("sendInFlight: actions.sendInFlight", "sendInFlight: false"),
                          ("unlocking: actions.isUnlocking", "unlocking: false"),
-                         ("draft: actions.draft", 'draft: "x"')):
+                         ("draft: draft.text", 'draft: "x"')):
             self.assertIn(old, real)
             self.assertTrue(composer_violations(real.replace(old, new)), old)
         self.assertTrue(composer_violations(real.replace("ComposerRules.sendEnabled(", "ComposerRules.canSend(")))
@@ -1663,6 +1688,13 @@ class PasteboardBitesTests(unittest.TestCase):
         self.assertTrue(pasteboard_violations(self.files(**{"PerriLinkCopy.swift": real + "\nfunc leak() { UIPasteboard.general.string = x }\n"})))
         self.assertTrue(pasteboard_violations(self.files(**{"PerriLinkCopy.swift": real.replace("url.absoluteString", "title")})))
         self.assertTrue(pasteboard_violations(self.files(**{"PerriView.swift": "func f() { UIPasteboard.general.string = u }"})))
+
+    def test_the_diagnostics_copy_is_allowed_only_in_its_function_and_copies_only_its_text(self):
+        real = _read(os.path.join(APP_DIR, "Diagnostics", "DiagController.swift"))
+        self.assertEqual(pasteboard_violations(self.files()), [])
+        self.assertTrue(pasteboard_violations(self.files(**{"DiagController.swift": real + "\nfunc leak() { UIPasteboard.general.string = x }\n"})))
+        self.assertTrue(pasteboard_violations(self.files(**{"DiagController.swift": real.replace("identifier: text]", "identifier: draft]")})))
+        self.assertTrue(pasteboard_violations(self.files(**{"DiagnosticsOther.swift": "func f() { UIPasteboard.general.string = u }"})))
 
     def test_bites_on_the_pasteboard_outside_the_copy_function(self):
         mutated = _read(ROW) + "\nextension OutgoingMessageRow { func leak() { UIPasteboard.general.string = message.text } }\n"
@@ -1915,6 +1947,65 @@ class AppCoverBitesTests(unittest.TestCase):
         types = {t for _f, t, _s, _e in app_cover_scope(self.files())}
         for needed in ("ScreenshotOfferPresenter", "ScreenshotOfferSheetHost", "ScreenshotHandoffWatcher"):
             self.assertIn(needed, types, "the scope walk is stale")
+
+    # A miniature app: the Sessions tab pushes the chat onto its own stack, the Queue tab keeps a path.
+    MINI_QUEUE = ("MotherQueueView", "MergedQueueList", "WaitingOnYouSection", "MissedUpdatesBanner")
+
+    def mini_app(self, sessions_path=True, queue_path=True):
+        sessions_stack = "NavigationStack(path: $sessionsPath)" if sessions_path else "NavigationStack"
+        queue_stack = "NavigationStack(path: $path)" if queue_path else "NavigationStack"
+        return {"Mini.swift": """
+struct ContentView: View {
+    var body: some View { VStack { tabs } }
+    var tabs: some View { TabView { SessionsTab(); QueueTab(path: $queuePath) } }
+}
+struct SessionsTab: View {
+    var body: some View {
+        %s {
+            FocusListView().navigationDestination(for: Target.self) { t in HostedChatView(host: t.host, tag: t.tag) }
+        }
+        .sheet(isPresented: $showSettings) { DeviceSettingsView() }
+    }
+}
+struct FocusListView: View { var body: some View { HostScopePicker() } }
+struct HostScopePicker: View { var body: some View { Text("scope") } }
+struct DeviceSettingsView: View { var body: some View { Text("settings") } }
+struct QueueTab: View {
+    var body: some View { %s { MotherQueueView() } }
+}
+struct MotherQueueView: View {
+    var body: some View { VStack { MergedQueueList(); WaitingOnYouSection(); MissedUpdatesBanner() } }
+}
+struct MergedQueueList: View { var body: some View { Text("list") } }
+struct WaitingOnYouSection: View { var body: some View { Text("waiting") } }
+struct MissedUpdatesBanner: View { var body: some View { Text("missed") } }
+struct HostedChatView: View { var body: some View { Text("chat") } }
+""" % (sessions_stack, queue_stack)}
+
+    def mini_scope(self, **kw):
+        return {t for _f, t, _s, _e in app_cover_scope(self.mini_app(**kw))}
+
+    def test_the_scope_holds_both_tabs_stacks_while_both_own_a_path(self):
+        types = self.mini_scope()
+        for needed in ("SessionsTab", "FocusListView", "HostScopePicker", "DeviceSettingsView", "QueueTab",
+                       *self.MINI_QUEUE):
+            self.assertIn(needed, types)
+
+    def test_the_queue_types_leave_the_scope_when_the_queue_tab_loses_its_path_but_the_sessions_tab_keeps_one(self):
+        types = self.mini_scope(queue_path=False)
+        for gone in ("QueueTab", *self.MINI_QUEUE):
+            self.assertNotIn(gone, types)
+        for kept in ("SessionsTab", "FocusListView", "HostScopePicker", "DeviceSettingsView"):
+            self.assertIn(kept, types)
+
+    def test_the_scope_of_the_sessions_tab_leaves_when_it_loses_its_path(self):
+        types = self.mini_scope(sessions_path=False)
+        self.assertNotIn("HostScopePicker", types)
+        for kept in ("QueueTab", *self.MINI_QUEUE):
+            self.assertIn(kept, types)
+
+    def test_the_scope_never_names_the_chat_itself(self):
+        self.assertNotIn("HostedChatView", self.mini_scope())
 
     def test_bites_on_a_new_unregistered_sheet_at_the_root_or_in_the_content_view(self):
         for anchor in (".fullScreenCover(isPresented:", ".modifier(ActGrantPresenter("):

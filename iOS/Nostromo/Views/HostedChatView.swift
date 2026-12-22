@@ -123,6 +123,7 @@ private struct HostedChatContent: View {
     }
 
     var body: some View {
+        let _ = DiagProbe.render(.chatContent)
         let pr = store.focusPR(host: host, tag: tag)
         // Another Mac's focus has no panes until its layout reaches the phone: `layout: nil`, never the
         // paired machine's (a satellite's tag can equal a primary tag).
@@ -242,10 +243,10 @@ private struct HostedChatContent: View {
         let availability = actions.canSend
         let kind = QuietReconnect.footer(availability: availability, quiet: store.isReconnectingQuietly)
         if kind == .box {
-            HostedChatComposer(actions: actions, host: host, hostEgress: hostEgress,
+            HostedChatComposer(actions: actions, draft: actions.composerDraft, host: host, hostEgress: hostEgress,
                                onFocusChange: { composerFocused = $0 })
         } else if kind == .suspendedBox {
-            HostedChatComposer(actions: actions, host: host, hostEgress: hostEgress, suspended: true,
+            HostedChatComposer(actions: actions, draft: actions.composerDraft, host: host, hostEgress: hostEgress, suspended: true,
                                onFocusChange: { composerFocused = $0 })
         } else if let notice = ComposerNotice.text(for: availability, phase: chat.phase,
                                                    deviceName: actStore.deviceName, host: host,
@@ -521,6 +522,7 @@ private struct HostedChatContent: View {
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .center)
                     ForEach(chat.layout.turns, id: \.turn.id) { laidOut in
+                        let _ = DiagProbe.render(.transcriptRows)
                         TurnCard(turn: laidOut.turn, canAnswer: false, onAnswer: { _ in }, expandableTools: host,
                                  hostedQuestions: questionContext, ownDeviceName: actStore.deviceName,
                                  hostedItems: laidOut.items,

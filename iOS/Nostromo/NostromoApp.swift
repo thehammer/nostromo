@@ -27,7 +27,10 @@ struct NostromoApp: App {
             RootView()
                 .environmentObject(session)
                 .onOpenURL { session.handle(url: $0) }
-                .onChange(of: scenePhase, initial: true) { _, phase in session.scenePhaseChanged(phase) }
+                .onChange(of: scenePhase, initial: true) { _, phase in
+                    session.scenePhaseChanged(phase)
+                    DiagController.shared.scenePhaseChanged(phase)
+                }
         }
     }
 }
@@ -132,7 +135,9 @@ struct ContentView: View {
 
     enum Tab: Hashable { case sessions, queue, perri, fred, teri }
     @State private var selection: Tab = .sessions
-    /// The Queue tab's stack: an approval route pushes the session's chat onto it.
+    /// The Sessions tab's stack: an approval route pushes the session's chat onto it (`apply`).
+    @State private var sessionsPath = NavigationPath()
+    /// The Queue tab's stack (Mother jobs): only ever popped to its root.
     @State private var queuePath = NavigationPath()
     /// What each tab's badge counts, by home (`TabBadges`): Queue (Mother and generic items), Sessions
     /// (decisions and approvals), Perri (reviews). Together they are the app icon's badge.
@@ -154,12 +159,13 @@ struct ContentView: View {
     @State private var windowBox = WindowBox()
 
     var body: some View {
+        let _ = DiagProbe.render(.rootTabs)
         VStack(spacing: 0) {
             ConnectionBanner()
             if let push = session.push { PushDeliveryBanner(push: push) }
             if let home = firstHome, selection != tab(for: home) {
                 WaitingBanner(count: waitingCount + sessionsCount + reviewCount,
-                              destinationName: tabName(for: home)) { selection = tab(for: home) }
+                              destinationName: tabName(for: home)) { apply(TabRoute.banner(home: home)) }
             }
             if session.approvalOpening {
                 Label("Opening…", systemImage: "hourglass").font(.footnote).foregroundStyle(.secondary).padding(.vertical, 4)
@@ -175,7 +181,7 @@ struct ContentView: View {
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: store.isReconnectingQuietly)
         // Grant step 2: an open offer asks the operator (Face ID) to allow this device to send.
         .modifier(ActGrantPresenter(actStore: store.deviceActStore, kindName: session.kindName))
-        // An Approval notification or link: the Queue tab, with the session's chat open when it is known.
+        // An Approval notification or link: the Sessions tab, with the session's chat pushed when it is known.
         .onChange(of: session.approvalChat) { _, _ in deliverApprovalRoute() }
         .onChange(of: session.approvalQueueRequested) { _, _ in deliverApprovalRoute() }
         // A route (or a Deny) held for a Face ID prompt or an Act grant opens when that ends.
@@ -197,8 +203,7 @@ struct ContentView: View {
         .onChange(of: session.waitingListTick) { _, _ in
             session.push?.tapped = nil
             session.dismissSheetsTick += 1
-            selection = tab(for: firstHome ?? .queue)
-            queuePath = NavigationPath()
+            apply(TabRoute.waitingList(firstHome: firstHome))
         }
         // Settings lives on the Sessions tab.
         .onChange(of: session.connectionSettingsRequested) { _, requested in if requested { selection = .sessions } }
@@ -303,21 +308,25 @@ struct ContentView: View {
         }
         // Resolved again against the store as it is now; a route held past its lifetime does nothing.
         guard let route = session.takeApprovalRoute() else { return }
-        switch route {
-        case .chat(let host, let tag):
-            openSessionChat(host: host, tag: tag, label: nil)
-        case .queue:
-            selection = .queue
-            queuePath = NavigationPath()
-        case .unavailable:
-            break
-        }
+        if let tabRoute = TabRoute.approval(route) { apply(tabRoute) }
     }
 
-    /// The Queue tab with `tag`'s chat on `host` pushed onto it (what an approval route does).
+    /// The Sessions tab with `tag`'s chat on `host` pushed onto its own stack (the screenshot offer's Continue).
     private func openSessionChat(host: String, tag: String, label: String?) {
-        selection = .queue
-        queuePath = NavigationPath([ApprovalChatTarget(host: host, tag: tag, label: label)])
+        apply(TabRoute.sendScreenChat(host: host, tag: tag), label: label)
+    }
+
+    /// The only writer of `selection` from a route, and of either tab path. A session's chat goes only onto the
+    /// Sessions stack; Queue and Perri are shown at their root.
+    private func apply(_ route: TabRoute, label: String? = nil) {
+        selection = tab(for: route.tab)
+        switch route {
+        case .root(.sessions): sessionsPath = NavigationPath()
+        case .root(.queue): queuePath = NavigationPath()
+        case .root(.perri): break
+        case .sessionChat(let host, let tag):
+            sessionsPath = NavigationPath([ApprovalChatTarget(host: host, tag: tag, label: label)])
+        }
     }
 
     private func tab(for home: TabBadges.Home) -> Tab {
@@ -347,7 +356,7 @@ struct ContentView: View {
 
     private var tabs: some View {
         TabView(selection: $selection) {
-            SessionsTab()
+            SessionsTab(path: $sessionsPath)
                 .tag(Tab.sessions)
                 .tabItem {
                     Label("Sessions", systemImage: "list.bullet.rectangle")
@@ -554,11 +563,12 @@ private struct ScreenshotHandoffWatcher: View {
 private struct SessionsTab: View {
     @EnvironmentObject var store: DaemonStore
     @EnvironmentObject var session: AppSession
+    @Binding var path: NavigationPath
     @State private var showSettings = false
 
     var body: some View {
-        NavigationStack {
-            FocusListView()
+        NavigationStack(path: $path) {
+            FocusListView(openFocus: { path.append($0) })
                 .navigationTitle("Nostromo")
                 .toolbar {
                     ToolbarItem(placement: .navigationBarTrailing) {
@@ -568,6 +578,9 @@ private struct SessionsTab: View {
                             Image(systemName: "gearshape")
                         }
                     }
+                }
+                .navigationDestination(for: ApprovalChatTarget.self) { target in
+                    chat(target)
                 }
         }
         .onChange(of: session.dismissSheetsTick) { _, _ in showSettings = false }
@@ -581,31 +594,27 @@ private struct SessionsTab: View {
         }
         .appCover(showSettings)
     }
-}
 
-// MARK: - QueueTab
-
-private struct QueueTab: View {
-    @EnvironmentObject var store: DaemonStore
-    @Binding var path: NavigationPath
-
-    var body: some View {
-        NavigationStack(path: $path) {
-            MotherQueueView()
-                .navigationTitle("Queue")
-                .navigationDestination(for: ApprovalChatTarget.self) { target in
-                    chat(target)
-                }
-        }
-    }
-
-    /// The same chat the Queue's "Needs you" row opens, so it attaches with `approval_cards` and shows
+    /// The same chat the Sessions row opens, so it attaches with `approval_cards` and shows
     /// the card (or the stall wording) exactly as when opened by hand.
     @ViewBuilder private func chat(_ target: ApprovalChatTarget) -> some View {
         let label = store.mergedQueue(primaryName: HostNames.primary)
             .first { $0.kind == .approval && $0.host == target.host && $0.tag == target.tag }?.text
             ?? target.label ?? target.tag
         HostedChatView(host: target.host, tag: target.tag, label: label)
+    }
+}
+
+// MARK: - QueueTab
+
+private struct QueueTab: View {
+    @Binding var path: NavigationPath
+
+    var body: some View {
+        NavigationStack(path: $path) {
+            MotherQueueView()
+                .navigationTitle("Queue")
+        }
     }
 }
 
