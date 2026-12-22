@@ -115,6 +115,13 @@ public struct WaitingList: Equatable {
         waiting.contains { TabBadges.home(of: $0) == home } || departed.contains { TabBadges.home(of: $0.item) == home }
     }
 
+    /// Does the "Waiting on you" section have anything to draw at `now`? Unlike the clockless form, an ended item
+    /// past `endedRetention` does not count, so the section emits nothing (no blank card) once the last one expires.
+    public static func hasContent(home: TabBadges.Home, waiting: [PushWaitingItemWire],
+                                  departed: [PushDepartedItem], now: Date) -> Bool {
+        !make(waiting: waiting, departed: departed, home: home, now: now).isEmpty
+    }
+
     public let answerHere: [Row]
     public let needsMac: [Row]
     public let ended: [Ended]

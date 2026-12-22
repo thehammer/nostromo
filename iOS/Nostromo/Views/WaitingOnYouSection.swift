@@ -8,37 +8,38 @@
 import SwiftUI
 import NostromoKit
 
-/// The sections that head the Queue tab's list. Put inside a `List`. The Queue tab takes the `.queue` home
-/// (Mother and generic items); a session's decision or approval is the Sessions tab's, a review the Perri tab's.
+/// The sections that head the Queue tab's list. Put inside a `List`, which the caller wraps in a
+/// `TimelineView` and passes `now` from: a `TimelineView` placed inside a `List` is a row of its own and draws
+/// an empty card when it has nothing to show. Here nothing is emitted while the list is empty.
+/// The Queue tab takes the `.queue` home (Mother and generic items); a session's decision or approval is the Sessions tab's, a review the Perri tab's.
 struct WaitingOnYouSection: View {
     @ObservedObject var push: PushModel
     var home: TabBadges.Home = .queue
+    /// The clock, from the caller's `TimelineView`: moves "5 min ago" and "3 min left" and expires "Just answered".
+    let now: Date
     @EnvironmentObject var store: DaemonStore
     @EnvironmentObject var session: AppSession
 
     var body: some View {
-        // The clock moves "5 min ago" and "3 min left" without a frame from the primary.
-        TimelineView(.periodic(from: .now, by: 30)) { context in
-            let list = WaitingList.make(
-                waiting: push.waiting, departed: push.departed,
-                display: store.waitingDisplay(primaryName: HostNames.primary, primaryAddress: ConnectionSettings.lastAddress),
-                home: home, now: context.date)
-            if list.count > 0 || !list.ended.isEmpty {
-                if !list.answerHere.isEmpty {
-                    Section {
-                        ForEach(list.answerHere) { row in answerRow(row, now: context.date).listRowBackground(mark(row.itemRef)) }
-                    } header: { header("You can answer here", list.answerHere.count, isFirst: true) }
-                }
-                if !list.needsMac.isEmpty {
-                    Section {
-                        ForEach(list.needsMac) { row in rowLabel(row, now: context.date).listRowBackground(mark(row.itemRef)) }
-                    } header: { header("Needs your Mac", list.needsMac.count, isFirst: list.answerHere.isEmpty) }
-                }
-                if !list.ended.isEmpty {
-                    Section {
-                        ForEach(list.ended) { item in endedRow(item) }
-                    } header: { Text("Just answered") }
-                }
+        let list = WaitingList.make(
+            waiting: push.waiting, departed: push.departed,
+            display: store.waitingDisplay(primaryName: HostNames.primary, primaryAddress: ConnectionSettings.lastAddress),
+            home: home, now: now)
+        if !list.isEmpty {
+            if !list.answerHere.isEmpty {
+                Section {
+                    ForEach(list.answerHere) { row in answerRow(row, now: now).listRowBackground(mark(row.itemRef)) }
+                } header: { header("You can answer here", list.answerHere.count, isFirst: true) }
+            }
+            if !list.needsMac.isEmpty {
+                Section {
+                    ForEach(list.needsMac) { row in rowLabel(row, now: now).listRowBackground(mark(row.itemRef)) }
+                } header: { header("Needs your Mac", list.needsMac.count, isFirst: list.answerHere.isEmpty) }
+            }
+            if !list.ended.isEmpty {
+                Section {
+                    ForEach(list.ended) { item in endedRow(item) }
+                } header: { Text("Just answered") }
             }
         }
     }
