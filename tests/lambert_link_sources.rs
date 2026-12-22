@@ -785,15 +785,17 @@ async fn enqueue_job_records_the_job_id_and_plan_file_in_the_ledger() {
     let ledger = Arc::new(PlanSourceLedger::open(ledger_dir.path()));
     let rig = Rig::new(Some(Arc::clone(&ledger))).await;
     let plan = rig.plan("my-plan.md");
+    // plan_sources canonicalizes stored paths (/tmp -> /private/tmp on macOS).
+    let plan_canon = plan.canonicalize().unwrap_or_else(|_| plan.clone());
 
     let res = rig.enqueue(&plan).await;
 
     assert_eq!(res["id"], "job1", "{res}");
-    assert_eq!(ledger.get("job1"), Some(plan.clone()));
+    assert_eq!(ledger.get("job1"), Some(plan_canon.clone()));
     // And it is on disk for the next reader.
     assert_eq!(
         PlanSourceLedger::open(ledger_dir.path()).get("job1"),
-        Some(plan)
+        Some(plan_canon)
     );
 }
 
@@ -803,6 +805,8 @@ async fn each_enqueued_job_gets_its_own_plan_in_the_ledger() {
     let ledger = Arc::new(PlanSourceLedger::open(ledger_dir.path()));
     let rig = Rig::new(Some(Arc::clone(&ledger))).await;
     let (one, two) = (rig.plan("one.md"), rig.plan("two.md"));
+    let canon = |p: &std::path::PathBuf| p.canonicalize().unwrap_or_else(|_| p.clone());
+    let (one_canon, two_canon) = (canon(&one), canon(&two));
 
     let r1 = rig.enqueue(&one).await;
     let r2 = rig.enqueue(&two).await;
@@ -811,8 +815,8 @@ async fn each_enqueued_job_gets_its_own_plan_in_the_ledger() {
         (r1["id"].as_str(), r2["id"].as_str()),
         (Some("job1"), Some("job2"))
     );
-    assert_eq!(ledger.get("job1"), Some(one));
-    assert_eq!(ledger.get("job2"), Some(two));
+    assert_eq!(ledger.get("job1"), Some(one_canon));
+    assert_eq!(ledger.get("job2"), Some(two_canon));
 }
 
 #[tokio::test]
