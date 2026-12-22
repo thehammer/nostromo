@@ -1,0 +1,6 @@
+mac-install: $(if $(SKIP_DOCTOR),,doctor) mac-release
+	scripts/sign-operator-app.sh "$(APP_RELEASE)"
+	scripts/install-operator-app.sh "$(APP_RELEASE)" "$(INSTALLED)"
+	scripts/write-operator-pin.sh "$(INSTALLED)" "$(OPERATOR_PIN)"
+	@echo "installed → $(INSTALLED)  (launch from Spotlight/Launchpad like any app)"
+	@echo "relaunch Nostromo; restart is not needed for the daemon (it reads the pin per connection)"

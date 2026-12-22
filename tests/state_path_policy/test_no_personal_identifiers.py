@@ -24,6 +24,7 @@ ALLOWED_MIGRATION_FILES = {
     "macOS/Nostromo/Data/LegacyDefaultsMigration.swift",
     "tests/state_path_policy/test_no_personal_identifiers.py",
     "tests/restart_guard/test_launch_agent_rename.py",
+    "tests/ci_policy/fixtures/makefile_recipes/install-daemon.txt",
 }
 
 

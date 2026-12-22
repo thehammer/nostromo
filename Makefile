@@ -382,7 +382,7 @@ else
 IOS_TEST_DERIVED ?= iOS/build/ios-test-derived
 endif
 
-.PHONY: mac mac-test mac-load-test mac-run mac-kill mac-icon mac-release mac-install mac-pin mac-verify-install kit-test ios-build ios-test ios-install kit-build-watchos kit-build-tvos tv-build ios-install-ipad ios-install-all mac-smoke mac-smoke-validate
+.PHONY: mac-bundle-check mac mac-test mac-load-test mac-run mac-kill mac-icon mac-release mac-install mac-pin mac-verify-install kit-test ios-build ios-test ios-install kit-build-watchos kit-build-tvos tv-build ios-install-ipad ios-install-all mac-smoke mac-smoke-validate
 
 # Release build uses an explicit derived-data path so the product location is
 # predictable (no DerivedData hash dependency). Ad-hoc signed so the arm64
@@ -478,6 +478,17 @@ mac-release: $(if $(SKIP_DOCTOR),,doctor)
 	  CODE_SIGN_IDENTITY=- CODE_SIGNING_REQUIRED=NO build \
 	  2>&1 | grep -E "error:|warning:|BUILD"
 	@test -d "$(APP_RELEASE)" && echo "built → $(APP_RELEASE)" || { echo "release build failed"; exit 1; }
+
+## The distributed app: build the daemon binaries with the `distributed` flavor, bundle them into a Release
+## Nostromo.app (ad hoc signed; the real identity is the release job's) and check the layout and signatures.
+## Needs the Rust toolchain and Xcode, so it runs in CI / the release job, not on an agent's Mac.
+mac-bundle-check:
+	NOSTROMO_BUILD_FLAVOR=distributed cargo build --release --bin nostromd --bin nostromo-guard --bin nostromo-mcp-bridge --bin nostromo-activity-hook --bin nostromo
+	@rm -rf "$(APP_RELEASE)"
+	set -o pipefail; cd macOS && NOSTROMO_BUNDLE_DAEMON=1 NOSTROMO_TARGET_DIR="$(abspath $(NOSTROMO_TARGET_DIR))" \
+	  xcodebuild -project Nostromo.xcodeproj -scheme Nostromo -configuration Release -derivedDataPath build \
+	  CODE_SIGN_IDENTITY=- CODE_SIGNING_ALLOWED=YES build 2>&1 | grep -E "error:|warning:|BUILD"
+	macOS/scripts/verify-bundle.sh "$(APP_RELEASE)"
 
 ## Run the shared NostromoKit logic test suite (SwiftPM, headless). This is
 ## the L1 layer of iOS's verification model (docs/ios-verification.md): the

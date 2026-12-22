@@ -34,6 +34,7 @@ import AppKit
     func newFocus(_ sender: Any?)
     func showSettings(_ sender: Any?)
     func showPairDevice(_ sender: Any?)
+    func uninstallNostromo(_ sender: Any?)
     func showDevices(_ sender: Any?)
     func showEnvironmentPolicy(_ sender: Any?)
     func resumeConversation(_ sender: Any?)
@@ -68,6 +69,14 @@ enum MainMenu {
             appMenu.addItem(item)
         }
         appMenu.addItem(.separator())
+        // Only a distributed build owns a bundled daemon to uninstall; a from-source install uses `make uninstall-daemon`.
+        if DaemonLoginItemConstants.isDistributedBuild() {
+            let uninstall = NSMenuItem(title: "Uninstall Nostromo\u{2026}",
+                                       action: #selector(MainMenuActions.uninstallNostromo(_:)), keyEquivalent: "")
+            uninstall.target = target
+            appMenu.addItem(uninstall)
+            appMenu.addItem(.separator())
+        }
         appMenu.addItem(NSMenuItem(
             title: "Quit Nostromo",
             action: #selector(NSApplication.terminate(_:)),

@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <!-- The launch agent bundled in Nostromo.app, registered with SMAppService. Its label differs from the
+       from-source agent (dev.nostromo.nostromd) so the two installs never share a launchd job. -->
+  <key>Label</key><string>dev.nostromo.nostromd.app</string>
+  <key>BundleProgram</key><string>Contents/Helpers/nostromd</string>
+  <key>AssociatedBundleIdentifiers</key>
+    <array><string>dev.nostromo.mac</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key>
+    <dict>
+      <key>SuccessfulExit</key><false/>
+      <key>Crashed</key><true/>
+    </dict>
+  <key>EnvironmentVariables</key>
+    <dict>
+      <key>NOSTROMD_LAUNCHED_BY</key><string>app</string>
+      <key>RUST_LOG</key><string>info</string>
+      <!-- Loopback only: the TCP listener is unauthenticated. -->
+      <key>NOSTROMD_TCP_ADDR</key><string>127.0.0.1:47100</string>
+    </dict>
+</dict>
+</plist>

@@ -1,0 +1,24 @@
+# Nostromo's starting config.toml, written once by "Start Nostromo" when you have none.
+# Nostromo never overwrites an existing config.toml. Change anything here; restart nostromd to apply.
+
+# Paired phones and iPads reach this Mac over your local network, so the device listener is on the LAN.
+ws_addr = "0.0.0.0:47101"   # device listener; "127.0.0.1:47101" keeps it on this Mac only
+
+# Optional helpers that act on your mail, calendar, pull requests and notes. They stay off until
+# you switch one on; mother (the background-work orchestrator) is always on.
+[agents.fred]
+enabled = false   # email and calendar
+
+[agents.perri]
+enabled = false   # pull request review
+
+[agents.teri]
+enabled = false   # to-dos and morning briefing
+
+[agents.huey]
+enabled = false   # long-running research curation
+
+[devices]
+# Devices connect over TLS pinned to this Mac's key (docs/device-tls.md). A new install has no older,
+# plaintext phone to break, so plaintext from the network is refused.
+require_tls = true

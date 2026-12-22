@@ -14,6 +14,7 @@ pub mod device_cli;
 pub mod env_access;
 pub mod huey;
 pub mod ipc;
+pub mod launch_env;
 pub mod markdown_blocks;
 pub mod mcp;
 pub mod mdns;

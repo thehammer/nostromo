@@ -220,6 +220,7 @@ enum ShortcutCatalog {
         "UI/Views/TranscriptLinkHandler.swift": "Decides whether a link activation was a person's (Return, Enter or Space on a focused link); binds no key",
         "UI/Terminal/RunCommandField.swift": "Runs the synthetic-input guard before typing; binds no key (Return inserts a newline)",
         "UI/DevicesWindow.swift": "The revoke confirmation's Cancel is the cancel button (Esc), the standard sheet key",
+        "Setup/FirstRunWindow.swift": "The window's one prominent button (Start Nostromo, Try again, Pair a Phone) is the default button (Return), the standard window key",
         "UI/PairDeviceWindow.swift": "Done is the default button (Return) and Cancel the cancel button (Esc), the standard sheet keys",
         "UI/Tracker/TrackerPaneView.swift": "A key monitor that only counts a keystroke as pane activity (defers row updates); binds no key",
         "UI/Terminal/TerminalPaneHostView.swift": "A key monitor that only times keystrokes for latency stats; binds no key",

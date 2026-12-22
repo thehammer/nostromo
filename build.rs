@@ -48,6 +48,15 @@ fn main() {
         .unwrap_or_else(|| "unknown".to_string());
     println!("cargo:rustc-env=NOSTROMO_GIT_COMMIT={commit}");
 
+    // The build flavor: `distributed` (built into Nostromo.app for someone who installs it) or
+    // `source` (everything else, the default).
+    println!("cargo:rerun-if-env-changed=NOSTROMO_BUILD_FLAVOR");
+    let flavor = match std::env::var("NOSTROMO_BUILD_FLAVOR").ok().as_deref() {
+        Some("distributed") => "distributed",
+        _ => "source",
+    };
+    println!("cargo:rustc-env=NOSTROMO_BUILD_FLAVOR={flavor}");
+
     // The commit's date in UTC (`YYYY-MM-DD`), or "unknown".
     println!("cargo:rerun-if-env-changed=NOSTROMO_GIT_DATE");
     let date = std::env::var("NOSTROMO_GIT_DATE")

@@ -582,6 +582,23 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, MainMe
     /// App menu ▸ Pair a Device…: no shortcut. The menu pick is the human gesture behind the code.
     @objc func showPairDevice(_ sender: Any?) { pairDeviceWindow.present() }
 
+    /// App menu ▸ Uninstall Nostromo… (distributed builds only): confirm, stop the bundled daemon, say what to drag.
+    @objc func uninstallNostromo(_ sender: Any?) { MainActor.assumeIsolated { UninstallCommand.run() } }
+
+    private var firstRunWindow: FirstRunWindowController?
+
+    /// A distributed build whose bundled daemon is not registered shows the first-run window. A from-source
+    /// build (no `NostromoBuildFlavor` in its Info.plist) never does.
+    private func showFirstRunIfNeeded() {
+        guard firstRunWindow == nil else { return }
+        MainActor.assumeIsolated {
+            firstRunWindow = FirstRunWindowController.makeIfNeeded(pairAPhone: { [weak self] in
+                self?.showPairDevice(nil)
+            })
+            firstRunWindow?.present()
+        }
+    }
+
     /// App menu ▸ Devices…: no shortcut.
     @objc func showDevices(_ sender: Any?) { devicesWindow.present() }
 
@@ -717,6 +734,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, MainMe
             placementLog.log(windowScope(uuid), "after activate: \(win.placementSnapshot)")
         }
         warnIfScreensShareSpaces()
+        showFirstRunIfNeeded()
     }
 
     private func windowScope(_ uuid: String) -> String {

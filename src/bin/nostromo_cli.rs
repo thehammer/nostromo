@@ -12,7 +12,7 @@ use nostromo::ipc::devices::{Egress, SatelliteAdmin};
 #[command(
     name = "nostromo",
     about = "Manage the local Nostromo daemon",
-    version = concat!(env!("CARGO_PKG_VERSION"), " (", env!("NOSTROMO_GIT_COMMIT"), ")")
+    version = concat!(env!("CARGO_PKG_VERSION"), " (", env!("NOSTROMO_GIT_COMMIT"), ") ", env!("NOSTROMO_BUILD_FLAVOR"))
 )]
 struct Cli {
     #[command(subcommand)]
