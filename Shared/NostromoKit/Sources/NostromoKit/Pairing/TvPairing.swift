@@ -99,6 +99,12 @@ public enum TvPairingCopy {
         return "\(code.prefix(3)) \(code.suffix(3))"
     }
 
+    /// A Bonjour-supplied server name, safe to show: no control characters, at most 64 characters.
+    public static func displayName(_ raw: String) -> String {
+        let cleaned = String(String.UnicodeScalarView(raw.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) }))
+        return String(cleaned.trimmingCharacters(in: .whitespaces).prefix(64))
+    }
+
     public static func approveInstruction(code: String, server: String) -> String {
         "Approve this on your Nostromo server: `nostromo device approve \(splitCode(code))`, or in \(server)'s Devices list"
     }
@@ -243,7 +249,11 @@ public final class TvPairingFlow: ObservableObject {
             let (reply, captured) = try await client.post(
                 "/v1/tv/pair/start", TvPairStartRequest(name: deviceName), to: server,
                 pin: .captureFirstUse, as: TvPairStartResponse.self)
-            guard let captured else { state = .failed(.notNostromo); return }
+            // What the screen shows must be a real code: six ASCII digits, nothing a server could use to
+            // push the key line off screen.
+            guard let captured, reply.code.utf8.count == 6, reply.code.utf8.allSatisfy({ (48...57).contains($0) }) else {
+                state = .failed(.notNostromo); return
+            }
             open = (reply, captured)
             state = .showingCode(code: reply.code, fingerprint: captured.fingerprint, expiresAt: reply.expiresAt)
         } catch {

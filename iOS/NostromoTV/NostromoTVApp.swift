@@ -47,7 +47,7 @@ private struct PairingRoot: View {
                 PairingCodeView(flow: flow, serverName: chosen) { session.refresh() }
             } else {
                 ServerListView { server in
-                    chosen = server.host.replacingOccurrences(of: ".local", with: "")
+                    chosen = TvPairingCopy.displayName(server.host.replacingOccurrences(of: ".local", with: ""))
                     Task { await flow.start(server: server) }
                 }
             }

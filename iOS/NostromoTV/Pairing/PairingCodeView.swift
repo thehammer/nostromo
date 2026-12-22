@@ -16,7 +16,7 @@ struct PairingCodeView: View {
                 Text("Asking \(serverName) for a code…").font(.system(size: 44)).foregroundStyle(.secondary)
             case .showingCode(let code, let fingerprint, _):
                 Text(TvPairingCopy.splitCode(code))
-                    .font(.system(size: 160, weight: .bold, design: .monospaced))
+                    .font(.system(size: 160, weight: .bold, design: .monospaced)).lineLimit(1)
                     .accessibilityLabel(code.map(String.init).joined(separator: " "))
                 Text(TvPairingCopy.approveInstruction(code: code, server: serverName))
                     .font(.system(size: 40)).multilineTextAlignment(.center)
