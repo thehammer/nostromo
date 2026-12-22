@@ -4,6 +4,12 @@
 <dict>
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_nostromo._tcp</string>
+	</array>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>This Apple TV finds your Nostromo server on this Wi-Fi network.</string>
 	<key>UILaunchScreen</key>
 	<dict/>
 </dict>
