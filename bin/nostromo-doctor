@@ -1247,6 +1247,60 @@ def check_activity_hook(ctx):
     )
 
 
+# ── check: install flavor, trust anchor, install conflict ───────────────────
+
+SOURCE_LABEL = "dev.nostromo.nostromd"
+BUNDLED_LABEL = "dev.nostromo.nostromd.app"
+
+
+def classify_install(source_present, bundled_loaded, pin_present):
+    """(flavor, trust_anchor, conflict) from what is installed on this Mac.
+
+    A from-source install is the `dev.nostromo.nostromd` agent (plist on disk or loaded); a
+    distributed one is the bundled `dev.nostromo.nostromd.app` agent. The daemon picks its trust
+    anchor from its build flavor alone: the pin file for a source build, its own Developer ID team
+    for a distributed one (docs/operator-app-trust.md).
+    """
+    conflict = source_present and bundled_loaded
+    if conflict:
+        return "both", "undefined (two daemons)", True
+    if bundled_loaded:
+        return "distributed", "own team (anchor apple generic, the daemon's own Team ID)", False
+    if source_present:
+        pin = "present" if pin_present else "missing: no app can answer; run make mac-install"
+        return "source", "pin file ~/.nostromo/operator-app.pin ({})".format(pin), False
+    return "none", "n/a (no daemon agent installed)", False
+
+
+def check_install_flavor(ctx):
+    name = "install flavor and trust anchor"
+    launchctl = ctx["tools"].get("launchctl")
+    plist = os.path.join(ctx["home"], "Library", "LaunchAgents", SOURCE_LABEL + ".plist")
+
+    def loaded(label):
+        if not launchctl:
+            return False
+        try:
+            rc, _out, _err = run_command(launchctl, ["print", "gui/{}/{}".format(ctx["uid"], label)])
+        except _SUBPROCESS_ERRORS:
+            return False
+        return rc == 0
+
+    source_present = os.path.exists(plist) or loaded(SOURCE_LABEL)
+    pin_present = os.path.exists(os.path.join(ctx["home"], ".nostromo", "operator-app.pin"))
+    flavor, anchor, conflict = classify_install(source_present, loaded(BUNDLED_LABEL), pin_present)
+    detail = "flavor: {}; trust anchor: {}".format(flavor, anchor)
+    if conflict:
+        return CheckResult(
+            name, STATUS_FAIL,
+            detail + "; a from-source daemon and the Nostromo.app daemon are both installed",
+            "keep one: `make uninstall-daemon` in your checkout, or Nostromo \u25b8 Uninstall Nostromo\u2026 in the app",
+        )
+    if flavor == "source" and not pin_present:
+        return CheckResult(name, STATUS_WARN, detail, "run `make mac-install` to install and pin the app")
+    return CheckResult(name, STATUS_OK, detail, None)
+
+
 # ── --fix: install the ambient activity hook ────────────────────────────────
 #
 # The ONLY code path in this file that writes `settings.json`, and only when
@@ -1333,6 +1387,7 @@ CHECKS = [
     check_session_progress,
     check_pane_registry,
     check_activity_hook,
+    check_install_flavor,
 ]
 
 

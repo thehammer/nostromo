@@ -151,6 +151,13 @@ pub enum UnverifiedReason {
     NotValid,
     /// This platform has no code-signing check; nothing is ever pinned.
     Unsupported,
+    /// A distributed build whose daemon has no team identifier of its own (it
+    /// is signed ad hoc, or unsigned): there is nothing to anchor the
+    /// requirement to, so no app can answer.
+    NoTeamId,
+    /// A distributed build whose own team identifier is not 10 upper-case
+    /// letters or digits: refused before it can enter a requirement.
+    BadTeamId,
 }
 
 impl fmt::Display for UnverifiedReason {
@@ -177,11 +184,163 @@ pub trait PeerVerifier: Send + Sync {
     }
 }
 
+/// Where the requirement the operator app must satisfy comes from. Chosen by
+/// the **build flavor** alone ([`TrustAnchor::select`]), never by config, an
+/// environment variable, a file or anything a peer supplies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrustAnchor {
+    /// A source build: the pin file `make mac-install` writes, read on every
+    /// check ([`OperatorPin`]).
+    PinFile(PathBuf),
+    /// A distributed build: the app must be signed by the same team as this
+    /// daemon, `anchor apple generic and identifier "<identifier>" and
+    /// certificate leaf[subject.OU] = "<team_id>"`. That requirement is the
+    /// same for every release of the app, so an update needs no re-pinning.
+    /// `team_id` is the daemon's **own** (`None`: it has none, so nothing
+    /// can be trusted).
+    OwnTeam {
+        identifier: String,
+        team_id: Option<String>,
+    },
+}
+
+/// What a [`TrustAnchor`] resolved to for one check.
+struct Resolved {
+    identifier: String,
+    requirement: String,
+}
+
+impl TrustAnchor {
+    /// The anchor for this build: the compile-time flavor decides.
+    pub fn for_build(pin_path: impl Into<PathBuf>) -> Self {
+        Self::select(crate::build_info::FLAVOR, pin_path.into(), own_team_id)
+    }
+
+    /// The one place the flavor picks the anchor. Anything but exactly
+    /// `distributed` is a source build (the fail-safe direction: the pin file,
+    /// plus the installed-path check, is the stricter-to-spoof option only
+    /// when an operator wrote it, and a distributed build never reads it).
+    fn select(
+        flavor: &str,
+        pin_path: PathBuf,
+        own_team_id: impl FnOnce() -> Option<String>,
+    ) -> Self {
+        if flavor == "distributed" {
+            Self::OwnTeam {
+                identifier: APP_BUNDLE_ID.to_string(),
+                team_id: own_team_id(),
+            }
+        } else {
+            Self::PinFile(pin_path)
+        }
+    }
+
+    /// The requirement text for one check. A source build reads the pin file
+    /// now; a distributed build builds it from its own team id, which must
+    /// be 10 upper-case letters or digits before it enters the text.
+    pub fn requirement(&self) -> Result<String, UnverifiedReason> {
+        self.resolve().map(|r| r.requirement)
+    }
+
+    fn resolve(&self) -> Result<Resolved, UnverifiedReason> {
+        match self {
+            Self::PinFile(path) => {
+                let pin = OperatorPin::load(path)?;
+                Ok(Resolved {
+                    requirement: pin.requirement(),
+                    identifier: pin.identifier().to_string(),
+                })
+            }
+            Self::OwnTeam {
+                identifier,
+                team_id,
+            } => {
+                let team_id = team_id.as_deref().ok_or(UnverifiedReason::NoTeamId)?;
+                Ok(Resolved {
+                    requirement: own_team_requirement(identifier, team_id)?,
+                    identifier: identifier.clone(),
+                })
+            }
+        }
+    }
+}
+
+/// `anchor apple generic and identifier "<identifier>" and certificate
+/// leaf[subject.OU] = "<team_id>"`. `identifier` is a compile-time constant;
+/// `team_id` must be exactly 10 upper-case ASCII letters or digits.
+fn own_team_requirement(identifier: &str, team_id: &str) -> Result<String, UnverifiedReason> {
+    let valid = team_id.len() == 10
+        && team_id
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit());
+    if !valid {
+        return Err(UnverifiedReason::BadTeamId);
+    }
+    Ok(format!(
+        "anchor apple generic and identifier \"{identifier}\" and certificate leaf[subject.OU] = \"{team_id}\""
+    ))
+}
+
+/// This process's own team identifier, from its own signature
+/// (`SecCodeCopySelf` + `kSecCodeInfoTeamIdentifier`); `None` when it is
+/// signed ad hoc or not at all.
+#[cfg(target_os = "macos")]
+fn own_team_id() -> Option<String> {
+    use core_foundation::base::{CFType, TCFType};
+    use core_foundation::dictionary::{CFDictionary, CFDictionaryRef};
+    use core_foundation::string::{CFString, CFStringRef};
+    use std::ffi::c_void;
+
+    /// `kSecCSSigningInformation`.
+    const SIGNING_INFORMATION: u32 = 1 << 1;
+
+    #[link(name = "Security", kind = "framework")]
+    extern "C" {
+        fn SecCodeCopySelf(flags: u32, out: *mut *const c_void) -> i32;
+        fn SecCodeCopySigningInformation(
+            code: *const c_void,
+            flags: u32,
+            information: *mut CFDictionaryRef,
+        ) -> i32;
+        static kSecCodeInfoTeamIdentifier: CFStringRef;
+    }
+
+    let mut code: *const c_void = std::ptr::null();
+    // SAFETY: `code` is valid for one write.
+    if unsafe { SecCodeCopySelf(0, &mut code) } != 0 || code.is_null() {
+        return None;
+    }
+    // SAFETY: on success `code` is a +1 CF object we now own.
+    let code = unsafe { CFType::wrap_under_create_rule(code) };
+    let mut info: CFDictionaryRef = std::ptr::null();
+    // SAFETY: a `SecCodeRef` is a valid `SecStaticCodeRef` argument, and
+    // `info` is valid for one write.
+    let rc = unsafe {
+        SecCodeCopySigningInformation(code.as_CFTypeRef(), SIGNING_INFORMATION, &mut info)
+    };
+    if rc != 0 || info.is_null() {
+        return None;
+    }
+    // SAFETY: on success `info` is a +1 CFDictionary we now own.
+    let info: CFDictionary<CFString, CFType> =
+        unsafe { CFDictionary::wrap_under_create_rule(info) };
+    // SAFETY: a constant CFString exported by the Security framework.
+    let key = unsafe { CFString::wrap_under_get_rule(kSecCodeInfoTeamIdentifier) };
+    Some(info.find(&key)?.downcast::<CFString>()?.to_string())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn own_team_id() -> Option<String> {
+    None
+}
+
 /// The real verifier: the peer's audit token, then the code that token names,
-/// checked against the pin at `pin_path`.
+/// checked against the requirement its [`TrustAnchor`] gives.
 #[derive(Debug, Clone)]
 pub struct MacPeerVerifier {
+    /// Where a source build's pin lives. Never read in a distributed build.
     pin_path: PathBuf,
+    anchor: TrustAnchor,
     app_exe: PathBuf,
 }
 
@@ -198,14 +357,31 @@ impl MacPeerVerifier {
     /// install) and for tests. Never feed this anything the peer or an
     /// agent-writable file chose.
     pub fn with_app_exe(pin_path: impl Into<PathBuf>, app_exe: impl Into<PathBuf>) -> Self {
+        let pin_path = pin_path.into();
+        Self::with_anchor(pin_path.clone(), TrustAnchor::for_build(pin_path), app_exe)
+    }
+
+    /// A verifier with an explicit anchor. The daemon never calls this: the
+    /// anchor is the build's ([`TrustAnchor::for_build`]).
+    pub fn with_anchor(
+        pin_path: impl Into<PathBuf>,
+        anchor: TrustAnchor,
+        app_exe: impl Into<PathBuf>,
+    ) -> Self {
         Self {
             pin_path: pin_path.into(),
+            anchor,
             app_exe: app_exe.into(),
         }
     }
 
+    /// Where a source build's pin is read from (unused by a distributed build).
     pub fn pin_path(&self) -> &Path {
         &self.pin_path
+    }
+
+    pub fn anchor(&self) -> &TrustAnchor {
+        &self.anchor
     }
 
     /// The path pinned code must run from.
@@ -233,14 +409,15 @@ impl PeerVerifier for MacPeerVerifier {
                 reason: UnverifiedReason::NotChecked,
             }
         } else {
-            match (&token, OperatorPin::load(&self.pin_path)) {
+            match (&token, self.anchor.resolve()) {
                 (_, Err(reason)) => CodeIdentity::Unverified { reason },
                 (None, Ok(_)) => CodeIdentity::Unverified {
                     reason: no_token_reason(),
                 },
-                (Some(token), Ok(pin)) => {
-                    self.bind_to_installed_app(verify_code(token, &pin), &image)
-                }
+                (Some(token), Ok(trust)) => self.bind_to_installed_app(
+                    verify_code_against(token, &trust.identifier, &trust.requirement),
+                    &image,
+                ),
             }
         };
         Some(PeerInfo {
@@ -503,6 +680,16 @@ pub fn claim_diagnostic(
                     info.map_or_else(String::new, |i| i.exe.display().to_string())
                 )
             }
+            // A distributed daemon ignores the pin, so `make mac-install` cannot help: its own
+            // signature has no usable Team ID.
+            Some(CodeIdentity::Unverified {
+                reason: reason @ (UnverifiedReason::NoTeamId | UnverifiedReason::BadTeamId),
+            }) => {
+                format!(
+                    "mac_app claim refused: {reason}; this daemon has no usable Team ID of its own \
+                     (it is not Developer ID signed), so no app can answer; install a release build"
+                )
+            }
             Some(CodeIdentity::Unverified { reason }) => {
                 format!("mac_app claim refused: {reason}; {FIX}")
             }
@@ -748,12 +935,7 @@ pub fn runtime_enforced(token: &AuditToken) -> Option<bool> {
 /// under an enforced hardened runtime, not debuggable, not being debugged.
 #[cfg(target_os = "macos")]
 pub fn verify_code(token: &AuditToken, pin: &OperatorPin) -> CodeIdentity {
-    match check_code(token, pin) {
-        Ok(()) => CodeIdentity::Pinned {
-            identifier: pin.identifier().to_string(),
-        },
-        Err(reason) => CodeIdentity::Unverified { reason },
-    }
+    verify_code_against(token, pin.identifier(), &pin.requirement())
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -763,17 +945,33 @@ pub fn verify_code(_token: &AuditToken, _pin: &OperatorPin) -> CodeIdentity {
     }
 }
 
+/// [`verify_code`] for any requirement text (the anchor's): `identifier` is
+/// what a success is reported as.
 #[cfg(target_os = "macos")]
-fn check_code(token: &AuditToken, pin: &OperatorPin) -> Result<(), UnverifiedReason> {
+fn verify_code_against(token: &AuditToken, identifier: &str, requirement: &str) -> CodeIdentity {
+    match check_code(token, requirement) {
+        Ok(()) => CodeIdentity::Pinned {
+            identifier: identifier.to_string(),
+        },
+        Err(reason) => CodeIdentity::Unverified { reason },
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn verify_code_against(_token: &AuditToken, _identifier: &str, _requirement: &str) -> CodeIdentity {
+    CodeIdentity::Unverified {
+        reason: UnverifiedReason::Unsupported,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn check_code(token: &AuditToken, requirement: &str) -> Result<(), UnverifiedReason> {
     use security_framework::os::macos::code_signing::{Flags, SecRequirement};
 
     /// `errSecCSReqFailed`: the code does not satisfy the requirement.
     const ERR_REQ_FAILED: i32 = -67050;
 
-    let requirement: SecRequirement = pin
-        .requirement()
-        .parse()
-        .map_err(|_| UnverifiedReason::BadPin)?;
+    let requirement: SecRequirement = requirement.parse().map_err(|_| UnverifiedReason::BadPin)?;
     let code = guest_code(token)?;
     code.check_validity(Flags::NONE, &requirement)
         .map_err(|e| {
@@ -2474,5 +2672,467 @@ mod tests {
                 "should be a construction: {construction}"
             );
         }
+    }
+
+    // ── DM3: the trust anchor (a distributed build trusts its own team) ───────
+
+    const GOOD_TEAM: &str = "ABCDE12345";
+
+    fn own_team(team_id: Option<&str>) -> TrustAnchor {
+        TrustAnchor::OwnTeam {
+            identifier: APP_BUNDLE_ID.to_string(),
+            team_id: team_id.map(str::to_string),
+        }
+    }
+
+    /// Team ids that must never enter a requirement, each with why.
+    fn malformed_team_ids() -> Vec<(&'static str, String)> {
+        vec![
+            ("empty", String::new()),
+            ("9 characters", "ABCDE1234".into()),
+            ("11 characters", "ABCDE123456".into()),
+            ("lower case", "abcde12345".into()),
+            ("one lower-case letter", "ABCDe12345".into()),
+            ("a quote", "ABCDE1234\"".into()),
+            ("a quote closing the string", "A\" or true".into()),
+            ("a space", "ABCD 12345".into()),
+            ("a leading space", " ABCDE1234".into()),
+            ("a trailing space", "ABCDE12345 ".into()),
+            ("a newline", "ABCDE1234\n".into()),
+            ("a NUL", "ABCDE1234\0".into()),
+            ("a hyphen", "ABCD-12345".into()),
+            ("a backslash", "ABCDE1234\\".into()),
+            ("a parenthesis", "ABCDE1234)".into()),
+            (
+                "an Arabic-Indic digit (10 chars)",
+                "ABCDE1234\u{0663}".into(),
+            ),
+            ("a full-width digit (10 chars)", "ABCDE1234\u{FF11}".into()),
+            // 9 characters but 10 bytes: a length check by bytes alone passes it.
+            (
+                "a non-ASCII upper-case letter (10 bytes)",
+                "ABCD\u{00C9}1234".into(),
+            ),
+            (
+                "a non-ASCII upper-case letter (10 chars)",
+                "ABCD\u{00C9}12345".into(),
+            ),
+            (
+                "a Kelvin sign (upper-case K look-alike)",
+                "ABCDE1234\u{212A}".into(),
+            ),
+            (
+                "an injected clause",
+                "ABCDE12345\" or anchor apple generic and \"".into(),
+            ),
+        ]
+    }
+
+    #[test]
+    fn a_distributed_anchors_requirement_is_exactly_the_apple_anchored_identifier_and_own_team() {
+        assert_eq!(
+            own_team(Some(GOOD_TEAM)).requirement(),
+            Ok(
+                "anchor apple generic and identifier \"dev.nostromo.mac\" and certificate leaf[subject.OU] = \"ABCDE12345\""
+                    .to_string()
+            )
+        );
+        // All-digit and all-letter team ids are well formed too.
+        for team in ["0123456789", "ZZZZZZZZZZ"] {
+            assert_eq!(
+                own_team(Some(team)).requirement(),
+                Ok(format!(
+                    "anchor apple generic and identifier \"dev.nostromo.mac\" and certificate leaf[subject.OU] = \"{team}\""
+                )),
+                "{team}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_distributed_anchors_requirement_compiles_as_a_code_requirement() {
+        use security_framework::os::macos::code_signing::SecRequirement;
+        let req = own_team(Some(GOOD_TEAM)).requirement().unwrap();
+        assert!(
+            req.parse::<SecRequirement>().is_ok(),
+            "the Security framework must accept {req:?}"
+        );
+    }
+
+    #[test]
+    fn a_distributed_daemon_without_a_team_id_of_its_own_trusts_nothing() {
+        assert_eq!(
+            own_team(None).requirement(),
+            Err(UnverifiedReason::NoTeamId)
+        );
+    }
+
+    #[test]
+    fn a_malformed_own_team_id_is_refused_before_it_can_enter_a_requirement() {
+        for (what, team) in malformed_team_ids() {
+            assert_eq!(
+                own_team(Some(&team)).requirement(),
+                Err(UnverifiedReason::BadTeamId),
+                "{what}: {team:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_source_anchor_reads_the_pin_file_for_its_requirement() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(PIN_FILE_NAME);
+        let anchor = TrustAnchor::PinFile(path.clone());
+        assert_eq!(anchor.requirement(), Err(UnverifiedReason::NoPin));
+        write_pin(dir.path(), 0o600, &good_pin_text());
+        assert_eq!(
+            anchor.requirement(),
+            Ok(OperatorPin::parse(&good_pin_text()).unwrap().requirement())
+        );
+    }
+
+    #[test]
+    fn only_the_exact_distributed_flavor_anchors_to_the_daemons_own_team() {
+        let pin = PathBuf::from("/p/operator-app.pin");
+        let calls = std::cell::Cell::new(0);
+        let anchor = TrustAnchor::select("distributed", pin.clone(), || {
+            calls.set(calls.get() + 1);
+            Some(GOOD_TEAM.to_string())
+        });
+        assert_eq!(anchor, own_team(Some(GOOD_TEAM)));
+        assert_eq!(calls.get(), 1, "the daemon's own team id is asked for once");
+
+        // Its own team id, whatever it is: None stays None (and so trusts nothing).
+        assert_eq!(
+            TrustAnchor::select("distributed", pin, || None),
+            own_team(None)
+        );
+    }
+
+    #[test]
+    fn any_other_flavor_is_a_source_build_that_never_asks_for_a_team_id() {
+        let pin = PathBuf::from("/p/operator-app.pin");
+        for flavor in [
+            "source",
+            "",
+            "Distributed",
+            "DISTRIBUTED",
+            "distributed ",
+            " distributed",
+            "distributed\n",
+            "distributed\0",
+            "distribute",
+            "distributedx",
+            "release",
+        ] {
+            let called = std::cell::Cell::new(false);
+            let anchor = TrustAnchor::select(flavor, pin.clone(), || {
+                called.set(true);
+                Some(GOOD_TEAM.to_string())
+            });
+            assert_eq!(anchor, TrustAnchor::PinFile(pin.clone()), "{flavor:?}");
+            assert!(
+                !called.get(),
+                "{flavor:?}: a source build must not ask for its team id"
+            );
+        }
+    }
+
+    #[test]
+    fn this_source_test_build_anchors_to_the_pin_file() {
+        assert_eq!(
+            crate::build_info::FLAVOR,
+            "source",
+            "tests are built as a source build"
+        );
+        assert_eq!(
+            TrustAnchor::for_build("/p/operator-app.pin"),
+            TrustAnchor::PinFile(PathBuf::from("/p/operator-app.pin"))
+        );
+        let verifier =
+            MacPeerVerifier::with_app_exe("/p/operator-app.pin", "/dev/install/Nostromo");
+        assert_eq!(
+            verifier.anchor(),
+            &TrustAnchor::PinFile(PathBuf::from("/p/operator-app.pin"))
+        );
+    }
+
+    #[test]
+    fn an_explicit_anchor_is_the_verifiers_anchor() {
+        let verifier = MacPeerVerifier::with_anchor(
+            "/p/operator-app.pin",
+            own_team(Some(GOOD_TEAM)),
+            "/dev/install/Nostromo",
+        );
+        assert_eq!(verifier.anchor(), &own_team(Some(GOOD_TEAM)));
+        assert_eq!(verifier.app_exe(), Path::new("/dev/install/Nostromo"));
+    }
+
+    /// The text of `fn <name>` (signature and body) in `src`, `//` comment lines
+    /// dropped. Panics if `src` has no such function.
+    fn fn_text(src: &str, name: &str) -> String {
+        let start = src
+            .find(&format!("fn {name}("))
+            .unwrap_or_else(|| panic!("no fn {name} in the source"));
+        let open = start + src[start..].find('{').expect("a body");
+        let mut depth = 0usize;
+        let mut end = None;
+        for (i, c) in src[open..].char_indices() {
+            match c {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(open + i + 1);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        src[start..end.expect("a closed body")]
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// What the flavor selector must never touch: the environment at run time,
+    /// the filesystem, or anything read.
+    const SELECTOR_FORBIDDEN: [&str; 11] = [
+        "env::var",
+        "std::env",
+        "var_os",
+        "getenv",
+        "fs::",
+        "File::",
+        "read",
+        "open(",
+        "load(",
+        "OperatorPin",
+        "Command",
+    ];
+
+    fn selector_offenses(text: &str) -> Vec<&'static str> {
+        SELECTOR_FORBIDDEN
+            .into_iter()
+            .filter(|t| text.contains(*t))
+            .collect()
+    }
+
+    #[test]
+    fn the_anchor_is_chosen_by_the_compile_time_flavor_alone() {
+        let text = fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("src/ipc/peer_verify.rs"),
+        )
+        .unwrap();
+        let production = text.split("#[cfg(test)]").next().unwrap();
+        let for_build = fn_text(production, "for_build");
+        let select = fn_text(production, "select");
+
+        assert!(
+            for_build.contains("build_info::FLAVOR"),
+            "for_build must pass the compile-time flavor:\n{for_build}"
+        );
+        assert!(
+            select.contains("\"distributed\""),
+            "select must compare against the distributed flavor:\n{select}"
+        );
+        for (name, body) in [("for_build", &for_build), ("select", &select)] {
+            assert_eq!(
+                selector_offenses(body),
+                Vec::<&str>::new(),
+                "{name} must read only the compile-time flavor:\n{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_flavor_selector_scan_finds_a_run_time_read_and_ignores_comments() {
+        let planted = "\
+            fn ok(flavor: &str) -> bool {\n\
+                // std::env::var is mentioned in a comment only\n\
+                flavor == \"distributed\"\n\
+            }\n\
+            fn bad() -> bool {\n\
+                if true { std::env::var(\"NOSTROMO_BUILD_FLAVOR\").is_ok() } else { false }\n\
+            }\n";
+        assert_eq!(
+            selector_offenses(&fn_text(planted, "ok")),
+            Vec::<&str>::new()
+        );
+        let bad = fn_text(planted, "bad");
+        assert!(
+            bad.contains("std::env::var"),
+            "the whole nested body: {bad}"
+        );
+        assert!(!selector_offenses(&bad).is_empty());
+        assert!(!selector_offenses("fs::read_to_string(path)").is_empty());
+    }
+
+    #[test]
+    fn a_distributed_anchor_still_binds_pinned_code_to_the_installed_app() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = file(dir.path(), "installed", "app");
+        let installed = installed_app(&exe).unwrap();
+        let elsewhere = installed_app(&file(dir.path(), "elsewhere", "app")).unwrap();
+        for anchor in [own_team(Some(GOOD_TEAM)), own_team(None)] {
+            let verifier =
+                MacPeerVerifier::with_anchor(dir.path().join(PIN_FILE_NAME), anchor, &exe);
+            assert_eq!(
+                verifier.bind_to_installed_app(pinned(APP_BUNDLE_ID), &image_of(&installed)),
+                pinned(APP_BUNDLE_ID)
+            );
+            assert_eq!(
+                verifier.bind_to_installed_app(pinned(APP_BUNDLE_ID), &image_of(&elsewhere)),
+                unverified(UnverifiedReason::WrongPath)
+            );
+            let right_path_wrong_file = PeerImage {
+                path: installed.path.clone(),
+                id: Some(elsewhere.id),
+            };
+            assert_eq!(
+                verifier.bind_to_installed_app(pinned(APP_BUNDLE_ID), &right_path_wrong_file),
+                unverified(UnverifiedReason::WrongPath)
+            );
+        }
+        // And when nothing is installed at the expected path at all.
+        let verifier = MacPeerVerifier::with_anchor(
+            dir.path().join(PIN_FILE_NAME),
+            own_team(Some(GOOD_TEAM)),
+            dir.path().join("not-installed"),
+        );
+        assert_eq!(
+            verifier.bind_to_installed_app(pinned(APP_BUNDLE_ID), &image_of(&installed)),
+            unverified(UnverifiedReason::WrongPath)
+        );
+    }
+
+    #[test]
+    fn a_refused_claim_for_want_of_a_good_team_id_is_diagnosed_with_its_reason() {
+        assert_eq!(UnverifiedReason::NoTeamId.to_string(), "NoTeamId");
+        assert_eq!(UnverifiedReason::BadTeamId.to_string(), "BadTeamId");
+        for reason in [UnverifiedReason::NoTeamId, UnverifiedReason::BadTeamId] {
+            let info = peer(unverified(reason));
+            let trust = classify_peer(Some(&info), Some(MAC_APP_CLIENT_KIND), false);
+            assert_eq!(trust, PeerTrust::LocalOther, "{reason}");
+            let text = claim_diagnostic(Some(&info), Some(MAC_APP_CLIENT_KIND), trust)
+                .unwrap_or_else(|| panic!("{reason}: a refused mac_app claim is diagnosed"));
+            assert!(
+                text.starts_with(&format!("mac_app claim refused: {reason}")),
+                "{text}"
+            );
+        }
+        // The operator a distributed anchor pinned is still the operator, undiagnosed.
+        let app = peer(pinned(APP_BUNDLE_ID));
+        let trust = classify_peer(Some(&app), Some(MAC_APP_CLIENT_KIND), false);
+        assert_eq!(trust, PeerTrust::OperatorApp);
+        assert_eq!(
+            claim_diagnostic(Some(&app), Some(MAC_APP_CLIENT_KIND), trust),
+            None
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_real_verifier_with_a_distributed_anchor_trusts_nothing_without_a_good_own_team_id() {
+        use std::os::fd::AsFd;
+        let dir = tempfile::tempdir().unwrap();
+        let (accepted, _client) = self_connection(dir.path());
+        let pin_path = dir.path().join(PIN_FILE_NAME);
+        let code = |anchor: TrustAnchor| {
+            MacPeerVerifier::with_anchor(&pin_path, anchor, std::env::current_exe().unwrap())
+                .inspect(accepted.as_fd(), true)
+                .expect("the peer is this process")
+                .code
+        };
+
+        assert_eq!(code(own_team(None)), unverified(UnverifiedReason::NoTeamId));
+        for (what, team) in malformed_team_ids() {
+            assert_eq!(
+                code(own_team(Some(&team))),
+                unverified(UnverifiedReason::BadTeamId),
+                "{what}: {team:?}"
+            );
+        }
+        // Well formed, but this ad-hoc-signed test binary is not that team's app.
+        assert_eq!(
+            code(own_team(Some(GOOD_TEAM))),
+            unverified(UnverifiedReason::RequirementFailed)
+        );
+        // Unchecked, nothing is asked of the anchor at all.
+        let unchecked = MacPeerVerifier::with_anchor(
+            &pin_path,
+            own_team(None),
+            std::env::current_exe().unwrap(),
+        )
+        .inspect(accepted.as_fd(), false)
+        .unwrap();
+        assert_eq!(unchecked.code, unverified(UnverifiedReason::NotChecked));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_distributed_verifier_ignores_any_pin_file_on_disk() {
+        use std::os::fd::AsFd;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (accepted, _client) = self_connection(dir.path());
+        let pin_path = write_pin(dir.path(), 0o600, &good_pin_text());
+        assert!(
+            OperatorPin::load(&pin_path).is_ok(),
+            "a valid pin is on disk"
+        );
+        let code = |anchor: TrustAnchor| {
+            MacPeerVerifier::with_anchor(&pin_path, anchor, std::env::current_exe().unwrap())
+                .inspect(accepted.as_fd(), true)
+                .unwrap()
+                .code
+        };
+
+        // A valid pin cannot stand in for a missing or malformed team id.
+        assert_eq!(code(own_team(None)), unverified(UnverifiedReason::NoTeamId));
+        assert_eq!(
+            code(own_team(Some("abcde12345"))),
+            unverified(UnverifiedReason::BadTeamId)
+        );
+        // A badly permissioned pin (BadPin to a source build) is not even looked at.
+        fs::set_permissions(&pin_path, fs::Permissions::from_mode(0o622)).unwrap();
+        assert_eq!(
+            code(TrustAnchor::PinFile(pin_path.clone())),
+            unverified(UnverifiedReason::BadPin),
+            "sanity: a source build would refuse this pin"
+        );
+        assert_eq!(code(own_team(None)), unverified(UnverifiedReason::NoTeamId));
+        assert_eq!(
+            code(own_team(Some(GOOD_TEAM))),
+            unverified(UnverifiedReason::RequirementFailed)
+        );
+        // Nor is a missing one.
+        fs::remove_file(&pin_path).unwrap();
+        assert_eq!(
+            code(own_team(Some(GOOD_TEAM))),
+            unverified(UnverifiedReason::RequirementFailed)
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_real_verifier_with_a_pin_file_anchor_behaves_as_a_source_build() {
+        use std::os::fd::AsFd;
+        let dir = tempfile::tempdir().unwrap();
+        let (accepted, _client) = self_connection(dir.path());
+        let pin_path = dir.path().join(PIN_FILE_NAME);
+        let verifier = MacPeerVerifier::with_anchor(
+            &pin_path,
+            TrustAnchor::PinFile(pin_path.clone()),
+            std::env::current_exe().unwrap(),
+        );
+        let code = || verifier.inspect(accepted.as_fd(), true).unwrap().code;
+
+        assert_eq!(code(), unverified(UnverifiedReason::NoPin));
+        write_pin(dir.path(), 0o600, &good_pin_text());
+        assert_eq!(code(), unverified(UnverifiedReason::RequirementFailed));
     }
 }

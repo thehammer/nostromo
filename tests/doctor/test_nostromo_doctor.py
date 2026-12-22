@@ -1014,3 +1014,26 @@ class FixActivityHookTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ClassifyInstallTests(unittest.TestCase):
+    def test_a_from_source_install_uses_the_pin_file(self):
+        flavor, anchor, conflict = doctor.classify_install(True, False, True)
+        self.assertEqual((flavor, conflict), ("source", False))
+        self.assertIn("pin file", anchor)
+
+    def test_a_from_source_install_without_a_pin_says_so(self):
+        _flavor, anchor, _conflict = doctor.classify_install(True, False, False)
+        self.assertIn("missing", anchor)
+
+    def test_the_bundled_agent_means_a_distributed_install_anchored_on_its_own_team(self):
+        flavor, anchor, conflict = doctor.classify_install(False, True, False)
+        self.assertEqual((flavor, conflict), ("distributed", False))
+        self.assertIn("own team", anchor)
+
+    def test_both_agents_are_a_conflict(self):
+        flavor, _anchor, conflict = doctor.classify_install(True, True, True)
+        self.assertEqual((flavor, conflict), ("both", True))
+
+    def test_nothing_installed(self):
+        self.assertEqual(doctor.classify_install(False, False, False)[0], "none")

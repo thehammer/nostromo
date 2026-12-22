@@ -126,6 +126,42 @@ links only system frameworks and `/usr/lib/swift`. An embedded dynamic
 framework signed ad-hoc fails library validation under the runtime, so any
 future dependency (SwiftTerm, for one) must link statically.
 
+## Distributed builds
+
+A **distributed** build (Nostromo.app from Homebrew; `NOSTROMO_BUILD_FLAVOR=distributed`, shown by
+`nostromd --version`) does not read the pin file. A Homebrew upgrade changes the app's cdhash and nothing
+would rewrite a pin, so the daemon anchors trust on **its own signature** instead
+(`TrustAnchor::OwnTeam`, `src/ipc/peer_verify.rs`). It reads its own Team ID (`SecCodeCopySelf`, then
+`kSecCodeInfoTeamIdentifier`) and requires the operator app to satisfy:
+
+```text
+anchor apple generic and identifier "dev.nostromo.mac" and certificate leaf[subject.OU] = "<team id>"
+```
+
+That requirement is the same for every release signed by the same team, so an update needs no re-pinning. The
+rest of the check is unchanged: the code is looked up by audit token, must run under the enforced hardened
+runtime with no `get-task-allow` and no debugger, must **be** the installed
+`/Applications/Nostromo.app/Contents/MacOS/Nostromo` (path and inode), and answers only with the nonce.
+
+- **Selection is by build flavor alone** (`build_info::FLAVOR`, fixed at compile time). No config key,
+  environment variable, file or peer value can switch a daemon between the pin and the team anchor, and a
+  distributed daemon never reads `operator-app.pin` (a pin file there is ignored).
+- **Fails closed.** A daemon with no Team ID (signed ad hoc, or unsigned) trusts no app (`NoTeamId`), and the
+  daemon logs a warning at startup. A Team ID that is not exactly 10 upper-case ASCII letters or digits is
+  refused (`BadTeamId`) before it can enter the requirement text.
+- **What it trusts.** Any code signed by the daemon's own Team that carries the identifier `dev.nostromo.mac`,
+  under the enforced hardened runtime. `anchor apple generic` accepts any Apple-issued certificate for that
+  team, not only Developer ID; the runtime and `get-task-allow` checks are what exclude a development build.
+- **Source builds are untouched**: pin file, requirement and diagnostics are as described above.
+- **Stable across updates**: `scripts/release/check-signing-stability.sh <old.app> <new.app>` prints each
+  binary's designated requirement and fails unless they are equal for the app and every helper. Keychain
+  item ACLs follow the creating binary's designated requirement, so the same stability keeps the daemon's
+  Keychain items (Slack) usable after an upgrade.
+- **One install at a time.** A distributed app stops at launch if the from-source agent
+  (`dev.nostromo.nostromd`) is installed or loaded, and `make install-daemon` stops if the bundled agent
+  (`dev.nostromo.nostromd.app`) is loaded. `bin/nostromo-doctor` reports the flavor, the anchor and any
+  conflict.
+
 ## Residual risks
 
 **What a same-uid attacker can still do.** These are not closable without a

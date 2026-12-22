@@ -124,6 +124,9 @@ fn decided_after_the_runtime_check(identity: &CodeIdentity) -> bool {
             | UnverifiedReason::Debugged
             | UnverifiedReason::NotValid
             | UnverifiedReason::Unsupported
+            // Decided from the anchor, before any code is looked at.
+            | UnverifiedReason::NoTeamId
+            | UnverifiedReason::BadTeamId
             | UnverifiedReason::RuntimeNotEnforced => false,
         },
     }

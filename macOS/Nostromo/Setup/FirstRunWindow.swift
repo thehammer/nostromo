@@ -33,7 +33,8 @@ final class FirstRunWindowController: NSWindowController, NSWindowDelegate {
             configURL: PublicDefaultConfig.configURL(applicationSupport: NostromoHome.applicationSupportDirectory),
             configTemplate: { PublicDefaultConfig.bundledTemplate() },
             daemonProbe: { DaemonStatusProbe.report() },
-            claudeProbe: { DaemonStatusProbe.claudeCode() })
+            claudeProbe: { DaemonStatusProbe.claudeCode() },
+            installConflict: .live())
         guard model.needsFirstRun else { return nil }
         model.refresh()
         return FirstRunWindowController(model: model, pairAPhone: pairAPhone)
@@ -97,6 +98,10 @@ struct FirstRunView: View {
             } else {
                 Text("Starting the daemon\u{2026}").font(.headline)
             }
+        case .conflict(let message):
+            Text("Nostromo can't start here.").font(.headline)
+            Text(message)
+            Button("Quit") { NSApp.terminate(nil) }.keyboardShortcut(.defaultAction)
         case .failed(let message):
             Text("Nostromo could not start.").font(.headline)
             Text(message)

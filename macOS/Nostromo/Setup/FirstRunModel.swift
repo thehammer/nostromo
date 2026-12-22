@@ -16,12 +16,15 @@ final class FirstRunModel: ObservableObject {
         case running(DaemonReport?)
         /// Registering failed and the agent is still not registered.
         case failed(String)
+        /// A from-source daemon is installed: nothing is registered, and the only way on is Quit.
+        case conflict(String)
     }
 
     @Published private(set) var state: State
     @Published private(set) var claude: ClaudeCodeStatus = .ready
 
     private let loginItem: DaemonLoginItem
+    private let installConflict: InstallConflict?
     private let configURL: URL
     private let configTemplate: () -> String?
     private let daemonProbe: () -> DaemonReport?
@@ -33,7 +36,9 @@ final class FirstRunModel: ObservableObject {
          configURL: URL,
          configTemplate: @escaping () -> String?,
          daemonProbe: @escaping () -> DaemonReport?,
-         claudeProbe: @escaping @Sendable () -> ClaudeCodeStatus) {
+         claudeProbe: @escaping @Sendable () -> ClaudeCodeStatus,
+         installConflict: InstallConflict? = nil) {
+        self.installConflict = installConflict
         self.loginItem = loginItem
         self.configURL = configURL
         self.configTemplate = configTemplate
@@ -47,6 +52,7 @@ final class FirstRunModel: ObservableObject {
 
     /// Start Nostromo: seed the config if there is none, then register the agent. One `register()` call.
     func start() {
+        if stopForConflict() { return }
         do {
             if let template = configTemplate() {
                 try PublicDefaultConfig.writeIfAbsent(template, to: configURL)
@@ -59,7 +65,10 @@ final class FirstRunModel: ObservableObject {
     }
 
     /// Try again, after approving in System Settings. One `register()` call.
-    func tryAgain() { register() }
+    func tryAgain() {
+        if stopForConflict() { return }
+        register()
+    }
 
     func openLoginItemsSettings() { loginItem.openLoginItemsSettings() }
 
@@ -79,9 +88,18 @@ final class FirstRunModel: ObservableObject {
         case .requiresApproval:
             state = .requiresApproval
         case .notRegistered:
+            if stopForConflict() { return }
             if case .failed = state { return }
             state = .ready
         }
+    }
+
+    /// Sets `.conflict` and returns true when the from-source agent is installed. Called before every path
+    /// that could register, so a conflicting install is never registered over.
+    private func stopForConflict() -> Bool {
+        guard let message = installConflict?.blockingMessage else { return false }
+        state = .conflict(message)
+        return true
     }
 
     private func register() {

@@ -192,6 +192,11 @@ install-daemon: install-daemon-linux
 uninstall-daemon: uninstall-daemon-linux
 else
 install-daemon: daemon
+	@# A distributed Nostromo.app registers its own agent (dev.nostromo.nostromd.app). Two daemons would
+	@# fight over the socket, so stop before replacing anything (distribution B10).
+	@if launchctl print "gui/$$(id -u)/dev.nostromo.nostromd.app" >/dev/null 2>&1; then \
+	  echo "The Homebrew/App Nostromo daemon is running; uninstall it (Nostromo ▸ Uninstall Nostromo…) before installing from source." >&2; exit 1; \
+	fi
 	@$(RESTART_GUARD)
 	@mkdir -p "$(HOME)/.local/bin"
 	@mkdir -p "$(HOME)/Library/LaunchAgents"

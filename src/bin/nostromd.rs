@@ -423,18 +423,33 @@ async fn main() -> Result<()> {
         .unwrap_or_else(|| std::path::Path::new("."))
         .join(nostromo::ipc::peer_verify::PIN_FILE_NAME);
     #[cfg(target_os = "macos")]
-    match nostromo::ipc::peer_verify::OperatorPin::load(&pin_path) {
-        Ok(pin) => info!(
-            pin = %pin_path.display(),
-            identifier = pin.identifier(),
-            cdhashes = pin.cdhashes().len(),
-            "operator-app pin parsed"
-        ),
-        Err(reason) => warn!(
-            pin = %pin_path.display(),
-            %reason,
-            "operator-app pin unusable: no app can answer decisions; run make mac-install (installs, signs and pins the app)"
-        ),
+    if nostromo::build_info::FLAVOR == "distributed" {
+        // A distributed build never reads the pin file: the operator app is anyone signed by this
+        // daemon's own team (see TrustAnchor), the same across updates.
+        let anchor = nostromo::ipc::peer_verify::TrustAnchor::for_build(&pin_path);
+        match anchor.requirement() {
+            Ok(requirement) => {
+                info!(%requirement, "operator app anchored on this daemon's own team")
+            }
+            Err(reason) => warn!(
+                %reason,
+                "operator app trust unavailable: this daemon has no usable team identifier (not Developer ID signed), so no app can answer decisions"
+            ),
+        }
+    } else {
+        match nostromo::ipc::peer_verify::OperatorPin::load(&pin_path) {
+            Ok(pin) => info!(
+                pin = %pin_path.display(),
+                identifier = pin.identifier(),
+                cdhashes = pin.cdhashes().len(),
+                "operator-app pin parsed"
+            ),
+            Err(reason) => warn!(
+                pin = %pin_path.display(),
+                %reason,
+                "operator-app pin unusable: no app can answer decisions; run make mac-install (installs, signs and pins the app)"
+            ),
+        }
     }
     #[cfg(not(target_os = "macos"))]
     info!("operator app verification unavailable on this platform: decisions and approvals cannot be answered here");
