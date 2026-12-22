@@ -34,39 +34,42 @@ struct MotherQueueView: View {
 
     /// Something on the Queue's own "Waiting on you" list (Mother and generic items; never a session's or a review).
     private var queueWaiting: Bool {
-        session.push.map { WaitingList.hasContent(home: .queue, waiting: $0.waiting, departed: $0.departed) } ?? false
+        session.push.map { WaitingList.hasContent(home: .queue, waiting: $0.waiting, departed: $0.departed, now: Date()) } ?? false
     }
 
     // MARK: - Sub-views
 
     private var jobList: some View {
-        List {
-            if let push = session.push { WaitingOnYouSection(push: push) }
-            let running = jobs(for: ["running", "awaiting"])
-            let queued  = jobs(for: ["queued", "ready"])
-            let done    = jobs(for: ["succeeded", "failed", "cancelled"])
+        // The clock lives outside the List: a TimelineView inside one is a row, blank when empty.
+        TimelineView(.periodic(from: .now, by: 30)) { context in
+            List {
+                if let push = session.push { WaitingOnYouSection(push: push, now: context.date) }
+                let running = jobs(for: ["running", "awaiting"])
+                let queued  = jobs(for: ["queued", "ready"])
+                let done    = jobs(for: ["succeeded", "failed", "cancelled"])
 
-            if !running.isEmpty {
-                Section("Running") {
-                    ForEach(running) { job in jobRow(job) }
+                if !running.isEmpty {
+                    Section("Running") {
+                        ForEach(running) { job in jobRow(job) }
+                    }
+                }
+                if !queued.isEmpty {
+                    Section("Queued") {
+                        ForEach(queued) { job in jobRow(job) }
+                    }
+                }
+                if !done.isEmpty {
+                    Section("Done") {
+                        ForEach(done) { job in jobRow(job) }
+                    }
                 }
             }
-            if !queued.isEmpty {
-                Section("Queued") {
-                    ForEach(queued) { job in jobRow(job) }
+            .listStyle(.insetGrouped)
+            .refreshable {
+                // The daemon pushes every ~2 s, so a pull only matters after a `gap`.
+                if MissedUpdatesNotice.isDue(for: MissedUpdatesNotice.motherTopics, missed: store.missedUpdates) {
+                    store.refreshMissedUpdates()
                 }
-            }
-            if !done.isEmpty {
-                Section("Done") {
-                    ForEach(done) { job in jobRow(job) }
-                }
-            }
-        }
-        .listStyle(.insetGrouped)
-        .refreshable {
-            // The daemon pushes every ~2 s, so a pull only matters after a `gap`.
-            if MissedUpdatesNotice.isDue(for: MissedUpdatesNotice.motherTopics, missed: store.missedUpdates) {
-                store.refreshMissedUpdates()
             }
         }
     }
