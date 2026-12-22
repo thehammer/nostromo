@@ -27,6 +27,9 @@ dest=${2%/}
 
 assert_operator_app "$src"
 
+# Replacing the installed app would delete the bundle a registered Homebrew/App daemon runs from.
+"$here/check-bundled-agent.sh" || exit 1
+
 # One "<arch> <cdhash>" line per architecture slice of <app>.
 cdhashes() {
   local app=$1 arch

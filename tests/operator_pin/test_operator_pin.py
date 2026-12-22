@@ -279,8 +279,17 @@ class _Scratch(unittest.TestCase):
     def pin(self, app, pin_path):
         return _run(["bash", PIN, app, pin_path], cwd=REPO_ROOT)
 
-    def install(self, src, dest):
-        return _run(["bash", INSTALL, src, dest], cwd=REPO_ROOT)
+    def install(self, src, dest, launchctl="exit 1"):
+        """Runs the installer with a fake `launchctl` first on PATH (`launchctl` is the body of its script;
+        the default reports no bundled agent: nothing loaded, nothing registered)."""
+        bindir = tempfile.mkdtemp(prefix="fake-launchctl-", dir=self.tmp)
+        fake = os.path.join(bindir, "launchctl")
+        with open(fake, "w") as f:
+            f.write(f"#!/bin/sh\n{launchctl}\n")
+        os.chmod(fake, 0o755)
+        env = _env()
+        env["PATH"] = bindir + os.pathsep + env.get("PATH", "")
+        return _run(["bash", INSTALL, src, dest], cwd=REPO_ROOT, env=env)
 
     def signed_app(self, **kw):
         app = self.make_app(**kw)
@@ -689,6 +698,32 @@ class InstallOperatorAppTests(_Scratch):
         r = self.install(src, dest or self.dest)
         self.assertEqual(r.returncode, 0, f"install-operator-app.sh failed:\n{r.stdout}\n{r.stderr}")
         return r
+
+    # -- the bundled (Homebrew/App) daemon's agent --
+
+    BUNDLED_REFUSAL = "The Homebrew/App Nostromo daemon is running"
+
+    def assert_bundled_agent_refusal(self, launchctl):
+        src = self.signed_app()
+        self.installed_old_app()
+        before = tree_snapshot(self.parent)
+        r = self.install(src, self.dest, launchctl=launchctl)
+        self.assertNotEqual(r.returncode, 0, "the install must stop")
+        self.assertIn(self.BUNDLED_REFUSAL, r.stderr)
+        self.assertEqual(tree_snapshot(self.parent), before, "the installed app is left exactly as it was")
+
+    def test_a_loaded_bundled_agent_stops_the_install_and_replaces_nothing(self):
+        self.assert_bundled_agent_refusal('case "$*" in *nostromd.app*) exit 0;; esac; exit 1')
+
+    def test_a_registered_but_not_loaded_bundled_agent_also_stops_the_install(self):
+        self.assert_bundled_agent_refusal(
+            'case "$1" in print-disabled) echo \'\t"dev.nostromo.nostromd.app" => disabled\'; exit 0;; esac; exit 1')
+
+    def test_the_from_source_label_alone_does_not_stop_the_install(self):
+        src = self.signed_app()
+        r = self.install(src, self.dest,
+                         launchctl='case "$1" in print-disabled) echo \'\t"dev.nostromo.nostromd" => enabled\'; exit 0;; esac; exit 1')
+        self.assertEqual(r.returncode, 0, f"{r.stdout}\n{r.stderr}")
 
     # -- success --
 

@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-/// Shown once, in a distributed build, while the bundled daemon is not registered. All rules are in
+/// Shown in a distributed build while the bundled daemon is not registered, or whenever a from-source daemon is installed beside it. All rules are in
 /// `FirstRunModel`; this only draws its state.
 final class FirstRunWindowController: NSWindowController, NSWindowDelegate {
     private let model: FirstRunModel

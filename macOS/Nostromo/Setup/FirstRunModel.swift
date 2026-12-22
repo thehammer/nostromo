@@ -47,8 +47,9 @@ final class FirstRunModel: ObservableObject {
         self.state = .ready
     }
 
-    /// Whether the window should be shown at launch: the bundled agent is not registered and enabled.
-    var needsFirstRun: Bool { loginItem.status != .enabled }
+    /// Whether the window should be shown at launch: the bundled agent is not registered and enabled, or a
+    /// from-source agent is installed beside it (checked at every launch, a cheap read-only look).
+    var needsFirstRun: Bool { loginItem.status != .enabled || installConflict?.blockingMessage != nil }
 
     /// Start Nostromo: seed the config if there is none, then register the agent. One `register()` call.
     func start() {
@@ -75,6 +76,7 @@ final class FirstRunModel: ObservableObject {
     /// Re-read the login item's status and the daemon. Never registers. Construction does not probe, so call
     /// this once the window is going to be shown.
     func refresh() {
+        if stopForConflict() { return }
         switch loginItem.status {
         case .enabled:
             state = .running(daemonProbe())
@@ -88,7 +90,6 @@ final class FirstRunModel: ObservableObject {
         case .requiresApproval:
             state = .requiresApproval
         case .notRegistered:
-            if stopForConflict() { return }
             if case .failed = state { return }
             state = .ready
         }

@@ -1275,11 +1275,13 @@ def classify_install(source_present, bundled_loaded, pin_present):
 def check_install_flavor(ctx):
     name = "install flavor and trust anchor"
     launchctl = ctx["tools"].get("launchctl")
+    if not launchctl:
+        # No launchd (Linux): the agents this looks for are macOS launchd agents, so a systemd
+        # from-source install must not be reported as "no daemon agent installed".
+        return CheckResult(name, STATUS_OK, "not applicable on this platform (launchd agents are macOS only)", None)
     plist = os.path.join(ctx["home"], "Library", "LaunchAgents", SOURCE_LABEL + ".plist")
 
     def loaded(label):
-        if not launchctl:
-            return False
         try:
             rc, _out, _err = run_command(launchctl, ["print", "gui/{}/{}".format(ctx["uid"], label)])
         except _SUBPROCESS_ERRORS:

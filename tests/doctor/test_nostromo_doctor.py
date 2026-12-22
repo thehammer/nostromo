@@ -1011,11 +1011,6 @@ class FixActivityHookTests(unittest.TestCase):
         self.assertIn("path", sig.parameters)
         self.assertIsNone(sig.parameters["path"].default)
 
-
-if __name__ == "__main__":
-    unittest.main()
-
-
 class ClassifyInstallTests(unittest.TestCase):
     def test_a_from_source_install_uses_the_pin_file(self):
         flavor, anchor, conflict = doctor.classify_install(True, False, True)
@@ -1037,3 +1032,13 @@ class ClassifyInstallTests(unittest.TestCase):
 
     def test_nothing_installed(self):
         self.assertEqual(doctor.classify_install(False, False, False)[0], "none")
+
+    def test_without_launchctl_the_check_is_not_applicable_rather_than_none_installed(self):
+        result = doctor.check_install_flavor({"tools": {}, "home": "/nonexistent", "uid": 0})
+        self.assertEqual(result.status, doctor.STATUS_OK)
+        self.assertIn("not applicable on this platform", result.detail)
+        self.assertNotIn("no daemon agent installed", result.detail)
+
+
+if __name__ == "__main__":
+    unittest.main()

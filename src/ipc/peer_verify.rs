@@ -194,7 +194,8 @@ pub enum TrustAnchor {
     PinFile(PathBuf),
     /// A distributed build: the app must be signed by the same team as this
     /// daemon, `anchor apple generic and identifier "<identifier>" and
-    /// certificate leaf[subject.OU] = "<team_id>"`. That requirement is the
+    /// certificate leaf[subject.OU] = "<team_id>"` plus the Developer ID
+    /// markers (see [`DEVELOPER_ID_MARKERS`]). That requirement is the
     /// same for every release of the app, so an update needs no re-pinning.
     /// `team_id` is the daemon's **own** (`None`: it has none, so nothing
     /// can be trusted).
@@ -202,6 +203,17 @@ pub enum TrustAnchor {
         identifier: String,
         team_id: Option<String>,
     },
+}
+
+/// The installed-path override the daemon may honour: only a source build
+/// honours `NOSTROMO_OPERATOR_APP_PATH`; a distributed build always requires
+/// the app at [`INSTALLED_APP_EXE`]. `value` is the variable's value (empty
+/// counts as unset).
+pub fn app_exe_override(flavor: &str, value: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    if flavor == "distributed" {
+        return None;
+    }
+    value.filter(|v| !v.is_empty()).map(PathBuf::from)
 }
 
 /// What a [`TrustAnchor`] resolved to for one check.
@@ -265,8 +277,14 @@ impl TrustAnchor {
     }
 }
 
+/// Apple's Developer ID markers: the Developer ID CA intermediate
+/// (`certificate 1`) and the Developer ID Application leaf. Without them the
+/// requirement would admit any Apple-issued certificate of the team, including
+/// an Apple Development one (what the from-source recipe signs with).
+const DEVELOPER_ID_MARKERS: &str = " and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13]";
+
 /// `anchor apple generic and identifier "<identifier>" and certificate
-/// leaf[subject.OU] = "<team_id>"`. `identifier` is a compile-time constant;
+/// leaf[subject.OU] = "<team_id>"` plus [`DEVELOPER_ID_MARKERS`]. `identifier` is a compile-time constant;
 /// `team_id` must be exactly 10 upper-case ASCII letters or digits.
 fn own_team_requirement(identifier: &str, team_id: &str) -> Result<String, UnverifiedReason> {
     let valid = team_id.len() == 10
@@ -277,7 +295,7 @@ fn own_team_requirement(identifier: &str, team_id: &str) -> Result<String, Unver
         return Err(UnverifiedReason::BadTeamId);
     }
     Ok(format!(
-        "anchor apple generic and identifier \"{identifier}\" and certificate leaf[subject.OU] = \"{team_id}\""
+        "anchor apple generic and identifier \"{identifier}\" and certificate leaf[subject.OU] = \"{team_id}\"{DEVELOPER_ID_MARKERS}"
     ))
 }
 
@@ -2733,7 +2751,7 @@ mod tests {
         assert_eq!(
             own_team(Some(GOOD_TEAM)).requirement(),
             Ok(
-                "anchor apple generic and identifier \"dev.nostromo.mac\" and certificate leaf[subject.OU] = \"ABCDE12345\""
+                "anchor apple generic and identifier \"dev.nostromo.mac\" and certificate leaf[subject.OU] = \"ABCDE12345\" and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13]"
                     .to_string()
             )
         );
@@ -2742,10 +2760,33 @@ mod tests {
             assert_eq!(
                 own_team(Some(team)).requirement(),
                 Ok(format!(
-                    "anchor apple generic and identifier \"dev.nostromo.mac\" and certificate leaf[subject.OU] = \"{team}\""
+                    "anchor apple generic and identifier \"dev.nostromo.mac\" and certificate leaf[subject.OU] = \"{team}\" and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13]"
                 )),
                 "{team}"
             );
+        }
+    }
+
+    #[test]
+    fn a_distributed_requirement_demands_both_developer_id_markers() {
+        let req = own_team(Some(GOOD_TEAM)).requirement().unwrap();
+        for marker in [
+            "certificate 1[field.1.2.840.113635.100.6.2.6]",
+            "certificate leaf[field.1.2.840.113635.100.6.1.13]",
+        ] {
+            assert!(req.contains(marker), "{marker} missing from {req}");
+        }
+        // The pre-fix text (any Apple-issued certificate of the team, so an
+        // Apple Development build too) is not what the guard accepts.
+        let without = "anchor apple generic and identifier \"dev.nostromo.mac\" and certificate leaf[subject.OU] = \"ABCDE12345\"";
+        assert_ne!(req, without);
+        assert!(!without.contains("1.2.840.113635.100.6.1.13"));
+        // Neither marker alone is the requirement either.
+        for partial in [
+            format!("{without} and certificate 1[field.1.2.840.113635.100.6.2.6]"),
+            format!("{without} and certificate leaf[field.1.2.840.113635.100.6.1.13]"),
+        ] {
+            assert_ne!(req, partial);
         }
     }
 
@@ -2758,6 +2799,20 @@ mod tests {
             req.parse::<SecRequirement>().is_ok(),
             "the Security framework must accept {req:?}"
         );
+    }
+
+    #[test]
+    fn only_a_source_build_honours_the_app_path_override() {
+        use std::ffi::OsString;
+        let v = || Some(OsString::from("/tmp/Dev.app/Contents/MacOS/Nostromo"));
+        assert_eq!(
+            app_exe_override("source", v()),
+            Some(PathBuf::from("/tmp/Dev.app/Contents/MacOS/Nostromo"))
+        );
+        assert_eq!(app_exe_override("distributed", v()), None);
+        assert_eq!(app_exe_override("source", Some(OsString::new())), None);
+        assert_eq!(app_exe_override("source", None), None);
+        assert_eq!(app_exe_override("distributed", None), None);
     }
 
     #[test]

@@ -73,4 +73,21 @@ final class InstallConflictTests: XCTestCase {
         m.start()
         XCTAssertEqual(item.registerCalls, 1)
     }
+
+    // An already-registered (enabled) bundled agent: the check still runs at every launch.
+    func testAnEnabledAgentWithAFromSourceAgentInstalledLaterNeedsTheWindowAndShowsTheMessage() {
+        let item = FakeLoginItem()
+        item.status = .enabled
+        let m = model(item, plist: true)
+        XCTAssertTrue(m.needsFirstRun)
+        m.refresh()
+        XCTAssertEqual(m.state, .conflict(InstallConflict.message))
+        XCTAssertEqual(item.registerCalls, 0)
+    }
+
+    func testAnEnabledAgentWithoutAConflictNeedsNoWindow() {
+        let item = FakeLoginItem()
+        item.status = .enabled
+        XCTAssertFalse(model(item).needsFirstRun)
+    }
 }

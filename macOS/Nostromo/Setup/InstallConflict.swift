@@ -18,7 +18,7 @@ struct InstallConflict {
     /// The conflict message when the from-source agent is installed or loaded, else nil.
     var blockingMessage: String? { detected ? Self.message : nil }
 
-    static func live(home: URL = FileManager.default.homeDirectoryForCurrentUser) -> InstallConflict {
+    static func live(home: URL = NostromoHome.userHome) -> InstallConflict {
         let plist = home.appendingPathComponent("Library/LaunchAgents/\(sourceLabel).plist")
         return InstallConflict(
             plistExists: { FileManager.default.fileExists(atPath: plist.path) },

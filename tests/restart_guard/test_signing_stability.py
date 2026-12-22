@@ -3,7 +3,7 @@
 Fixtures are ad hoc signed bundles; signing a helper with a different identifier changes its code
 directory and so its ad hoc designated requirement (`cdhash H"..."`), so no certificate is needed. macOS only (`codesign`).
 
-Run with:  python3 -m unittest discover -s tests/ci_policy -p 'test_signing_stability.py' -v
+Run with:  python3 -m unittest discover -s tests/restart_guard -p 'test_signing_stability.py' -v
 """
 import shutil
 import subprocess

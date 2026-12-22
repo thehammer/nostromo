@@ -456,9 +456,11 @@ async fn main() -> Result<()> {
     // The operator app must run from the installed path, not just match the
     // pin (the pin file is user-writable). `NOSTROMO_OPERATOR_APP_PATH`, read
     // from THIS process's environment only, overrides it for a dev install.
-    let verifier = match std::env::var_os(nostromo::ipc::peer_verify::APP_PATH_ENV)
-        .filter(|v| !v.is_empty())
-    {
+    // A distributed build ignores the override: it requires the installed path.
+    let verifier = match nostromo::ipc::peer_verify::app_exe_override(
+        nostromo::build_info::FLAVOR,
+        std::env::var_os(nostromo::ipc::peer_verify::APP_PATH_ENV),
+    ) {
         Some(path) => {
             warn!(
                 path = ?path,
