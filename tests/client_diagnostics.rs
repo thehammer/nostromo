@@ -1147,6 +1147,7 @@ async fn text_planted_in_every_slot_and_extra_key_is_refused_when_it_is_the_reas
     let report = report_json(
         &store,
         &|d| rig.registry.kind_of(d),
+        &|_| true,
         None,
         true,
         Instant::now(),
@@ -1218,6 +1219,7 @@ async fn a_ten_digit_number_in_every_slot_survives_only_as_the_commit() {
     let report = report_json(
         &store,
         &|d| rig.registry.kind_of(d),
+        &|_| true,
         None,
         true,
         Instant::now(),

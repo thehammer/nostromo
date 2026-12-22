@@ -1876,7 +1876,7 @@ Source: `src/mcp/tools/huey.rs`, over `HueyHandle` (`src/huey/actions.rs`).
 
 Answers "is the slowness the app or the phone?": the numbers-only performance snapshots a paired iPhone or iPad
 sent to this Mac (`docs/client-diagnostics.md`). Read-only, not focus-scoped. Numbers and closed values only: no text,
-no names, and never the device's own name. Held in memory on the primary for about an hour; it resets when the
+no names, and never the device's own name. Held in memory on the primary for an hour (older snapshots are dropped); a revoked or unpaired device is never listed and its data is cleared; it resets when the
 daemon restarts.
 
 **Input**: `{ "device": "optional device id", "history": "optional bool, default false" }`

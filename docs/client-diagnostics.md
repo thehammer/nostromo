@@ -184,8 +184,8 @@ nothing is uplinked to a satellite or sent anywhere else. Logs carry only the de
   3, `hanging` at 3 or more, or whenever `hangs_250ms` is 1 per minute or more.
 - **phone_constrained**: thermal `serious` or `critical`, Low Power Mode on, or `memory_available_mb` below 200.
 - **likely**, the first rule that matches: `inconclusive` (composer `insufficient` and main thread `ok`);
-  `app_rerender` (composer not `ok` and the `chat_content` or `transcript_rows` peak per second is at least the largest
-  `series.keystrokes` bucket); `phone_constrained` (the phone is constrained and composer or main thread is not `ok`);
+  `app_rerender` (composer `sluggish` or `slow`, and the `chat_content` or `transcript_rows` peak per second is above 0
+  and at least the largest `series.keystrokes` bucket); `phone_constrained` (the phone is constrained and composer or main thread is not `ok`);
   `app_main_thread` (main thread not `ok`); `app_unexplained` (composer not `ok`); otherwise `healthy`.
 
 `age_s` says how old a snapshot is. To get a fresh one, send it from the phone: Settings > Performance > Send snapshot now.

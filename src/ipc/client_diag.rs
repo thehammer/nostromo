@@ -8,7 +8,7 @@
 //! the newest 12 per device, 8 devices, never on disk and never uplinked.
 //! [`report_json`] is what `nostromo.get_client_diagnostics` and the CLI show.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -24,6 +24,8 @@ use super::protocol::{ClientMsg, ServerMsg};
 /// Newest snapshots kept per device, devices kept, the size cap, series and row bounds.
 pub const HISTORY_PER_DEVICE: usize = 12;
 pub const DEVICES_MAX: usize = 8;
+/// A snapshot older than this is dropped on the next read or write.
+pub const RETENTION: Duration = Duration::from_secs(60 * 60);
 pub const SNAPSHOT_MAX_BYTES: usize = 32 * 1024;
 pub const SERIES_MAX: usize = 300;
 pub const RENDER_ROWS_MAX: usize = 16;
@@ -334,17 +336,24 @@ struct DeviceEntry {
     device_id: String,
     /// Newest first.
     snapshots: VecDeque<StoredSnapshot>,
+    last_reported: Instant,
+}
+
+/// A device's rate-limit bucket. Kept apart from the snapshots so a refused
+/// report never creates (or evicts) a snapshot entry.
+#[derive(Debug)]
+struct Bucket {
     millitokens: u64,
     bucket_at: Instant,
-    last_reported: Instant,
 }
 
 #[derive(Debug, Default)]
 struct Inner {
     devices: Vec<DeviceEntry>,
+    buckets: HashMap<String, Bucket>,
 }
 
-/// The ring (C6): in memory only, 12 per device, 8 devices.
+/// The ring (C6): in memory only, 12 per device, 8 devices, an hour.
 #[derive(Debug, Default)]
 pub struct ClientDiagStore {
     inner: Mutex<Inner>,
@@ -358,23 +367,42 @@ impl ClientDiagStore {
     /// Take a token from `device_id`'s bucket (burst 3, +1 per 20 s).
     pub fn take_token(&self, device_id: &str, now: Instant) -> bool {
         let mut inner = self.inner.lock().unwrap();
-        let entry = inner.entry_mut(device_id, now);
+        let bucket = inner
+            .buckets
+            .entry(device_id.to_string())
+            .or_insert(Bucket {
+                millitokens: CAPACITY,
+                bucket_at: now,
+            });
         // Integer millitokens: one report costs 1000, 20 ms refills 1.
-        let elapsed_ms = now.saturating_duration_since(entry.bucket_at).as_millis() as u64;
+        let elapsed_ms = now.saturating_duration_since(bucket.bucket_at).as_millis() as u64;
         let refill = elapsed_ms / REFILL_MS_PER_MILLITOKEN;
-        if entry.millitokens + refill >= CAPACITY {
-            entry.millitokens = CAPACITY;
-            entry.bucket_at = now;
+        if bucket.millitokens + refill >= CAPACITY {
+            bucket.millitokens = CAPACITY;
+            bucket.bucket_at = now;
         } else {
-            entry.millitokens += refill;
-            entry.bucket_at += Duration::from_millis(refill * REFILL_MS_PER_MILLITOKEN);
+            bucket.millitokens += refill;
+            bucket.bucket_at += Duration::from_millis(refill * REFILL_MS_PER_MILLITOKEN);
         }
-        if entry.millitokens >= COST {
-            entry.millitokens -= COST;
+        if bucket.millitokens >= COST {
+            bucket.millitokens -= COST;
             true
         } else {
             false
         }
+    }
+
+    /// Drop every snapshot received more than [`RETENTION`] before `now`.
+    pub fn expire(&self, now: Instant) {
+        self.inner.lock().unwrap().expire(now);
+    }
+
+    /// Forget a device entirely: its snapshots and its rate-limit bucket. Called
+    /// when the device is revoked or unpairs.
+    pub fn forget(&self, device_id: &str) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.devices.retain(|d| d.device_id != device_id);
+        inner.buckets.remove(device_id);
     }
 
     /// Store an already validated snapshot as the device's newest; evicts the
@@ -382,6 +410,7 @@ impl ClientDiagStore {
     /// reported least recently.
     pub fn store(&self, device_id: &str, snapshot: ClientDiagSnapshot, now: Instant) {
         let mut inner = self.inner.lock().unwrap();
+        inner.expire(now);
         let entry = inner.entry_mut(device_id, now);
         entry.last_reported = now;
         entry.snapshots.push_front(StoredSnapshot {
@@ -417,6 +446,14 @@ impl ClientDiagStore {
 }
 
 impl Inner {
+    fn expire(&mut self, now: Instant) {
+        for d in &mut self.devices {
+            d.snapshots
+                .retain(|s| now.saturating_duration_since(s.received_at) <= RETENTION);
+        }
+        self.devices.retain(|d| !d.snapshots.is_empty());
+    }
+
     /// The device's entry, made (evicting the device that reported least
     /// recently when 8 are held) if it has none.
     fn entry_mut(&mut self, device_id: &str, now: Instant) -> &mut DeviceEntry {
@@ -437,8 +474,6 @@ impl Inner {
         self.devices.push(DeviceEntry {
             device_id: device_id.to_string(),
             snapshots: VecDeque::new(),
-            millitokens: CAPACITY,
-            bucket_at: now,
             last_reported: now,
         });
         self.devices.last_mut().unwrap()
@@ -472,6 +507,12 @@ pub fn ingest(
     }
 }
 
+/// Whether `device_id` is a record in `registry` that has not been revoked or
+/// unpaired. Only an active device's data is ever reported.
+pub fn is_active(registry: &DeviceRegistry, device_id: &str) -> bool {
+    matches!(registry.standing(device_id), Some(DeviceStanding::Active))
+}
+
 /// The pre-dispatch hook for a paired device's report. `Handled` for
 /// `(Paired, Some(device_id))` and a `ClientDiagnosticsReport`, after sending
 /// `ClientDiagnosticsResult` to `targeted_tx`; `NotHandled` otherwise.
@@ -491,9 +532,7 @@ pub fn dispatch(
         return Dispatched::NotHandled;
     };
     let kind = registry.and_then(|r| r.kind_of(device_id));
-    let active = registry
-        .and_then(|r| r.standing(device_id))
-        .is_some_and(|s| matches!(s, DeviceStanding::Active));
+    let active = registry.is_some_and(|r| is_active(r, device_id));
     let outcome = ingest(store, device_id, kind, active, (**snapshot).clone(), now);
     // The device id, the outcome and a length: never a value from the snapshot.
     debug!(
@@ -537,9 +576,14 @@ pub fn handle_local(
             history,
         } => {
             let report = match registry {
-                Some(r) => {
-                    report_json(store, &|id| r.kind_of(id), device.as_deref(), *history, now)
-                }
+                Some(r) => report_json(
+                    store,
+                    &|id| r.kind_of(id),
+                    &|id| is_active(r, id),
+                    device.as_deref(),
+                    *history,
+                    now,
+                ),
                 None => no_hub_json(),
             };
             let _ = targeted_tx.send(ServerMsg::ClientDiagnosticsResp {
@@ -626,6 +670,7 @@ pub fn verdicts(snapshot: &ClientDiagSnapshot) -> Verdicts {
         || s.state.memory_available_mb < 200;
 
     let composer_ok = composer == ComposerVerdict::Ok;
+    let composer_slow = matches!(composer, ComposerVerdict::Sluggish | ComposerVerdict::Slow);
     let main_ok = main_thread == MainThreadVerdict::Ok;
     let rerender_peak = s
         .renders
@@ -637,7 +682,7 @@ pub fn verdicts(snapshot: &ClientDiagSnapshot) -> Verdicts {
     let key_peak = s.series.keystrokes.iter().copied().max().unwrap_or(0);
     let likely = if composer == ComposerVerdict::Insufficient && main_ok {
         Likely::Inconclusive
-    } else if !composer_ok && rerender_peak >= key_peak {
+    } else if composer_slow && rerender_peak > 0 && rerender_peak >= key_peak {
         Likely::AppRerender
     } else if phone_constrained && (!composer_ok || !main_ok) {
         Likely::PhoneConstrained
@@ -662,18 +707,23 @@ pub fn verdicts(snapshot: &ClientDiagSnapshot) -> Verdicts {
 // ── the read side ────────────────────────────────────────────────────────────
 
 /// The value `nostromo.get_client_diagnostics` returns and the CLI prints with
-/// `--json`. `kind_of` maps a device id to its kind (the registry on a primary).
-/// Never includes a device's name. `now` is the injected clock for `age_s`.
+/// `--json`. `kind_of` maps a device id to its kind and `is_active` says whether
+/// it is still paired and unrevoked (both from the registry on a primary); a
+/// device that is not active is never listed. Snapshots past [`RETENTION`] are
+/// dropped first. Never includes a device's name. `now` is the injected clock.
 pub fn report_json(
     store: &ClientDiagStore,
     kind_of: &dyn Fn(&str) -> Option<DeviceKind>,
+    is_active: &dyn Fn(&str) -> bool,
     device_filter: Option<&str>,
     history: bool,
     now: Instant,
 ) -> Value {
+    store.expire(now);
     let devices: Vec<Value> = store
         .device_ids()
         .iter()
+        .filter(|id| is_active(id))
         .filter(|id| device_filter.is_none_or(|f| f == id.as_str()))
         .filter_map(|id| device_json(id, &store.snapshots_of(id), kind_of, history, now))
         .collect();
@@ -1413,6 +1463,186 @@ mod tests {
         assert_eq!(store.device_ids(), vec!["dev-a", "dev-b", "dev-c"]);
     }
 
+    #[test]
+    fn a_snapshot_is_kept_for_an_hour_then_gone_on_read_and_on_write() {
+        let t0 = Instant::now();
+        let store = ClientDiagStore::new();
+        store.store("dev-a", tagged(1), t0);
+        let at = |m: u64| report_json(&store, &kinds, &|_| true, None, false, t0 + secs(m * 60));
+        assert_eq!(at(59)["devices"].as_array().unwrap().len(), 1);
+        assert!(at(61)["devices"].as_array().unwrap().is_empty());
+        assert!(
+            store.snapshots_of("dev-a").is_empty(),
+            "dropped, not hidden"
+        );
+
+        // On write: only the old one of two goes.
+        let store = ClientDiagStore::new();
+        store.store("dev-a", tagged(1), t0);
+        store.store("dev-a", tagged(2), t0 + secs(30 * 60));
+        store.store("dev-a", tagged(3), t0 + secs(61 * 60));
+        let kept: Vec<u32> = store
+            .snapshots_of("dev-a")
+            .iter()
+            .map(|s| s.snapshot.window_s)
+            .collect();
+        assert_eq!(kept, vec![3, 2]);
+    }
+
+    #[test]
+    fn a_refused_report_neither_creates_a_device_nor_evicts_another() {
+        let t0 = Instant::now();
+        let store = ClientDiagStore::new();
+        for i in 1..=DEVICES_MAX as u64 {
+            store.store(&format!("dev-{i}"), tagged(1), t0 + secs(i));
+        }
+        // A ninth phone: rate limited after its burst, and then invalid.
+        let mut bad = snap();
+        bad.schema = 2;
+        for _ in 0..3 {
+            ingest(
+                &store,
+                "dev-new",
+                Some(DeviceKind::Iphone),
+                true,
+                bad.clone(),
+                t0 + secs(20),
+            );
+        }
+        let out = ingest(
+            &store,
+            "dev-new",
+            Some(DeviceKind::Iphone),
+            true,
+            snap(),
+            t0 + secs(20),
+        );
+        assert_eq!(out, ClientDiagOutcome::RateLimited);
+        let ids = store.device_ids();
+        assert_eq!(ids.len(), DEVICES_MAX, "{ids:?}");
+        assert!(ids.contains(&"dev-1".to_string()), "{ids:?}");
+        assert!(!ids.contains(&"dev-new".to_string()), "{ids:?}");
+    }
+
+    #[test]
+    fn forgetting_a_device_drops_its_snapshots_and_leaves_the_others() {
+        let t0 = Instant::now();
+        let store = ClientDiagStore::new();
+        store.store("dev-a", tagged(1), t0);
+        store.store("dev-b", tagged(1), t0);
+        store.forget("dev-a");
+        assert_eq!(store.device_ids(), vec!["dev-b"]);
+    }
+
+    // ── revoked and unpaired devices ─────────────────────────────────────────
+
+    fn hub_with_phone() -> (
+        tempfile::TempDir,
+        std::sync::Arc<super::super::device_hub::DeviceHub>,
+        String,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let registry =
+            std::sync::Arc::new(DeviceRegistry::load(dir.path().join("devices.json")).unwrap());
+        let hub = super::super::device_hub::DeviceHub::new(
+            registry,
+            Duration::from_secs(300),
+            "127.0.0.1".into(),
+            1,
+        );
+        let phone = hub
+            .registry()
+            .redeem("iPhone", DeviceKind::Iphone, None, None)
+            .unwrap();
+        (dir, hub, phone.device_id)
+    }
+
+    fn reported_ids(hub: &super::super::device_hub::DeviceHub, t: Instant) -> Vec<String> {
+        let r = hub.registry();
+        let report = report_json(
+            hub.client_diag(),
+            &|id| r.kind_of(id),
+            &|id| is_active(r, id),
+            None,
+            false,
+            t,
+        );
+        report["devices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["device_id"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn a_revoked_device_is_never_reported_and_its_data_is_cleared() {
+        let (_d, hub, id) = hub_with_phone();
+        let t0 = Instant::now();
+        let reg = hub.registry();
+        let out = ingest(
+            hub.client_diag(),
+            &id,
+            reg.kind_of(&id),
+            is_active(reg, &id),
+            snap(),
+            t0,
+        );
+        assert_eq!(out, ClientDiagOutcome::Stored);
+        assert_eq!(reported_ids(&hub, t0), vec![id.clone()]);
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        hub.dispatch(
+            &ClientMsg::DeviceRevoke {
+                request_id: "r1".into(),
+                device: id.clone(),
+            },
+            PeerTrust::LocalOther,
+            None,
+            "admin",
+            &tx,
+        );
+        assert!(reported_ids(&hub, t0).is_empty());
+        assert!(hub.client_diag().snapshots_of(&id).is_empty(), "purged");
+        // Even data that slipped in after the revoke is not listed.
+        hub.client_diag().store(&id, snap(), t0);
+        assert!(reported_ids(&hub, t0).is_empty());
+        // And a revoked device cannot report again.
+        let out = ingest(
+            hub.client_diag(),
+            &id,
+            reg.kind_of(&id),
+            is_active(reg, &id),
+            snap(),
+            t0,
+        );
+        assert_eq!(out, ClientDiagOutcome::NotAllowed);
+    }
+
+    #[test]
+    fn an_unpaired_device_is_never_reported_and_a_repaired_phone_starts_clean() {
+        let (_d, hub, id) = hub_with_phone();
+        let t0 = Instant::now();
+        let reg = hub.registry();
+        ingest(
+            hub.client_diag(),
+            &id,
+            reg.kind_of(&id),
+            is_active(reg, &id),
+            snap(),
+            t0,
+        );
+        hub.unpair_self(&id);
+        assert!(reported_ids(&hub, t0).is_empty());
+        assert!(hub.client_diag().snapshots_of(&id).is_empty(), "purged");
+
+        let again = reg
+            .redeem("iPhone", DeviceKind::Iphone, None, None)
+            .unwrap();
+        assert_ne!(again.device_id, id, "re-pairing is a fresh device id");
+        assert!(reported_ids(&hub, t0).is_empty(), "nothing is resurrected");
+    }
+
     // ── ingest: who may report, how often, and what is kept ──────────────────
 
     fn ingest_one(
@@ -1725,6 +1955,33 @@ mod tests {
     }
 
     #[test]
+    fn a_hanging_main_thread_with_almost_no_typing_is_never_blamed_on_rerendering() {
+        let mut s = snap();
+        s.composer.keystrokes = 2;
+        s.series.keystrokes[3] = 2;
+        s.renders = vec![row(DiagView::ChatContent, 30)];
+        hanging(&mut s);
+        assert_eq!(verdicts(&s).composer, ComposerVerdict::Insufficient);
+        assert_eq!(verdicts(&s).likely, Likely::AppMainThread);
+        constrained(&mut s);
+        assert_eq!(verdicts(&s).likely, Likely::PhoneConstrained);
+    }
+
+    #[test]
+    fn an_empty_series_and_no_renders_read_inconclusive_not_rerender() {
+        let mut s = snap();
+        s.composer.keystrokes = 0;
+        s.series.keystrokes = vec![];
+        s.renders = vec![];
+        assert_eq!(verdicts(&s).likely, Likely::Inconclusive);
+        // A slow composer with no chat rendering at all is unexplained, not a re-render.
+        let mut s = slow_composer();
+        s.renders = vec![];
+        s.series.keystrokes = vec![];
+        assert_eq!(verdicts(&s).likely, Likely::AppUnexplained);
+    }
+
+    #[test]
     fn a_composer_view_rendering_a_lot_is_not_the_chat_rerendering() {
         let mut s = slow_composer();
         s.renders = vec![row(DiagView::Composer, 99), row(DiagView::ChatContent, 2)];
@@ -1856,7 +2113,14 @@ mod tests {
 
     #[test]
     fn an_empty_store_reports_no_devices_and_the_note() {
-        let report = report_json(&ClientDiagStore::new(), &kinds, None, false, Instant::now());
+        let report = report_json(
+            &ClientDiagStore::new(),
+            &kinds,
+            &|_| true,
+            None,
+            false,
+            Instant::now(),
+        );
         assert_eq!(report, json!({"devices": [], "note": NOTE}));
     }
 
@@ -1880,6 +2144,7 @@ mod tests {
         let report = report_json(
             &store,
             &kinds,
+            &|_| true,
             None,
             false,
             t0 + Duration::from_millis(185_900),
@@ -1959,7 +2224,7 @@ mod tests {
         let store = ClientDiagStore::new();
         let t0 = Instant::now();
         store.store("dev-a", s, t0);
-        let report = report_json(&store, &kinds, None, false, t0);
+        let report = report_json(&store, &kinds, &|_| true, None, false, t0);
         let top: Vec<(String, u64)> = device_of(&report, "dev-a")["verdicts"]["top_renders"]
             .as_array()
             .unwrap()
@@ -1998,10 +2263,10 @@ mod tests {
         }
         let now = t0 + secs(200);
 
-        let without = report_json(&store, &kinds, None, false, now);
+        let without = report_json(&store, &kinds, &|_| true, None, false, now);
         assert!(device_of(&without, "dev-a").get("history").is_none());
 
-        let with = report_json(&store, &kinds, None, true, now);
+        let with = report_json(&store, &kinds, &|_| true, None, true, now);
         let history = device_of(&with, "dev-a")["history"]
             .as_array()
             .unwrap()
@@ -2033,16 +2298,16 @@ mod tests {
         let t0 = Instant::now();
         store.store("dev-a", snap(), t0);
         store.store("dev-b", snap(), t0);
-        let both = report_json(&store, &kinds, None, false, t0);
+        let both = report_json(&store, &kinds, &|_| true, None, false, t0);
         assert_eq!(both["devices"].as_array().unwrap().len(), 2);
         assert_eq!(device_of(&both, "dev-b")["kind"], "ipad");
 
-        let only_b = report_json(&store, &kinds, Some("dev-b"), false, t0);
+        let only_b = report_json(&store, &kinds, &|_| true, Some("dev-b"), false, t0);
         let devices = only_b["devices"].as_array().unwrap();
         assert_eq!(devices.len(), 1);
         assert_eq!(devices[0]["device_id"], "dev-b");
 
-        let nobody = report_json(&store, &kinds, Some("dev-zzz"), false, t0);
+        let nobody = report_json(&store, &kinds, &|_| true, Some("dev-zzz"), false, t0);
         assert_eq!(nobody["devices"], json!([]));
         assert_eq!(nobody["note"], NOTE);
     }
@@ -2051,10 +2316,15 @@ mod tests {
 
     /// A report for one iPhone whose newest snapshot is `age` seconds old.
     fn one_device_report(s: ClientDiagSnapshot, age: u64) -> Value {
-        let store = ClientDiagStore::new();
+        // Built from the device directly: a report at 2 hours would find the
+        // snapshot expired, and these tests are about how an age reads.
         let t0 = Instant::now();
-        store.store("dev-a", s, t0);
-        report_json(&store, &kinds, None, false, t0 + secs(age))
+        let stored = [StoredSnapshot {
+            received_at: t0,
+            snapshot: s,
+        }];
+        let device = device_json("dev-a", &stored, &kinds, false, t0 + secs(age)).unwrap();
+        json!({ "devices": [device], "note": NOTE })
     }
 
     /// Slow composer (180 ms), one hang a minute, nominal, chat rendering faster than typing.
@@ -2111,7 +2381,14 @@ mod tests {
         let mut ipad = text_snapshot();
         ipad.device.model = "iPad14,3".into();
         store.store("dev-b", ipad, t0);
-        let text = render_text(&report_json(&store, &kinds, None, false, t0 + secs(30)));
+        let text = render_text(&report_json(
+            &store,
+            &kinds,
+            &|_| true,
+            None,
+            false,
+            t0 + secs(30),
+        ));
         let lines: Vec<&str> = text.lines().collect();
         assert!(
             lines.iter().any(|l| l.starts_with("iphone iPhone17,2  ")),
@@ -2192,6 +2469,7 @@ mod tests {
         let report = report_json(
             &store,
             &|id| (id == "device-1").then_some(DeviceKind::Iphone),
+            &|_| true,
             None,
             true,
             t0 + secs(125),
@@ -2232,33 +2510,35 @@ mod tests {
         }
     }
 
-    /// The fixture file `name`, when it has been generated.
-    fn fixture(name: &str) -> Option<String> {
-        std::fs::read_to_string(fixture_path(name)).ok()
-    }
+    const RESULT_FIXTURE: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/client_diag/client-diagnostics-result.json"
+    ));
+    const GET_FIXTURE: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/client_diag/client-diagnostics-get.json"
+    ));
+    const RESP_FIXTURE: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/client_diag/client-diagnostics-resp.json"
+    ));
 
     #[test]
     fn the_result_fixture_is_what_the_daemon_writes_and_decodes_back() {
-        let Some(text) = fixture("client-diagnostics-result.json") else {
-            eprintln!("no client-diagnostics-result.json yet; run the generator");
-            return;
-        };
+        let text = RESULT_FIXTURE;
         let value = serde_json::to_value(result_frame()).unwrap();
         assert_eq!(text, canonical(&value));
         assert_eq!(
             value,
             json!({"type": "client_diagnostics_result", "seq": 7, "outcome": "stored"})
         );
-        let back: ServerMsg = serde_json::from_str(&text).unwrap();
+        let back: ServerMsg = serde_json::from_str(text).unwrap();
         assert_eq!(serde_json::to_value(back).unwrap(), value);
     }
 
     #[test]
     fn the_get_fixture_is_what_the_daemon_reads_and_writes() {
-        let Some(text) = fixture("client-diagnostics-get.json") else {
-            eprintln!("no client-diagnostics-get.json yet; run the generator");
-            return;
-        };
+        let text = GET_FIXTURE;
         let value = serde_json::to_value(get_frame()).unwrap();
         assert_eq!(text, canonical(&value));
         assert_eq!(
@@ -2266,19 +2546,16 @@ mod tests {
             json!({"type": "client_diagnostics_get", "request_id": "r1",
                    "device": "device-1", "history": true})
         );
-        let back: ClientMsg = serde_json::from_str(&text).unwrap();
+        let back: ClientMsg = serde_json::from_str(text).unwrap();
         assert_eq!(serde_json::to_value(back).unwrap(), value);
     }
 
     #[test]
     fn the_resp_fixture_is_what_the_daemon_writes_and_decodes_back() {
-        let Some(text) = fixture("client-diagnostics-resp.json") else {
-            eprintln!("no client-diagnostics-resp.json yet; run the generator");
-            return;
-        };
+        let text = RESP_FIXTURE;
         let value = serde_json::to_value(resp_frame()).unwrap();
         assert_eq!(text, canonical(&value));
-        let back: ServerMsg = serde_json::from_str(&text).unwrap();
+        let back: ServerMsg = serde_json::from_str(text).unwrap();
         assert_eq!(serde_json::to_value(back).unwrap(), value);
         assert_eq!(value["type"], "client_diagnostics_resp");
         assert_eq!(value["request_id"], "r1");

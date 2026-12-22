@@ -55,8 +55,12 @@ pub struct HubCell {
 
 impl HubCell {
     /// The client diagnostics ring (`ipc::client_diag`).
+    /// The hub's own store once the hub is installed, so the hub's revoke and
+    /// unpair paths clear the same ring the readers see.
     pub fn client_diag(&self) -> &Arc<super::client_diag::ClientDiagStore> {
-        &self.client_diag
+        self.hub
+            .get()
+            .map_or(&self.client_diag, |h| h.client_diag())
     }
 
     /// The "Approvals from devices" switch.
@@ -131,6 +135,7 @@ pub type AdmissionGate =
 
 pub struct DeviceHub {
     registry: Arc<DeviceRegistry>,
+    client_diag: Arc<super::client_diag::ClientDiagStore>,
     pairing: Mutex<PairingTable>,
     /// Live connections per device id.
     conns: Mutex<HashMap<String, usize>>,
@@ -347,6 +352,7 @@ impl DeviceHub {
             Arc::new(super::act::activity_log::ActivityLog::open(activity_path)),
         );
         Arc::new(Self {
+            client_diag: Arc::default(),
             act,
             registry,
             pairing: Mutex::new(PairingTable::new(pairing_ttl)),
@@ -804,6 +810,12 @@ impl DeviceHub {
         &self.registry
     }
 
+    /// The client diagnostics ring (`ipc::client_diag`); purged of a device
+    /// when it is revoked or unpairs.
+    pub fn client_diag(&self) -> &Arc<super::client_diag::ClientDiagStore> {
+        &self.client_diag
+    }
+
     /// A bearer token presented to the listener (see
     /// `DeviceRegistry::present`); a change the devices list shows is
     /// broadcast.
@@ -1021,7 +1033,9 @@ impl DeviceHub {
     /// End the record an approval minted for a TV that never collected its
     /// token (the request expired, or the answer could not be written).
     pub fn revoke_uncollected_tv(&self, device_id: &str) {
-        match self.registry.revoke(device_id, RevokedBy::System) {
+        let revoked = self.registry.revoke(device_id, RevokedBy::System);
+        self.client_diag().forget(device_id);
+        match revoked {
             Ok(_) => {
                 info!(device = %device_id, "an Apple TV approval was never collected; its record was revoked");
                 self.broadcast_devices();
@@ -1033,6 +1047,7 @@ impl DeviceHub {
     /// An authenticated device removes its own record.
     pub fn unpair_self(&self, device_id: &str) {
         let revoked = self.registry.revoke(device_id, RevokedBy::Device);
+        self.client_diag().forget(device_id);
         self.act_changed(device_id, None);
         match revoked {
             Ok(_) => {
@@ -1326,6 +1341,7 @@ impl DeviceHub {
                 Ok(target) => {
                     let was_connected = self.is_connected(&target.id);
                     let revoked = self.registry.revoke(&target.id, RevokedBy::Operator);
+                    self.client_diag().forget(&target.id);
                     // In effect even when `NotSaved`: Act goes with the record.
                     self.act_changed(&target.id, None);
                     match revoked {
@@ -1417,6 +1433,7 @@ impl DeviceHub {
                     Ok(target) => {
                         let was_connected = self.is_connected(&target.id);
                         let revoked = self.registry.revoke(&target.id, RevokedBy::Operator);
+                        self.client_diag().forget(&target.id);
                         self.act_changed(&target.id, None);
                         match revoked {
                             Ok(_) => {
