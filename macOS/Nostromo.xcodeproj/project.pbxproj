@@ -17,6 +17,7 @@
 		DM2000000000000000000116 /* FirstRunModel.swift in TestSources */ = {isa = PBXBuildFile; fileRef = DM2000000000000000000016 /* FirstRunModel.swift */; };
 		DM2000000000000000000019 /* DaemonUninstaller.swift in Sources */ = {isa = PBXBuildFile; fileRef = DM2000000000000000000018 /* DaemonUninstaller.swift */; };
 		DM2000000000000000000118 /* DaemonUninstaller.swift in TestSources */ = {isa = PBXBuildFile; fileRef = DM2000000000000000000018 /* DaemonUninstaller.swift */; };
+		DM2000000000000000000117 /* FirstRunWindow.swift in TestSources */ = {isa = PBXBuildFile; fileRef = DM2000000000000000000020 /* FirstRunWindow.swift */; };
 		DM2000000000000000000021 /* FirstRunWindow.swift in Sources */ = {isa = PBXBuildFile; fileRef = DM2000000000000000000020 /* FirstRunWindow.swift */; };
 		DM2000000000000000000023 /* UninstallCommand.swift in Sources */ = {isa = PBXBuildFile; fileRef = DM2000000000000000000022 /* UninstallCommand.swift */; };
 		DM2000000000000000000041 /* FirstRunStateTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DM2000000000000000000040 /* FirstRunStateTests.swift */; };
@@ -3959,6 +3960,7 @@
 				DM2000000000000000000114 /* DaemonStatus.swift in TestSources */,
 				DM2000000000000000000116 /* FirstRunModel.swift in TestSources */,
 				DM2000000000000000000118 /* DaemonUninstaller.swift in TestSources */,
+				DM2000000000000000000117 /* FirstRunWindow.swift in TestSources */,
 				BP0000000000000000000009 /* PairQR.swift in TestSources */,
 				ZZ0000000000000000CH0402 /* ResumeTabView.swift in TestSources */,
 				RO00000000000000000000A5 /* RepoOrgTests.swift in Sources */,
