@@ -27,6 +27,7 @@ struct SystemDiagPasteboard: DiagPasteboard {
 @MainActor
 final class DiagController: ObservableObject {
     static let defaultsKey = "nostromo.diag.measure"
+    static let shareDefaultsKey = "nostromo.diag.share"
     static let pasteboardLifetime: TimeInterval = 600
 
     /// The app's controller, wired to the real recorder, timers, MetricKit and pasteboard.
@@ -35,7 +36,10 @@ final class DiagController: ObservableObject {
         return DiagController(
             recorder: recorder, defaults: .standard, identity: DiagController.deviceIdentity,
             makeWatchdog: { MainThreadWatchdog(recorder: recorder) },
-            makeSampler: { PhoneStateSampler(recorder: recorder) },
+            makeSampler: {
+                // The sampler's once-a-second beat also drives the sender (foreground and measuring only).
+                PhoneStateSampler(recorder: recorder, onSample: { Task { @MainActor in DiagController.shared.tick() } })
+            },
             makeMetricKit: { MetricKitReceiver(recorder: recorder) },
             frames: DisplayLinkFrameSource.shared,
             pasteboard: SystemDiagPasteboard())
@@ -45,7 +49,26 @@ final class DiagController: ObservableObject {
     /// The exact text `copySnapshot()` last put on the pasteboard; "Show what is copied" shows these bytes.
     @Published private(set) var lastCopied: String?
 
+    /// "Share performance diagnostics with this Mac": off by default; on implies measuring.
+    @Published private(set) var shareOn: Bool
+    /// The exact frame text last sent; "Show what is sent" shows these bytes.
+    @Published private(set) var lastSent: String?
+    /// The status line's source, refreshed after every send, answer and tick.
+    @Published private(set) var status: DiagSender.Status = .idle
+    /// When the last "stored" answer arrived, for "Delivered 2:31 pm".
+    @Published private(set) var deliveredAt: Date?
+    @Published private(set) var connected = false
+    @Published private(set) var featurePresent = false
+
+    /// Connected to a primary that does not announce `client_diagnostics_v1`.
+    var primaryTooOld: Bool { connected && !featurePresent }
+
     let recorder: DiagRecorder
+    private let sender: DiagSender
+    private let sendHook: SendHook
+    private let wallClock: () -> Date
+    private var transmit: (ClientDiagnosticsReport) -> Bool
+    private var linkProbe: (() -> (connected: Bool, featurePresent: Bool))?
     private let defaults: UserDefaults
     private let identity: () -> DiagIdentity
     private let makeWatchdog: () -> DiagRunnable
@@ -60,8 +83,17 @@ final class DiagController: ObservableObject {
 
     init(recorder: DiagRecorder, defaults: UserDefaults, identity: @escaping () -> DiagIdentity,
          makeWatchdog: @escaping () -> DiagRunnable, makeSampler: @escaping () -> DiagRunnable,
-         makeMetricKit: @escaping () -> DiagRunnable, frames: FrameSource, pasteboard: DiagPasteboard) {
+         makeMetricKit: @escaping () -> DiagRunnable, frames: FrameSource, pasteboard: DiagPasteboard,
+         clock: DiagClock = SystemDiagClock(), now: @escaping () -> Date = Date.init,
+         transmit: @escaping (ClientDiagnosticsReport) -> Bool = { _ in false }) {
+        self.transmit = transmit
         self.recorder = recorder
+        self.wallClock = now
+        let hook = SendHook()
+        sendHook = hook
+        sender = DiagSender(
+            clock: clock, snapshot: { recorder.snapshot(reason: $0, identity: identity()) },
+            send: { hook.send($0) })
         self.defaults = defaults
         self.identity = identity
         self.makeWatchdog = makeWatchdog
@@ -70,18 +102,81 @@ final class DiagController: ObservableObject {
         self.frames = frames
         self.copier = pasteboard
         isOn = defaults.bool(forKey: Self.defaultsKey)
+        // Sharing only ever runs with measuring on.
+        shareOn = isOn && defaults.bool(forKey: Self.shareDefaultsKey)
+        sender.shareEnabled = shareOn
+        hook.send = { [weak self] report in self?.dispatch(report) ?? false }
     }
 
+    /// Measuring off turns sharing off with it.
     func setOn(_ on: Bool) {
         guard on != isOn else { return }
         defaults.set(on, forKey: Self.defaultsKey)
         isOn = on
+        if !on { setShare(false) }
         apply()
+    }
+
+    /// Sharing on turns measuring on with it.
+    func setShare(_ on: Bool) {
+        if on { setOn(true) }
+        guard on != shareOn else { return }
+        defaults.set(on, forKey: Self.shareDefaultsKey)
+        shareOn = on
+        sender.shareEnabled = on
+        refreshStatus()
     }
 
     func scenePhaseChanged(_ phase: ScenePhase) {
         sceneActive = phase == .active
+        sender.foreground = sceneActive
         apply()
+    }
+
+    /// Connects the sender to the app's store: the frame goes out through it, its link state is read, and its
+    /// `client_diagnostics_result` frames come back here.
+    func link(to store: DaemonStore) {
+        transmit = { [weak store] in store?.sendClientDiagnostics($0) ?? false }
+        linkProbe = { [weak store] in
+            (store?.connected ?? false, store?.clientDiagnosticsFeaturePresent ?? false)
+        }
+        store.onClientDiagnosticsResult = { [weak self] seq, outcome in
+            Task { @MainActor in self?.handleResult(seq: seq, outcome: outcome) }
+        }
+        refreshLink()
+    }
+
+    func updateLink(connected: Bool, featurePresent: Bool) {
+        self.connected = connected
+        self.featurePresent = featurePresent
+        sender.connected = connected
+        sender.featurePresent = featurePresent
+    }
+
+    func refreshLink() {
+        if let probe = linkProbe { updateLink(connected: probe().connected, featurePresent: probe().featurePresent) }
+        refreshStatus()
+    }
+
+    /// The once-a-second beat (from the phone-state sampler): sends a periodic report when one is due.
+    func tick() {
+        refreshLink()
+        sender.tick()
+        refreshStatus()
+    }
+
+    /// "Send snapshot now".
+    @discardableResult
+    func sendNow() -> Bool {
+        refreshLink()
+        let sent = sender.sendNow()
+        refreshStatus()
+        return sent
+    }
+
+    func handleResult(seq: UInt32, outcome: ClientDiagOutcome) {
+        sender.handleResult(seq: seq, outcome: outcome)
+        refreshStatus()
     }
 
     /// The pretty, sorted-keys JSON of a manual snapshot, put on the pasteboard for ten minutes.
@@ -100,9 +195,28 @@ final class DiagController: ObservableObject {
     func reset() {
         recorder.reset()
         lastCopied = nil
+        lastSent = nil
     }
 
     // MARK: - Private
+
+    /// A box so the sender's `send` can reach the controller, which does not exist yet when the sender is built.
+    private final class SendHook {
+        var send: (ClientDiagnosticsReport) -> Bool = { _ in false }
+    }
+
+    /// Puts a frame on the wire; what "Show what is sent" shows is the same bytes.
+    private func dispatch(_ report: ClientDiagnosticsReport) -> Bool {
+        guard transmit(report) else { return false }
+        lastSent = String(decoding: report.encodedJSON(), as: UTF8.self)
+        return true
+    }
+
+    private func refreshStatus() {
+        let new = sender.status
+        if case .delivered = new, status != new { deliveredAt = wallClock() }
+        if status != new { status = new }
+    }
 
     private func snapshotText() -> String {
         String(decoding: snapshot().encodedJSON(pretty: true), as: UTF8.self)

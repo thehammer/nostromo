@@ -157,6 +157,27 @@ Instruments is recording: an interval `keystroke` (binding set to next frame) an
 **Xcode Organizer.** TestFlight and App Store builds already send hang and CPU reports to Xcode Organizer
 (Window ▸ Organizer ▸ Hangs); this switch is separate and needs none of that.
 
+## Sharing with the Mac
+
+Settings ▸ Performance has a second switch, **Share performance diagnostics with this Mac** (off by default).
+Turning it on turns "Measure performance" on; turning "Measure" off turns sharing off. While it is on, the app
+sends a `client_diagnostics_report {seq, snapshot}` frame (the snapshot above, `reason` `periodic`) every 5
+minutes while it is in the foreground and connected, and at once when you tap **Send snapshot now** (`reason`
+`manual`, at most once per 20 s).
+
+- **Only to a primary that says so.** The app sends nothing unless `Welcome.features` lists
+  `client_diagnostics_v1`. With an older primary the switch is disabled and the line reads "This Mac's Nostromo is
+  too old to receive diagnostics".
+- **Shown equals sent.** "Show what is sent" shows the frame's exact bytes (compact, sorted keys).
+- **The answer.** The daemon replies `client_diagnostics_result {seq, outcome}`. The status line follows the reply
+  whose `seq` matches the last report: "Delivered <time>" for `stored`; "The Mac is busy; trying again shortly" for
+  `rate_limited` (the next periodic send then waits 60 s). With no reply in 10 s it reads "Sent, no answer yet";
+  it never says "Delivered" without a reply.
+- **The wire.** `client_diagnostics_report` is a paired-device verb (`OutboundPolicy.pairedDeviceTypes`), not a
+  network verb. The scheduler is `DiagSender` in Kit; the iOS `DiagController` wires it to the 1 Hz phone-state
+  beat, the scene phase and the store.
+- **Out of scope.** Background sending, MetricKit stacks, and the Mac, Watch and Apple TV apps.
+
 ## Decisions worth knowing
 
 - **Series values are `UInt16` and saturate per 5 s bucket.** `UInt16` halves the size (five series of 60 values is about

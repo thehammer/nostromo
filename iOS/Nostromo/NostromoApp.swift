@@ -216,6 +216,8 @@ struct ContentView: View {
         .appCover(session.securingNotice != nil)
         .modifier(ScreenshotOfferPresenter(center: offerCenter, offers: offerCenter.offers, windowBox: windowBox, selection: selection,
                                            promptUp: { screenshotPromptUp }, openChat: openSessionChat))
+        .onAppear { DiagController.shared.link(to: store) }
+        .onChange(of: store.connected) { _, _ in DiagController.shared.refreshLink() }
         .onChange(of: scenePhase) { _, phase in
             if phase == .background { offerCenter.appBackgrounded() }
             deliverDeny()

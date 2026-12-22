@@ -61,6 +61,10 @@ private final class Rig {
     var samplers: [FakeRunnable] = []
     var metricKits: [FakeRunnable] = []
     var identity = DiagIdentity.unknown
+    /// Every frame the controller put on the (fake) wire, and whether the wire accepts them.
+    var sentReports: [ClientDiagnosticsReport] = []
+    var wireAccepts = true
+    var wallClock = Date(timeIntervalSince1970: 1_800_000_000)
 
     init() {
         recorder = DiagRecorder(clock: clock)
@@ -75,7 +79,22 @@ private final class Rig {
             makeWatchdog: { [unowned self] in let r = FakeRunnable(); self.watchdogs.append(r); return r },
             makeSampler: { [unowned self] in let r = FakeRunnable(); self.samplers.append(r); return r },
             makeMetricKit: { [unowned self] in let r = FakeRunnable(); self.metricKits.append(r); return r },
-            frames: frames, pasteboard: pasteboard)
+            frames: frames, pasteboard: pasteboard,
+            clock: clock, now: { [unowned self] in self.wallClock },
+            transmit: { [unowned self] report in
+                guard self.wireAccepts else { return false }
+                self.sentReports.append(report)
+                return true
+            })
+    }
+
+    /// A controller that is sharing, connected to a primary with the feature, with the app in the foreground.
+    func makeSharingController() -> DiagController {
+        let c = makeController()
+        c.setShare(true)
+        c.updateLink(connected: true, featurePresent: true)
+        c.scenePhaseChanged(.active)
+        return c
     }
 }
 
@@ -280,5 +299,189 @@ final class DiagControllerTests: XCTestCase {
         let summary = PerformanceSummary(recorder.snapshot(reason: .manual, identity: .unknown))
         XCTAssertEqual(summary.busiest.map(\.view), [.queueList, .composer])
         XCTAssertEqual(summary.busiest.map(\.peakPerS), [9, 5])
+    }
+
+    // MARK: - Sharing performance diagnostics with the Mac
+
+    func testSharingOnTurnsMeasuringOnAndIsRemembered() {
+        let rig = Rig(); defer { rig.cleanUp() }
+        let c = rig.makeController()
+        XCTAssertFalse(c.shareOn, "off by default")
+        c.setShare(true)
+        XCTAssertTrue(c.shareOn)
+        XCTAssertTrue(c.isOn)
+        XCTAssertTrue(rig.recorder.isEnabled)
+        XCTAssertTrue(rig.makeController().shareOn, "a new controller on the same defaults reads the choice")
+    }
+
+    func testMeasuringOffTurnsSharingOffAndNothingIsSentAfterward() {
+        let rig = Rig(); defer { rig.cleanUp() }
+        let c = rig.makeSharingController()
+        XCTAssertTrue(c.sendNow())
+        XCTAssertEqual(rig.sentReports.count, 1)
+
+        c.setOn(false)
+        XCTAssertFalse(c.shareOn)
+        XCTAssertFalse(rig.makeController().shareOn, "the off choice is remembered")
+
+        rig.clock.advance(ms: 60_000)
+        XCTAssertFalse(c.sendNow())
+        for _ in 0..<700 { rig.clock.advance(ms: 1_000); c.tick() }
+        XCTAssertEqual(rig.sentReports.count, 1)
+    }
+
+    func testSharingStaysOffAfterRelaunchWhenMeasuringWasTurnedOffElsewhere() {
+        let rig = Rig(); defer { rig.cleanUp() }
+        let c = rig.makeController()
+        c.setShare(true)
+        rig.defaults.set(false, forKey: DiagController.defaultsKey)
+        XCTAssertFalse(rig.makeController().shareOn, "sharing never runs with measuring off")
+    }
+
+    func testAPeriodicReportIsSentFiveMinutesIntoAForegroundSharingSession() {
+        let rig = Rig(); defer { rig.cleanUp() }
+        let c = rig.makeSharingController()
+        c.tick()
+        for _ in 0..<299 { rig.clock.advance(ms: 1_000); c.tick() }
+        XCTAssertTrue(rig.sentReports.isEmpty)
+        rig.clock.advance(ms: 1_000); c.tick()
+        XCTAssertEqual(rig.sentReports.count, 1)
+        XCTAssertEqual(rig.sentReports.first?.snapshot.reason, .periodic)
+    }
+
+    func testNothingIsSentInTheBackground() {
+        let rig = Rig(); defer { rig.cleanUp() }
+        let c = rig.makeSharingController()
+        c.scenePhaseChanged(.background)
+        c.tick()
+        for _ in 0..<700 { rig.clock.advance(ms: 1_000); c.tick() }
+        XCTAssertTrue(rig.sentReports.isEmpty)
+    }
+
+    func testWhatIsShownAsSentIsExactlyTheBytesTransmitted() throws {
+        let rig = Rig(); defer { rig.cleanUp() }
+        let c = rig.makeSharingController()
+        XCTAssertNil(c.lastSent)
+        rig.recorder.recordRender(.composer)
+        rig.clock.advance(ms: 30_000)
+        XCTAssertTrue(c.sendNow())
+        let report = try XCTUnwrap(rig.sentReports.last)
+        XCTAssertEqual(c.lastSent, String(decoding: report.encodedJSON(), as: UTF8.self))
+        XCTAssertEqual(report.snapshot.reason, .manual)
+
+        c.reset()
+        XCTAssertNil(c.lastSent)
+    }
+
+    func testAFrameTheWireRefusedIsNotShownAsSent() {
+        let rig = Rig(); defer { rig.cleanUp() }
+        let c = rig.makeSharingController()
+        rig.wireAccepts = false
+        XCTAssertFalse(c.sendNow())
+        XCTAssertNil(c.lastSent)
+        XCTAssertEqual(c.status, .idle)
+    }
+
+    func testASentFrameHoldsNoTextFromTheApp() throws {
+        let rig = Rig(); defer { rig.cleanUp() }
+        let markers = ["MARKER-DRAFT", "MARKER-HOST", "MARKER-TAG"]
+        rig.identity = DiagIdentity(
+            appVersion: "MARKER-HOST", build: "MARKER-TAG", buildIdentity: .unknown,
+            osFamily: "MARKER-DRAFT", osVersion: "MARKER-HOST", deviceModel: "MARKER-TAG")
+        let c = rig.makeSharingController()
+
+        let probe = KeystrokeProbe(recorder: rig.recorder, clock: rig.clock, frames: rig.frames)
+        var text = ""
+        probe.wrapping(Binding(get: { text }, set: { text = $0 })).wrappedValue = "MARKER-DRAFT for MARKER-HOST on MARKER-TAG"
+        rig.frames.fireFrame()
+        for view in DiagView.allCases { rig.recorder.recordRender(view) }
+        rig.recorder.recordMainProbe(delayMs: 120)
+        rig.clock.advance(ms: 30_000)
+
+        XCTAssertTrue(c.sendNow())
+        let report = try XCTUnwrap(rig.sentReports.last)
+        let json = String(decoding: report.encodedJSON(), as: UTF8.self)
+        for marker in markers {
+            XCTAssertFalse(json.contains(marker), "\(marker) must never reach the wire")
+            XCTAssertFalse(try XCTUnwrap(c.lastSent).contains(marker))
+        }
+        XCTAssertEqual(report.snapshot.app.version, "unknown")
+        XCTAssertEqual(report.snapshot.device.model, "unknown")
+    }
+
+    func testAPrimaryThatLacksTheFeatureIsTooOldAndNothingIsSent() {
+        let rig = Rig(); defer { rig.cleanUp() }
+        let c = rig.makeSharingController()
+        c.updateLink(connected: true, featurePresent: false)
+        XCTAssertTrue(c.primaryTooOld)
+        XCTAssertFalse(c.sendNow())
+        for _ in 0..<700 { rig.clock.advance(ms: 1_000); c.tick() }
+        XCTAssertTrue(rig.sentReports.isEmpty)
+    }
+
+    func testNotConnectedIsNotTooOldAndNothingIsSent() {
+        let rig = Rig(); defer { rig.cleanUp() }
+        let c = rig.makeSharingController()
+        c.updateLink(connected: false, featurePresent: false)
+        XCTAssertFalse(c.primaryTooOld)
+        XCTAssertFalse(c.sendNow())
+        XCTAssertTrue(rig.sentReports.isEmpty)
+        c.updateLink(connected: true, featurePresent: true)
+        XCTAssertFalse(c.primaryTooOld)
+    }
+
+    func testTheMatchingAnswerMakesTheStatusDeliveredAtTheWallClockTime() throws {
+        let rig = Rig(); defer { rig.cleanUp() }
+        let c = rig.makeSharingController()
+        XCTAssertTrue(c.sendNow())
+        rig.clock.advance(ms: 1_500)
+        rig.wallClock = Date(timeIntervalSince1970: 1_800_000_100)
+        c.handleResult(seq: try XCTUnwrap(rig.sentReports.last).seq, outcome: .stored)
+        XCTAssertEqual(c.deliveredAt, rig.wallClock)
+        guard case .delivered = c.status else { return XCTFail("expected delivered, got \(c.status)") }
+    }
+
+    func testAnAnswerForAnotherSeqLeavesTheStatusAlone() {
+        let rig = Rig(); defer { rig.cleanUp() }
+        let c = rig.makeSharingController()
+        XCTAssertTrue(c.sendNow())
+        c.handleResult(seq: 12345, outcome: .stored)
+        XCTAssertEqual(c.status, .sending)
+        XCTAssertNil(c.deliveredAt)
+    }
+
+    // MARK: - The line under the switch
+
+    private func normalized(_ s: String?) -> String? {
+        s?.replacingOccurrences(of: "\u{202F}", with: " ").replacingOccurrences(of: "\u{00A0}", with: " ").lowercased()
+    }
+
+    private func line(tooOld: Bool = false, _ status: DiagSender.Status, at: Date? = nil) -> String? {
+        PerformanceShareStatus.line(tooOld: tooOld, status: status, deliveredAt: at,
+                                    locale: Locale(identifier: "en_US"), timeZone: TimeZone(identifier: "UTC")!)
+    }
+
+    func testTheStatusLineSaysWhatIsTrueForEachCase() {
+        var parts = DateComponents()
+        parts.calendar = Calendar(identifier: .gregorian)
+        parts.timeZone = TimeZone(identifier: "UTC")
+        parts.year = 2026; parts.month = 12; parts.day = 22; parts.hour = 14; parts.minute = 31
+        let at = parts.date!
+
+        XCTAssertEqual(line(.idle), nil)
+        XCTAssertEqual(line(.sending), nil)
+        XCTAssertEqual(line(.sentNoAnswerYet), "Sent, no answer yet")
+        XCTAssertEqual(line(.busy), "The Mac is busy; trying again shortly")
+        XCTAssertEqual(line(.rejected(.oversize)), "The Mac did not accept the last snapshot")
+        XCTAssertEqual(normalized(line(.delivered(atMs: 5), at: at)), "delivered 2:31 pm")
+        XCTAssertEqual(line(.delivered(atMs: 5), at: nil), "Delivered")
+    }
+
+    func testTooOldOverridesEveryOtherStatusLine() {
+        let expected = "This Mac's Nostromo is too old to receive diagnostics"
+        let statuses: [DiagSender.Status] = [.idle, .sending, .sentNoAnswerYet, .busy, .delivered(atMs: 1), .rejected(.invalid)]
+        for status in statuses {
+            XCTAssertEqual(line(tooOld: true, status), expected)
+        }
     }
 }

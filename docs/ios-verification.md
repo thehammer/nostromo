@@ -891,3 +891,11 @@ Counts and timings only; run on a real phone (the Simulator's numbers say little
    out H1: a keystroke re-running the chat body).
 7. Send the app to the background for a minute and return: `foreground_s` did not grow while away. Tap **Reset**:
    the counts return to zero. Turn the switch off: the summary and the buttons go away.
+8. Sharing (needs a Mac running a build that lists `client_diagnostics_v1`): turn on "Share performance diagnostics
+   with this Mac". "Measure performance" is on with it. Open "Show what is sent" and check it holds only numbers and
+   fixed words.
+9. Tap **Send snapshot now**. The line reads "Delivered <time>" (your local time). Tap again at once: nothing goes
+   for 20 s. On the Mac, ask a Claude session to call `nostromo.get_client_diagnostics`, or run
+   `nostromo diag client`, and check the numbers match the phone's screen.
+10. Turn "Measure performance" off: sharing turns off too and nothing more is sent. Against an older primary, the
+    switch is disabled with the "too old" line. Record the result in the PR without device or host names.

@@ -135,7 +135,9 @@ def allow_list_violations(rust_source, swift_source):
 PUSH_VERBS = {"register_push", "set_push_prefs", "push_sent_log", "push_waiting", "push_detail"}
 # A paired device's report of the described interface it drew (a2ui slice 1): not a network verb either.
 DRAWN_VERB = "described_interface_drawn"
-PAIRED_VERBS = PUSH_VERBS | {DRAWN_VERB}
+# A paired device's numbers-only performance snapshot (client diagnostics): not a network verb either.
+DIAG_VERB = "client_diagnostics_report"
+PAIRED_VERBS = PUSH_VERBS | {DRAWN_VERB, DIAG_VERB}
 SWIFT_PAIRED_RE = re.compile(r"static let pairedDeviceTypes: Set<String> = \[(.*?)\]", re.S)
 
 
@@ -148,7 +150,7 @@ def swift_paired_device_types(source):
 
 
 def paired_device_violations(rust_source, swift_source):
-    """`pairedDeviceTypes` is exactly the five push verbs plus `described_interface_drawn`, outside NETWORK_ALLOWED and `allowedTypes`;
+    """`pairedDeviceTypes` is exactly the five push verbs plus `described_interface_drawn` and `client_diagnostics_report`, outside NETWORK_ALLOWED and `allowedTypes`;
     `operator_presence` (the Mac app's verb) is on neither list."""
     paired = swift_paired_device_types(swift_source)
     allowed = swift_allowed_types(swift_source)
@@ -342,13 +344,14 @@ class OutboundAllowListTests(unittest.TestCase):
             return ('static let allowedTypes: Set<String> = [%s]\n'
                     'static let pairedDeviceTypes: Set<String> = [%s]' % (allowed, paired))
         four = ('"register_push", "set_push_prefs", "push_sent_log", "push_waiting", "push_detail", '
-                '"described_interface_drawn"')
+                '"described_interface_drawn", "client_diagnostics_report"')
         self.assertEqual(paired_device_violations(rust, swift(four)), [])
         # the drawn report is required, not optional
         self.assertEqual(len(paired_device_violations(rust, swift(
-            '"register_push", "set_push_prefs", "push_sent_log", "push_waiting", "push_detail"'))), 1)
+            '"register_push", "set_push_prefs", "push_sent_log", "push_waiting", "push_detail", '
+            '"client_diagnostics_report"'))), 1)
         self.assertEqual(len(paired_device_violations(rust, swift(four + ', "mother_action"'))), 1)
-        self.assertEqual(len(paired_device_violations(rust, swift('"register_push", "set_push_prefs", "push_waiting", "push_detail", "described_interface_drawn"'))), 1)
+        self.assertEqual(len(paired_device_violations(rust, swift('"register_push", "set_push_prefs", "push_waiting", "push_detail", "described_interface_drawn", "client_diagnostics_report"'))), 1)
         self.assertEqual(len(paired_device_violations(rust, swift(four + ', "operator_presence"'))), 2)
         self.assertEqual(len(paired_device_violations(rust, swift(four, '"hello", "push_waiting"'))), 1)
         self.assertEqual(len(paired_device_violations(
