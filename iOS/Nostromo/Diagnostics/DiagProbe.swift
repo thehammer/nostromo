@@ -11,8 +11,9 @@ import os
 import NostromoKit
 
 enum DiagProbe {
-    /// One recorder per app process; off until `DiagController` turns it on.
-    static let recorder = DiagRecorder()
+    /// One recorder per app process (the Kit's shared one, which `HostedChatStore` also counts into);
+    /// off until `DiagController` turns it on.
+    static let recorder = DiagRecorder.shared
     /// Always on, and free unless Instruments is recording. Subsystem `dev.nostromo.ios`, category `perf`.
     static let signposter = OSSignposter(subsystem: "dev.nostromo.ios", category: "perf")
     @MainActor static let keystrokes = KeystrokeProbe(recorder: recorder, frames: DisplayLinkFrameSource.shared)

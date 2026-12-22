@@ -312,7 +312,8 @@ def scroll_path_violations(code, scrolls):
     for m in scrolls:
         if not any(sp and sp[0] <= m.start() < sp[1] for sp in spans):
             out.append("scrollTo( outside scrollToLatest and the Latest button")
-    for trigger in (r"chat\.lastUpdated", r"transcriptTail"):
+    # One trigger for new content (the tail carries the turns' version): no second scroll on `lastUpdated`.
+    for trigger in (r"transcriptTail",):
         span = _body_span(code, r"\.onChange\(\s*of:\s*%s\s*\)[^{]*\{" % trigger)
         if span is None:
             out.append("no onChange(of: %s) handler: the scan is stale" % trigger)
@@ -498,9 +499,6 @@ struct HostedChatView: View {
                 }
             }
             .overlay(alignment: .bottomTrailing) { latestButton(proxy) }
-            .onChange(of: chat.lastUpdated) { _, _ in
-                if atBottom { scrollToLatest(proxy) }
-            }
             .onChange(of: transcriptTail) { old, new in
                 if atBottom { scrollToLatest(proxy) }
             }
@@ -630,8 +628,9 @@ class LatestButtonBitesTests(unittest.TestCase):
         self.assertTrue(latest_button_violations(files), "%s: %r -> %r" % (file, old, new))
 
     def test_bites_when_scrollTo_targets_something_other_than_the_bottom(self):
-        self._bite("HostedChatView.swift", "if atBottom { scrollToLatest(proxy) }\n            }\n            .onChange(of: transcriptTail)",
-                   "if atBottom { proxy.scrollTo(lastID, anchor: .bottom) }\n            }\n            .onChange(of: transcriptTail)")
+        # The automatic scroll is the transcriptTail handler (the last one in the snippet).
+        self._bite("HostedChatView.swift", "if atBottom { scrollToLatest(proxy) }\n            }\n        }\n    }\n}",
+                   "if atBottom { proxy.scrollTo(lastID, anchor: .bottom) }\n            }\n        }\n    }\n}")
         self._bite("HostedChatView.swift", "DispatchQueue.main.async { proxy.scrollTo(Self.bottomID, anchor: .bottom) }",
                    "DispatchQueue.main.async { proxy.scrollTo(lastID, anchor: .bottom) }")
 
@@ -651,8 +650,7 @@ class LatestButtonBitesTests(unittest.TestCase):
         self.assertEqual(latest_button_violations(files), [])
 
     def test_bites_when_an_automatic_handler_scrolls_directly(self):
-        self._bite("HostedChatView.swift", "if atBottom { scrollToLatest(proxy) }\n            }\n            .onChange(of: transcriptTail)",
-                   "if atBottom { proxy.scrollTo(Self.bottomID, anchor: .bottom) }\n            }\n            .onChange(of: transcriptTail)")
+        # The transcriptTail handler is the one automatic scroll for new content.
         self._bite("HostedChatView.swift", "if atBottom { scrollToLatest(proxy) }\n            }\n        }\n    }\n}",
                    "if atBottom { proxy.scrollTo(Self.bottomID, anchor: .bottom) }\n            }\n        }\n    }\n}")
 

@@ -536,7 +536,7 @@ public enum ProblemKind: String, Decodable, Equatable {
 // MARK: - DaemonTurn / DaemonTurnDelta / DaemonTurnBlock
 
 /// Mirrors `stream_json::Turn` in Rust.
-public struct DaemonTurn: Codable {
+public struct DaemonTurn: Codable, Equatable {
     public let id:          String
     public let userInput:   String
     public let timestamp:   String?
@@ -854,7 +854,7 @@ public struct TerminalOriginItem: Codable, Equatable {
     }
 }
 
-public struct DaemonAskOption: Codable {
+public struct DaemonAskOption: Codable, Equatable {
     public let label:       String
     public let description: String
 }
@@ -907,7 +907,7 @@ enum DaemonTimestamp {
 }
 
 /// Mirrors `stream_json::TurnBlock` — tagged by `kind`.
-public enum DaemonTurnBlock: Codable {
+public enum DaemonTurnBlock: Codable, Equatable {
     /// `parentToolUseId`: the Agent/Task call a subagent said this under.
     case text(String, parentToolUseId: String? = nil)
     case toolCall(toolName: String, inputSummary: String, inputFull: String, meta: DaemonToolMeta = .none)

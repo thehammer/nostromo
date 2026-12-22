@@ -35,13 +35,18 @@
 // `Turn.items` is the hosted chat's drawing (expandable rows). `Turn.plainItems` is the primary's
 // transcript: the main agent's blocks exactly as the transcript has always drawn them, with each
 // subagent a non-expanding row (title and state); it carries no tool input or output.
+//
+// Building is per turn and pure, so a new layout may reuse a turn of the previous one (`reusing:`)
+// when everything that turn is built from is equal: its own daemon turn, the blocks routed to it,
+// the host, the Agent call ids and task-wake outcomes of the whole window, and whether it is older
+// than the last compaction. A reused turn is the very value a fresh build would give.
 
 import Foundation
 
 public struct HostedChatLayout {
 
     /// One thing a turn draws, in order.
-    public enum Item {
+    public enum Item: Equatable {
         /// A block drawn as itself; `index` is its place in the daemon turn's `blocks` (the key of a
         /// question card).
         case block(index: Int, DaemonTurnBlock)
@@ -61,7 +66,7 @@ public struct HostedChatLayout {
     }
 
     /// What the primary's transcript draws: blocks as themselves, a subagent as a plain row.
-    public enum PlainItem {
+    public enum PlainItem: Equatable {
         case block(DaemonTurnBlock)
         case agent(HostedSubagentRow)
 
@@ -73,7 +78,7 @@ public struct HostedChatLayout {
         }
     }
 
-    public struct Turn {
+    public struct Turn: Equatable {
         public let turn: DaemonTurn
         public let items: [Item]
         public let plainItems: [PlainItem]
@@ -85,10 +90,15 @@ public struct HostedChatLayout {
     }
 
     public let turns: [Turn]
+    /// How many of `turns` this layout built rather than took from `reusing` (all of them without it).
+    public let builtTurnCount: Int
+    /// What each of `turns` was built from, in the same order: the key for reusing it next time.
+    private let inputs: [TurnInputs]
 
     /// `host` words the hosted chat's expanded tool output; the primary's transcript draws no such
-    /// output (`plainItems`) and passes none.
-    public init(turns held: [DaemonTurn], host: String = "") {
+    /// output (`plainItems`) and passes none. `previous`: the layout this one replaces; a turn whose
+    /// inputs are unchanged is taken from it instead of being built again.
+    public init(turns held: [DaemonTurn], host: String = "", reusing previous: HostedChatLayout? = nil) {
         // Where each Agent/Task call lives.
         var agentTurn: [String: Int] = [:]
         for (t, turn) in held.enumerated() {
@@ -128,12 +138,40 @@ public struct HostedChatLayout {
             }
         }
 
+        // The previous layout's turns by id; a match is reused only when its inputs are equal.
+        var previousAt: [String: Int] = [:]
+        for (j, laidOut) in (previous?.turns ?? []).enumerated() { previousAt[laidOut.turn.id] = j }
+
         var built: [Turn] = []
+        var keys: [TurnInputs] = []
+        var buildCount = 0
         for (t, turn) in held.enumerated() {
             let fed = kept[t] + moved[t].map { (index: nil, block: $0) }
-            built.append(Self.build(turn, at: t, fed: fed, host: host, context: context))
+            let key = TurnInputs(turn: turn, fedIndices: fed.map(\.index), fedBlocks: fed.map(\.block), host: host,
+                                 wake: wake, agentIds: context.agentIds,
+                                 beforeCompaction: t < context.lastCompaction)
+            if let previous, let j = previousAt[turn.id], previous.inputs[j] == key {
+                built.append(previous.turns[j])
+            } else {
+                built.append(Self.build(turn, at: t, fed: fed, host: host, context: context))
+                buildCount += 1
+            }
+            keys.append(key)
         }
         turns = built
+        inputs = keys
+        builtTurnCount = buildCount
+    }
+
+    /// Everything `build` reads for one turn. `build` is pure, so equal inputs give an equal turn.
+    private struct TurnInputs: Equatable {
+        let turn: DaemonTurn
+        let fedIndices: [Int?]
+        let fedBlocks: [DaemonTurnBlock]
+        let host: String
+        let wake: [String: String]
+        let agentIds: Set<String>
+        let beforeCompaction: Bool
     }
 
     private static func isTerminal(_ outcome: String?) -> Bool {
@@ -274,9 +312,9 @@ public struct HostedChatLayout {
 
 /// One subagent as one collapsed row: its name from the Agent call, a live state line, and what it
 /// did (its tool rows and text) behind the expand.
-public struct HostedSubagentRow {
+public struct HostedSubagentRow: Equatable {
 
-    public enum Entry {
+    public enum Entry: Equatable {
         case text(String)
         case tool(HostedChatToolRow)
     }

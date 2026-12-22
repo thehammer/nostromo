@@ -8,6 +8,10 @@
 import Foundation
 
 public final class DiagRecorder: @unchecked Sendable {
+    /// The app's one recorder (the iPhone's `DiagProbe.recorder`), so Kit stores can count into it too.
+    /// Off until the operator turns measuring on.
+    public static let shared = DiagRecorder()
+
     private let clock: DiagClock
     private let lock = NSLock()
 

@@ -5,7 +5,8 @@ draw it. These scans pin what the view files must NOT do with that choice, which
 
   1. approval cards and the stall card are outside every mode;
   2. the read-gate input (`approvalVisibleArea`) is the text it was before the mode existed;
-  3. the mode is read in exactly four places in `HostedChatView.swift`;
+  3. the mode is read only in five places in `HostedChatView.swift` (the toolbar, the `onChange` for a
+     switch, `ScrollTracker`, the `TurnCard(` call and the `HostedTurnRow(` call that hands it on);
   4. a switch scrolls only through `scrollToLatest`;
   5. no new presentation: the control is a toolbar button with ONE popover, registered as a cover
      (`.chatCover(showingModeMenu)`), and no system `Menu` (it cannot report being open);
@@ -176,11 +177,13 @@ def read_gate_violations(source):
 
 
 def mode_reads_violations(source):
-    """3. The mode words appear only in the toolbar body, the TurnCard( arguments, the
-    `.onChange(of: store.chatViewMode)` body and the ScrollTracker class."""
+    """3. The mode words appear only in the toolbar body, the TurnCard( arguments, the HostedTurnRow(
+    arguments (the one row per turn that hands the reading to TurnCard), the
+    `.onChange(of: inputs.chatViewMode)` body and the ScrollTracker class."""
     code = code_of(source)
     allowed = []
-    for pattern in (r"\.toolbar\s*\{", r"\bTurnCard\(", r"\.onChange\(of:\s*store\.chatViewMode\)\s*\{",
+    for pattern in (r"\.toolbar\s*\{", r"\bTurnCard\(", r"\bHostedTurnRow\(",
+                    r"\.onChange\(of:\s*inputs\.chatViewMode\)\s*\{",
                     r"\bclass\s+ScrollTracker\b[^{]*\{"):
         s = span_after(code, pattern)
         if s is None:
@@ -196,9 +199,9 @@ def mode_reads_violations(source):
 
 def switch_scroll_violations(source):
     code = code_of(source)
-    body = body_after(code, r"\.onChange\(of:\s*store\.chatViewMode\)\s*\{")
+    body = body_after(code, r"\.onChange\(of:\s*inputs\.chatViewMode\)\s*\{")
     if body is None:
-        return ["no `.onChange(of: store.chatViewMode)`"]
+        return ["no `.onChange(of: inputs.chatViewMode)`"]
     out = []
     if "scrollToLatest(proxy)" not in body:
         out.append("a switch does not scroll through scrollToLatest")
@@ -423,7 +426,7 @@ class PresentationTests(unittest.TestCase):
         self.assertTrue(presentation_violations(bad))
 
     def test_bites_when_the_selected_mode_is_not_marked(self):
-        bad = _mutate(CHAT, ".accessibilityAddTraits(mode == store.chatViewMode ? .isSelected : [])", "")
+        bad = _mutate(CHAT, ".accessibilityAddTraits(mode == inputs.chatViewMode ? .isSelected : [])", "")
         self.assertTrue(presentation_violations(bad))
 
     def test_bites_when_a_choice_stops_persisting_through_the_store(self):
