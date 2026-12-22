@@ -27,6 +27,13 @@ final class TvPairingFlowTests: XCTestCase {
 
     // MARK: - Rig
 
+    /// The flow's clock: a moment before the golden `expires_at_ms` (1795000300000), moved by a test.
+    final class TestClock: @unchecked Sendable {
+        private let lock = NSLock()
+        private var _now = Date(timeIntervalSince1970: 1_795_000_000)
+        var now: Date { get { lock.withLock { _now } } set { lock.withLock { _now = newValue } } }
+    }
+
     private final class Rig {
         let transport: FakeTvTransport
         let credentials: RecordingCredentialStore
@@ -37,7 +44,8 @@ final class TvPairingFlowTests: XCTestCase {
         let capturedPin: ServerPin
 
         @MainActor
-        init(_ script: [FakeTvTransport.Step], failSaves: Bool = false) throws {
+        init(_ script: [FakeTvTransport.Step], failSaves: Bool = false, maxMissedPolls: Int = 10_000,
+             clock: TestClock = TestClock()) throws {
             let transport = FakeTvTransport(script)
             let credentials = RecordingCredentialStore(nil, failSaves: failSaves)
             let addresses = InMemoryTvServerAddressStore()
@@ -46,7 +54,9 @@ final class TvPairingFlowTests: XCTestCase {
             self.addresses = addresses
             self.capturedPin = try TLSFixtures.vectorPin()
             self.flow = TvPairingFlow(client: TvHttpClient(transport: transport), credentials: credentials,
-                                      addresses: addresses, deviceName: "Living Room TV", pollInterval: .milliseconds(1))
+                                      addresses: addresses, deviceName: "Living Room TV", pollInterval: .milliseconds(1),
+                                      now: { clock.now }, retryDelays: [.milliseconds(1), .milliseconds(2)],
+                                      maxMissedPolls: maxMissedPolls)
         }
 
         @MainActor
@@ -393,4 +403,108 @@ final class TvPairingFlowTests: XCTestCase {
         XCTAssertTrue(rig.credentials.saves.isEmpty)
         XCTAssertNil(rig.addresses.load())
     }
+
+    // MARK: - A stale answer is never applied to a newer request
+
+    /// Poll 1 is held on the wire; a second request is started and shows its own code; then poll 1 is released
+    /// with `firstPoll`. The second screen and the credential store must not move.
+    private func assertStalePollIsDiscarded(_ firstPoll: FakeTvTransport.Step, file: StaticString = #filePath, line: UInt = #line) async throws {
+        let pin = try TLSFixtures.vectorPin()
+        let rig = try Rig([.ok(try startAnswer(), captured: pin), firstPoll,
+                           .ok(TvFixtures.secondStart, captured: pin)])
+        let gate = TvGate()
+        let poll = pollPath
+        let held = HeldOnce()
+        rig.transport.hook = { request in if request.path == poll, await held.take() { await gate.wait() } }
+
+        let first = rig.launch { await rig.flow.start(server: rig.server) }
+        let inFlight = await rig.waitUntil { rig.transport.requests.count >= 2 }
+        XCTAssertTrue(inFlight, "poll 1 is on the wire", file: file, line: line)
+
+        let second = rig.launch { await rig.flow.restart() }
+        let showing = await rig.waitUntil {
+            if case .showingCode(let code, _, _) = rig.flow.state { return code == "654321" }
+            return false
+        }
+        XCTAssertTrue(showing, "the second request shows its code", file: file, line: line)
+
+        await gate.open()
+        try await Task.sleep(for: .milliseconds(50))
+
+        guard case .showingCode(let code, let fingerprint, _) = rig.flow.state else {
+            return XCTFail("the second screen was replaced by \(rig.flow.state)", file: file, line: line)
+        }
+        XCTAssertEqual(code, "654321", file: file, line: line)
+        XCTAssertEqual(fingerprint, pin.fingerprint, file: file, line: line)
+        XCTAssertNil(rig.credentials.load(), file: file, line: line)
+        XCTAssertTrue(rig.credentials.saves.isEmpty, file: file, line: line)
+        XCTAssertNil(rig.addresses.load(), file: file, line: line)
+
+        rig.flow.reset()
+        await first.value
+        await second.value
+    }
+
+    func testAnApprovedAnswerToAnOlderRequestIsNotAppliedToTheNewOne() async throws {
+        try await assertStalePollIsDiscarded(.ok(try TvFixtures.data(TvFixtures.pollApproved)))
+    }
+
+    func testADeniedAnswerToAnOlderRequestIsNotAppliedToTheNewOne() async throws {
+        try await assertStalePollIsDiscarded(.ok(TvFixtures.pollDenied))
+    }
+
+    func testAnExpiredAnswerToAnOlderRequestIsNotAppliedToTheNewOne() async throws {
+        try await assertStalePollIsDiscarded(.status(410, "expired"))
+    }
+
+    func testAKeyChangedAnswerToAnOlderRequestIsNotAppliedToTheNewOne() async throws {
+        try await assertStalePollIsDiscarded(.fail(.keyChanged))
+    }
+
+    // MARK: - Expiry and back-off
+
+    func testACodeThatHasExpiredLocallyEndsAsExpiredWithoutAnotherPoll() async throws {
+        let clock = TestClock()
+        let rig = try Rig([.ok(try startAnswer(), captured: try TLSFixtures.vectorPin())], clock: clock)
+        let running = rig.launch { await rig.flow.start(server: rig.server) }
+        let polling = await rig.waitUntil { rig.transport.requests.count >= 3 }
+        XCTAssertTrue(polling)
+
+        clock.now = Date(timeIntervalSince1970: 1_795_000_301)
+        await running.value
+
+        XCTAssertEqual(rig.flow.state, .expired)
+        let settled = rig.transport.requests.count
+        try await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(rig.transport.requests.count, settled)
+    }
+
+    func testPollsThatKeepFailingUnexpectedlyEndWithCantReachTheServer() async throws {
+        let pin = try TLSFixtures.vectorPin()
+        let rig = try Rig([.ok(try startAnswer(), captured: pin), .status(403), .status(400), .status(426),
+                           .status(418), .status(403), .status(403)], maxMissedPolls: 6)
+
+        let state = await rig.start()
+
+        XCTAssertEqual(state, .failed(.unreachable))
+        XCTAssertEqual(rig.transport.requests.filter { $0.path == pollPath }.count, 6)
+        XCTAssertTrue(rig.credentials.saves.isEmpty)
+    }
+
+    func testASuccessfulPollResetsTheMissedPollCount() async throws {
+        let pin = try TLSFixtures.vectorPin()
+        let rig = try Rig([.ok(try startAnswer(), captured: pin), .status(403), .status(403),
+                           .ok(TvFixtures.pollPending), .status(403), .status(403),
+                           .ok(try TvFixtures.data(TvFixtures.pollApproved))], maxMissedPolls: 3)
+
+        let state = await rig.start()
+
+        XCTAssertEqual(state, .approved)
+    }
+}
+
+/// True for the first caller only: holds poll 1 and lets the rest through.
+private actor HeldOnce {
+    private var taken = false
+    func take() -> Bool { defer { taken = true }; return !taken }
 }

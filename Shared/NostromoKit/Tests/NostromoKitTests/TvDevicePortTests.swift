@@ -78,9 +78,9 @@ final class TvDevicePortTests: XCTestCase {
         XCTAssertEqual(TvPairingCopy.splitCode(""), "")
     }
 
-    func testTheApproveInstructionNamesTheCommandWithTheSplitCodeAndTheServer() {
+    func testTheApproveInstructionNamesTheCommandWithTheUnsplitCodeAndTheServer() {
         XCTAssertEqual(TvPairingCopy.approveInstruction(code: "482913", server: "Kobe"),
-                       "Approve this on your Nostromo server: `nostromo device approve 482 913`, or in Kobe's Devices list")
+                       "Approve this on your Nostromo server: `nostromo device approve 482913`, or in Kobe's Devices list")
     }
 
     func testTheServerKeyLineShowsTheFingerprint() {

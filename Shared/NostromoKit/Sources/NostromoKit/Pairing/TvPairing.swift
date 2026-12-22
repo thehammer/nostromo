@@ -108,8 +108,9 @@ public enum TvPairingCopy {
         return String(cleaned.trimmingCharacters(in: .whitespaces).prefix(64))
     }
 
+    /// The command takes the code as ONE argument, so it is shown unsplit (the big on-screen code is split).
     public static func approveInstruction(code: String, server: String) -> String {
-        "Approve this on your Nostromo server: `nostromo device approve \(splitCode(code))`, or in \(server)'s Devices list"
+        "Approve this on your Nostromo server: `nostromo device approve \(code)`, or in \(server)'s Devices list"
     }
 
     public static func serverKey(_ fingerprint: String) -> String { "Server key \(fingerprint)" }
@@ -206,18 +207,29 @@ public final class TvPairingFlow: ObservableObject {
     private let addresses: TvServerAddressStore
     private let deviceName: String
     private let pollInterval: Duration
+    private let now: () -> Date
+    private let retryDelays: [Duration]
+    private let maxMissedPolls: Int
 
     private var server: TvServer?
     private var open: (request: TvPairStartResponse, pin: ServerPin)?
     private var pollTask: Task<Void, Never>?
+    /// Polls in a row that failed in a way that is not a verdict (unreachable, 5xx, 403, 400, 426, unexpected).
+    private var missedPolls = 0
 
     public init(client: TvHttpClient = TvHttpClient(), credentials: DeviceCredentialStore,
-                addresses: TvServerAddressStore, deviceName: String, pollInterval: Duration = .seconds(1)) {
+                addresses: TvServerAddressStore, deviceName: String, pollInterval: Duration = .seconds(1),
+                now: @escaping () -> Date = Date.init,
+                retryDelays: [Duration] = [.seconds(1), .seconds(2), .seconds(5), .seconds(10)],
+                maxMissedPolls: Int = 8) {
         self.client = client
         self.credentials = credentials
         self.addresses = addresses
         self.deviceName = deviceName
         self.pollInterval = pollInterval
+        self.now = now
+        self.retryDelays = retryDelays
+        self.maxMissedPolls = maxMissedPolls
     }
 
     /// Asks `server` for a code, taking its key on first contact, then polls until a verdict.
@@ -248,6 +260,7 @@ public final class TvPairingFlow: ObservableObject {
         self.server = server
         state = .requesting
         open = nil
+        missedPolls = 0
         do {
             let (reply, captured) = try await client.post(
                 "/v1/tv/pair/start", TvPairStartRequest(name: deviceName), to: server,
@@ -266,13 +279,16 @@ public final class TvPairingFlow: ObservableObject {
 
     /// One `pair/poll`, pinned to the key captured at `begin`. Does nothing unless a code is showing.
     func pollOnce() async {
-        guard case .showingCode = state, let server, let open else { return }
+        guard case .showingCode(_, _, let expiresAt) = state, let server, let open else { return }
+        if now() >= expiresAt { finish(.expired); return }
+        let requestId = open.request.requestId
         do {
             let (reply, _) = try await client.post(
-                "/v1/tv/pair/poll", TvPairPollRequest(requestId: open.request.requestId, pollSecret: open.request.pollSecret),
+                "/v1/tv/pair/poll", TvPairPollRequest(requestId: requestId, pollSecret: open.request.pollSecret),
                 to: server, pin: .pinned(open.pin), as: TvPairPollResponse.self)
             // A newer start or a reset while this was in flight: its answer is not ours to apply.
-            guard case .showingCode = state else { return }
+            guard isCurrent(requestId, server) else { return }
+            missedPolls = 0
             switch reply {
             case .pending: break
             case .denied: finish(.denied)
@@ -280,20 +296,36 @@ public final class TvPairingFlow: ObservableObject {
                 store(deviceId: deviceId, token: token, primary: primary, pin: open.pin, server: server)
             }
         } catch {
-            guard case .showingCode = state else { return }
+            guard isCurrent(requestId, server) else { return }
             switch error as? TvApiError {
-            case .expired?, .notFound?, .rateLimited?, .keyChanged?, .notP256?: finish(Self.state(for: error))
-            default: break  // a missed poll (unreachable, a 5xx); the next one tries again
+            case .expired?, .notFound?, .rateLimited?, .keyChanged?, .notP256?:
+                finish(Self.state(for: error))
+            default:
+                // A missed poll: back off, and give up with a way on (the screen offers "Try again").
+                missedPolls += 1
+                if missedPolls >= maxMissedPolls { finish(.failed(.unreachable)) }
             }
         }
+    }
+
+    /// True while `requestId` on `server` is still the request this flow is showing.
+    private func isCurrent(_ requestId: String, _ server: TvServer) -> Bool {
+        guard case .showingCode = state else { return false }
+        return open?.request.requestId == requestId && self.server == server
     }
 
     private func pollLoop() async {
         while !Task.isCancelled, case .showingCode = state {
             await pollOnce()
             guard case .showingCode = state else { return }
-            try? await Task.sleep(for: pollInterval)
+            try? await Task.sleep(for: nextDelay())
         }
+    }
+
+    /// The normal interval, or the back-off step for the polls missed in a row (capped at the last step).
+    private func nextDelay() -> Duration {
+        guard missedPolls > 0, !retryDelays.isEmpty else { return pollInterval }
+        return retryDelays[min(missedPolls - 1, retryDelays.count - 1)]
     }
 
     private func store(deviceId: String, token: String, primary: TvPairedPrimary, pin: ServerPin, server: TvServer) {
