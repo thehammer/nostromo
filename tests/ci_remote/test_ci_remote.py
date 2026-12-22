@@ -490,6 +490,7 @@ class ExpectedGroupJobsTests(ModuleTestCase):
             "mac": [CHANGES] + MAC_JOBS,
             "kit": [CHANGES, "Swift tests (NostromoKit)"],
             "ios": [CHANGES, "iOS simulator build"],
+            "tv": [CHANGES, "tvOS simulator build"],
             "python": [CHANGES] + PYTHON_JOBS,
             "rust": [CHANGES] + RUST_JOBS,
         }
@@ -503,13 +504,13 @@ class ExpectedGroupJobsTests(ModuleTestCase):
             with self.subTest(name=name):
                 self.assertIn(name, names)
 
-    def test_swift_is_the_union_of_mac_kit_and_ios(self):
+    def test_swift_is_the_union_of_mac_kit_ios_and_tv(self):
         union = set(self.mod.expected_group_jobs("mac")) | set(self.mod.expected_group_jobs("kit")) | set(
-            self.mod.expected_group_jobs("ios"))
+            self.mod.expected_group_jobs("ios")) | set(self.mod.expected_group_jobs("tv"))
         self.assertEqual(set(self.mod.expected_group_jobs("swift")), union)
 
     def test_every_expected_name_is_counted_by_the_group_filter(self):
-        for only in ("rust", "python", "swift", "mac", "kit", "ios"):
+        for only in ("rust", "python", "swift", "mac", "kit", "ios", "tv"):
             for name in self.mod.expected_group_jobs(only):
                 with self.subTest(only=only, name=name):
                     self.assertTrue(self.mod.job_in_group(name, only))
@@ -522,7 +523,7 @@ class ExpectedGroupJobsTests(ModuleTestCase):
 
 
 class GroupSettledTests(ModuleTestCase):
-    SWIFT_DONE = all_done([CHANGES] + MAC_JOBS + ["Swift tests (NostromoKit)", "iOS simulator build"])
+    SWIFT_DONE = all_done([CHANGES] + MAC_JOBS + ["Swift tests (NostromoKit)", "iOS simulator build", "tvOS simulator build"])
 
     def test_a_completed_run_is_settled(self):
         self.assertTrue(self.mod.group_settled(view("completed", "success", []), "kit"))
@@ -842,6 +843,7 @@ SWIFT_OK = [
     ("Swift tests (Mac app)", "completed", "success"),
     ("Swift tests (NostromoKit)", "completed", "success"),
     ("iOS simulator build", "completed", "success"),
+    ("tvOS simulator build", "completed", "success"),
 ]
 
 
@@ -866,6 +868,10 @@ class JobInGroupTests(ModuleTestCase):
         self.assertTrue(g("iOS simulator build", "ios"))
         self.assertTrue(g("iOS simulator build", "swift"))
         self.assertFalse(g("iOS simulator build", "kit"))
+        self.assertTrue(g("tvOS simulator build", "tv"))
+        self.assertTrue(g("tvOS simulator build", "swift"))
+        self.assertFalse(g("tvOS simulator build", "ios"))
+        self.assertFalse(g("iOS simulator build", "tv"))
         self.assertTrue(g("anything at all", "all"))
 
     def test_dispatch_suffix_is_ignored(self):
@@ -983,7 +989,7 @@ class CliAttachTests(CliHarness):
 
     def test_only_swift_fails_on_a_failed_or_skipped_selected_job(self):
         self.config["pr_runs"] = [pr_run(777)]
-        jobs = SWIFT_OK[:-1] + [("iOS simulator build", "completed", "skipped")]
+        jobs = [j for j in SWIFT_OK if j[0] != "iOS simulator build"] + [("iOS simulator build", "completed", "skipped")]
         self.config["views"] = [self.swift_view(jobs, "success")]
         p = self.run_cli("--branch", "feature/x", "--only", "swift", *self.FAST)
         self.assertEqual(p.returncode, 1, self.combined)
@@ -1111,7 +1117,7 @@ class CliAttachTests(CliHarness):
 
 
 class CliEarlyStopTests(CliHarness):
-    SWIFT_DONE = all_done([CHANGES] + MAC_JOBS + ["Swift tests (NostromoKit)", "iOS simulator build"])
+    SWIFT_DONE = all_done([CHANGES] + MAC_JOBS + ["Swift tests (NostromoKit)", "iOS simulator build", "tvOS simulator build"])
 
     def swift_views(self):
         running = [(n, "in_progress", None) if n == "Swift tests (NostromoKit)" else (n, st, c)

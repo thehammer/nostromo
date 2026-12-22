@@ -49,7 +49,7 @@ import unittest
 REPO_ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..")
 CI_YML_PATH = os.path.join(REPO_ROOT, ".github", "workflows", "ci.yml")
 
-ONLY_OPTIONS = ["all", "rust", "python", "swift", "mac", "kit", "ios"]
+ONLY_OPTIONS = ["all", "rust", "python", "swift", "mac", "kit", "ios", "tv"]
 
 # job key -> (original display name, selector set that must run it, condition wrapper).
 # wrapper None: the `if:` is exactly the dispatch selector. "always": the aggregate
@@ -75,6 +75,8 @@ JOBS = {
     "swift-tests-kit": ("Swift tests (NostromoKit)", {"all", "swift", "kit"}, "classifier-ok"),
     # `needs` Kit so the two share one macOS slot; `!cancelled()` so a Kit result never skips it.
     "ios-simulator-build": ("iOS simulator build", {"all", "swift", "ios"}, "not-cancelled"),
+    # Same guard as iOS; `needs` iOS too so the Swift jobs share one macOS slot at a time.
+    "tvos-simulator-build": ("tvOS simulator build", {"all", "swift", "tv"}, "not-cancelled"),
     # Last on purpose: the "bites" tests below patch the first matching line, which must belong
     # to a step-gated Swift job, not to this aggregate.
     # The aggregate of the three Mac test shards; see check_mac_aggregate_judges_every_shard.
@@ -97,7 +99,7 @@ RUST_MACOS = "rust-macos"
 FMT_JOB = "rust-fmt"
 # The five jobs that can take a macOS runner. Each waits for `rust-fmt` and, when it failed, stops on
 # Linux as its first step instead of starting a macOS runner.
-MACOS_JOBS = (SHARD_JOB, "swift-tests-kit", PY_MACOS, RUST_MACOS, "ios-simulator-build")
+MACOS_JOBS = (SHARD_JOB, "swift-tests-kit", PY_MACOS, RUST_MACOS, "ios-simulator-build", "tvos-simulator-build")
 # The four whose job-level `if:` gained `!cancelled() && needs.changes.result == 'success'`
 # (iOS already ran under `!cancelled()`).
 CLASSIFIER_OK_JOBS = (SHARD_JOB, "swift-tests-kit", PY_MACOS, RUST_MACOS)
@@ -109,6 +111,7 @@ NEEDS = {
     SHARD_JOB: ["changes", FMT_JOB],
     "swift-tests-kit": ["changes", FMT_JOB],
     "ios-simulator-build": ["changes", FMT_JOB, "swift-tests-kit"],
+    "tvos-simulator-build": ["changes", FMT_JOB, "swift-tests-kit", "ios-simulator-build"],
 }
 WRAPPER_PREFIX = {
     "always": "always()",
@@ -152,6 +155,7 @@ OWN_OUTPUT = {
     "swift-tests-mac": "mac",
     "swift-tests-kit": "kit",
     "ios-simulator-build": "ios",
+    "tvos-simulator-build": "ios",
 }
 # `swift-tests-mac` (the aggregate) has no runner switch: it is always ubuntu-24.04.
 RUNS_ON = {key: macos_runs_on(out) for key, out in OWN_OUTPUT.items() if key != "swift-tests-mac"}
@@ -188,7 +192,7 @@ RUST_LINUX_PARTS = ("rust-fmt", "rust-clippy", "rust-test")
 RUST_PARTS = RUST_LINUX_PARTS + (RUST_MACOS,)
 BUILD_NEEDS = "needs: [%s]" % ", ".join(RUST_PARTS)
 # Jobs whose every step (but checkout) is gated per step on the path classifier.
-SWIFT_JOBS = (SHARD_JOB, "swift-tests-kit", "ios-simulator-build")
+SWIFT_JOBS = (SHARD_JOB, "swift-tests-kit", "ios-simulator-build", "tvos-simulator-build")
 CODE_JOBS = ("rust-fmt", "rust-clippy", "rust-test", PY_LINUX)
 # Jobs that must stay on ubuntu-24.04 whatever the classifier says.
 UBUNTU_CODE_JOBS = RUST_LINUX_PARTS + (PY_LINUX,)
@@ -766,7 +770,7 @@ def _unwrap_expression(raw):
 
 
 def check_macos_jobs_wait_for_rust_fmt_and_stop_first(text):
-    """The five macOS-capable jobs `need` `rust-fmt`, and the FIRST step of each (before checkout) is
+    """The macOS-capable jobs `need` `rust-fmt`, and the FIRST step of each (before checkout) is
     `Stop when Rust format failed`: `if: needs.rust-fmt.result == 'failure'`, and a `run:` that prints
     an `::error::Rust format failed ...` annotation and `exit 1`. The job therefore FAILS (on Linux,
     see check_macos_runs_on_stays_on_linux_when_rust_fmt_failed) instead of starting a macOS runner;
@@ -1037,6 +1041,7 @@ def good_workflow(
             SHARD_JOB: RUNS_ON[SHARD_JOB],
             "swift-tests-kit": RUNS_ON["swift-tests-kit"],
             "ios-simulator-build": RUNS_ON["ios-simulator-build"],
+            "tvos-simulator-build": RUNS_ON["tvos-simulator-build"],
             PY_MACOS: PYMAC_RUNS_ON,
             RUST_MACOS: RSMAC_RUNS_ON,
         }.get(key, "ubuntu-24.04")
@@ -2106,10 +2111,11 @@ class RustFormatFailureNeverTakesAMacRunnerTests(unittest.TestCase):
     check counts as passing, and a job skipped by a job-level `if:` posts its check under the raw
     `name:` expression. Check names are unchanged (tests/ci_policy/test_swift_runner_choice.py)."""
 
-    def test_the_five_macos_capable_jobs(self):
+    def test_the_macos_capable_jobs(self):
         self.assertEqual(
             sorted(MACOS_JOBS),
-            ["ios-simulator-build", "python-tooling-macos", "rust-macos", "swift-tests-kit", "swift-tests-mac-shard"],
+            ["ios-simulator-build", "python-tooling-macos", "rust-macos", "swift-tests-kit", "swift-tests-mac-shard",
+             "tvos-simulator-build"],
         )
 
     def test_the_good_synthetic_workflow_passes_every_new_check(self):
@@ -2283,7 +2289,7 @@ class RustFormatFailureNeverTakesAMacRunnerTests(unittest.TestCase):
     def test_real_ci_yml_macos_job_ifs_keep_the_classifier_verdict(self):
         self.assertEqual(check_macos_job_ifs_keep_the_classifier_verdict(_real_ci_yml()), [])
 
-    def test_real_ci_yml_only_the_five_macos_jobs_wait_for_rust_fmt(self):
+    def test_real_ci_yml_only_the_macos_jobs_wait_for_rust_fmt(self):
         blocks = _job_blocks(_real_ci_yml())
         for key, block in blocks.items():
             needs = _needs_of(block) or []

@@ -14,10 +14,10 @@ on:
         description: >-
           Which jobs to run. all = every job; rust = Build & Lint (and its four parts); python = Python
           tooling tests (its Linux and macOS-only parts and the aggregate); swift = Mac app + NostromoKit + iOS simulator build and
-          hosted tests; mac = Swift tests (Mac app); kit = Swift tests (NostromoKit);
-          ios = iOS simulator build and hosted tests (L5).
+          hosted tests + tvOS simulator build; mac = Swift tests (Mac app); kit = Swift tests (NostromoKit);
+          ios = iOS simulator build and hosted tests (L5); tv = tvOS simulator build.
         type: choice
-        options: [all, rust, python, swift, mac, kit, ios]
+        options: [all, rust, python, swift, mac, kit, ios, tv]
         default: all
 
 # Least privilege: every job here only checks out code, builds, tests and uploads artifacts.
@@ -912,5 +912,74 @@ jobs:
             ${{ runner.temp }}/ios-build.log
             ${{ runner.temp }}/ios-archive.log
             iOS/build/ios-test-full.log
+          if-no-files-found: warn
+          retention-days: 14
+
+  # Build of the tvOS app (`NostromoTV`, the read-only Apple TV wall) for the tvOS Simulator. Build only: no
+  # tests run on tvOS (Kit's tests stay on macOS; `TvOSSurfaceTests` pins what tvOS must not compile). Runs
+  # after `ios-simulator-build` (needs) so the Swift jobs keep sharing one macOS slot at a time, and is gated
+  # on the same Swift-change output (`ios`): the TV target and the Kit it links are `iOS/**` and `Shared/**`
+  # paths. Same runner choice, `Rust format` fallback and `if:` guard as the iOS job: `!cancelled()` so a
+  # failed Kit or iOS result does not skip it, and a Kit job cancelled by a newer push must not start it
+  # for a stale head.
+  tvos-simulator-build:
+    needs: [changes, rust-fmt, swift-tests-kit, ios-simulator-build]
+    if: ${{ !cancelled() && needs.swift-tests-kit.result != 'cancelled' && (github.event_name != 'workflow_dispatch' || contains(fromJSON('["all","swift","tv"]'), inputs.only)) }}
+    name: ${{ github.event_name == 'workflow_dispatch' && 'tvOS simulator build (dispatch)' || 'tvOS simulator build' }}
+    # Linux when the classifier skipped the Swift steps: see "Runner choice" above.
+    runs-on: ${{ needs.changes.outputs.ios == 'true' && needs.rust-fmt.result != 'failure' && 'macos-26' || 'ubuntu-24.04' }}
+    timeout-minutes: 30
+    concurrency:
+      group: tvos-simulator-build-${{ github.event_name }}-${{ github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+    steps:
+      # Same as in `ios-simulator-build`: a head whose Rust format failed takes no macOS runner.
+      - name: Stop when Rust format failed
+        if: needs.rust-fmt.result == 'failure'
+        run: |
+          echo "::error::Rust format failed on this commit, so this job stopped on Linux instead of taking a macOS runner. Run cargo fmt, push, and every check runs again."
+          exit 1
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Select Xcode
+        if: needs.changes.outputs.ios == 'true'
+        run: sudo xcode-select -s /Applications/Xcode_26.4.1.app
+
+      - name: Log toolchain and OS versions
+        if: needs.changes.outputs.ios == 'true'
+        run: |
+          xcodebuild -version
+          sw_vers
+
+      # Fails with one clear line when the selected Xcode has no tvOS / tvOS Simulator SDK (after one
+      # `-downloadPlatform` attempt). docs/ci.md, "tvOS".
+      - name: Require the tvOS SDKs
+        if: needs.changes.outputs.ios == 'true'
+        run: scripts/ci_watchos_sdk.sh --check --platform tvOS
+
+      # NostromoKit for tvOS: the Act key store, push and every sender of a state-changing verb are not compiled.
+      - name: Build NostromoKit for tvOS
+        if: needs.changes.outputs.ios == 'true'
+        run: |
+          set -o pipefail
+          make kit-build-tvos 2>&1 | tee "$RUNNER_TEMP/kit-build-tvos.log"
+
+      # The empty tvOS app target: no device, no signing.
+      - name: Build NostromoTV for the tvOS Simulator
+        if: needs.changes.outputs.ios == 'true'
+        run: |
+          set -o pipefail
+          make tv-build 2>&1 | tee "$RUNNER_TEMP/tv-build.log"
+
+      - name: Upload build logs
+        if: needs.changes.outputs.ios == 'true' && failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: tvos-simulator-build-log
+          path: |
+            ${{ runner.temp }}/kit-build-tvos.log
+            ${{ runner.temp }}/tv-build.log
           if-no-files-found: warn
           retention-days: 14

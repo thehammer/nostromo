@@ -34,3 +34,12 @@ public enum HostedChatStatus {
         return name
     }
 }
+
+/// A tool-permission prompt of the attached focus, as the host told it. Read-only.
+public struct ApprovalStall: Equatable, Identifiable {
+    public let stallId: String
+    public let tool: String
+    public let target: String
+    public let state: StallState
+    public var id: String { stallId }
+}

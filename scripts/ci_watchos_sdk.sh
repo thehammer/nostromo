@@ -6,6 +6,10 @@
 #       `xcodebuild -showsdks` in full, and requires a `watchos` and a `watchsimulator` SDK. When one is
 #       missing it tries `xcodebuild -downloadPlatform watchOS` once and re-checks. Still missing: one
 #       failing line naming the Xcode path and version.
+#   ci_watchos_sdk.sh --check --platform tvOS
+#       The same check for the tvOS and tvOS Simulator SDKs (`appletvos`, `appletvsimulator`), used by
+#       `tvos-simulator-build`. Same test hooks; `CI_WATCHOS_DOWNLOAD_CMD` defaults to
+#       `xcodebuild -downloadPlatform tvOS` there.
 #   ci_watchos_sdk.sh --has-watchos [FILE]
 #       Reads `-showsdks` text from FILE or stdin; exit 0 when both SDKs are listed, 1 otherwise.
 #   ci_watchos_sdk.sh --kit-decision MAKEFILE PACKAGE_SWIFT
@@ -27,10 +31,20 @@ has_watchos_text() {
   has_sdk watchos "$1" && has_sdk watchsimulator "$1"
 }
 
+has_tvos_text() {
+  has_sdk appletvos "$1" && has_sdk appletvsimulator "$1"
+}
+
 check() {
+  local platform="${1:-watchOS}" has_fn download_default
+  case "$platform" in
+    watchOS) has_fn=has_watchos_text; download_default="xcodebuild -downloadPlatform watchOS" ;;
+    tvOS) has_fn=has_tvos_text; download_default="xcodebuild -downloadPlatform tvOS" ;;
+    *) echo "unknown platform: $platform (watchOS or tvOS)" >&2; return 2 ;;
+  esac
   local sdks_cmd="${CI_WATCHOS_SHOWSDKS_CMD:-xcodebuild -showsdks}"
   local version_cmd="${CI_WATCHOS_VERSION_CMD:-xcodebuild -version}"
-  local download_cmd="${CI_WATCHOS_DOWNLOAD_CMD:-xcodebuild -downloadPlatform watchOS}"
+  local download_cmd="${CI_WATCHOS_DOWNLOAD_CMD:-$download_default}"
   local path_cmd="${CI_WATCHOS_XCODE_PATH_CMD:-xcode-select -p}"
   local version sdks xcode_path
 
@@ -38,24 +52,25 @@ check() {
   printf '%s\n' "$version"
   sdks="$(sh -c "$sdks_cmd")"
   printf '%s\n' "$sdks"
-  if has_watchos_text "$sdks"; then
-    echo "watchOS and watchOS Simulator SDKs present"
+  if "$has_fn" "$sdks"; then
+    echo "$platform and $platform Simulator SDKs present"
     return 0
   fi
 
-  echo "watchOS SDK or watchOS Simulator SDK missing; trying: $download_cmd"
+  echo "$platform SDK or $platform Simulator SDK missing; trying: $download_cmd"
   SECONDS=0
   sh -c "$download_cmd" || echo "download command exited non-zero"
   echo "download attempt took ${SECONDS}s"
   sdks="$(sh -c "$sdks_cmd")"
   printf '%s\n' "$sdks"
-  if has_watchos_text "$sdks"; then
-    echo "watchOS and watchOS Simulator SDKs present after download"
+  if "$has_fn" "$sdks"; then
+    echo "$platform and $platform Simulator SDKs present after download"
     return 0
   fi
 
   xcode_path="$(sh -c "$path_cmd")"
-  echo "watchOS platform is not installed on this runner image: Xcode at ${xcode_path} ($(printf '%s\n' "$version" | head -n 1)) has no watchos and watchsimulator SDK" >&2
+  local prefix; prefix="$([ "$platform" = tvOS ] && echo "appletvos and appletvsimulator" || echo "watchos and watchsimulator")"
+  echo "$platform platform is not installed on this runner image: Xcode at ${xcode_path} ($(printf '%s\n' "$version" | head -n 1)) has no ${prefix} SDK" >&2
   return 1
 }
 
@@ -96,8 +111,9 @@ kit_decision() {
 }
 
 case "${1:-}" in
-  --check) check ;;
+  --check)
+    if [ "${2:-}" = "--platform" ]; then check "${3:-}"; else check; fi ;;
   --has-watchos) has_watchos_text "$(cat -- "${2:--}")" ;;
   --kit-decision) [ "$#" -eq 3 ] || { echo "usage: $0 --kit-decision MAKEFILE PACKAGE_SWIFT" >&2; exit 2; }; kit_decision "$2" "$3" ;;
-  *) echo "usage: $0 --check | --has-watchos [FILE] | --kit-decision MAKEFILE PACKAGE_SWIFT" >&2; exit 2 ;;
+  *) echo "usage: $0 --check [--platform tvOS] | --has-watchos [FILE] | --kit-decision MAKEFILE PACKAGE_SWIFT" >&2; exit 2 ;;
 esac

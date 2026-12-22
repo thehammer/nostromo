@@ -1,3 +1,6 @@
+#if !os(tvOS)
+// Not compiled for tvOS: the Apple TV is read-only (no Secure Enclave key, no push, no state-changing sender).
+// Pinned by Tests/NostromoKitTests/TvOSSurfaceTests.swift.
 // NostromoKit — HostedChatActions.swift
 //
 // What the operator sends into one hosted focus from this device, and where each message stands:
@@ -1170,14 +1173,6 @@ public final class HostedChatActions: ObservableObject {
     }
 }
 
-/// Why the pictures waiting in the tray cannot go as they are.
-public enum TrayProblem: Equatable {
-    /// The primary or the host no longer takes pictures.
-    case notTakingPictures
-    /// The host's limits went down: the pictures no longer fit them.
-    case overLimits
-}
-
 /// The unsent text of one box, saved per `(host, tag)` on every change. Its own `ObservableObject`
 /// so that only the composer view observes it.
 @MainActor
@@ -1196,3 +1191,4 @@ public final class ComposerDraft: ObservableObject {
         self.text = store?.load(host: host, tag: tag) ?? ""
     }
 }
+#endif

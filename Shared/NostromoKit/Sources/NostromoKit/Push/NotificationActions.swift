@@ -1,3 +1,6 @@
+#if !os(tvOS)
+// Not compiled for tvOS: the Apple TV is read-only (no Secure Enclave key, no push, no state-changing sender).
+// Pinned by Tests/NostromoKitTests/TvOSSurfaceTests.swift.
 // NostromoKit — NotificationActions.swift
 //
 // The only actions a Nostromo notification offers, as a table so a test can pin them (N1):
@@ -62,3 +65,4 @@ public enum NotificationActions {
         }
     }
 }
+#endif

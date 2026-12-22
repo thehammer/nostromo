@@ -1,3 +1,6 @@
+#if !os(tvOS)
+// Not compiled for tvOS: the Apple TV is read-only (no Secure Enclave key, no push, no state-changing sender).
+// Pinned by Tests/NostromoKitTests/TvOSSurfaceTests.swift.
 // NostromoKit — PushModel.swift
 //
 // The phone's side of push notifications (W13), over the same WebSocket transport as everything else:
@@ -497,3 +500,4 @@ public final class PushModel: ObservableObject {
         Set(seen + classes.keys).filter { classes[$0] != .personal }.sorted()
     }
 }
+#endif

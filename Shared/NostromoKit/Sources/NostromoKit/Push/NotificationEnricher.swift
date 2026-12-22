@@ -1,3 +1,6 @@
+#if !os(tvOS)
+// Not compiled for tvOS: the Apple TV is read-only (no Secure Enclave key, no push, no state-changing sender).
+// Pinned by Tests/NostromoKitTests/TvOSSurfaceTests.swift.
 // NostromoKit — NotificationEnricher.swift
 //
 // The Notification Service Extension's whole decision, with the extension host taken out (W16): given
@@ -46,3 +49,4 @@ public struct NotificationEnricher: Sendable {
         return NotificationContentComposer.compose(contract: contract, payload: payload, detail: detail)
     }
 }
+#endif

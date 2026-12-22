@@ -522,6 +522,10 @@ def check_generator_reproduces_package(root):
     return v
 
 
+# The tvOS target's icon stack (a brand-assets catalog under iOS/NostromoTV), not the Icon Composer package.
+TVOS_ICON_NAME = '"App Icon & Top Shelf Image"'
+
+
 def _wired(root, rel):
     """One project file: AppIcon.icon is a folder reference in the app's group and Resources phase, only."""
     v = []
@@ -546,8 +550,9 @@ def _wired(root, rel):
         bf_id = build_files[0]
 
     phases = dict(_objects(text, "PBXResourcesBuildPhase"))
+    # The tvOS app (`NostromoTV`) has its own tvOS brand-assets icon stack, not this package.
     apps = [body for _, body in _objects(text, "PBXNativeTarget")
-            if 'productType = "com.apple.product-type.application";' in body]
+            if 'productType = "com.apple.product-type.application";' in body and "name = NostromoTV;" not in body]
     if len(apps) != 1:
         v.append("%s has %d application targets, want exactly one" % (rel, len(apps)))
     elif bf_id:
@@ -566,7 +571,7 @@ def _wired(root, rel):
     elif ref_id not in _id_list(groups[0], "children"):
         v.append("%s: AppIcon.icon (%s) is not a child of the Nostromo group" % (rel, ref_id))
 
-    names = re.findall(r"ASSETCATALOG_COMPILER_APPICON_NAME = ([^;]+);", text)
+    names = [n for n in re.findall(r"ASSETCATALOG_COMPILER_APPICON_NAME = ([^;]+);", text) if n != TVOS_ICON_NAME]
     if len(names) < 2:
         v.append("%s sets ASSETCATALOG_COMPILER_APPICON_NAME %d times, want at least two (Debug and Release)"
                  % (rel, len(names)))

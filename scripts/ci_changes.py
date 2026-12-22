@@ -299,6 +299,7 @@ _KIT_READS_FROM_APPS = frozenset(
         "macOS/Nostromo/UI/MotherJobGrouping.swift",  # QueueStateGroupsTests
         "iOS/Nostromo/Views/ApprovalCardView.swift",  # ApprovalBidiTests: no request text drawn unforced
         "iOS/Nostromo/Views/ApprovalReaderView.swift",  # ApprovalBidiTests
+        "iOS/NostromoTV",  # TvOSSurfaceTests: scans this whole directory (the TV target) for senders
         "iOS/Nostromo/Views/HostedChatView.swift",  # ComposerDraftIsolationTests: source-scan guard
         "iOS/Nostromo/Views/HostedChatComposer.swift",  # ComposerDraftIsolationTests
     )
@@ -495,7 +496,10 @@ def _skippable_for(group, path):
             return True
         return path.startswith("iOS/") and path not in _MAC_READS_FROM_IOS
     if group == "kit":
-        return path.startswith(("macOS/", "iOS/")) and path not in _KIT_READS_FROM_APPS
+        return (
+            path.startswith(("macOS/", "iOS/"))
+            and not any(path == read or path.startswith(read + "/") for read in _KIT_READS_FROM_APPS)
+        )
     return path.startswith("macOS/") and path not in _IOS_READS_FROM_MAC
 
 
