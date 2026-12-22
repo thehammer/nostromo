@@ -228,7 +228,7 @@ public enum ServerMsg {
     /// with `approval_cards`).
     case sessionApprovalCard(tag: String, card: ApprovalCardWire)
     /// The primary's answer to a `client_diagnostics_report` (matched by `seq`).
-    case clientDiagnosticsResult(seq: UInt32, outcome: ClientDiagOutcome)
+    case clientDiagnosticsResult(seq: UInt32, outcome: DiagReportOutcome)
 
     case unknown
 }
@@ -1296,7 +1296,7 @@ extension ServerMsg {
         switch type_ {
         case "client_diagnostics_result":
             if let m = try? dec.decode(ClientDiagnosticsResultWrapper.self, from: data) {
-                return .clientDiagnosticsResult(seq: m.seq, outcome: ClientDiagOutcome(wire: m.outcome))
+                return .clientDiagnosticsResult(seq: m.seq, outcome: DiagReportOutcome(wire: m.outcome))
             }
 
         case "welcome":

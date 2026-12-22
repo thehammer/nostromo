@@ -5,7 +5,7 @@
 
 import Foundation
 
-public enum ClientDiagOutcome: String, Equatable, Sendable {
+public enum DiagReportOutcome: String, Equatable, Sendable {
     case stored
     case rateLimited = "rate_limited"
     case oversize
@@ -15,7 +15,7 @@ public enum ClientDiagOutcome: String, Equatable, Sendable {
     /// A word this build does not know.
     case unknown
 
-    init(wire: String) { self = ClientDiagOutcome(rawValue: wire) ?? .unknown }
+    init(wire: String) { self = DiagReportOutcome(rawValue: wire) ?? .unknown }
 }
 
 struct ClientDiagnosticsResultWrapper: Decodable {

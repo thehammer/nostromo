@@ -15,7 +15,7 @@ final class ClientDiagWireTests: XCTestCase {
 
     private func decode(_ json: String) -> ServerMsg { ServerMsg.decode(from: Data(json.utf8)) }
 
-    private func outcome(of json: String) -> ClientDiagOutcome? {
+    private func outcome(of json: String) -> DiagReportOutcome? {
         if case .clientDiagnosticsResult(_, let o) = decode(json) { return o }
         return nil
     }
@@ -36,7 +36,7 @@ final class ClientDiagWireTests: XCTestCase {
     }
 
     func testEveryKnownOutcomeDecodes() {
-        let expected: [(String, ClientDiagOutcome)] = [
+        let expected: [(String, DiagReportOutcome)] = [
             ("stored", .stored), ("rate_limited", .rateLimited), ("oversize", .oversize),
             ("invalid", .invalid), ("unsupported_schema", .unsupportedSchema), ("not_allowed", .notAllowed),
         ]

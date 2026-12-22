@@ -68,7 +68,7 @@ struct PerformanceSettingsView: View {
             Section {
                 Toggle("Share performance diagnostics with this Mac",
                        isOn: Binding(get: { diag.shareOn }, set: { diag.setShare($0) }))
-                    .disabled(diag.primaryTooOld)
+                    .disabled(diag.shareToggleDisabled)
                 Button("Send snapshot now") { diag.sendNow() }
                     .disabled(!diag.shareOn || !diag.featurePresent || !diag.connected)
                 if let line = PerformanceShareStatus.line(

@@ -18,7 +18,7 @@ public final class DiagSender {
 
     public struct LastOutcome: Equatable {
         public let seq: UInt32
-        public let outcome: ClientDiagOutcome
+        public let outcome: DiagReportOutcome
         public let atMs: UInt64
     }
 
@@ -35,7 +35,7 @@ public final class DiagSender {
         /// The daemon said `rate_limited`; the next periodic send waits.
         case busy
         /// The daemon refused the last report for another reason.
-        case rejected(ClientDiagOutcome)
+        case rejected(DiagReportOutcome)
     }
 
     public var shareEnabled = false
@@ -86,7 +86,7 @@ public final class DiagSender {
     }
 
     /// The daemon's answer. Ignored unless `seq` is the report still waiting for one.
-    public func handleResult(seq: UInt32, outcome: ClientDiagOutcome) {
+    public func handleResult(seq: UInt32, outcome: DiagReportOutcome) {
         guard let pending, pending.seq == seq else { return }
         let now = clock.nowMs
         self.pending = nil

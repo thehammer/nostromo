@@ -101,9 +101,10 @@ final class DiagController: ObservableObject {
         self.makeMetricKit = makeMetricKit
         self.frames = frames
         self.copier = pasteboard
-        isOn = defaults.bool(forKey: Self.defaultsKey)
+        let on = defaults.bool(forKey: Self.defaultsKey)
+        isOn = on
         // Sharing only ever runs with measuring on.
-        shareOn = isOn && defaults.bool(forKey: Self.shareDefaultsKey)
+        shareOn = on && defaults.bool(forKey: Self.shareDefaultsKey)
         sender.shareEnabled = shareOn
         hook.send = { [weak self] report in self?.dispatch(report) ?? false }
     }
@@ -126,6 +127,16 @@ final class DiagController: ObservableObject {
         sender.shareEnabled = on
         refreshStatus()
     }
+
+    /// The phone unpaired, was revoked, or paired a different Mac: the consent was for the old Mac, so sharing
+    /// goes off and the stored value is cleared. Measuring stays as the user left it.
+    func pairingEnded() {
+        setShare(false)
+        defaults.removeObject(forKey: Self.shareDefaultsKey)
+    }
+
+    /// The sharing switch is locked only while a too-old Mac holds it off; switching sharing off always works.
+    var shareToggleDisabled: Bool { primaryTooOld && !shareOn }
 
     func scenePhaseChanged(_ phase: ScenePhase) {
         sceneActive = phase == .active
@@ -174,7 +185,7 @@ final class DiagController: ObservableObject {
         return sent
     }
 
-    func handleResult(seq: UInt32, outcome: ClientDiagOutcome) {
+    func handleResult(seq: UInt32, outcome: DiagReportOutcome) {
         sender.handleResult(seq: seq, outcome: outcome)
         refreshStatus()
     }

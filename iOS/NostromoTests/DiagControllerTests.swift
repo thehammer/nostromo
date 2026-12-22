@@ -409,6 +409,31 @@ final class DiagControllerTests: XCTestCase {
         XCTAssertEqual(report.snapshot.device.model, "unknown")
     }
 
+    func testUnpairingOrChangingMacTurnsSharingOffAndClearsTheStoredChoice() {
+        let rig = Rig(); defer { rig.cleanUp() }
+        let c = rig.makeSharingController()
+        XCTAssertTrue(c.shareOn)
+        c.pairingEnded()
+        XCTAssertFalse(c.shareOn)
+        XCTAssertNil(rig.defaults.object(forKey: DiagController.shareDefaultsKey))
+        XCTAssertTrue(c.isOn, "measuring is left as the user set it")
+        XCTAssertFalse(rig.makeController().shareOn, "a relaunch does not bring sharing back")
+        XCTAssertFalse(c.sendNow())
+        XCTAssertEqual(rig.sentReports.count, 0)
+    }
+
+    func testTheSharingSwitchCanAlwaysBeTurnedOffButNotOnForATooOldMac() {
+        let rig = Rig(); defer { rig.cleanUp() }
+        let c = rig.makeSharingController()
+        c.updateLink(connected: true, featurePresent: false)
+        XCTAssertTrue(c.primaryTooOld)
+        XCTAssertFalse(c.shareToggleDisabled, "sharing is on, so the switch must work to turn it off")
+        c.setShare(false)
+        XCTAssertTrue(c.shareToggleDisabled, "off and the Mac is too old: cannot be turned on")
+        c.updateLink(connected: true, featurePresent: true)
+        XCTAssertFalse(c.shareToggleDisabled)
+    }
+
     func testAPrimaryThatLacksTheFeatureIsTooOldAndNothingIsSent() {
         let rig = Rig(); defer { rig.cleanUp() }
         let c = rig.makeSharingController()

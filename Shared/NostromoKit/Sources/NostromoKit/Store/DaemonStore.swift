@@ -417,7 +417,7 @@ public final class DaemonStore: ObservableObject {
     }
 
     /// Called with the primary's `client_diagnostics_result` (set by the app's diagnostics controller).
-    public var onClientDiagnosticsResult: ((UInt32, ClientDiagOutcome) -> Void)?
+    public var onClientDiagnosticsResult: ((UInt32, DiagReportOutcome) -> Void)?
 
     /// `Welcome.features` entry (`focus_activity_v1`) of a primary that puts the activity counters in
     /// `session_list_resp`.
@@ -1838,7 +1838,6 @@ extension DaemonStore {
         client.send(report)
     }
 
-    #if !os(tvOS)
     /// Sends a performance snapshot to the paired Mac. False (nothing sent) unless the primary announced
     /// `client_diagnostics_v1` and the app is connected.
     public func sendClientDiagnostics(_ report: ClientDiagnosticsReport) -> Bool {
@@ -1846,7 +1845,6 @@ extension DaemonStore {
         client.send(report)
         return true
     }
-    #endif
 
     /// What restoring `paneId`'s saved scroll position should do, given what
     /// the surface currently reports visible. Delegates the decision to
