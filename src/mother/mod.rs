@@ -13,8 +13,11 @@ pub mod broker_client;
 pub mod crew;
 pub mod decode;
 pub mod feed;
+pub mod history;
 pub mod notices;
 pub mod origin;
+pub mod plan_fingerprint;
+pub mod plan_sources;
 pub mod protocol;
 
 pub use feed::{JobsFeed, MotherSourceState};

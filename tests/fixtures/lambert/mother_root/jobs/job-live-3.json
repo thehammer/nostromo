@@ -1,0 +1,1 @@
+{"id":"job-live-3","title":"Escalated migration fix","repo":"demo","state":"failed","created_at":"2026-12-19T08:00:00Z","started_at":"2026-12-19T08:01:00Z","finished_at":"2026-12-19T08:40:00Z","plan_path":"/tmp/plans/migration.md","pr_url":null,"escalation_count":1}
