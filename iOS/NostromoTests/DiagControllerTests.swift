@@ -1,3 +1,4 @@
+// L5: the app target's own diagnostics types (UIKit pasteboard, display-link and scene-phase wiring).
 // The "Measure performance" switch and what runs because of it, driven through injected fakes: nothing
 // exists while it is off; the watchdog, sampler and MetricKit run when it is on; backgrounding stops the
 // foreground work; the watchdog never builds a backlog; the keystroke probe leaves the text alone; the

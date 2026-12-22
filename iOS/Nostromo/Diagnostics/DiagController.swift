@@ -52,7 +52,7 @@ final class DiagController: ObservableObject {
     private let makeSampler: () -> DiagRunnable
     private let makeMetricKit: () -> DiagRunnable
     private let frames: FrameSource
-    private let pasteboard: DiagPasteboard
+    private let copier: DiagPasteboard
 
     private var sceneActive = false
     private var measuring: [DiagRunnable] = []
@@ -68,7 +68,7 @@ final class DiagController: ObservableObject {
         self.makeSampler = makeSampler
         self.makeMetricKit = makeMetricKit
         self.frames = frames
-        self.pasteboard = pasteboard
+        self.copier = pasteboard
         isOn = defaults.bool(forKey: Self.defaultsKey)
     }
 
@@ -88,7 +88,7 @@ final class DiagController: ObservableObject {
     @discardableResult
     func copySnapshot() -> String {
         let text = snapshotText()
-        pasteboard.copy(text, expiresAfter: Self.pasteboardLifetime)
+        copier.copy(text, expiresAfter: Self.pasteboardLifetime)
         lastCopied = text
         return text
     }
@@ -132,19 +132,23 @@ final class DiagController: ObservableObject {
 
     private static func deviceIdentity() -> DiagIdentity {
         let info = Bundle.main.infoDictionary
-        #if targetEnvironment(simulator)
-        let model = DiagIdentity.simulatorModel
-        #else
         var uts = utsname()
         uname(&uts)
-        let model = withUnsafeBytes(of: &uts.machine) { String(cString: $0.bindMemory(to: CChar.self).baseAddress!) }
+        let machine = withUnsafeBytes(of: &uts.machine) { String(cString: $0.bindMemory(to: CChar.self).baseAddress!) }
+        #if targetEnvironment(simulator)
+        // The simulator's `machine` is the Mac's; the model it pretends to be is in the environment.
+        let model = DiagIdentity.simulatorModel
+        let hardware = ProcessInfo.processInfo.environment["SIMULATOR_MODEL_IDENTIFIER"] ?? machine
+        #else
+        let model = machine, hardware = machine
         #endif
+        let os = ProcessInfo.processInfo.operatingSystemVersion
         return DiagIdentity(
             appVersion: info?["CFBundleShortVersionString"] as? String ?? DiagIdentity.unknownValue,
             build: info?["CFBundleVersion"] as? String ?? DiagIdentity.unknownValue,
             buildIdentity: BuildIdentity.reported,
-            osFamily: UIDevice.current.userInterfaceIdiom == .pad ? "ipados" : "ios",
-            osVersion: UIDevice.current.systemVersion,
+            osFamily: hardware.hasPrefix("iPad") ? "ipados" : "ios",
+            osVersion: "\(os.majorVersion).\(os.minorVersion).\(os.patchVersion)",
             deviceModel: model)
     }
 }

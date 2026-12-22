@@ -1,3 +1,4 @@
+// L5: the app target's MetricKit receiver source (the file the no-call-stack check reads).
 // MetricKit's numbers become a summary through a pure mapping over primitives (no MetricKit types), and
 // the receiver never reads a call stack.
 
