@@ -2276,7 +2276,7 @@ class AppStore: ObservableObject {
         case .envPolicyState(let state):
             EnvAccessStore.shared.receive(policyState: state)
 
-        case .pong, .unknown:
+        case .pong, .unknown, .clientDiagnosticsResult:
             break
         }
     }
