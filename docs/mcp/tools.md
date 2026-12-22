@@ -1897,7 +1897,7 @@ daemon restarts.
     },
     "history": [{ "age_s": 342, "composer_p95_ms": 160, "hangs_100ms": 2, "thermal": "nominal" }]
   }],
-  "note": "Numbers only, held in memory on this Mac for about an hour; send a fresh one from the phone: Settings > Performance > Send snapshot now."
+  "note": "Numbers only, held in memory on this Mac for up to an hour; revoked or unpaired devices are never listed; send a fresh one from the phone: Settings > Performance > Send snapshot now."
 }
 ```
 

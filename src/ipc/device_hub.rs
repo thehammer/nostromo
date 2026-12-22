@@ -1017,6 +1017,7 @@ impl DeviceHub {
         // A re-pair revokes the old record, and its Act with it: tell the satellites.
         if let (true, Some(old)) = (redeemed.replaced, taken.matched_device.as_deref()) {
             self.act_changed(old, None);
+            self.client_diag().forget(old);
         }
         taken.notify_paired(&redeemed.name, redeemed.replaced);
         info!(device = %redeemed.device_id, kind = ?kind, replaced = redeemed.replaced, "device paired");

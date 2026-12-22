@@ -798,7 +798,7 @@ fn top_renders_json(renders: &[DiagRender]) -> Vec<Value> {
 pub const NOTE_NO_HUB: &str =
     "Client diagnostics are kept on the primary; this daemon has no device hub.";
 /// The note on every report from a primary.
-pub const NOTE: &str = "Numbers only, held in memory on this Mac for about an hour; send a fresh one from the phone: Settings > Performance > Send snapshot now.";
+pub const NOTE: &str = "Numbers only, held in memory on this Mac for up to an hour; revoked or unpaired devices are never listed; send a fresh one from the phone: Settings > Performance > Send snapshot now.";
 
 /// The value a daemon with no device hub returns: `devices: []` and [`NOTE_NO_HUB`].
 pub fn no_hub_json() -> Value {
@@ -1470,6 +1470,11 @@ mod tests {
         store.store("dev-a", tagged(1), t0);
         let at = |m: u64| report_json(&store, &kinds, &|_| true, None, false, t0 + secs(m * 60));
         assert_eq!(at(59)["devices"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            at(60)["devices"].as_array().unwrap().len(),
+            1,
+            "exactly an hour old is kept"
+        );
         assert!(at(61)["devices"].as_array().unwrap().is_empty());
         assert!(
             store.snapshots_of("dev-a").is_empty(),
