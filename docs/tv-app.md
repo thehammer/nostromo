@@ -63,8 +63,8 @@ Screen states:
 Polling and expiry:
 
 - The TV polls about once a second. A poll that fails without a verdict backs off: 1 s, 2 s, 5 s, then 10 s for
-  each further miss in a row; a good poll resets it. After 8 missed polls in a row it shows "Can't reach the
-  server".
+  each further miss in a row; a good poll resets it. After 8 missed polls in a row it shows "Couldn't reach
+  the server."
 - Expiry is local: the code ends as expired when the TV's clock passes the server's `expires_at_ms`, without
   another poll. The reply from `pair/start` carries no server time, so the deadline is the server's absolute
   time compared with the TV's clock: a TV clock more than the code's five minutes ahead shows every code as
