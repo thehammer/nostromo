@@ -112,6 +112,7 @@ const SHELL_WRITE_CLASSIFICATION: &[(&str, ShellWrite, &str)] = &[
     ("nostromo.ask_decision", Never, "asks the user a question"),
     ("nostromo.get_render_state", Never, "reads render state"),
     ("nostromo.get_daemon_diagnostics", Never, "reads latency figures"),
+    ("nostromo.get_client_diagnostics", Never, "reads a phone's performance numbers"),
     ("nostromo.tracker", Never, "edits a board file; a command item is text the user copies"),
 ];
 

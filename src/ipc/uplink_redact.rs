@@ -824,6 +824,9 @@ pub fn redact_for_uplink_metadata(
         // is carried on the metadata path.
         | ServerMsg::VisualData { .. }
         | ServerMsg::VisualUnavailable { .. }
+        // Client diagnostics never leave this Mac: both frames are local only.
+        | ServerMsg::ClientDiagnosticsResult { .. }
+        | ServerMsg::ClientDiagnosticsResp { .. }
         | ServerMsg::DeviceApprovalsState { .. }
         | ServerMsg::DeviceDecisionsState { .. }
         | ServerMsg::FocusDevicePresence { .. }

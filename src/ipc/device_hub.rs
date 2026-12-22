@@ -49,9 +49,16 @@ pub struct HubCell {
     decisions: Arc<super::device_decisions::DeviceDecisionsSwitch>,
     /// The Mac app's device-sharing verbs and state (see `sharing_hub`).
     sharing: OnceLock<Arc<super::sharing_hub::SharingHub>>,
+    /// Phones' and iPads' performance snapshots: in memory, one per daemon.
+    client_diag: Arc<super::client_diag::ClientDiagStore>,
 }
 
 impl HubCell {
+    /// The client diagnostics ring (`ipc::client_diag`).
+    pub fn client_diag(&self) -> &Arc<super::client_diag::ClientDiagStore> {
+        &self.client_diag
+    }
+
     /// The "Approvals from devices" switch.
     pub fn approvals(&self) -> &Arc<super::device_approvals::DeviceApprovalsSwitch> {
         &self.approvals

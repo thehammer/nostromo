@@ -1288,6 +1288,7 @@ async fn main() -> Result<()> {
 
             state.keep_awake = Some(keep_awake.clone());
             state.device_hub = Some(server.hub_slot());
+            state.client_diag = Some(server.client_diag());
             state.env_watcher = Some(Arc::clone(&env_watcher_status));
 
             // The session manager reads the same bridge registry the MCP server

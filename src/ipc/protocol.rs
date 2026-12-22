@@ -1464,6 +1464,12 @@ pub const FEATURE_DEVICE_READ_SAFE: &str = "device_read_safe_v1";
 /// while its primary's latest Welcome listed it (`docs/agent-visuals.md`).
 pub const FEATURE_AGENT_VISUALS: &str = "agent_visuals_v1";
 
+/// Advertised in `Welcome.features` by a primary (a daemon with a device hub)
+/// that takes `client_diagnostics_report` from a paired iPhone or iPad and
+/// answers it with `client_diagnostics_result`. A phone offers "Send snapshot
+/// now" only while its primary listed it (`docs/client-diagnostics.md`).
+pub const FEATURE_CLIENT_DIAGNOSTICS: &str = "client_diagnostics_v1";
+
 /// Advertised in `Welcome.features` by a primary whose TLS identity is loaded
 /// (`ipc::tls`), on every transport. A hint for UI only: a plaintext `Welcome`
 /// can be forged, so no client takes a pin from it, and it carries none.
@@ -2815,6 +2821,33 @@ pub enum ClientMsg {
         window_id: String,
         version: u64,
         errors: u32,
+    },
+
+    /// A paired iPhone's or iPad's numbers-only performance snapshot (client
+    /// diagnostics C1). Fire-and-forget on the wire: the only reply is
+    /// `ClientDiagnosticsResult` to this connection. Taken from
+    /// `(PeerTrust::Paired, Some(device_id))` only, by `client_diag::dispatch`;
+    /// every other peer is refused by `network_policy` / `satellite_allowed`, or
+    /// told `not_allowed`. There is no `host` and no device field: the device id
+    /// is the connection's, never the frame's. Decoding is lenient (unknown keys
+    /// are discarded), then the snapshot is validated; see `ipc::client_diag`.
+    ClientDiagnosticsReport {
+        #[serde(default)]
+        seq: u32,
+        #[serde(default)]
+        // Boxed: the snapshot (~430 bytes) would otherwise size every `ClientMsg`
+        // (clippy::large_enum_variant). The wire JSON is the same.
+        snapshot: Box<crate::ipc::client_diag::ClientDiagSnapshot>,
+    },
+
+    /// Read the stored client diagnostics (C3). Local peers only (the Mac app
+    /// and the operator's CLI); answered with `ClientDiagnosticsResp`.
+    ClientDiagnosticsGet {
+        request_id: String,
+        #[serde(default)]
+        device: Option<String>,
+        #[serde(default)]
+        history: bool,
     },
 
     // ── Teri/Fred work views (refused over TCP) ──────────────────────────────
@@ -6241,6 +6274,18 @@ pub enum ServerMsg {
         visual_id: String,
         show_id: String,
         reason: crate::ipc::visual_wire::VisualUnavailableReason,
+    },
+    /// The answer to one `ClientDiagnosticsReport`, to that connection only
+    /// (client diagnostics C2). `LocalOnly`: never uplinked.
+    ClientDiagnosticsResult {
+        seq: u32,
+        outcome: crate::ipc::client_diag::ClientDiagOutcome,
+    },
+    /// The answer to `ClientDiagnosticsGet` (C3): `report` is the value
+    /// `nostromo.get_client_diagnostics` returns. `LocalOnly`.
+    ClientDiagnosticsResp {
+        request_id: String,
+        report: serde_json::Value,
     },
 }
 

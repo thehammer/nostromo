@@ -684,3 +684,8 @@ error. `main.swift` also ignores SIGPIPE process-wide as a backstop. `SigPipePol
 `socket(`/`accept(` in the app without the helper and on a `main.swift` that does not start with the ignore. A child
 that starts a long-lived process tree (`mother daemon start`) is spawned with SIGPIPE back at its default
 (`ProcessRunner.runCapturingStdoutRestoringSIGPIPE`), because an ignored disposition survives `exec`.
+
+## Client performance snapshots
+
+A paired iPhone or iPad can send a numbers-only performance snapshot to the primary, read with
+`nostromo.get_client_diagnostics` and `nostromo diag client`: see [client-diagnostics.md](client-diagnostics.md).

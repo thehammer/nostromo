@@ -591,6 +591,11 @@ impl Server {
         self.hub.decisions()
     }
 
+    /// The client diagnostics ring (one per daemon, in memory).
+    pub fn client_diag(&self) -> Arc<super::client_diag::ClientDiagStore> {
+        Arc::clone(self.hub.client_diag())
+    }
+
     /// The device-admin slot, so the daemon's diagnostics can read the relay's
     /// counters once it is wired.
     pub fn hub_slot(&self) -> HubSlot {
@@ -1539,6 +1544,8 @@ where
         // Only a primary relays a picture: it understands `note_kind: "visual"`,
         // routes `visual_show` and re-checks every `visual_data`.
         features.push(super::protocol::FEATURE_AGENT_VISUALS.to_string());
+        // Only a primary keeps phones' performance snapshots.
+        features.push(super::protocol::FEATURE_CLIENT_DIAGNOSTICS.to_string());
         // A primary that answers a decision of its own sessions says so, and
         // names itself, to a network peer: the `host` the phone signs for.
         if let Some(name) = h.act_router().local_host() {
@@ -2858,6 +2865,41 @@ where
                             );
                             continue;
                         }
+                        // Client diagnostics: a paired iPhone's or iPad's snapshot is
+                        // judged and stored under the connection's own device id; the
+                        // Mac app and the operator's CLI read it and get `not_allowed`
+                        // for a report. Any other peer meets its refusal below.
+                        if matches!(
+                            msg,
+                            ClientMsg::ClientDiagnosticsReport { .. }
+                                | ClientMsg::ClientDiagnosticsGet { .. }
+                        ) {
+                            let store = hub.client_diag();
+                            let registry = hub.get().map(|h| h.registry());
+                            let now = std::time::Instant::now();
+                            let handled = match origin.ws_device() {
+                                Some(_) => crate::ipc::client_diag::dispatch(
+                                    &msg,
+                                    trust,
+                                    origin.ws_device(),
+                                    registry.map(|r| &**r),
+                                    store,
+                                    &targeted_tx,
+                                    now,
+                                ),
+                                None => crate::ipc::client_diag::handle_local(
+                                    &msg,
+                                    trust,
+                                    registry.map(|r| &**r),
+                                    store,
+                                    &targeted_tx,
+                                    now,
+                                ),
+                            };
+                            if handled == Dispatched::Handled {
+                                continue;
+                            }
+                        }
                         // A paired device's report of the interface version it drew
                         // (A2UI Observe), recorded under its own device id; outside Act.
                         // Guarded first so no other frame takes the session lock here.
@@ -3550,7 +3592,17 @@ pub(super) fn targeted_outbound(
             msg,
             ServerMsg::VisualData { .. } | ServerMsg::VisualUnavailable { .. }
         );
-    if is_card_for_device || is_watch_pair_outcome || is_visual_for_device {
+    // The answer to a paired device's own `client_diagnostics_report`: a class
+    // of `LocalOnly` (never broadcast, never uplinked), written only to the
+    // connection that reported, because `client_diag::dispatch` put it on that
+    // connection's own targeted queue.
+    let is_diag_result_for_device =
+        trust == PeerTrust::Paired && matches!(msg, ServerMsg::ClientDiagnosticsResult { .. });
+    if is_card_for_device
+        || is_watch_pair_outcome
+        || is_visual_for_device
+        || is_diag_result_for_device
+    {
         Some(msg)
     } else {
         outbound(trust, msg, sensitive)
@@ -4915,6 +4967,10 @@ fn handle_client_msg(
                 std::time::Instant::now(),
             );
         }
+
+        // Client diagnostics: taken by the pre-dispatch hook (it needs the
+        // device hub). A peer that gets here was refused above or answered there.
+        ClientMsg::ClientDiagnosticsReport { .. } | ClientMsg::ClientDiagnosticsGet { .. } => {}
 
         // ── Teri/Fred work views (local peers only; network refused above) ───
         ClientMsg::WorkDetailRequest {
