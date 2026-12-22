@@ -21,6 +21,17 @@ every path (a rule pinned by a test), `may_hold_act = false`, `read_only = true`
 no approval cards. Its transport is `TvHttp`: its token is accepted only on
 `/v1/tv/wall` and `/v1/tv/unpair`.
 
+### Discovery
+
+The primary advertises Bonjour `_nostromo._tcp` with a TXT record
+`device_port=<port>`: the port of the device listener (`ws_addr`), which serves
+the `/v1/tv/*` routes over TLS on that same port. It is a port number only and
+carries nothing else. It is absent when the device listener is off or failed to
+bind, and a satellite advertises nothing. Daemons older than this change lack
+the key, so a TV falls back to 47101. The service's own SRV port is the local
+IPC TCP port, not the device port. A LAN-visible port number is no new exposure:
+the pairing routes are rate-limited and need the operator's approval.
+
 ## T1. Transport
 
 HTTPS to the primary's device listener, same port as the phone's `wss://` and the
