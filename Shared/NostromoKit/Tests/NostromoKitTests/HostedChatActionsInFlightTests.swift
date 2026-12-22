@@ -476,6 +476,22 @@ final class HostedChatActionsInFlightTests: XCTestCase {
         await actEventually("the answer goes out") { setup.actions.answerProgress[self.question] != nil }
     }
 
+    func testAnAnswerThatEndsWithoutAResultTellsTheViewItIsNoLongerInFlight() async throws {
+        let setup = await makeSetup(hasCredential: false)   // no device id: signing throws
+        await setup.rig.unlock()
+        var told = 0
+        let watch = setup.actions.objectWillChange.sink { _ in told += 1 }
+        defer { withExtendedLifetime(watch) {} }
+
+        XCTAssertEqual(setup.actions.answer(question: question, option: sqlite), .started)
+        XCTAssertTrue(setup.actions.answerInFlight(question))
+        let atTap = told
+
+        await actEventually("the answer ends") { !setup.actions.answerInFlight(self.question) }
+        XCTAssertGreaterThan(told, atTap, "the card compares a snapshot, so it must hear the answer ended")
+        XCTAssertNil(setup.actions.answerProgress[question])
+    }
+
     func testAnAnswerDroppedBecauseTheSessionWasLockedIsNoLongerInFlight() async throws {
         let setup = await makeSetup()
         await answerHeld(setup, question, sqlite)

@@ -31,10 +31,9 @@ public enum ConversationScroll {
         public var lastTurnBlockCount: Int
         public var stallCount: Int
         public var messageCount: Int
-        /// Changes with every published change of the turns (the hosted chat's `turnsVersion`), so the
-        /// one scroll keyed on the tail also follows a change that adds no counted block (a turn that
-        /// completes, a background agent's row that grows). Never content by itself: `appended` and
-        /// `showsDot` ignore it.
+        /// The hosted chat's `turnsVersion`: changes with every publish, so the scroll keyed on the tail
+        /// follows changes that add no counted block (a turn completing, a background agent's row growing).
+        /// Never content by itself: `appended` and `showsDot` ignore it.
         public var contentVersion: Int
 
         public init(turnCount: Int, lastTurnId: String?, lastTurnBlockCount: Int, stallCount: Int, messageCount: Int,
@@ -49,7 +48,7 @@ public enum ConversationScroll {
     }
 
     /// True when `new` has content `old` did not: a new turn, a new block in the same last turn, a new
-    /// approval card, or a new message. A status-only change (same tail but for `contentVersion`) is not content.
+    /// approval card, or a new message. A status-only change is not content, nor is a new `contentVersion` alone.
     public static func appended(from old: Tail, to new: Tail) -> Bool {
         if new.turnCount > old.turnCount { return true }
         if new.turnCount == old.turnCount, new.lastTurnId == old.lastTurnId,

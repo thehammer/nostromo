@@ -140,8 +140,9 @@ coming back restarts them. Turning it off and on again starts a fresh window.
   than one outstanding) and records how long it waited.
 - *Redraws*: body runs per view, with the busiest second (`peak_per_s`). One line at the top of each view's
   `body` (`let _ = DiagProbe.render(.composer)`), for the views in S7. `transcript_rows` counts each row
-  inside the chat's `ForEach`, so it is a row count, not a chat count; the chat compares its rows first, so a
-  row is built only when its turn changed. `turn_card` counts `TurnCard` bodies that actually ran (both
+  inside the chat's `ForEach`, so it is a row count, not a chat count: when any row changes it counts every
+  row in the list. The rows are compared before they are drawn, so `turn_card` is the one that shows how
+  many rows were actually rebuilt. `turn_card` counts `TurnCard` bodies that actually ran (both
   transcripts). `chat_turns_changed` is not a view: it counts each time the hosted chat published its turns,
   which happens at most once per 100 ms however many deltas arrive.
 - *Thermal state, Low Power Mode, memory*: sampled once a second.

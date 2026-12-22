@@ -160,8 +160,12 @@ public final class HostedChatActions: ObservableObject {
     private let drafts: ActDraftStore?
     private var connected: Bool
     private var cancellables = Set<AnyCancellable>()
-    /// Questions whose answer is between the tap and its transmit (or drop).
-    private var answersInFlight: Set<QuestionKey> = []
+    /// Questions whose answer is between the tap and its transmit (or drop). Announced like a published
+    /// property: a question card compares a snapshot of it, so an answer that ends without a result must
+    /// still redraw the card off "Sending…".
+    private var answersInFlight: Set<QuestionKey> = [] {
+        willSet { objectWillChange.send() }
+    }
     private var retired = false
     /// The pictures of each message that may still be retried (or that went back to the tray while
     /// it can be), by action id. Dropped as soon as the message cannot be retried.

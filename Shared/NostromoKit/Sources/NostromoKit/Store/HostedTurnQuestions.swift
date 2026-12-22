@@ -34,8 +34,8 @@ public struct HostedTurnQuestions: Equatable {
         self.states = ownStates
         self.progress = ownProgress
         self.inFlight = ownInFlight
-        self.canAnswer = keys.isEmpty ? false : canAnswer
-        self.unlocking = keys.isEmpty ? false : unlocking
+        self.canAnswer = !keys.isEmpty && canAnswer
+        self.unlocking = !keys.isEmpty && unlocking
     }
 }
 

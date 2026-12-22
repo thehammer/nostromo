@@ -246,9 +246,9 @@ private struct HostedChatContent: View, Equatable {
         }
         .onChange(of: SessionSeenReporter.Inputs(sceneActive: scenePhase == .active,
                                                   coverUp: seenCoverUp || !shown,
-                                                  contentLive: chat.phase == .live), initial: true) { _, inputs in
+                                                  contentLive: chat.phase == .live), initial: true) { _, seenInputs in
             seen.follow(store.sessionActivity, key: SessionKey(host: host, tag: tag))
-            seen.inputs = inputs
+            seen.inputs = seenInputs
         }
     }
 
@@ -546,8 +546,7 @@ private struct HostedChatContent: View, Equatable {
         return ScrollViewReader { proxy in
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
-                    // Compared before it is drawn: rebuilt only when a turn (or its questions, the mode or the
-                    // device name) changed, never for a stall, a message, the Latest button or the keyboard.
+                    // Redrawn only when a turn, its questions, the mode or the device name changed.
                     TranscriptTurns(host: host, rows: turnRows)
                         .equatable()
                     ForEach(OutgoingRow.visible(actions.messages, turns: chat.turns,

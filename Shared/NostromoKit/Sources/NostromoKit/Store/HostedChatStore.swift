@@ -147,6 +147,9 @@ public final class HostedChatStore: ObservableObject {
     private var pendingUpdated: Date?
     /// The one scheduled publish, while deltas wait for it.
     private var publishTimer: AnyCancellable?
+    /// Set before asking the scheduler, so a scheduler that runs the publish at once cannot leave a
+    /// stale `publishTimer` that blocks every later publish.
+    private var publishScheduled = false
 
     private var connected: Bool
     private var hostPresent: Bool
@@ -473,6 +476,7 @@ public final class HostedChatStore: ObservableObject {
     private func publishTurnsNow(_ new: [DaemonTurn]) {
         publishTimer?.cancel()
         publishTimer = nil
+        publishScheduled = false
         pendingUpdated = nil
         liveTurns = new
         turns = new
@@ -481,11 +485,13 @@ public final class HostedChatStore: ObservableObject {
     /// The first change after a publish asks for one publish `publishInterval` later; the changes that
     /// follow inside that interval ride along with it.
     private func schedulePublish() {
-        guard publishTimer == nil else { return }
+        guard !publishScheduled else { return }
+        publishScheduled = true
         publishTimer = schedule(Self.publishInterval) { [weak self] in self?.publishPending() }
     }
 
     private func publishPending() {
+        publishScheduled = false
         publishTimer = nil
         if liveTurns != turns { turns = liveTurns }
         if let pendingUpdated {

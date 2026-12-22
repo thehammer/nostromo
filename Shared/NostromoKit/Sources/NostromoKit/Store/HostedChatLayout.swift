@@ -148,7 +148,7 @@ public struct HostedChatLayout {
         for (t, turn) in held.enumerated() {
             let fed = kept[t] + moved[t].map { (index: nil, block: $0) }
             let key = TurnInputs(turn: turn, fedIndices: fed.map(\.index), fedBlocks: fed.map(\.block), host: host,
-                                 wake: wake, agentIds: context.agentIds,
+                                 wake: context.wake, agentIds: context.agentIds,
                                  beforeCompaction: t < context.lastCompaction)
             if let previous, let j = previousAt[turn.id], previous.inputs[j] == key {
                 built.append(previous.turns[j])
