@@ -69,6 +69,7 @@ SECURER = "Transport/DeviceSecurer.swift"
 CLIENT_MSG = "Wire/ClientMsg.swift"
 WS_CLIENT = "Transport/WebSocketClient.swift"
 KEY_PROBE = "Transport/ServerKeyProbe.swift"
+TV_HTTP = "Transport/TvHttpClient.swift"
 NETWORK_CLIENT = "Transport/NetworkClient.swift"
 CONNECTION_STATE = "Transport/ConnectionState.swift"
 PAIRING_VIEW = "iOS/Nostromo/Views/Pairing/PairingFlowView.swift"
@@ -86,6 +87,7 @@ ROTATE_ALLOWED = {CLIENT_MSG, SECURER}
 RAW_SOCKET_ALLOWED = {
     CHANNEL: "the pinned/pinless device channel; decides scheme and pin together",
     KEY_PROBE: "probe mode: reads the server's key and sends nothing",
+    TV_HTTP: "the Apple TV's HTTPS POST: always https, first-use capture or the pinned delegate, never plaintext",
     NETWORK_CLIENT: "the legacy TCP 47100 client, out of scope for TLS",
     CONNECTION_STATE: "NWLocalNetworkProbe: a TCP connect that sends nothing",
 }
