@@ -40,6 +40,26 @@ enum Command {
     /// The environment policy: hash a launcher, or check the policy file.
     #[command(subcommand)]
     Policy(Policy),
+    /// Performance numbers the daemon holds (in memory only).
+    #[command(subcommand)]
+    Diag(Diag),
+}
+
+#[derive(Subcommand)]
+enum Diag {
+    /// The latest numbers-only performance snapshot from each paired iPhone or
+    /// iPad, with verdicts (docs/client-diagnostics.md). Exits 1 on a satellite.
+    Client {
+        /// Only this device id.
+        #[arg(long)]
+        device: Option<String>,
+        /// Also the older snapshots, newest first.
+        #[arg(long)]
+        history: bool,
+        /// Print the value `nostromo.get_client_diagnostics` returns.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -271,6 +291,7 @@ async fn main() {
         Some(Command::Tls(tls)) => run_tls(tls),
         Some(Command::Tunnel(tunnel)) => run_tunnel(tunnel).await,
         Some(Command::Policy(policy)) => run_policy(policy),
+        Some(Command::Diag(diag)) => run_diag(diag).await,
         None => {
             use clap::CommandFactory;
             let _ = Cli::command().print_help();
@@ -430,6 +451,17 @@ fn satellite_host(config: &nostromo::config::Config) -> anyhow::Result<String> {
             ))
         }
     })
+}
+
+async fn run_diag(diag: Diag) -> anyhow::Result<i32> {
+    let Diag::Client {
+        device,
+        history,
+        json,
+    } = diag;
+    let client = device_cli::connect().await?;
+    let report = device_cli::client_diagnostics(&client, device, history).await?;
+    device_cli::print_client_diagnostics(&report, json, &mut std::io::stdout())
 }
 
 async fn run_push(push: Push) -> anyhow::Result<i32> {

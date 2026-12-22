@@ -645,6 +645,9 @@ async fn main() -> Result<()> {
     }
     // The device registry, when this primary serves one (keep-awake reads it).
     let mut device_registry: Option<Arc<nostromo::ipc::devices::DeviceRegistry>> = None;
+    // Port the device listener is bound and serving on (TLS shares it); `None`
+    // when it is off, a satellite, or failed to bind. Advertised via mDNS.
+    let mut device_port: Option<u16> = None;
     match config.ws_listen_addr() {
         // A satellite has no registry to serve: its uplink goes out, and its
         // local clients' device verbs are relayed to the primary.
@@ -665,6 +668,7 @@ async fn main() -> Result<()> {
                 Ok(setup) => {
                     info!(addr = %setup.bound, pair_host = %setup.pair_host, "IPC WebSocket listener bound");
                     device_registry = Some(Arc::clone(setup.hub.registry()));
+                    device_port = Some(setup.bound.port());
                     // TLS on the same port, with the daemon's pinned key. A key
                     // that cannot be used turns TLS off (never a new key).
                     let tls_dir = nostromo::ipc::tls::default_tls_dir();
@@ -755,10 +759,11 @@ async fn main() -> Result<()> {
         info!("satellite mode: no mDNS advertising");
         None
     } else {
-        match mdns::advertise(bound_tcp_addr.port()) {
+        match mdns::advertise(bound_tcp_addr.port(), device_port) {
             Ok(guard) => {
                 info!(
                     port = bound_tcp_addr.port(),
+                    ?device_port,
                     "mDNS advertising started (_nostromo._tcp.local.)"
                 );
                 Some(guard)
@@ -1283,6 +1288,7 @@ async fn main() -> Result<()> {
 
             state.keep_awake = Some(keep_awake.clone());
             state.device_hub = Some(server.hub_slot());
+            state.client_diag = Some(server.client_diag());
             state.env_watcher = Some(Arc::clone(&env_watcher_status));
 
             // The session manager reads the same bridge registry the MCP server

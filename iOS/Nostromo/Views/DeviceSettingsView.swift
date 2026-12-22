@@ -36,6 +36,7 @@ struct DeviceSettingsView: View {
                     LabeledContent("Name", value: session.credential?.name ?? "")
                     Text(BuildIdentity.reported.displayLine).foregroundStyle(.secondary).textSelection(.enabled)
                     Text(PairingCopy.notShared).foregroundStyle(.secondary)
+                    NavigationLink("Performance") { PerformanceSettingsView() }
                 }
                 if let actStore = session.store?.deviceActStore {
                     SendingSettingsSection(actStore: actStore)

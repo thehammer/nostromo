@@ -254,6 +254,10 @@ pub struct McpSharedState {
     /// `nostromo.get_daemon_diagnostics` (a number only).
     pub device_hub: Option<crate::ipc::device_hub::HubSlot>,
 
+    /// The client diagnostics ring (`nostromo.get_client_diagnostics`); `None`
+    /// on a state that has no daemon behind it.
+    pub client_diag: Option<Arc<crate::ipc::client_diag::ClientDiagStore>>,
+
     /// What the tunnel watcher does now (`nostromo.get_daemon_diagnostics`
     /// reports it as `env_access_watcher`: closed words only).
     pub env_watcher: Option<EnvWatcherStatusSource>,
@@ -380,6 +384,7 @@ impl McpSharedState {
             perri_queue_rx,
             keep_awake: None,
             device_hub: None,
+            client_diag: None,
             env_watcher: None,
             perri_pr_rx,
             perri_pr_tx: None,

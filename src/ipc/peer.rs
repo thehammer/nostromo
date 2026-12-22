@@ -1160,6 +1160,12 @@ pub fn classify_server_msg(msg: &ServerMsg) -> ServerClass<'_> {
         ServerMsg::DeviceApprovalsState { .. } | ServerMsg::DeviceDecisionsState { .. } => {
             ServerClass::LocalOnly
         }
+        // Client diagnostics: the result goes to the one paired phone that
+        // reported, the response to the local asker; neither is ever broadcast
+        // or uplinked.
+        ServerMsg::ClientDiagnosticsResult { .. } | ServerMsg::ClientDiagnosticsResp { .. } => {
+            ServerClass::LocalOnly
+        }
         // How many permission requests a focus has held for a human: the count
         // and nothing else. A network peer gets it for a non-sensitive focus only.
         ServerMsg::ApprovalPending { tag, .. } => ServerClass::Focus(tag),
@@ -2106,7 +2112,12 @@ pub fn network_policy(msg: &ClientMsg) -> NetworkPolicy {
         // starts, answers, sends and injects nothing and changes only that
         // device's own render-state rows. Not in the `Allowed` list: that list
         // is any network peer, including an unauthenticated TCP one.
-        | ClientMsg::DescribedInterfaceDrawn { .. } => NetworkPolicy::Refused,
+        | ClientMsg::DescribedInterfaceDrawn { .. }
+        // A paired iPhone's or iPad's numbers-only performance snapshot, taken
+        // by `client_diag::dispatch` for `(Paired, Some(device_id))` only, and
+        // the local read of what was stored: neither is a network verb.
+        | ClientMsg::ClientDiagnosticsReport { .. }
+        | ClientMsg::ClientDiagnosticsGet { .. } => NetworkPolicy::Refused,
     }
 }
 
@@ -2305,7 +2316,10 @@ pub fn targets_sensitive_session(msg: &ClientMsg, tags: &SensitiveTags) -> bool 
         | ClientMsg::PerriQueueAct { .. }
         | ClientMsg::PerriQueueHistory { .. }
         | ClientMsg::PerriHiddenWrite { .. }
-        | ClientMsg::PerriHiddenHistory { .. } => false,
+        | ClientMsg::PerriHiddenHistory { .. }
+        // Name a device, never a session or focus.
+        | ClientMsg::ClientDiagnosticsReport { .. }
+        | ClientMsg::ClientDiagnosticsGet { .. } => false,
     }
 }
 
@@ -4125,6 +4139,15 @@ mod tests {
                 version: 1,
                 errors: 0,
             },
+            ClientMsg::ClientDiagnosticsReport {
+                seq: 1,
+                snapshot: Default::default(),
+            },
+            ClientMsg::ClientDiagnosticsGet {
+                request_id: "r".into(),
+                device: None,
+                history: false,
+            },
             ClientMsg::StandupDayRequest {
                 request_id: "r".into(),
                 date: "2026-12-02".into(),
@@ -4833,7 +4856,7 @@ mod tests {
     /// number, bump this, and add a fixture to `every_client_msg()`; the test below fails
     /// otherwise, so a verb can't be added to the Allowed arm of `network_policy` without the
     /// fixture list (and so the exactness test) covering it.
-    const CLIENT_MSG_VARIANTS: usize = 163;
+    const CLIENT_MSG_VARIANTS: usize = 165;
 
     /// Wildcard-free: a new `ClientMsg` variant does not compile until it gets an ordinal.
     fn ordinal(msg: &ClientMsg) -> usize {
@@ -5004,6 +5027,8 @@ mod tests {
             ClientMsg::DeviceTvDeny { .. } => 160,
             ClientMsg::DeviceTvSetLevel { .. } => 161,
             ClientMsg::DeviceTvProfile { .. } => 162,
+            ClientMsg::ClientDiagnosticsReport { .. } => 163,
+            ClientMsg::ClientDiagnosticsGet { .. } => 164,
         }
     }
 
@@ -5074,8 +5099,9 @@ mod tests {
         // 158 with `VisualShow` (agent visuals V-S1), a paired iPhone or iPad's alone.
         // 161 with the three Apple TV pairing verbs (local admin clients only).
         // 163 with the two Apple TV profile verbs (local admin clients only).
-        assert_eq!(CLIENT_MSG_VARIANTS, 163);
-        assert_eq!(every_client_msg().len(), 163);
+        // 165 with the two client diagnostics verbs (a paired iPhone or iPad's report, a local read).
+        assert_eq!(CLIENT_MSG_VARIANTS, 165);
+        assert_eq!(every_client_msg().len(), 165);
     }
 
     #[test]
@@ -5102,6 +5128,67 @@ mod tests {
         };
         assert_eq!(network_policy(&shape), NetworkPolicy::Refused);
         assert!(!satellite_allowed(&shape));
+    }
+
+    fn client_diag_verbs() -> [ClientMsg; 2] {
+        [
+            ClientMsg::ClientDiagnosticsReport {
+                seq: 1,
+                snapshot: Default::default(),
+            },
+            ClientMsg::ClientDiagnosticsGet {
+                request_id: "r".into(),
+                device: None,
+                history: false,
+            },
+        ]
+    }
+
+    #[test]
+    fn the_client_diagnostics_verbs_are_never_a_network_or_satellite_verb() {
+        for msg in client_diag_verbs() {
+            assert_eq!(network_policy(&msg), NetworkPolicy::Refused, "{msg:?}");
+            assert!(!satellite_allowed(&msg), "{msg:?}");
+            // They name a device, never a session or a focus.
+            let tags = SensitiveTags::default();
+            tags.mark_tag("x1");
+            assert!(!targets_sensitive_session(&msg, &tags), "{msg:?}");
+        }
+    }
+
+    #[test]
+    fn an_apple_tv_or_an_unknown_kind_is_refused_both_client_diagnostics_verbs() {
+        use crate::ipc::devices::DeviceKind;
+        for kind in [DeviceKind::AppleTv, DeviceKind::Unknown] {
+            for msg in client_diag_verbs() {
+                assert!(!kind_allows(kind, &msg), "{kind:?} may not send {msg:?}");
+            }
+        }
+        // Bites: a phone and an iPad are not refused here (the report is theirs to send).
+        for kind in [DeviceKind::Iphone, DeviceKind::Ipad] {
+            for msg in client_diag_verbs() {
+                assert!(kind_allows(kind, &msg), "{kind:?} may send {msg:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_client_diagnostics_answers_are_local_only() {
+        let result = ServerMsg::ClientDiagnosticsResult {
+            seq: 1,
+            outcome: crate::ipc::client_diag::ClientDiagOutcome::Stored,
+        };
+        let resp = ServerMsg::ClientDiagnosticsResp {
+            request_id: "r".into(),
+            report: serde_json::json!({"devices": []}),
+        };
+        for msg in [&result, &resp] {
+            assert_eq!(classify_server_msg(msg), ServerClass::LocalOnly, "{msg:?}");
+            assert!(
+                !may_receive(PeerTrust::Tcp, msg, &SensitiveTags::default()),
+                "{msg:?}"
+            );
+        }
     }
 
     #[test]

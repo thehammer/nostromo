@@ -874,3 +874,20 @@ required check.
 
 If the target stops earning its keep (no L5 file for a release or two, or L5
 tests that pass without iOS), delete it: this layer is meant to stay small.
+
+## Performance diagnostics (hand check)
+
+Counts and timings only; run on a real phone (the Simulator's numbers say little about the phone).
+
+1. Install a build (Xcode run or TestFlight). Settings ▸ This iPhone ▸ Performance shows the switch off.
+2. Turn on "Measure performance". The footer says counts and timings only.
+3. In a busy chat, type a long message for about a minute.
+4. Open Settings ▸ Performance. Check that the summary moves: composer p95 is a number, and the two busiest views
+   are listed.
+5. Tap **Copy snapshot**, open "Show what is copied", then paste on the Mac (Universal Clipboard) into a Claude
+   session. The pasted text equals the text shown, and contains numbers and fixed words only: nothing from the
+   chat, and no `<host>`, `<project>` or `<session>` names.
+6. Record, in numbers only, whether `chat_content` `peak_per_s` follows the keystroke rate (this confirms or rules
+   out H1: a keystroke re-running the chat body).
+7. Send the app to the background for a minute and return: `foreground_s` did not grow while away. Tap **Reset**:
+   the counts return to zero. Turn the switch off: the summary and the buttons go away.

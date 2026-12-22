@@ -36,6 +36,7 @@ struct HostedChatComposer: View {
     @State private var attachNotice: String?
 
     var body: some View {
+        let _ = DiagProbe.render(.composer)
         let sendEnabled = ComposerRules.sendEnabled(draft: draft.text,
                                                     hasImages: !actions.imageTray.isEmpty,
                                                     picturesSendable: actions.trayProblem == nil,
@@ -49,7 +50,7 @@ struct HostedChatComposer: View {
             HStack(alignment: .bottom, spacing: 8) {
                 ComposerAttachButton(actions: actions, hostEgress: hostEgress, notice: $attachNotice)
                     .disabled(suspended)
-                TextField("Message", text: $draft.text, axis: .vertical)
+                TextField("Message", text: DiagProbe.keystrokeBinding($draft.text), axis: .vertical)
                     .lineLimit(1...6)
                     .textFieldStyle(.roundedBorder)
                     .focused($focused)

@@ -104,6 +104,14 @@
 		TV1000000000000000000012 /* PairingCodeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = TV1000000000000000000002 /* PairingCodeView.swift */; };
 		TV1000000000000000000013 /* NotPairedView.swift in Sources */ = {isa = PBXBuildFile; fileRef = TV1000000000000000000003 /* NotPairedView.swift */; };
 		TV1000000000000000000014 /* TvSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = TV1000000000000000000004 /* TvSettingsView.swift */; };
+		CD2000000000000000000003 /* DiagProbe.swift in Sources */ = {isa = PBXBuildFile; fileRef = CD2000000000000000000002 /* DiagProbe.swift */; };
+		CD2000000000000000000005 /* MainThreadWatchdog.swift in Sources */ = {isa = PBXBuildFile; fileRef = CD2000000000000000000004 /* MainThreadWatchdog.swift */; };
+		CD2000000000000000000007 /* PhoneStateSampler.swift in Sources */ = {isa = PBXBuildFile; fileRef = CD2000000000000000000006 /* PhoneStateSampler.swift */; };
+		CD2000000000000000000009 /* MetricKitReceiver.swift in Sources */ = {isa = PBXBuildFile; fileRef = CD2000000000000000000008 /* MetricKitReceiver.swift */; };
+		CD200000000000000000000B /* DiagController.swift in Sources */ = {isa = PBXBuildFile; fileRef = CD200000000000000000000A /* DiagController.swift */; };
+		CD200000000000000000000D /* PerformanceSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = CD200000000000000000000C /* PerformanceSettingsView.swift */; };
+		CD200000000000000000000F /* DiagControllerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = CD200000000000000000000E /* DiagControllerTests.swift */; };
+		CD2000000000000000000011 /* MetricKitMappingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = CD2000000000000000000010 /* MetricKitMappingTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -241,6 +249,14 @@
 		TV1000000000000000000002 /* PairingCodeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PairingCodeView.swift; sourceTree = "<group>"; };
 		TV1000000000000000000003 /* NotPairedView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotPairedView.swift; sourceTree = "<group>"; };
 		TV1000000000000000000004 /* TvSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TvSettingsView.swift; sourceTree = "<group>"; };
+		CD2000000000000000000002 /* DiagProbe.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DiagProbe.swift; sourceTree = "<group>"; };
+		CD2000000000000000000004 /* MainThreadWatchdog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MainThreadWatchdog.swift; sourceTree = "<group>"; };
+		CD2000000000000000000006 /* PhoneStateSampler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneStateSampler.swift; sourceTree = "<group>"; };
+		CD2000000000000000000008 /* MetricKitReceiver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MetricKitReceiver.swift; sourceTree = "<group>"; };
+		CD200000000000000000000A /* DiagController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DiagController.swift; sourceTree = "<group>"; };
+		CD200000000000000000000C /* PerformanceSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PerformanceSettingsView.swift; sourceTree = "<group>"; };
+		CD200000000000000000000E /* DiagControllerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DiagControllerTests.swift; sourceTree = "<group>"; };
+		CD2000000000000000000010 /* MetricKitMappingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MetricKitMappingTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -307,6 +323,7 @@
 				B1000000000000000000E0A5 /* ScreenCapture.swift */,
 				B1000000000000000000E0C3 /* VisibleScreenRegistry.swift */,
 				B1000000000000000000E0C1 /* ScreenshotOfferCenter.swift */,
+				CD2000000000000000000012 /* Diagnostics */,
 				B10000000000000000000B01 /* PushAppDelegate.swift */,
 				5318BC592FD5A28A00957D5C /* Assets.xcassets */,
 				GI0000000000000000000001 /* AppIcon.icon */,
@@ -323,6 +340,7 @@
 			children = (
 				B10000000000000000000116 /* MergedQueueList.swift */,
 				B10000000000000000000114 /* DeviceSettingsView.swift */,
+				CD200000000000000000000C /* PerformanceSettingsView.swift */,
 				B10000000000000000000112 /* UnreachableBanner.swift */,
 				B10000000000000000000B07 /* SentNotificationsView.swift */,
 				B10000000000000000000B05 /* NotificationSettingsView.swift */,
@@ -418,6 +436,8 @@
 				B20000000000000000000221 /* HostedChatCacheProtectionTests.swift */,
 				B1000000000000000000E0A7 /* ScreenCaptureTests.swift */,
 				B1000000000000000000E0C9 /* ScreenshotOfferCenterTests.swift */,
+				CD200000000000000000000E /* DiagControllerTests.swift */,
+				CD2000000000000000000010 /* MetricKitMappingTests.swift */,
 				B20000000000000000000203 /* PairLinkRoutingTests.swift */,
 				B20000000000000000000301 /* PushSheetEnvironmentTests.swift */,
 				B10000000000000000000F11 /* WaitingOnYouTests.swift */,
@@ -465,6 +485,18 @@
 				TV1000000000000000000004 /* TvSettingsView.swift */,
 			);
 			path = Pairing;
+			sourceTree = "<group>";
+		};
+		CD2000000000000000000012 /* Diagnostics */ = {
+			isa = PBXGroup;
+			children = (
+				CD2000000000000000000002 /* DiagProbe.swift */,
+				CD2000000000000000000004 /* MainThreadWatchdog.swift */,
+				CD2000000000000000000006 /* PhoneStateSampler.swift */,
+				CD2000000000000000000008 /* MetricKitReceiver.swift */,
+				CD200000000000000000000A /* DiagController.swift */,
+			);
+			path = Diagnostics;
 			sourceTree = "<group>";
 		};
 /* End PBXGroup section */
@@ -676,6 +708,12 @@
 				B10000000000000000000B02 /* PushAppDelegate.swift in Sources */,
 				B10000000000000000000117 /* MergedQueueList.swift in Sources */,
 				B10000000000000000000115 /* DeviceSettingsView.swift in Sources */,
+				CD200000000000000000000D /* PerformanceSettingsView.swift in Sources */,
+				CD2000000000000000000003 /* DiagProbe.swift in Sources */,
+				CD2000000000000000000005 /* MainThreadWatchdog.swift in Sources */,
+				CD2000000000000000000007 /* PhoneStateSampler.swift in Sources */,
+				CD2000000000000000000009 /* MetricKitReceiver.swift in Sources */,
+				CD200000000000000000000B /* DiagController.swift in Sources */,
 				B10000000000000000000113 /* UnreachableBanner.swift in Sources */,
 				B10000000000000000000A11 /* MissedUpdatesBanner.swift in Sources */,
 				B100000000000000000010F2 /* HostScopePicker.swift in Sources */,
@@ -746,6 +784,8 @@
 				B20000000000000000000222 /* HostedChatCacheProtectionTests.swift in Sources */,
 				B1000000000000000000E0A8 /* ScreenCaptureTests.swift in Sources */,
 				B1000000000000000000E0CA /* ScreenshotOfferCenterTests.swift in Sources */,
+				CD200000000000000000000F /* DiagControllerTests.swift in Sources */,
+				CD2000000000000000000011 /* MetricKitMappingTests.swift in Sources */,
 				B20000000000000000000204 /* PairLinkRoutingTests.swift in Sources */,
 				B20000000000000000000302 /* PushSheetEnvironmentTests.swift in Sources */,
 				B10000000000000000000F12 /* WaitingOnYouTests.swift in Sources */,

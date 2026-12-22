@@ -28,6 +28,7 @@ pub mod chat_safe;
 pub mod claude_login;
 pub mod client;
 pub mod client_build;
+pub mod client_diag;
 pub mod codec;
 mod control_scan;
 pub mod decisions;

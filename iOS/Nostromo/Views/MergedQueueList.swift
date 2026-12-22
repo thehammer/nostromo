@@ -17,6 +17,7 @@ struct MergedQueueList: View {
     @EnvironmentObject var session: AppSession
 
     var body: some View {
+        let _ = DiagProbe.render(.queueList)
         // Sessions of every Mac, and their decisions and approvals, are the Sessions tab's; this list is jobs.
         let rows = TabBadges.queueTabRows(store.mergedQueue(primaryName: HostNames.primary, includeSessions: false))
         content(rows)
@@ -28,7 +29,7 @@ struct MergedQueueList: View {
     @ViewBuilder
     private func content(_ rows: [MergedQueueRow]) -> some View {
         let queueWaiting = session.push.map {
-            WaitingList.hasContent(home: .queue, waiting: $0.waiting, departed: $0.departed)
+            WaitingList.hasContent(home: .queue, waiting: $0.waiting, departed: $0.departed, now: Date())
         } ?? false
         if rows.isEmpty && !queueWaiting {
             VStack(spacing: 12) {
@@ -37,22 +38,25 @@ struct MergedQueueList: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
-            List {
-                if let push = session.push { WaitingOnYouSection(push: push) }
-                // The Mac's Mother pane order, condensed: Needs you, then one section per state.
-                ForEach(QueueStateGroups.groups(from: rows)) { group in
-                    Section {
-                        ForEach(group.rows) { row in rowLink(row) }
-                    } header: {
-                        Text("\(group.title) \(group.count)")
-                            .accessibilityLabel("\(group.title), \(group.count)")
-                            .accessibilityAddTraits(.isHeader)
+            // The clock lives outside the List: a TimelineView inside one is a row, blank when empty.
+            TimelineView(.periodic(from: .now, by: 30)) { context in
+                List {
+                    if let push = session.push { WaitingOnYouSection(push: push, now: context.date) }
+                    // The Mac's Mother pane order, condensed: Needs you, then one section per state.
+                    ForEach(QueueStateGroups.groups(from: rows)) { group in
+                        Section {
+                            ForEach(group.rows) { row in rowLink(row) }
+                        } header: {
+                            Text("\(group.title) \(group.count)")
+                                .accessibilityLabel("\(group.title), \(group.count)")
+                                .accessibilityAddTraits(.isHeader)
+                        }
                     }
                 }
+                .listStyle(.insetGrouped)
+                .frame(maxWidth: 720)
+                .frame(maxWidth: .infinity)
             }
-            .listStyle(.insetGrouped)
-            .frame(maxWidth: 720)
-            .frame(maxWidth: .infinity)
         }
     }
 
