@@ -52,7 +52,10 @@ unpair 90 a minute per TV.
   | `200 {"state":"approved","device_id","token","primary":{"name","port",
   "addresses"},"pin"?}` (delivered once; the request then closes) | `200
   {"state":"denied"}` | `410 {"error":"expired"}`. A wrong `poll_secret` or unknown
-  id → `404`. The TV polls about once a second.
+  id → `404`. The TV polls about once a second. A poll that fails without a verdict
+  (unreachable, 5xx, 400, 403, 426) backs off: the next poll comes after 1 s, 2 s, 5 s, then 10 s
+  for each further miss in a row, and a successful poll resets it. After **8** missed polls in a
+  row the TV gives up and shows "Couldn't reach the server." with "Try again".
 - **Pin.** The TV learns the pin on its first TLS contact (trust on first use) and
   shows the **fingerprint** (`device-tls.md`: first 64 bits of the pin's SHA-256,
   `4F2A 91C3 7B10 E5D2`) under the code. The approver compares it with the

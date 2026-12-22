@@ -429,7 +429,9 @@ final class TvPairingFlowTests: XCTestCase {
         XCTAssertTrue(showing, "the second request shows its code", file: file, line: line)
 
         await gate.open()
-        try await Task.sleep(for: .milliseconds(50))
+        // The first request's task ends only once poll 1 has been handled (and discarded), so the checks below
+        // run after the stale answer, not before it.
+        await first.value
 
         guard case .showingCode(let code, let fingerprint, _) = rig.flow.state else {
             return XCTFail("the second screen was replaced by \(rig.flow.state)", file: file, line: line)
@@ -441,7 +443,6 @@ final class TvPairingFlowTests: XCTestCase {
         XCTAssertNil(rig.addresses.load(), file: file, line: line)
 
         rig.flow.reset()
-        await first.value
         await second.value
     }
 
