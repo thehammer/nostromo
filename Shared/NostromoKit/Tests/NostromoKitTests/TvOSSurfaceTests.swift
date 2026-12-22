@@ -22,7 +22,7 @@ final class TvOSSurfaceTests: XCTestCase {
         // The Apple TV never measures or reports client diagnostics.
         "Diagnostics/ClientDiagSnapshot.swift", "Diagnostics/DiagClock.swift",
         "Diagnostics/DiagIdentity.swift", "Diagnostics/DiagRecorder.swift",
-        "Diagnostics/DiagView.swift", "Diagnostics/LatencyHistogram.swift",
+        "Diagnostics/DiagSender.swift", "Diagnostics/DiagView.swift", "Diagnostics/LatencyHistogram.swift",
         "Diagnostics/RollingBuckets.swift", "Wire/ClientDiagnosticsReport.swift",
     ]
 

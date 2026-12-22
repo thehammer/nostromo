@@ -207,6 +207,7 @@ final class AppSession: ObservableObject, PairingSideEffects {
         client = nil
         stateWatch = nil
         rotationWatch = nil
+        DiagController.shared.pairingEnded()
         phase = .noLongerPaired            // 3. the screen
     }
 
@@ -273,6 +274,7 @@ final class AppSession: ObservableObject, PairingSideEffects {
         client = nil
         stateWatch = nil
         rotationWatch = nil
+        DiagController.shared.pairingEnded()
         forgottenNotice = reached ? nil : PairingCopy.forgotten(kind: kindName)
         phase = .unpaired
     }
@@ -457,6 +459,7 @@ final class AppSession: ObservableObject, PairingSideEffects {
         ConnectionSettings.saveAddress(host: address, webSocketPort: port)
         pendingLink = nil
         forgottenNotice = nil
+        DiagController.shared.pairingEnded()
         startPaired(credential: credential, address: address, port: port)
         successName = credential.name
         // Hand over to the tabs once the first Mother frame has arrived, or after 1.5 s, whichever is later.

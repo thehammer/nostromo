@@ -402,6 +402,23 @@ public final class DaemonStore: ObservableObject {
         connected && client.connected && client.features.contains(Self.deviceReadSafeFeature)
     }
 
+    /// `Welcome.features` entry (`client_diagnostics_v1`) of a primary that accepts `client_diagnostics_report`.
+    public static let clientDiagnosticsFeature = "client_diagnostics_v1"
+
+    /// Whether the app may send performance snapshots: connected to a primary that announced the feature.
+    /// Follows `connected` like `pairedMachineReadsAreSafe`.
+    public var clientDiagnosticsAvailable: Bool {
+        connected && client.connected && clientDiagnosticsFeaturePresent
+    }
+
+    /// Whether the last Welcome listed `client_diagnostics_v1` (kept by the transport after a drop).
+    public var clientDiagnosticsFeaturePresent: Bool {
+        client.features.contains(Self.clientDiagnosticsFeature)
+    }
+
+    /// Called with the primary's `client_diagnostics_result` (set by the app's diagnostics controller).
+    public var onClientDiagnosticsResult: ((UInt32, DiagReportOutcome) -> Void)?
+
     /// `Welcome.features` entry (`focus_activity_v1`) of a primary that puts the activity counters in
     /// `session_list_resp`.
     public static let focusActivityFeature = "focus_activity_v1"
@@ -1051,6 +1068,9 @@ public final class DaemonStore: ObservableObject {
 
     private func handle(_ msg: ServerMsg) {
         switch msg {
+
+        case .clientDiagnosticsResult(let seq, let outcome):
+            onClientDiagnosticsResult?(seq, outcome)
 
         case .sessionListResp(let list):
             // Replace the full sessions dict with the fresh snapshot.
@@ -1816,6 +1836,14 @@ extension DaemonStore {
             tag: tag, paneId: paneId, windowId: Self.describedInterfaceWindowId, version: version, errors: errors)
         drawnReports[DrawnKey(tag: tag, paneId: paneId)] = report
         client.send(report)
+    }
+
+    /// Sends a performance snapshot to the paired Mac. False (nothing sent) unless the primary announced
+    /// `client_diagnostics_v1` and the app is connected.
+    public func sendClientDiagnostics(_ report: ClientDiagnosticsReport) -> Bool {
+        guard clientDiagnosticsAvailable else { return false }
+        client.send(report)
+        return true
     }
 
     /// What restoring `paneId`'s saved scroll position should do, given what

@@ -71,6 +71,7 @@ public enum OutboundPolicy {
         "push_waiting",
         "push_detail",
         "described_interface_drawn",
+        "client_diagnostics_report",
     ]
 
     /// The Act verbs (phase 2): a paired device's, handled by the daemon's act pre-dispatch hook
@@ -158,7 +159,13 @@ public final class WebSocketClient: ObservableObject {
 
     private var runTask: Task<Void, Never>?
     private var channel: DeviceChannel?
-    private let encoder = JSONEncoder()
+    /// Sorted keys, so a frame is byte-identical to the text the app shows for it
+    /// (`ClientDiagnosticsReport.encodedJSON`).
+    private let encoder: JSONEncoder = {
+        let e = JSONEncoder()
+        e.outputFormatting = [.sortedKeys]
+        return e
+    }()
     /// Survives reconnects (and is cleared when the address changes: another daemon's numbers mean
     /// nothing here).
     private var seqTracker = SeqTracker()

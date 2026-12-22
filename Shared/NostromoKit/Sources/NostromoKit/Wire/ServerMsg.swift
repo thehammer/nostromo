@@ -227,6 +227,8 @@ public enum ServerMsg {
     /// A waiting tool-permission prompt as a device may answer it (sent only to a device that asked
     /// with `approval_cards`).
     case sessionApprovalCard(tag: String, card: ApprovalCardWire)
+    /// The primary's answer to a `client_diagnostics_report` (matched by `seq`).
+    case clientDiagnosticsResult(seq: UInt32, outcome: DiagReportOutcome)
 
     case unknown
 }
@@ -1292,6 +1294,11 @@ extension ServerMsg {
         if let act = decodeActFrame(type_: type_, data: data) { return act }
 
         switch type_ {
+        case "client_diagnostics_result":
+            if let m = try? dec.decode(ClientDiagnosticsResultWrapper.self, from: data) {
+                return .clientDiagnosticsResult(seq: m.seq, outcome: DiagReportOutcome(wire: m.outcome))
+            }
+
         case "welcome":
             return .welcome(
                 protocolVersion: json["protocol_version"] as? Int ?? 0,

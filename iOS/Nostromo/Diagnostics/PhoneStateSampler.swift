@@ -50,12 +50,15 @@ final class PhoneStateSampler: DiagRunnable, @unchecked Sendable {
     private let recorder: DiagRecorder
     private let timers: DiagTimers
     private let read: () -> PhoneStateReading
+    private let onSample: () -> Void
     private let lock = NSLock()
     private var cancelTimer: (() -> Void)?
 
     init(recorder: DiagRecorder, timers: DiagTimers = .system,
-         read: @escaping () -> PhoneStateReading = PhoneStateReading.read) {
+         read: @escaping () -> PhoneStateReading = PhoneStateReading.read,
+         onSample: @escaping () -> Void = {}) {
         self.recorder = recorder
+        self.onSample = onSample
         self.timers = timers
         self.read = read
     }
@@ -76,5 +79,6 @@ final class PhoneStateSampler: DiagRunnable, @unchecked Sendable {
     func sample() {
         let r = read()
         recorder.setPhoneState(thermal: r.thermal, lowPower: r.lowPower, footprintMB: r.footprintMB, availableMB: r.availableMB)
+        onSample()
     }
 }
