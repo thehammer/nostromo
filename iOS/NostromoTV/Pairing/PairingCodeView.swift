@@ -19,9 +19,10 @@ struct PairingCodeView: View {
                     .font(.system(size: 160, weight: .bold, design: .monospaced)).lineLimit(1)
                     .accessibilityLabel(code.map(String.init).joined(separator: " "))
                 Text(TvPairingCopy.approveInstruction(code: code, server: serverName))
-                    .font(.system(size: 40)).multilineTextAlignment(.center)
+                    .font(.system(size: 40)).multilineTextAlignment(.center).lineLimit(4)
                 Text(TvPairingCopy.serverKey(fingerprint))
                     .font(.system(size: 44, weight: .semibold, design: .monospaced))
+                    .lineLimit(1).layoutPriority(1)
             case .approved:
                 Text(TvPairingCopy.paired).font(.system(size: 76, weight: .bold))
                     .task { onPaired() }

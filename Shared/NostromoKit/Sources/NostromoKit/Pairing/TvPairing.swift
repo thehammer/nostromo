@@ -101,7 +101,10 @@ public enum TvPairingCopy {
 
     /// A Bonjour-supplied server name, safe to show: no control characters, at most 64 characters.
     public static func displayName(_ raw: String) -> String {
-        let cleaned = String(String.UnicodeScalarView(raw.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) }))
+        // Control, line-separator and format (bidi) characters could reorder or hide the lines around it.
+        let cleaned = String(String.UnicodeScalarView(raw.unicodeScalars.filter {
+            !CharacterSet.controlCharacters.contains($0) && !CharacterSet.newlines.contains($0) && $0.properties.generalCategory != .format
+        }))
         return String(cleaned.trimmingCharacters(in: .whitespaces).prefix(64))
     }
 
