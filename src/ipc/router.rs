@@ -414,7 +414,9 @@ pub fn server_msg_tag(msg: &ServerMsg) -> MsgTag<'_> {
         | ServerMsg::Gap { .. }
         | ServerMsg::DeviceAdminLevel { .. }
         | ServerMsg::KeepAwakeState { .. }
-        | ServerMsg::UplinkSecurityState { .. } => MsgTag::Untagged,
+        | ServerMsg::UplinkSecurityState { .. }
+        | ServerMsg::ClientDiagnosticsResult { .. }
+        | ServerMsg::ClientDiagnosticsResp { .. } => MsgTag::Untagged,
     }
 }
 

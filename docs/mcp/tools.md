@@ -1871,3 +1871,37 @@ There is **no tool that confirms setup**. Setup is confirmed only by a human cli
 | `huey.trial_summary` | `{ days? = 14 }` | `{ days, total, counts, useful_or_interesting_share, hype_or_wrong_project_share }`. Counts the latest verdict per pick over the last `days` days; the shares are fractions of `total` (`null` when there are none). The two-week bar: at least half useful or interesting, at most one in ten hype or wrong project. |
 
 Source: `src/mcp/tools/huey.rs`, over `HueyHandle` (`src/huey/actions.rs`).
+
+### `nostromo.get_client_diagnostics`
+
+Answers "is the slowness the app or the phone?": the numbers-only performance snapshots a paired iPhone or iPad
+sent to this Mac (`docs/client-diagnostics.md`). Read-only, not focus-scoped. Numbers and closed values only: no text,
+no names, and never the device's own name. Held in memory on the primary for an hour (older snapshots are dropped); a revoked or unpaired device is never listed and its data is cleared; it resets when the
+daemon restarts.
+
+**Input**: `{ "device": "optional device id", "history": "optional bool, default false" }`
+
+**Output**:
+```json
+{
+  "devices": [{
+    "device_id": "<id>", "kind": "iphone", "model": "iPhone17,2",
+    "app": { "version": "1.4", "build": "212", "commit": "81f40b0", "dirty": false },
+    "os": { "family": "ios", "version": "18.2" },
+    "latest": { "age_s": 42, "reason": "manual", "snapshot": { "...": "S1-S9 as stored" } },
+    "verdicts": {
+      "composer_p95_ms": 180, "composer": "slow",
+      "main_thread_hangs_per_min": 1, "main_thread": "hitching",
+      "top_renders": [{ "view": "chat_content", "peak_per_s": 14, "mean_per_s_x10": 30 }],
+      "phone_constrained": false, "likely": "app_rerender"
+    },
+    "history": [{ "age_s": 342, "composer_p95_ms": 160, "hangs_100ms": 2, "thermal": "nominal" }]
+  }],
+  "note": "Numbers only, held in memory on this Mac for up to an hour; revoked or unpaired devices are never listed; send a fresh one from the phone: Settings > Performance > Send snapshot now."
+}
+```
+
+`history` (newest first, at most 12 rows) appears only when asked for. `age_s` is how long ago the Mac received the
+snapshot: check it before trusting a verdict. A snapshot with fewer than 10 keystrokes says nothing about typing
+(`composer: "insufficient"`). On a daemon with no device hub (a satellite) the tool returns `"devices": []` and a note
+that diagnostics are kept on the primary. The verdict thresholds are in `docs/client-diagnostics.md`.

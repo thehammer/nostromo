@@ -8,6 +8,7 @@ pub mod apply_layout;
 pub mod ask_decision;
 pub mod build_json;
 pub mod claim_pr;
+pub mod client_diagnostics;
 pub mod create_focus;
 pub mod create_pane;
 pub mod daemon_diagnostics;
@@ -853,6 +854,7 @@ pub fn tool_descriptors() -> Vec<Value> {
             "description": "Returns an on-demand latency snapshot for the daemon's MCP tool surface: per-tool call counts and p50/p95/max wall-clock durations in ms, plus process uptime and total call count. In-memory and bounded (last 256 samples per tool); resets on daemon restart. p50/p95 are over the retained window; calls and max are all-time.",
             "inputSchema": { "type": "object", "properties": {}, "required": [] }
         }),
+        client_diagnostics::descriptor(),
         // ── agent tracker ─────────────────────────────────────────────────
         tracker::descriptor(),
     ]
@@ -1473,6 +1475,10 @@ async fn dispatch_inner(
 
         // ── diagnostics ──────────────────────────────────────────────────────
         "nostromo.get_daemon_diagnostics" => daemon_diagnostics::handle(state),
+        "nostromo.get_client_diagnostics" => {
+            let args = arguments.cloned().unwrap_or_default();
+            client_diagnostics::handle(state, &args)
+        }
 
         other => return ToolResult::UnknownTool(other.to_string()),
     };

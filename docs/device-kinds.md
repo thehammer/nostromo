@@ -25,6 +25,8 @@ word a newer daemon adds (read as `unknown` and written back unchanged).
 * `may_send_messages`: may send messages and pictures to a session and is named as the sender.
   iphone, ipad.
 * `may_answer_decisions`: may answer an open decision. iphone, ipad.
+* `may_report_diagnostics`: may send a numbers-only performance snapshot (`client_diagnostics_report`,
+  `docs/client-diagnostics.md`). iphone, ipad.
 * `label`: the word the CLI uses: "iPhone", "iPad", "Apple Watch", "Mac", "Apple TV", "Device".
 
 ## How to add a kind

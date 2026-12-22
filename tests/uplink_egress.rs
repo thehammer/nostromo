@@ -1266,8 +1266,11 @@ fn every_server_msg_variant_is_named_in_the_uplink_redaction_match() {
         // device, dropped on the work path), then the three Apple TV pairing
         // frames (`device_tv_requests_resp`, `device_tv_approve_resp`,
         // `device_tv_requests_changed`: LocalOnly, dropped too), then
-        // `device_tv_profile_resp` (LocalOnly, dropped too)
-        170,
+        // `device_tv_profile_resp` (LocalOnly, dropped too), then the two
+        // client diagnostics frames (`client_diagnostics_result`,
+        // `client_diagnostics_resp`: a phone's performance numbers, LocalOnly,
+        // dropped too)
+        172,
         "ServerMsg gained or lost a variant: decide whether it may leave a work host, \
          add it to redact_for_uplink_metadata, then update this count"
     );
@@ -1283,6 +1286,31 @@ fn every_server_msg_variant_is_named_in_the_uplink_redaction_match() {
         assert!(
             named,
             "ServerMsg::{name} is not named in redact_for_uplink_metadata"
+        );
+    }
+}
+
+#[test]
+fn the_client_diagnostics_frames_are_local_only_and_never_published_upstream() {
+    let frames = [
+        frame(json!({"type": "client_diagnostics_result", "seq": 1, "outcome": "stored"})),
+        frame(json!({
+            "type": "client_diagnostics_resp",
+            "request_id": "r1",
+            "report": {"devices": [], "note": mk("note")}
+        })),
+    ];
+    for f in frames {
+        assert_eq!(
+            classify_server_msg(&f),
+            ServerClass::LocalOnly,
+            "{}",
+            json_of(&f)
+        );
+        assert!(
+            redact_for_uplink_metadata(f.clone(), &KEY).is_none(),
+            "{} left the host",
+            json_of(&f)
         );
     }
 }

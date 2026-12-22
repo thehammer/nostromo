@@ -173,6 +173,62 @@ Instruments is recording: an interval `keystroke` (binding set to next frame) an
   `DiagOSFamily` to `unknown`, `DiagView` to `other`). The daemon (CD1) will treat an unknown `reason` as `invalid`.
 - **A clock that steps back** reads as an empty elapsed window (`window_s` 0), never a crash.
 
+## On the Mac
+
+The primary daemon (the one with a device hub) takes the report, keeps it briefly and serves it to local readers.
+
+### The verbs
+
+| Verb | From | Answer |
+| --- | --- | --- |
+| `client_diagnostics_report { seq, snapshot }` | A paired, active iPhone or iPad | `client_diagnostics_result { seq, outcome }` to that connection only. |
+| `client_diagnostics_get { request_id, device?, history }` | A local peer (the Mac app, the CLI) | `client_diagnostics_resp { request_id, report }`, the value the MCP tool returns. |
+
+`outcome` is one of `stored`, `rate_limited`, `oversize`, `invalid`, `unsupported_schema`, `not_allowed`. A primary
+lists `client_diagnostics_v1` in `Welcome.features`; a phone offers "Send snapshot now" only while it does.
+
+### The gate
+
+- The report has no device field. The device id is the connection's, so a frame cannot name another device.
+- Only `(Paired, Some(device_id))` of kind iPhone or iPad (`KindRules.may_report_diagnostics`) with an Active standing
+  is stored. A Watch, Apple TV, unknown kind, revoked device or satellite is not. A report from a local process
+  answers `not_allowed`.
+- `network_policy` refuses both verbs for a network peer, `satellite_allowed` does not list them and `kind_allows`
+  default-denies them for read-only kinds. Both reply frames are `LocalOnly`.
+- Rate limit per device: a burst of 3, then one more every 20 s.
+- Decoding is lenient (unknown keys are discarded), then validation: `schema` must be 1 (`unsupported_schema`); an
+  unknown `reason`, `window_s` over 300, series of unequal length or over 300 entries, or more than 16 render rows is
+  `invalid`; a re-serialized snapshot over 32 KiB is `oversize`. Identifiers that fail their S3 pattern become
+  `unknown`.
+
+### Retention
+
+In memory only: the newest 12 snapshots per device and at most 8 devices (the device that reported least recently is
+evicted first). Each is stamped with the Mac's receive time. A daemon restart empties it. Nothing is written to disk and
+nothing is uplinked to a satellite or sent anywhere else. Logs carry only the device id, the outcome and the byte length.
+
+### Reading it
+
+- MCP: `nostromo.get_client_diagnostics { device?, history? }` (see `docs/mcp/tools.md`). Never includes the device's
+  name, which is the operator's own text.
+- CLI: `nostromo diag client [--device <id>] [--history] [--json]` prints one line per device, then the verdict
+  lines; `--json` prints the tool's value. On a satellite it prints `Client diagnostics are kept on the primary.` and
+  exits 1.
+
+### Verdict thresholds
+
+- **composer**: `insufficient` with fewer than 10 keystrokes (it says nothing about typing). Otherwise by
+  `composer.frame_p95_ms`: `ok` at 50 or less, `sluggish` at 120 or less, `slow` above.
+- **main_thread**: hangs per minute is `hangs_100ms` x 60 / max(`foreground_s`, 1), rounded. `ok` at 0, `hitching` below
+  3, `hanging` at 3 or more, or whenever `hangs_250ms` is 1 per minute or more.
+- **phone_constrained**: thermal `serious` or `critical`, Low Power Mode on, or `memory_available_mb` below 200.
+- **likely**, the first rule that matches: `inconclusive` (composer `insufficient` and main thread `ok`);
+  `app_rerender` (composer `sluggish` or `slow`, and the `chat_content` or `transcript_rows` peak per second is above 0
+  and at least the largest `series.keystrokes` bucket); `phone_constrained` (the phone is constrained and composer or main thread is not `ok`);
+  `app_main_thread` (main thread not `ok`); `app_unexplained` (composer not `ok`); otherwise `healthy`.
+
+`age_s` says how old a snapshot is. To get a fresh one, send it from the phone: Settings > Performance > Send snapshot now.
+
 ## Privacy
 
 No string in a snapshot is free text: each is a closed enum value or one of the four validated identifiers in S3

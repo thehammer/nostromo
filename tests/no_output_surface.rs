@@ -178,6 +178,7 @@ const OUTPUT_CLASSIFICATION: &[(&str, OutputReach, &str)] = &[
     ("nostromo.ask_decision", Never, "returns the user's chosen answer"),
     ("nostromo.get_render_state", Never, "pane ids each window rendered"),
     ("nostromo.get_daemon_diagnostics", Never, "latency figures"),
+    ("nostromo.get_client_diagnostics", Never, "a phone's performance numbers"),
     ("nostromo.tracker", Never, "the agent tracker's board"),
 ];
 

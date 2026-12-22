@@ -94,6 +94,8 @@ pub struct KindRules {
     pub may_send_messages: bool,
     /// May answer an open decision.
     pub may_answer_decisions: bool,
+    /// May report numbers-only performance snapshots (`ipc::client_diag`).
+    pub may_report_diagnostics: bool,
     /// The word the CLI and the Mac use for the kind.
     pub label: &'static str,
 }
@@ -112,6 +114,7 @@ impl DeviceKind {
             wrist_limits: false,
             may_send_messages: false,
             may_answer_decisions: false,
+            may_report_diagnostics: false,
             label: "Device",
         };
         match self {
@@ -123,6 +126,7 @@ impl DeviceKind {
                 may_receive_approval_cards: true,
                 may_send_messages: true,
                 may_answer_decisions: true,
+                may_report_diagnostics: true,
                 label: "iPhone",
                 ..BASE
             },
@@ -134,6 +138,7 @@ impl DeviceKind {
                 may_receive_approval_cards: true,
                 may_send_messages: true,
                 may_answer_decisions: true,
+                may_report_diagnostics: true,
                 label: "iPad",
                 ..BASE
             },
@@ -2983,6 +2988,7 @@ mod tests {
             wrist_limits: false,
             may_send_messages: false,
             may_answer_decisions: false,
+            may_report_diagnostics: false,
             label: "Device",
         };
         match kind {
@@ -2996,6 +3002,7 @@ mod tests {
                 wrist_limits: false,
                 may_send_messages: true,
                 may_answer_decisions: true,
+                may_report_diagnostics: true,
                 label: "iPhone",
             },
             DeviceKind::Ipad => KindRules {
@@ -3008,6 +3015,7 @@ mod tests {
                 wrist_limits: false,
                 may_send_messages: true,
                 may_answer_decisions: true,
+                may_report_diagnostics: true,
                 label: "iPad",
             },
             DeviceKind::Watch => KindRules {
@@ -3020,6 +3028,7 @@ mod tests {
                 wrist_limits: true,
                 may_send_messages: false,
                 may_answer_decisions: false,
+                may_report_diagnostics: false,
                 label: "Apple Watch",
             },
             DeviceKind::Satellite => KindRules {

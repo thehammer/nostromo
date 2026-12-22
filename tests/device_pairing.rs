@@ -891,6 +891,56 @@ async fn the_same_phone_pairing_again_replaces_its_old_record_and_keeps_its_name
 }
 
 #[tokio::test]
+async fn re_pairing_over_a_phone_clears_its_client_diagnostics_and_rate_limit_bucket() {
+    let rig = Rig::new().await;
+    let (mut admin, old, _old_ws) = paired_and_connected(&rig, "iPhone").await;
+
+    // The old phone has a snapshot in the ring and has spent its report burst.
+    let store = rig.server.client_diag();
+    let t0 = Instant::now();
+    let snapshot: nostromo::ipc::client_diag::ClientDiagSnapshot =
+        serde_json::from_str(include_str!("fixtures/client_diag/snapshot-v1.json")).unwrap();
+    store.store(&old.device_id, snapshot, t0);
+    assert!(store.take_token(&old.device_id, t0));
+    assert!(store.take_token(&old.device_id, t0));
+    assert!(store.take_token(&old.device_id, t0));
+    assert!(!store.take_token(&old.device_id, t0), "burst spent");
+    assert_eq!(store.snapshots_of(&old.device_id).len(), 1);
+
+    let (pairing, mut sock, challenge) = open_code(&mut admin, &rig).await;
+    let proof = proof_for(&old.token, &challenge, &pairing.code);
+    sock.pair_check(&pairing.code, Some(&proof)).await;
+    sock.send(&ClientMsg::Pair {
+        code: pairing.code.clone(),
+        name: "iPhone".into(),
+        kind: DeviceKind::Iphone,
+        replace: true,
+    })
+    .await;
+    let new = paired(
+        sock.next_matching("Paired", |m| matches!(m, ServerMsg::Paired { .. }))
+            .await,
+    );
+    assert!(new.replaced);
+
+    let store = rig.server.client_diag();
+    assert!(
+        store.snapshots_of(&old.device_id).is_empty(),
+        "snapshots purged"
+    );
+    assert!(store.device_ids().is_empty());
+    assert!(
+        store.take_token(&old.device_id, t0),
+        "the old rate-limit bucket is gone: a full burst again"
+    );
+    assert!(
+        store.snapshots_of(&new.device_id).is_empty(),
+        "new id starts clean"
+    );
+    assert!(store.take_token(&new.device_id, t0));
+}
+
+#[tokio::test]
 async fn a_proof_from_a_credential_the_server_does_not_hold_replaces_nothing() {
     let rig = Rig::new().await;
     let (mut admin, old, mut old_ws) = paired_and_connected(&rig, "iPhone").await;

@@ -439,6 +439,53 @@ pub async fn connect() -> Result<DaemonClient> {
         .with_context(|| format!("is nostromd running? (socket {})", path.display()))
 }
 
+/// What `nostromo diag client` prints on a satellite, which keeps none.
+pub const CLIENT_DIAG_SATELLITE_LINE: &str = "Client diagnostics are kept on the primary.";
+
+/// Ask the daemon for the stored client diagnostics (`ClientDiagnosticsGet`);
+/// the value is the one `nostromo.get_client_diagnostics` returns.
+pub async fn client_diagnostics(
+    client: &DaemonClient,
+    device: Option<String>,
+    history: bool,
+) -> Result<serde_json::Value> {
+    let mut rx = client.subscribe();
+    let request_id = new_request_id();
+    client.send(ClientMsg::ClientDiagnosticsGet {
+        request_id: request_id.clone(),
+        device,
+        history,
+    })?;
+    await_reply(&mut rx, &request_id, |m| match m {
+        ServerMsg::ClientDiagnosticsResp {
+            request_id: id,
+            report,
+        } if id == request_id => Some(report),
+        _ => None,
+    })
+    .await
+}
+
+/// Print a client diagnostics report (`--json`: the tool's value; otherwise the
+/// text lines). A report from a daemon with no device hub is the refusal line
+/// and exit 1.
+pub fn print_client_diagnostics(
+    report: &serde_json::Value,
+    json: bool,
+    out: &mut impl Write,
+) -> Result<i32> {
+    if report["note"] == crate::ipc::client_diag::NOTE_NO_HUB {
+        writeln!(out, "{CLIENT_DIAG_SATELLITE_LINE}")?;
+        return Ok(EXIT_FAILED);
+    }
+    if json {
+        writeln!(out, "{report}")?;
+    } else {
+        write!(out, "{}", crate::ipc::client_diag::render_text(report))?;
+    }
+    Ok(EXIT_OK)
+}
+
 /// The daemon's push read-out (`nostromo push status`).
 pub async fn push_status(client: &DaemonClient) -> Result<crate::push::wire::PushAdminBody> {
     let mut rx = client.subscribe();
