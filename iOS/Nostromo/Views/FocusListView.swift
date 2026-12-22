@@ -23,6 +23,7 @@ struct FocusListView: View {
     let openFocus: (FocusScreenSelection) -> Void
 
     var body: some View {
+        let _ = DiagProbe.render(.focusList)
         let sections = store.focusSections(primaryName: HostNames.primary)
         Group {
             if !store.connected && !store.hasLastKnownContent {

@@ -123,6 +123,7 @@ private struct HostedChatContent: View {
     }
 
     var body: some View {
+        let _ = DiagProbe.render(.chatContent)
         let pr = store.focusPR(host: host, tag: tag)
         // Another Mac's focus has no panes until its layout reaches the phone: `layout: nil`, never the
         // paired machine's (a satellite's tag can equal a primary tag).
@@ -521,6 +522,7 @@ private struct HostedChatContent: View {
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .center)
                     ForEach(chat.layout.turns, id: \.turn.id) { laidOut in
+                        let _ = DiagProbe.render(.transcriptRows)
                         TurnCard(turn: laidOut.turn, canAnswer: false, onAnswer: { _ in }, expandableTools: host,
                                  hostedQuestions: questionContext, ownDeviceName: actStore.deviceName,
                                  hostedItems: laidOut.items,

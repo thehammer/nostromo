@@ -486,12 +486,25 @@ def row_violations(source):
 def pasteboard_violations(files):
     """`files`: (name, source). The pasteboard is named only in OutgoingMessageRow.swift, inside
     `copyText()`, which only the Copy button calls, and in PerriLinkCopy.swift, inside `copyLink(_ url: URL)`
-    (a pull request's public GitHub address from the Perri tab's menu, never a message)."""
+    (a pull request's public GitHub address from the Perri tab's menu, never a message), and in
+    DiagController.swift, inside `SystemDiagPasteboard.copy(_:expiresAfter:)`, which writes only the
+    performance snapshot's text (numbers only, from "Copy snapshot")."""
     out = []
     for name, source in files:
         code = code_of(source)
         hits = list(PASTEBOARD.finditer(code))
         if not hits:
+            continue
+        if name == "DiagController.swift":
+            func = re.search(r"func copy\(_ text: String, expiresAfter: TimeInterval\)\s*\{", code)
+            if not func:
+                out.append("DiagController.swift names the pasteboard with no copy(_ text: String, expiresAfter:)")
+                continue
+            body_end = balanced(code, func.end() - 1)
+            out += ["the pasteboard is named outside copy(_:expiresAfter:): %r" % m.group(0) for m in hits
+                    if not (func.end() <= m.start() < body_end)]
+            if not re.search(r"UIPasteboard\.general\.setItems\(\s*\[\[UTType\.utf8PlainText\.identifier: text\]\]", code):
+                out.append("copy(_:expiresAfter:) writes something other than its text")
             continue
         if name == "PerriLinkCopy.swift":
             func = re.search(r"func copyLink\(_ url: URL\)\s*\{", code)
@@ -1675,6 +1688,13 @@ class PasteboardBitesTests(unittest.TestCase):
         self.assertTrue(pasteboard_violations(self.files(**{"PerriLinkCopy.swift": real + "\nfunc leak() { UIPasteboard.general.string = x }\n"})))
         self.assertTrue(pasteboard_violations(self.files(**{"PerriLinkCopy.swift": real.replace("url.absoluteString", "title")})))
         self.assertTrue(pasteboard_violations(self.files(**{"PerriView.swift": "func f() { UIPasteboard.general.string = u }"})))
+
+    def test_the_diagnostics_copy_is_allowed_only_in_its_function_and_copies_only_its_text(self):
+        real = _read(os.path.join(APP_DIR, "Diagnostics", "DiagController.swift"))
+        self.assertEqual(pasteboard_violations(self.files()), [])
+        self.assertTrue(pasteboard_violations(self.files(**{"DiagController.swift": real + "\nfunc leak() { UIPasteboard.general.string = x }\n"})))
+        self.assertTrue(pasteboard_violations(self.files(**{"DiagController.swift": real.replace("identifier: text]", "identifier: draft]")})))
+        self.assertTrue(pasteboard_violations(self.files(**{"DiagnosticsOther.swift": "func f() { UIPasteboard.general.string = u }"})))
 
     def test_bites_on_the_pasteboard_outside_the_copy_function(self):
         mutated = _read(ROW) + "\nextension OutgoingMessageRow { func leak() { UIPasteboard.general.string = message.text } }\n"
