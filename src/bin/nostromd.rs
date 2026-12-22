@@ -457,9 +457,11 @@ async fn main() -> Result<()> {
     // pin (the pin file is user-writable). `NOSTROMO_OPERATOR_APP_PATH`, read
     // from THIS process's environment only, overrides it for a dev install.
     // A distributed build ignores the override: it requires the installed path.
+    let app_path_env = std::env::var_os(nostromo::ipc::peer_verify::APP_PATH_ENV);
+    let app_path_env_set = app_path_env.as_ref().is_some_and(|v| !v.is_empty());
     let verifier = match nostromo::ipc::peer_verify::app_exe_override(
         nostromo::build_info::FLAVOR,
-        std::env::var_os(nostromo::ipc::peer_verify::APP_PATH_ENV),
+        app_path_env,
     ) {
         Some(path) => {
             warn!(
@@ -470,7 +472,16 @@ async fn main() -> Result<()> {
             );
             nostromo::ipc::peer_verify::MacPeerVerifier::with_app_exe(pin_path, path)
         }
-        None => nostromo::ipc::peer_verify::MacPeerVerifier::new(pin_path),
+        None => {
+            if app_path_env_set {
+                warn!(
+                    "{} is set but not honoured in a distributed build: the operator app must run from {}",
+                    nostromo::ipc::peer_verify::APP_PATH_ENV,
+                    nostromo::ipc::peer_verify::INSTALLED_APP_EXE
+                );
+            }
+            nostromo::ipc::peer_verify::MacPeerVerifier::new(pin_path)
+        }
     };
     info!(app = %verifier.app_exe().display(), "operator app must run from");
     let server = Server::bind(

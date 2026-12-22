@@ -24,7 +24,8 @@ final class FirstRunWindowController: NSWindowController, NSWindowDelegate {
 
     @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
 
-    /// The window for a distributed build whose agent is not enabled, or nil when none is needed.
+    /// The window for a distributed build whose agent is not registered and enabled, or that finds a from-source
+    /// agent installed beside it (checked at every launch); nil for a source build or when neither applies.
     @MainActor
     static func makeIfNeeded(pairAPhone: @escaping () -> Void) -> FirstRunWindowController? {
         guard DaemonLoginItemConstants.isDistributedBuild() else { return nil }

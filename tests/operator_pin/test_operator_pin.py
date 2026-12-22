@@ -279,9 +279,10 @@ class _Scratch(unittest.TestCase):
     def pin(self, app, pin_path):
         return _run(["bash", PIN, app, pin_path], cwd=REPO_ROOT)
 
-    def install(self, src, dest, launchctl="exit 1"):
+    def install(self, src, dest, launchctl="exit 1", apps_dir=None):
         """Runs the installer with a fake `launchctl` first on PATH (`launchctl` is the body of its script;
-        the default reports no bundled agent: nothing loaded, nothing registered)."""
+        the default reports no bundled agent: nothing loaded, nothing registered). `apps_dir` stands in for
+        /Applications when looking for the distributed app's agent plist (default: an empty directory)."""
         bindir = tempfile.mkdtemp(prefix="fake-launchctl-", dir=self.tmp)
         fake = os.path.join(bindir, "launchctl")
         with open(fake, "w") as f:
@@ -289,6 +290,7 @@ class _Scratch(unittest.TestCase):
         os.chmod(fake, 0o755)
         env = _env()
         env["PATH"] = bindir + os.pathsep + env.get("PATH", "")
+        env["NOSTROMO_APPLICATIONS_DIR"] = apps_dir or tempfile.mkdtemp(prefix="fake-applications-", dir=self.tmp)
         return _run(["bash", INSTALL, src, dest], cwd=REPO_ROOT, env=env)
 
     def signed_app(self, **kw):
@@ -703,21 +705,38 @@ class InstallOperatorAppTests(_Scratch):
 
     BUNDLED_REFUSAL = "The Homebrew/App Nostromo daemon is running"
 
-    def assert_bundled_agent_refusal(self, launchctl):
+    LISTED = 'case "$1" in print-disabled) echo \'\t"dev.nostromo.nostromd.app" => %s\'; exit 0;; esac; exit 1'
+
+    def distributed_app_dir(self):
+        """A stand-in /Applications holding a distributed app's bundled agent plist."""
+        apps = tempfile.mkdtemp(prefix="fake-applications-", dir=self.tmp)
+        agents = os.path.join(apps, "Nostromo.app", "Contents", "Library", "LaunchAgents")
+        os.makedirs(agents)
+        with open(os.path.join(agents, "dev.nostromo.nostromd.app.plist"), "w") as f:
+            f.write("<plist/>")
+        return apps
+
+    def assert_bundled_agent_refusal(self, launchctl, apps_dir=None, message=BUNDLED_REFUSAL):
         src = self.signed_app()
         self.installed_old_app()
         before = tree_snapshot(self.parent)
-        r = self.install(src, self.dest, launchctl=launchctl)
+        r = self.install(src, self.dest, launchctl=launchctl, apps_dir=apps_dir)
         self.assertNotEqual(r.returncode, 0, "the install must stop")
-        self.assertIn(self.BUNDLED_REFUSAL, r.stderr)
+        self.assertIn(message, r.stderr)
         self.assertEqual(tree_snapshot(self.parent), before, "the installed app is left exactly as it was")
 
     def test_a_loaded_bundled_agent_stops_the_install_and_replaces_nothing(self):
         self.assert_bundled_agent_refusal('case "$*" in *nostromd.app*) exit 0;; esac; exit 1')
 
-    def test_a_registered_but_not_loaded_bundled_agent_also_stops_the_install(self):
-        self.assert_bundled_agent_refusal(
-            'case "$1" in print-disabled) echo \'\t"dev.nostromo.nostromd.app" => disabled\'; exit 0;; esac; exit 1')
+    def test_a_registered_but_not_loaded_agent_with_the_app_installed_stops_the_install(self):
+        self.assert_bundled_agent_refusal(self.LISTED % "disabled", apps_dir=self.distributed_app_dir(),
+                                          message="installed and registered")
+
+    def test_a_leftover_enabled_launchd_record_with_no_app_installed_does_not_stop_the_install(self):
+        src = self.signed_app()
+        r = self.install(src, self.dest, launchctl=self.LISTED % "enabled")
+        self.assertEqual(r.returncode, 0, f"{r.stdout}\n{r.stderr}")
+        self.assertIn("stale launchd registration record", r.stderr)
 
     def test_the_from_source_label_alone_does_not_stop_the_install(self):
         src = self.signed_app()
@@ -898,7 +917,8 @@ class ShellcheckTests(unittest.TestCase):
     def test_the_scripts_are_shellcheck_clean(self):
         _require("shellcheck")
         r = _run(["shellcheck", "-x", "scripts/sign-operator-app.sh", "scripts/write-operator-pin.sh",
-                  "scripts/install-operator-app.sh", "scripts/lib/operator-app-checks.sh"], cwd=REPO_ROOT)
+                  "scripts/install-operator-app.sh", "scripts/check-bundled-agent.sh",
+                  "scripts/lib/operator-app-checks.sh"], cwd=REPO_ROOT)
         self.assertEqual(r.returncode, 0, f"shellcheck findings:\n{r.stdout}\n{r.stderr}")
 
 

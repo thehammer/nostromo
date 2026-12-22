@@ -694,7 +694,8 @@ pub fn claim_diagnostic(
             }) => {
                 format!(
                     "mac_app claim refused: {reason}; pinned code must run from {INSTALLED_APP_EXE} \
-                     (or the daemon's {APP_PATH_ENV}); it ran from {}",
+                     (a source build also honours the daemon's {APP_PATH_ENV}; a distributed build does not); \
+                     it ran from {}",
                     info.map_or_else(String::new, |i| i.exe.display().to_string())
                 )
             }
@@ -2777,16 +2778,29 @@ mod tests {
             assert!(req.contains(marker), "{marker} missing from {req}");
         }
         // The pre-fix text (any Apple-issued certificate of the team, so an
-        // Apple Development build too) is not what the guard accepts.
-        let without = "anchor apple generic and identifier \"dev.nostromo.mac\" and certificate leaf[subject.OU] = \"ABCDE12345\"";
+        // Apple Development build too) is the requirement with both markers
+        // removed. Derived from the real requirement, so the check below is
+        // about what the builder emits, not about a literal.
+        let without = req
+            .strip_suffix(DEVELOPER_ID_MARKERS)
+            .unwrap_or_else(|| panic!("the markers are the requirement's tail: {req}"));
+        assert!(
+            !without.contains("1.2.840.113635.100.6"),
+            "a requirement without the markers names no Apple Developer ID OID: {without}"
+        );
         assert_ne!(req, without);
-        assert!(!without.contains("1.2.840.113635.100.6.1.13"));
-        // Neither marker alone is the requirement either.
-        for partial in [
-            format!("{without} and certificate 1[field.1.2.840.113635.100.6.2.6]"),
-            format!("{without} and certificate leaf[field.1.2.840.113635.100.6.1.13]"),
+        // Neither marker alone is the requirement either: removing either one
+        // from the real text yields a different (weaker) requirement.
+        for marker in [
+            " and certificate 1[field.1.2.840.113635.100.6.2.6]",
+            " and certificate leaf[field.1.2.840.113635.100.6.1.13]",
         ] {
-            assert_ne!(req, partial);
+            let weaker = req.replace(marker, "");
+            assert_ne!(req, weaker, "{marker} is part of the requirement");
+            assert!(
+                !weaker.contains(marker.trim_start_matches(" and ")),
+                "{weaker}"
+            );
         }
     }
 

@@ -170,7 +170,9 @@ runtime with no `get-task-allow` and no debugger, must **be** the installed
 - **One install at a time.** A distributed app stops at launch if the from-source agent
   (`dev.nostromo.nostromd`) is installed or loaded (checked at every launch, not only the first run), and
   `make install-daemon` and `make mac-install` stop if the bundled agent (`dev.nostromo.nostromd.app`) is
-  loaded or registered but not yet loaded (awaiting approval). `bin/nostromo-doctor` reports the flavor, the anchor and any
+  loaded, or is registered while `/Applications/Nostromo.app` (with its agent plist) is installed (awaiting
+  approval). A leftover launchd record with no app installed, which an in-app uninstall leaves behind, is
+  ignored with a note. `bin/nostromo-doctor` reports the flavor, the anchor and any
   conflict.
 
 ## Residual risks
