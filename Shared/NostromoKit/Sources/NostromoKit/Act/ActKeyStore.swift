@@ -1,3 +1,6 @@
+#if !os(tvOS)
+// Not compiled for tvOS: the Apple TV is read-only (no Secure Enclave key, no push, no state-changing sender).
+// Pinned by Tests/NostromoKitTests/TvOSSurfaceTests.swift.
 // NostromoKit — ActKeyStore.swift
 //
 // The device's Act key: a P-256 key made at grant step 2 in the Secure Enclave, which signs every
@@ -206,4 +209,5 @@ public final class SoftwareActKeyStore: ActKeyStore {
         func sign(_ bytes: Data) throws -> Data { try key.signature(for: bytes).derRepresentation }
     }
 }
+#endif
 #endif

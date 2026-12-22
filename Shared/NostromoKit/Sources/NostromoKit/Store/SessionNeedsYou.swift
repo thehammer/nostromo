@@ -219,6 +219,9 @@ public struct SessionNeedsYou: Equatable {
     }
 }
 
+#if !os(tvOS)
+// Not compiled for tvOS: the Apple TV is read-only (no Secure Enclave key, no push, no state-changing sender).
+// Pinned by Tests/NostromoKitTests/TvOSSurfaceTests.swift.
 // MARK: - The store's side
 
 extension DaemonStore {
@@ -238,3 +241,4 @@ extension DaemonStore {
             approvalCounts: approvalCounts, primaryName: primary, rows: rows)
     }
 }
+#endif

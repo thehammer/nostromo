@@ -1,3 +1,6 @@
+#if !os(tvOS)
+// Not compiled for tvOS: the Apple TV is read-only (no Secure Enclave key, no push, no state-changing sender).
+// Pinned by Tests/NostromoKitTests/TvOSSurfaceTests.swift.
 // NostromoKit — PerriQueueActions.swift
 //
 // A change to the operator's Perri queue (defer, ignore, hold or unhide a PR) signed on this device:
@@ -222,3 +225,4 @@ public final class PerriQueueActions: ObservableObject {
         for id in Array(waiting.keys) { finish(id, .failed(PerriQueueActWording.notAvailable)) }
     }
 }
+#endif

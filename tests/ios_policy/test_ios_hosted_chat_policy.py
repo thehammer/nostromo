@@ -320,8 +320,8 @@ ACTIONS_MEMBER = re.compile(r"\bactions\.(\w+)")
 ACTIONS_ALLOWED = {
     "HostedChatView.swift": {"stop", "answer", "answerInFlight", "canSend", "stopProgress", "answerProgress",
                              "messages", "isUnlocking", "primaryServesAct", "keepsCard", "approvalFeedbackSnapshot",
-                             "setScreenShown", "removeScreen"},
-    "HostedChatComposer.swift": {"send", "draft", "sendInFlight", "isUnlocking", "imageTray", "trayProblem",
+                             "setScreenShown", "removeScreen", "composerDraft"},
+    "HostedChatComposer.swift": {"send", "sendInFlight", "isUnlocking", "imageTray", "trayProblem",
                                 "sourceHostLine", "outgoingText"},
     # The picture tray (Remove is the only control) and the attach button (picture in, never a send).
     "ComposerImageTray.swift": {"imageTray", "removeImage", "trayProblem", "sourceHostLine"},
@@ -410,6 +410,13 @@ def chat_view_violations(source):
     for m in cards:
         if not re.search(r"canAnswer:\s*false\b", _call_text(code, m.end() - 1)):
             out.append("a TurnCard without canAnswer: false")
+    # Draft isolation: the chat only hands the draft OBJECT to the composer, never reads its text,
+    # so typing redraws the composer alone (the Kit's ComposerDraftIsolationTests pins the same by grep).
+    out += ["HostedChatView.swift reads the draft text: %s" % m.group(0)
+            for m in re.finditer(r"\bactions\.draft\b|\bcomposerDraft\.\w+|\$actions\.composerDraft", code)]
+    out += ["HostedChatView.swift uses actions.composerDraft other than as `draft: actions.composerDraft`"
+            for m in re.finditer(r"\bactions\.composerDraft\b", code)
+            if not code[:m.start()].endswith("draft: ")]
     return out
 
 
@@ -478,6 +485,12 @@ class ChatViewPolicyTests(unittest.TestCase):
         self.assertNotEqual(real.replace("canAnswer: false", "canAnswer: true"), real)
         self.assertTrue(chat_view_violations(real.replace("canAnswer: false", "canAnswer: true")))
         self.assertTrue(chat_view_violations(real.replace("canAnswer: false, ", "")))
+
+    def test_chat_view_bites_when_it_reads_the_draft_text(self):
+        real = _read(CHAT_VIEW)
+        for bad in ("let t = actions.draft", "let t = actions.composerDraft.text", "let d = actions.composerDraft",
+                    "TextField(\"m\", text: $actions.composerDraft.text)"):
+            self.assertTrue(chat_view_violations(real + "\n" + bad), bad)
 
     def test_chat_view_ignores_a_comment_naming_a_composer(self):
         self.assertEqual(chat_view_violations(_read(CHAT_VIEW) + "\n// no TextField here\n"), [])
@@ -640,6 +653,8 @@ ACT_CLIENT_HOME = KIT + "Act/DeviceActClient.swift"
 #   - Transport/WebSocketClient.swift: `OutboundPolicy.actDeviceTypes` LISTS the type strings the
 #     transport lets through. The ClientDeviceAct* types are not named there.
 #   - Wire/ActWire.swift: DECODES the server's inbound frames (device_act_offer / _state / _result).
+#   - Act/ActEnvelope.swift: the value holding one signed frame (`ActEnvelope.Message` wraps the
+#     ClientDeviceAct* types) so the send-state models can keep it on tvOS; it builds and sends nothing.
 # Everything else (the stores, HostedChatStore, HostedChatActions, the views) reaches Act only
 # through DeviceActClient and so names neither.
 ACT_WIRE_ALLOWLIST = {
@@ -647,6 +662,7 @@ ACT_WIRE_ALLOWLIST = {
     KIT + "Wire/ClientMsg.swift": frozenset({"client", "wire"}),
     KIT + "Transport/WebSocketClient.swift": frozenset({"wire"}),
     KIT + "Wire/ActWire.swift": frozenset({"wire"}),
+    KIT + "Act/ActEnvelope.swift": frozenset({"client"}),
 }
 
 
@@ -800,7 +816,7 @@ class ActWireNamePolicyTests(unittest.TestCase):
     def test_the_allowlist_is_small_and_names_no_store_or_view(self):
         self.assertEqual(set(ACT_WIRE_ALLOWLIST), {
             ACT_CLIENT_HOME, KIT + "Wire/ClientMsg.swift",
-            KIT + "Transport/WebSocketClient.swift", KIT + "Wire/ActWire.swift"})
+            KIT + "Transport/WebSocketClient.swift", KIT + "Wire/ActWire.swift", KIT + "Act/ActEnvelope.swift"})
         self.assertEqual(ACT_WIRE_ALLOWLIST[KIT + "Transport/WebSocketClient.swift"], frozenset({"wire"}))
         self.assertEqual(ACT_WIRE_ALLOWLIST[KIT + "Wire/ActWire.swift"], frozenset({"wire"}))
 
@@ -846,7 +862,8 @@ class ActWireNamePolicyTests(unittest.TestCase):
                  (KIT + "Wire/ClientMsg.swift", "struct ClientDeviceActSend {}"),
                  (KIT + "Transport/WebSocketClient.swift", '"device_act_send"')]
         stale = stale_act_wire_entries(files)
-        self.assertEqual(len(stale), 2, stale)  # DeviceActClient names nothing, ActWire.swift is gone
+        # DeviceActClient names nothing, ActWire.swift and ActEnvelope.swift are gone
+        self.assertEqual(len(stale), 3, stale)
         self.assertEqual(stale_act_wire_entries(files, {KIT + "Wire/ClientMsg.swift": frozenset({"client"})}), [])
 
 
