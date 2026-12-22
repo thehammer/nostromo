@@ -98,7 +98,7 @@ A watchdog stamps the main queue and records how long it took to run.
 
 ### S7: `renders`
 
-An array of at most 16 rows, one per view that rendered at least once, in a fixed order. Empty when nothing rendered.
+An array of at most 8 rows today (the recorder sends one per `DiagView`; 16 is the daemon-side upper bound for new views), one per view that rendered at least once, in a fixed order. Empty when nothing rendered.
 
 | Key | Meaning |
 | --- | --- |
@@ -120,8 +120,8 @@ key; a missing value is `null`: `period_h`, `hang_count`, `hang_max_ms`, `hang_t
 
 ## Decisions worth knowing
 
-- **Series values are `UInt16` and saturate per 5 s bucket.** Five series of 60 values at `UInt32` would not fit
-  the 16 KiB bound with room to spare, and a 5-second bucket never nears 65535 of anything measured here. A
+- **Series values are `UInt16` and saturate per 5 s bucket.** `UInt16` halves the size (five series of 60 values is about
+  3.3 KB at `UInt32`, so this is headroom, not a fit), and a 5-second bucket never nears 65535 of anything measured here. A
   saturated bucket reads as 65535, not as a wrapped small number.
 - **A percentile is the top of a log-spaced bin.** Bins end at 0, 1, 2, 4, ... 4096 ms plus an overflow bin, and a
   percentile is the upper bound of the bin holding the nearest-rank sample, capped at the exact max. So `p50` and

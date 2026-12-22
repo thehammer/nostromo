@@ -5,8 +5,8 @@
 // only (no floats, so the golden fixtures are byte-stable across Swift and Rust), no free text anywhere:
 // every string is a closed enum value or a validated identifier. Golden fixtures: `tests/fixtures/client_diag/`.
 //
-// Series values are `UInt16` (saturating): five series of 300 values at `UInt32.max` would not fit the
-// 16 KiB bound, and a 5-second bucket never gets near 65535 of anything this measures.
+// Series values are `UInt16` (saturating): halving the size of five 60-value series (headroom
+// under the 16 KiB bound; 300 one-second values would not fit at `UInt32`), and a 5-second bucket never gets near 65535 of anything this measures.
 
 import Foundation
 

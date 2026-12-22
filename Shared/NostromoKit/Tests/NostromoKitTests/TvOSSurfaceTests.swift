@@ -19,6 +19,11 @@ final class TvOSSurfaceTests: XCTestCase {
         "Images/ScreenshotOffer.swift", "Images/SendChooser.swift", "Act/ActViewModels.swift",
         "Act/DenyAllModel.swift", "Push/PushModel.swift",
         "Store/TranscriptStore.swift", "Store/HostedChatStore.swift",
+        // The Apple TV never measures or reports client diagnostics.
+        "Diagnostics/ClientDiagSnapshot.swift", "Diagnostics/DiagClock.swift",
+        "Diagnostics/DiagIdentity.swift", "Diagnostics/DiagRecorder.swift",
+        "Diagnostics/DiagView.swift", "Diagnostics/LatencyHistogram.swift",
+        "Diagnostics/RollingBuckets.swift", "Wire/ClientDiagnosticsReport.swift",
     ]
 
     /// Files where only the trailing `extension DaemonStore { ... }` is guarded.
