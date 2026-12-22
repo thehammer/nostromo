@@ -27,7 +27,10 @@ struct NostromoApp: App {
             RootView()
                 .environmentObject(session)
                 .onOpenURL { session.handle(url: $0) }
-                .onChange(of: scenePhase, initial: true) { _, phase in session.scenePhaseChanged(phase) }
+                .onChange(of: scenePhase, initial: true) { _, phase in
+                    session.scenePhaseChanged(phase)
+                    DiagController.shared.scenePhaseChanged(phase)
+                }
         }
     }
 }
@@ -156,6 +159,7 @@ struct ContentView: View {
     @State private var windowBox = WindowBox()
 
     var body: some View {
+        let _ = DiagProbe.render(.rootTabs)
         VStack(spacing: 0) {
             ConnectionBanner()
             if let push = session.push { PushDeliveryBanner(push: push) }

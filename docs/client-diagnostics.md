@@ -118,6 +118,45 @@ The numbers MetricKit delivers (about daily), or `null` if none has arrived. Whe
 key; a missing value is `null`: `period_h`, `hang_count`, `hang_max_ms`, `hang_total_ms`, `cpu_time_s`,
 `launch_p50_ms`, `resume_p50_ms`, `scroll_hitch_ms_per_s`.
 
+## On the iPhone
+
+The app measures itself and shows the numbers; nothing leaves the phone unless the operator copies it.
+Code: `iOS/Nostromo/Diagnostics/` (`DiagProbe`, `DiagController`, `MainThreadWatchdog`, `PhoneStateSampler`,
+`MetricKitReceiver`) and `iOS/Nostromo/Views/PerformanceSettingsView.swift`.
+
+**The switch.** Settings ▸ This iPhone ▸ Performance ▸ "Measure performance on this iPhone". Off by default,
+kept in `UserDefaults`. Off: no timer, no display link and no MetricKit subscriber exists, and each probe costs
+one locked boolean read. On: MetricKit is subscribed. On and the app in the foreground (scene active): the
+watchdog and the phone-state sampler run too. Going to the background stops them and stops `foreground_s`;
+coming back restarts them. Turning it off and on again starts a fresh window.
+
+**What each number means** (the live summary shows the first four):
+
+- *Composer p95 (frame)*: for a keystroke, the time from the text binding being set to the next display-link
+  callback. This only approximates "the letter is on screen" (it is the time to the next frame callback, not to
+  the frame being presented), but a slow composer shows up as a large number. `update_*` is the time the
+  assignment itself took.
+- *Main-thread hangs over 100 ms / 250 ms*: a timer asks the main queue to run a block every 100 ms (never more
+  than one outstanding) and records how long it waited.
+- *Redraws*: body runs per view, with the busiest second (`peak_per_s`). One line at the top of each view's
+  `body` (`let _ = DiagProbe.render(.composer)`), for the seven views in S7. `transcript_rows` counts each row
+  inside the chat's `ForEach`, so it is a row count, not a chat count.
+- *Thermal state, Low Power Mode, memory*: sampled once a second.
+- *MetricKit*: the numbers the system delivers about once a day (launch and resume medians, hang counts, CPU time,
+  scroll hitch ms per s). Only numbers are read; call stacks are never read.
+
+**Copy snapshot** puts the snapshot (pretty, sorted keys) on the pasteboard for 10 minutes, not marked
+local-only, so Universal Clipboard pastes it on the Mac. "Show what is copied" shows the same text, not a
+rebuilt preview. **Reset** clears the window.
+
+**Signposts.** `OSSignposter(subsystem: "dev.nostromo.ios", category: "perf")`, always on and free unless
+Instruments is recording: an interval `keystroke` (binding set to next frame) and an event `main-probe`
+(main-thread delay of 100 ms or more). In Instruments, use the `os_signpost` instrument and filter to
+`dev.nostromo.ios` / `perf`.
+
+**Xcode Organizer.** TestFlight and App Store builds already send hang and CPU reports to Xcode Organizer
+(Window ▸ Organizer ▸ Hangs); this switch is separate and needs none of that.
+
 ## Decisions worth knowing
 
 - **Series values are `UInt16` and saturate per 5 s bucket.** `UInt16` halves the size (five series of 60 values is about

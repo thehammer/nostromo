@@ -17,6 +17,7 @@ struct MergedQueueList: View {
     @EnvironmentObject var session: AppSession
 
     var body: some View {
+        let _ = DiagProbe.render(.queueList)
         // Sessions of every Mac, and their decisions and approvals, are the Sessions tab's; this list is jobs.
         let rows = TabBadges.queueTabRows(store.mergedQueue(primaryName: HostNames.primary, includeSessions: false))
         content(rows)

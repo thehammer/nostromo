@@ -21,6 +21,7 @@ struct WaitingOnYouSection: View {
     @EnvironmentObject var session: AppSession
 
     var body: some View {
+        let _ = DiagProbe.render(.waitingList)
         let list = WaitingList.make(
             waiting: push.waiting, departed: push.departed,
             display: store.waitingDisplay(primaryName: HostNames.primary, primaryAddress: ConnectionSettings.lastAddress),

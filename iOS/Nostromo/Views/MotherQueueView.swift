@@ -12,6 +12,7 @@ struct MotherQueueView: View {
     @EnvironmentObject var session: AppSession
 
     var body: some View {
+        let _ = DiagProbe.render(.queueList)
         Group {
             if !store.connected && !store.hasLastKnownContent {
                 disconnectedView
