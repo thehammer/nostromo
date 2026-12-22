@@ -648,6 +648,47 @@ impl From<DeviceSharingConfig> for crate::ipc::device_sharing::SharingSetting {
     }
 }
 
+/// The `[lambert]` table: where Lambert's PRD (root node) files live and how
+/// the framer is budgeted. Every key is optional; see the accessors on
+/// [`Config`] and [`LambertConfig`] for the defaults.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LambertConfig {
+    /// Folder holding the PRD files (default: `<code_root>/nostromo`). A
+    /// leading `~` is expanded.
+    pub root: Option<PathBuf>,
+    /// Model the framer runs on (default: `opus`).
+    pub framer_model: Option<String>,
+    /// Spend cap per framer step, in USD (default: `2.0`).
+    pub framer_step_budget_usd: Option<f64>,
+    /// Spend cap per framer run, in USD (default: `25.0`).
+    pub framer_run_budget_usd: Option<f64>,
+    /// How many framer steps may run at once (default: `3`).
+    pub framer_parallel_steps: Option<usize>,
+}
+
+impl LambertConfig {
+    /// The framer model: `framer_model`, else `opus`.
+    pub fn framer_model(&self) -> String {
+        self.framer_model.clone().unwrap_or_else(|| "opus".into())
+    }
+
+    /// The per-step budget in USD: `framer_step_budget_usd`, else `2.0`.
+    pub fn framer_step_budget_usd(&self) -> f64 {
+        self.framer_step_budget_usd.unwrap_or(2.0)
+    }
+
+    /// The per-run budget in USD: `framer_run_budget_usd`, else `25.0`.
+    pub fn framer_run_budget_usd(&self) -> f64 {
+        self.framer_run_budget_usd.unwrap_or(25.0)
+    }
+
+    /// Parallel framer steps: `framer_parallel_steps`, else `3`.
+    pub fn framer_parallel_steps(&self) -> usize {
+        self.framer_parallel_steps.unwrap_or(3)
+    }
+}
+
 /// Top-level config struct.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -690,6 +731,9 @@ pub struct Config {
     /// The `[push]` table (W13), read on the primary only: the push relay, and
     /// how each host is classified. Absent: no push engine.
     pub push: Option<PushConfig>,
+
+    /// The `[lambert]` table: PRD folder and framer budgets.
+    pub lambert: LambertConfig,
 
     /// Folder whose children are your code repos (default: `~/Code`).
     ///
@@ -969,6 +1013,7 @@ impl Default for Config {
             uplink: None,
             device_sharing: DeviceSharingConfig::default(),
             push: None,
+            lambert: LambertConfig::default(),
             code_root: None,
             agents: None,
             fred_accounts: None,
@@ -1297,6 +1342,15 @@ impl Config {
             self.code_root.as_deref(),
             &home_dir(),
         )
+    }
+
+    /// Folder holding Lambert's PRD files: `[lambert] root` (`~` expanded),
+    /// else `<code_root>/nostromo`.
+    pub fn lambert_root(&self) -> PathBuf {
+        match self.lambert.root.as_deref() {
+            Some(p) => expand_tilde(&p.to_string_lossy(), &home_dir()),
+            None => self.code_root_dir().join("nostromo"),
+        }
     }
 
     /// Resolved fred state directory.
@@ -2815,5 +2869,44 @@ mod keep_awake_config_tests {
                 .enabled
         );
         assert!(parse("keep_awake = 3\n").keep_awake.enabled);
+    }
+}
+
+#[cfg(test)]
+mod lambert_config_tests {
+    use super::*;
+
+    fn parse(s: &str) -> Config {
+        toml::from_str::<Config>(s).unwrap()
+    }
+
+    #[test]
+    fn defaults_when_table_absent() {
+        let cfg = parse("");
+        assert_eq!(cfg.lambert_root(), cfg.code_root_dir().join("nostromo"));
+        assert_eq!(cfg.lambert.framer_model(), "opus");
+        assert_eq!(cfg.lambert.framer_step_budget_usd(), 2.0);
+        assert_eq!(cfg.lambert.framer_run_budget_usd(), 25.0);
+        assert_eq!(cfg.lambert.framer_parallel_steps(), 3);
+    }
+
+    #[test]
+    fn root_is_honoured_and_tilde_expanded() {
+        let cfg = parse("[lambert]\nroot = \"/srv/prds\"");
+        assert_eq!(cfg.lambert_root(), PathBuf::from("/srv/prds"));
+        let cfg = parse("[lambert]\nroot = \"~/prds\"");
+        assert_eq!(cfg.lambert_root(), home_dir().join("prds"));
+    }
+
+    #[test]
+    fn framer_keys_override_defaults() {
+        let cfg = parse(
+            "[lambert]\nframer_model = \"sonnet\"\nframer_step_budget_usd = 1.5\n\
+             framer_run_budget_usd = 9.0\nframer_parallel_steps = 5",
+        );
+        assert_eq!(cfg.lambert.framer_model(), "sonnet");
+        assert_eq!(cfg.lambert.framer_step_budget_usd(), 1.5);
+        assert_eq!(cfg.lambert.framer_run_budget_usd(), 9.0);
+        assert_eq!(cfg.lambert.framer_parallel_steps(), 5);
     }
 }
