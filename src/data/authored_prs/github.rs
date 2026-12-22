@@ -495,8 +495,11 @@ impl Api {
             .await
     }
 
-    async fn run_detail(&self, query: String, count: usize) -> Result<DetailBatch, Failure> {
-        let _in_flight = self.begin();
+    /// POST one GraphQL query and return the parsed reply once it is known to
+    /// carry a `data` object: a transport failure, a malformed body and a
+    /// secondary rate limit (a 200 with `errors[].type == RATE_LIMITED`) are
+    /// the `Failure`s.
+    async fn graphql(&self, query: String) -> Result<(serde_json::Value, Meta), Failure> {
         let req = self
             .http
             .post(format!("{}/graphql", self.base))
@@ -515,8 +518,6 @@ impl Api {
             error: ApiError::Malformed,
             meta: reply.meta.clone(),
         })?;
-        // A secondary limit arrives as a 200 with `errors[].type == RATE_LIMITED`
-        // and `data: null`.
         let rate_limited = v
             .get("errors")
             .and_then(|e| e.as_array())
@@ -534,13 +535,33 @@ impl Api {
                 meta: reply.meta,
             });
         }
-        let data = v.get("data").filter(|d| d.is_object());
-        let Some(data) = data else {
+        if !v.get("data").is_some_and(|d| d.is_object()) {
             return Err(Failure {
                 error: ApiError::Malformed,
                 meta: reply.meta,
             });
-        };
+        }
+        Ok((v, reply.meta))
+    }
+
+    /// The state of up to [`MAX_ALIASES`] PRs and nothing else (no body,
+    /// reviews or checks): one entry per target, `None` where GitHub gave none.
+    pub async fn pr_states(&self, targets: &[Target]) -> Result<Vec<Option<RawPrState>>, Failure> {
+        let _in_flight = self.begin();
+        let (v, _meta) = self.graphql(pr_state_query(targets)).await?;
+        Ok((0..targets.len().min(MAX_ALIASES))
+            .map(|i| {
+                v.pointer(&format!("/data/p{i}/pullRequest"))
+                    .filter(|p| !p.is_null())
+                    .and_then(|p| serde_json::from_value::<RawPrState>(p.clone()).ok())
+            })
+            .collect())
+    }
+
+    async fn run_detail(&self, query: String, count: usize) -> Result<DetailBatch, Failure> {
+        let _in_flight = self.begin();
+        let (v, meta) = self.graphql(query).await?;
+        let data = v.get("data").expect("graphql checked data");
         let cost = data
             .pointer("/rateLimit/cost")
             .and_then(|c| c.as_u64())
@@ -566,7 +587,7 @@ impl Api {
         let mut prs = prs;
         let extra = self.read_base_queues(&mut prs).await;
         Ok(DetailBatch {
-            meta: reply.meta,
+            meta,
             cost: cost + extra,
             prs,
         })
@@ -949,6 +970,44 @@ pub fn mergeability_query(targets: &[Target]) -> String {
     )
 }
 
+/// Lambert's read of PR state: one alias per target, the fields that decide
+/// open / merged / closed and nothing else (no body, comments or checks).
+pub fn pr_state_query(targets: &[Target]) -> String {
+    let mut q =
+        String::from("query LambertPrState {\n  rateLimit { cost remaining limit resetAt }\n");
+    for (i, t) in targets.iter().take(MAX_ALIASES).enumerate() {
+        if let Some((owner, name)) = t.repo.split_once('/') {
+            if safe_segment(owner) && safe_segment(name) {
+                q.push_str(&format!(
+                    "  p{i}: repository(owner: \"{owner}\", name: \"{name}\") {{ pullRequest(number: {}) {{ ...LambertPr }} }}\n",
+                    t.number
+                ));
+            }
+        }
+    }
+    q.push_str("}\n");
+    q.push_str(
+        "fragment LambertPr on PullRequest { number title state merged mergedAt updatedAt url }\n",
+    );
+    q
+}
+
+/// One PR's state as [`pr_state_query`] reads it.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RawPrState {
+    pub number: u64,
+    #[serde(default)]
+    pub title: String,
+    pub state: String,
+    #[serde(default)]
+    pub merged: bool,
+    pub merged_at: Option<DateTime<Utc>>,
+    pub updated_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub url: String,
+}
+
 const FRAGMENT: &str = "fragment AuthoredPr on PullRequest {
   id number title isDraft state merged updatedAt isInMergeQueue mergeQueue { id } mergeQueueEntry { state position }{EXTRA}
   author { __typename login }
@@ -1020,6 +1079,33 @@ mod query_tests {
             detail_query(&one())
         );
         for word in ["body", "bodyText", "bodyHTML", "output", "summary", "text"] {
+            assert!(
+                !q.split(|c: char| !c.is_ascii_alphanumeric())
+                    .any(|w| w == word),
+                "the query names {word}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod pr_state_query_tests {
+    use super::*;
+
+    #[test]
+    fn the_pr_state_query_has_its_own_operation_and_never_names_the_body() {
+        let targets: Vec<Target> = (1..=25)
+            .map(|n| Target {
+                repo: "o/r".to_owned(),
+                number: n,
+            })
+            .collect();
+        let q = pr_state_query(&targets);
+        assert!(q.starts_with("query LambertPrState {\n"));
+        assert_eq!(q.matches("repository(owner").count(), MAX_ALIASES);
+        for word in [
+            "body", "bodyText", "bodyHTML", "comments", "reviews", "commits",
+        ] {
             assert!(
                 !q.split(|c: char| !c.is_ascii_alphanumeric())
                     .any(|w| w == word),

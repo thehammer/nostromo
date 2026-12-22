@@ -262,6 +262,10 @@ pub struct McpSharedState {
     /// reports it as `env_access_watcher`: closed words only).
     pub env_watcher: Option<EnvWatcherStatusSource>,
 
+    /// Where `mother.enqueue_job` records each job's plan file (Lambert's link
+    /// source). `None` outside the daemon, so tests never write to `~/.nostromo`.
+    pub plan_sources: Option<Arc<crate::mother::plan_sources::PlanSourceLedger>>,
+
     /// Live per-focus PR-under-review snapshots (W7 — D6).
     ///
     /// Read it through [`McpSharedState::pr_for`], never by indexing directly:
@@ -386,6 +390,7 @@ impl McpSharedState {
             device_hub: None,
             client_diag: None,
             env_watcher: None,
+            plan_sources: None,
             perri_pr_rx,
             perri_pr_tx: None,
             fred_mailbox_rx,

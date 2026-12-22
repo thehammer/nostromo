@@ -1290,6 +1290,11 @@ async fn main() -> Result<()> {
             state.device_hub = Some(server.hub_slot());
             state.client_diag = Some(server.client_diag());
             state.env_watcher = Some(Arc::clone(&env_watcher_status));
+            state.plan_sources = Some(Arc::new(
+                nostromo::mother::plan_sources::PlanSourceLedger::open(
+                    nostromo::mcp::views::config::nostromo_dir().join("lambert"),
+                ),
+            ));
 
             // The session manager reads the same bridge registry the MCP server
             // writes, so session lists and attaches can report "tools offline".

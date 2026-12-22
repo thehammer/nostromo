@@ -1,0 +1,1 @@
+{"id":"job-live-2","title":"Retry the flaky sync","repo":"demo","state":"queued","created_at":"2026-12-21T10:00:00Z","started_at":null,"finished_at":null,"plan_path":"/tmp/plans/sync.md","pr_url":null,"retry_count":1}
