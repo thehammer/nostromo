@@ -495,7 +495,10 @@ class Tart:
         self._ok(["set", name, "--cpu", str(cpu), "--memory", str(memory_mb), "--display", display], timeout=60)
 
     def run_argv(self, name, net, dirs=()):
-        argv = ["tart", "run", "--no-graphics"]
+        """Headless, no clipboard sharing with the host (the guest agent in the base images would
+        otherwise sync the operator's clipboard into a CI VM), softnet unless NET=nat, and each
+        shared directory read-only."""
+        argv = ["tart", "run", "--no-graphics", "--no-clipboard"]
         if net == "softnet":
             argv.append("--net-softnet")
         argv += ["--dir=%s:%s:ro" % (tag, path) for tag, path in dirs]

@@ -85,7 +85,7 @@ def _write_heartbeat(ctx, config, value):
         return False
 
 
-def _boot(ctx, name, dirs, net="nat"):
+def _boot(ctx, name, dirs, net):
     """Start `name` headless; return (process, ip)."""
     tart = _tart(ctx)
     log_path = os.path.join(ctx.paths.log_dir, "vm-%s.log" % name)
@@ -151,6 +151,9 @@ def cmd_doctor(ctx, _args):
 
     r = ctx.commands.run(["tart", "--version"], timeout=30)
     line(r.ok, "tart %s" % r.stdout.strip() if r.ok else "tart", "brew install cirruslabs/cli/tart")
+    r = ctx.commands.run(["tart", "run", "--help"], timeout=30)
+    for flag in ("--no-graphics", "--no-clipboard", "--net-softnet", "--dir"):
+        line(r.ok and flag in r.stdout, "tart run %s" % flag, "upgrade Tart (brew upgrade tart)")
     try:
         config = sv.load_config(ctx.paths.config)
     except sv.ConfigError as exc:
@@ -212,7 +215,16 @@ def cmd_image_build(ctx, args):
         xip = os.path.abspath(args.xcode_xip)
         if not os.path.isfile(xip):
             raise Fail("no such file: %s" % xip)
-        dirs.append(("xcode", os.path.dirname(xip)))
+        # Share only the xip, never the folder it sits in (often ~/Downloads): a hard link in a
+        # 0700 directory of its own (a copy when the link crosses volumes).
+        xip_dir = os.path.join(stage + "-xcode")
+        shutil.rmtree(xip_dir, ignore_errors=True)
+        os.makedirs(xip_dir, mode=0o700)
+        try:
+            os.link(xip, os.path.join(xip_dir, os.path.basename(xip)))
+        except OSError:
+            shutil.copy2(xip, os.path.join(xip_dir, os.path.basename(xip)))
+        dirs.append(("xcode", xip_dir))
         xip_arg = ["--xcode-xip", "%s/xcode/%s" % (SHARED, os.path.basename(xip))]
     tart = _tart(ctx)
     _say(ctx, "cloning %s -> %s (pulls the base image the first time)" % (args.base, args.name))
@@ -221,7 +233,7 @@ def cmd_image_build(ctx, args):
                       str(config.vm_memory_mb), "--display", config.vm_display, "--disk-size", "200"], timeout=60)
     proc = None
     try:
-        proc, _ip = _boot(ctx, args.name, dirs)
+        proc, _ip = _boot(ctx, args.name, dirs, net=config.net)
         _say(ctx, "provisioning (1-2 h)")
         r = _exec(ctx, args.name, ["sudo", "-n", "/bin/bash", "%s/prov/provision.sh" % SHARED] + xip_arg,
                   PROVISION_TIMEOUT_S)
@@ -235,6 +247,7 @@ def cmd_image_build(ctx, args):
         if proc is not None:
             _shutdown(ctx, args.name, proc)
         shutil.rmtree(stage, ignore_errors=True)
+        shutil.rmtree(stage + "-xcode", ignore_errors=True)
     _say(ctx, "image %s built and verified: all OK. Use it with: runnerctl use-image %s" % (args.name, args.name))
     return 0
 

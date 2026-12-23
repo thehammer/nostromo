@@ -39,7 +39,7 @@ no_spotlight() { mdutil -s / | grep -qi "disabled"; }
 no_autoupdate() { [ "$(defaults read /Library/Preferences/com.apple.SoftwareUpdate AutomaticCheckEnabled)" = "0" ]; }
 generic_name() { [ "$(scutil --get ComputerName)" = "nostromo-ci-vm" ]; }
 runner_ok() { [ -x "$RUNNER_DIR/run.sh" ] && [ -x "$RUNNER_DIR/config.sh" ]; }
-hook_wired() { grep -qx "ACTIONS_RUNNER_HOOK_JOB_STARTED=$CI_DIR/job-started" "$RUNNER_DIR/.env"; }
+hook_wired() { grep -qx "ACTIONS_RUNNER_HOOK_JOB_STARTED=$CI_DIR/job-started.sh" "$RUNNER_DIR/.env"; }
 root_owned() { # path, mode
   [ "$(stat -f '%Su:%Lp' "$1")" = "root:$2" ]
 }
@@ -68,7 +68,7 @@ check "automatic software update off" no_autoupdate
 check "generic computer name" generic_name
 check "Actions runner in $RUNNER_DIR" runner_ok
 check "job-started hook wired in the runner .env" hook_wired
-check "hook $CI_DIR/job-started root-owned 755" root_owned "$CI_DIR/job-started" 755
+check "hook $CI_DIR/job-started.sh root-owned 755" root_owned "$CI_DIR/job-started.sh" 755
 check "trust.py root-owned 644" root_owned "$CI_DIR/trust.py" 644
 check "runner agent root-owned 755" root_owned "$CI_DIR/runner-agent.sh" 755
 check "expected repository recorded" repo_set

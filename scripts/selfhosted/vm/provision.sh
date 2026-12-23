@@ -12,7 +12,7 @@
 #   * passwordless sudo and auto-login for admin; sleep, screensaver, Spotlight and automatic
 #     software update off; a generic host name (nostromo-ci-vm) so job logs name nothing real;
 #   * the pinned Actions runner in ~admin/actions-runner (sha256-checked) with the job-started hook;
-#   * /usr/local/nostromo-ci: trust.py, job-started, runner-agent.sh, verify-image.sh, repo,
+#   * /usr/local/nostromo-ci: trust.py, job-started.sh, runner-agent.sh, verify-image.sh, repo,
 #     image.json (root-owned); the runner LaunchAgent in /Library/LaunchAgents.
 # Never `set -x`: nothing secret passes through here, but the rule is the same for every VM script.
 set -euo pipefail
@@ -134,7 +134,7 @@ as_user mkdir -p "$RUNNER_DIR"
 as_user tar -xzf "$tarball" -C "$RUNNER_DIR"
 rm -f "$tarball"
 # The runner reads .env (variables) and .path (PATH) at start. The hook is the trust boundary.
-printf 'ACTIONS_RUNNER_HOOK_JOB_STARTED=%s/job-started\nImageOS=nostromo-ci\n' "$CI_DIR" > "$RUNNER_DIR/.env"
+printf 'ACTIONS_RUNNER_HOOK_JOB_STARTED=%s/job-started.sh\nImageOS=nostromo-ci\n' "$CI_DIR" > "$RUNNER_DIR/.env"
 printf '/opt/homebrew/bin:/opt/homebrew/sbin:/Users/%s/.cargo/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin\n' \
   "$VM_USER" > "$RUNNER_DIR/.path"
 chown "$VM_USER" "$RUNNER_DIR/.env" "$RUNNER_DIR/.path"
@@ -142,7 +142,7 @@ chown "$VM_USER" "$RUNNER_DIR/.env" "$RUNNER_DIR/.path"
 step "nostromo-ci files (root-owned)"
 install -d -o root -g wheel -m 0755 "$CI_DIR"
 install -o root -g wheel -m 0644 "$PROV/trust.py" "$CI_DIR/trust.py"
-install -o root -g wheel -m 0755 "$PROV/job-started" "$CI_DIR/job-started"
+install -o root -g wheel -m 0755 "$PROV/job-started.sh" "$CI_DIR/job-started.sh"
 install -o root -g wheel -m 0755 "$PROV/runner-agent.sh" "$CI_DIR/runner-agent.sh"
 install -o root -g wheel -m 0755 "$PROV/verify-image.sh" "$CI_DIR/verify-image.sh"
 printf '%s\n' "$REPO" > "$CI_DIR/repo"
