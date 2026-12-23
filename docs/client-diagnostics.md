@@ -98,11 +98,11 @@ A watchdog stamps the main queue and records how long it took to run.
 
 ### S7: `renders`
 
-An array of at most 8 rows today (the recorder sends one per `DiagView`; 16 is the daemon-side upper bound for new views), one per view that rendered at least once, in a fixed order. Empty when nothing rendered.
+An array of at most 10 rows today (the recorder sends one per `DiagView`; 16 is the daemon-side upper bound for new views), one per view that rendered at least once, in a fixed order. Empty when nothing rendered.
 
 | Key | Meaning |
 | --- | --- |
-| `view` | `chat_content`, `transcript_rows`, `composer`, `waiting_list`, `queue_list`, `focus_list`, `root_tabs` or `other`. An unknown value decodes as `other`. |
+| `view` | `chat_content`, `transcript_rows`, `composer`, `waiting_list`, `queue_list`, `focus_list`, `root_tabs`, `turn_card`, `chat_turns_changed` or `other`. An unknown value decodes as `other` (the daemon reads the last two as `other` until it learns them). |
 | `count` | Body runs in the window. |
 | `peak_per_s` | Most runs of this view in any one second. |
 | `mean_per_s_x10` | Runs per foreground second, times ten. |
@@ -139,8 +139,12 @@ coming back restarts them. Turning it off and on again starts a fresh window.
 - *Main-thread hangs over 100 ms / 250 ms*: a timer asks the main queue to run a block every 100 ms (never more
   than one outstanding) and records how long it waited.
 - *Redraws*: body runs per view, with the busiest second (`peak_per_s`). One line at the top of each view's
-  `body` (`let _ = DiagProbe.render(.composer)`), for the seven views in S7. `transcript_rows` counts each row
-  inside the chat's `ForEach`, so it is a row count, not a chat count.
+  `body` (`let _ = DiagProbe.render(.composer)`), for the views in S7. `transcript_rows` counts each row
+  inside the chat's `ForEach`, so it is a row count, not a chat count: when any row changes it counts every
+  row in the list. The rows are compared before they are drawn, so `turn_card` is the one that shows how
+  many rows were actually rebuilt. `turn_card` counts `TurnCard` bodies that actually ran (both
+  transcripts). `chat_turns_changed` is not a view: it counts each time the hosted chat published its turns,
+  which happens at most once per 100 ms however many deltas arrive.
 - *Thermal state, Low Power Mode, memory*: sampled once a second.
 - *MetricKit*: the numbers the system delivers about once a day (launch and resume medians, hang counts, CPU time,
   scroll hitch ms per s). Only numbers are read; call stacks are never read.

@@ -15,6 +15,11 @@
 // Routed frames are not sequenced and the primary keeps none of them, so the store re-attaches
 // itself when the link or the host comes back (one attach per transition), and never sits on a
 // spinner past `answerDeadline`.
+//
+// A busy session sends many deltas a second. Each is applied at once to `liveTurns`, but `turns` and
+// `lastUpdated` (what the view draws) are published at most once per `publishInterval`, through the
+// injected scheduler: every publish redraws the conversation. A snapshot, the cache, a retire and a
+// refusal publish at once.
 
 import Foundation
 import Combine
@@ -43,8 +48,16 @@ public final class HostedChatStore: ObservableObject {
     public static let retryInterval: TimeInterval = 2
     /// How long the last approved or denied prompt stays in `stalls`.
     public static let stallOutcomeLifetime: TimeInterval = 30
+    /// The longest a delta waits before it is published: deltas inside one interval publish once.
+    public static let publishInterval: TimeInterval = 0.1
 
-    @Published public private(set) var turns: [DaemonTurn] = [] { didSet { turnsVersion &+= 1 } }
+    /// The turns as last published. Deltas reach it at most once per `publishInterval`.
+    @Published public private(set) var turns: [DaemonTurn] = [] {
+        didSet {
+            turnsVersion &+= 1
+            diag.recordRender(.chatTurnsChanged)
+        }
+    }
     @Published public private(set) var phase: Phase = .loading
     @Published public private(set) var lastUpdated: Date?
     @Published public private(set) var sessionState: SessionState?
@@ -100,17 +113,22 @@ public final class HostedChatStore: ObservableObject {
     public let host: String
 
     /// The turns as drawn (a background subagent's blocks under their Agent call). Built once per change
-    /// of `turns`, however many times a view asks.
+    /// of `turns`, however many times a view asks, and then only the turns whose inputs changed: the
+    /// rest are the previous layout's own values.
     public var layout: HostedChatLayout {
         if let cached = layoutCache, cached.version == turnsVersion { return cached.layout }
-        let built = HostedChatLayout(turns: turns, host: host)
+        let built = HostedChatLayout(turns: turns, host: host, reusing: layoutCache?.layout)
         layoutCache = (turnsVersion, built)
         layoutBuildCount += 1
+        turnLayoutBuildCount += built.builtTurnCount
         return built
     }
     /// How many times `layout` was built, for tests.
     public private(set) var layoutBuildCount = 0
-    private var turnsVersion = 0
+    /// How many turns those layouts built rather than reused, for tests.
+    public private(set) var turnLayoutBuildCount = 0
+    /// Goes up by one with every publish of `turns`: the scroll's and the layout cache's key.
+    public private(set) var turnsVersion = 0
     private var layoutCache: (version: Int, layout: HostedChatLayout)?
     public let tag: String
 
@@ -120,6 +138,18 @@ public final class HostedChatStore: ObservableObject {
     private let schedule: Scheduler
     /// Whether this device holds Act now, asked at each attach: only such a device asks for cards.
     private let wantsApprovalCards: () -> Bool
+    /// Where `chatTurnsChanged` is counted (off unless the operator measures performance).
+    private let diag: DiagRecorder
+
+    /// The turns with every delta applied, ahead of `turns` by at most `publishInterval`.
+    private var liveTurns: [DaemonTurn] = []
+    /// The time of the last delta not yet published as `lastUpdated`.
+    private var pendingUpdated: Date?
+    /// The one scheduled publish, while deltas wait for it.
+    private var publishTimer: AnyCancellable?
+    /// Set before asking the scheduler, so a scheduler that runs the publish at once cannot leave a
+    /// stale `publishTimer` that blocks every later publish.
+    private var publishScheduled = false
 
     private var connected: Bool
     private var hostPresent: Bool
@@ -141,8 +171,9 @@ public final class HostedChatStore: ObservableObject {
     public init(host: String, tag: String, client: any DaemonTransport, cache: HostedChatCache?,
                 connected: Bool = true, hostPresent: Bool = true,
                 now: @escaping () -> Date = Date.init, schedule: Scheduler? = nil,
-                wantsApprovalCards: @escaping () -> Bool = { false }) {
+                wantsApprovalCards: @escaping () -> Bool = { false }, diag: DiagRecorder = .shared) {
         self.wantsApprovalCards = wantsApprovalCards
+        self.diag = diag
         self.host = host
         self.tag = tag
         self.client = client
@@ -164,7 +195,7 @@ public final class HostedChatStore: ObservableObject {
         refused = false
         haveSnapshot = false
         if let cached = cache?.load(host: host, tag: tag) {
-            turns = cached.turns
+            publishTurnsNow(cached.turns)
             lastUpdated = cached.savedAt
             cache?.markOpened(host: host, tag: tag)
         }
@@ -209,7 +240,7 @@ public final class HostedChatStore: ObservableObject {
         retired = true
         shutDown()
         phase = .notCurrent(.noConnection)   // never a stale phase, never a spinner with no deadline
-        turns = []
+        publishTurnsNow([])
         lastUpdated = nil
         sessionState = nil
         resetAttachState()
@@ -257,24 +288,27 @@ public final class HostedChatStore: ObservableObject {
             guard phase == .loading || phase == .live else { return }
             hostUnavailable(reason)
         case .sessionTurns(let t, let snapshot) where frame.host == host && t == tag:
-            turns = Array(snapshot.suffix(Self.maxTurns))
+            // Replaces whatever deltas were waiting: they are older than the snapshot.
+            publishTurnsNow(Array(snapshot.suffix(Self.maxTurns)))
             haveSnapshot = true
             phase = .live
             cancelDeadline()
             lastUpdated = now()
-            cache?.store(host: host, tag: tag, turns: turns)
+            cache?.store(host: host, tag: tag, turns: liveTurns)
         case .sessionTurnDelta(let t, let delta) where frame.host == host && t == tag:
             guard haveSnapshot else { return }
             apply(delta)
-            lastUpdated = now()
-            cache?.store(host: host, tag: tag, turns: turns)
+            pendingUpdated = now()
+            cache?.store(host: host, tag: tag, turns: liveTurns)
+            schedulePublish()
         case .sessionTurnOrigin(let t, let turnId, let origin) where frame.host == host && t == tag:
-            guard haveSnapshot, let i = turns.firstIndex(where: { $0.id == turnId }) else { return }
-            let old = turns[i]
-            turns[i] = DaemonTurn(id: old.id, userInput: old.userInput, timestamp: old.timestamp,
-                                  blocks: old.blocks, isComplete: old.isComplete, origin: origin,
-                                  userParts: old.userParts, sentFrom: old.sentFrom,
-                                  imageCount: old.imageCount)
+            guard haveSnapshot, let i = liveTurns.firstIndex(where: { $0.id == turnId }) else { return }
+            let old = liveTurns[i]
+            liveTurns[i] = DaemonTurn(id: old.id, userInput: old.userInput, timestamp: old.timestamp,
+                                      blocks: old.blocks, isComplete: old.isComplete, origin: origin,
+                                      userParts: old.userParts, sentFrom: old.sentFrom,
+                                      imageCount: old.imageCount)
+            schedulePublish()
         case .sessionState(let t, let state) where frame.host == host && t == tag:
             sessionState = state
         case .sessionQuestionState(let wire) where frame.host == host && wire.tag == tag:
@@ -393,7 +427,7 @@ public final class HostedChatStore: ObservableObject {
     /// Nothing of this focus stays on the phone: view state and cache entry go, and nothing re-attaches.
     private func staysOnHost(_ kept: AttachKept?) {
         refused = true
-        turns = []
+        publishTurnsNow([])
         lastUpdated = nil
         sessionState = nil
         resetAttachState()
@@ -435,36 +469,67 @@ public final class HostedChatStore: ObservableObject {
 
     private var unavailableReason: NotCurrentReason { connected ? .hostUnreachable : .noConnection }
 
+    // MARK: - Publishing
+
+    /// Shows `new` now (a snapshot, the cache, a wipe): drops any publish that was waiting, since `new`
+    /// replaces the deltas it would have shown.
+    private func publishTurnsNow(_ new: [DaemonTurn]) {
+        publishTimer?.cancel()
+        publishTimer = nil
+        publishScheduled = false
+        pendingUpdated = nil
+        liveTurns = new
+        turns = new
+    }
+
+    /// The first change after a publish asks for one publish `publishInterval` later; the changes that
+    /// follow inside that interval ride along with it.
+    private func schedulePublish() {
+        guard !publishScheduled else { return }
+        publishScheduled = true
+        publishTimer = schedule(Self.publishInterval) { [weak self] in self?.publishPending() }
+    }
+
+    private func publishPending() {
+        publishScheduled = false
+        publishTimer = nil
+        if liveTurns != turns { turns = liveTurns }
+        if let pendingUpdated {
+            self.pendingUpdated = nil
+            lastUpdated = pendingUpdated
+        }
+    }
+
     // MARK: - Deltas
 
     /// As `TranscriptStore.apply` (no optimistic echoes here), bounded: 20 turns, 400 blocks a turn,
-    /// oldest dropped.
+    /// oldest dropped. Applied to `liveTurns`; `publishPending` shows the result.
     private func apply(_ delta: DaemonTurnDelta) {
         switch delta {
         case .turnStarted(let turn):
-            if !turns.contains(where: { $0.id == turn.id }) {
-                turns.append(turn)
-                if turns.count > Self.maxTurns { turns.removeFirst(turns.count - Self.maxTurns) }
+            if !liveTurns.contains(where: { $0.id == turn.id }) {
+                liveTurns.append(turn)
+                if liveTurns.count > Self.maxTurns { liveTurns.removeFirst(liveTurns.count - Self.maxTurns) }
             }
         case .blockAppended(let turnId, let block):
             append(block, toTurn: turnId)
         case .turnCompleted(let turnId, _), .turnErrored(let turnId, _):
-            if let i = turns.firstIndex(where: { $0.id == turnId }) { turns[i] = turns[i].completed() }
+            if let i = liveTurns.firstIndex(where: { $0.id == turnId }) { liveTurns[i] = liveTurns[i].completed() }
         case .note(let turnId, let block):
             if let turnId { append(block, toTurn: turnId) }
         }
     }
 
     private func append(_ block: DaemonTurnBlock, toTurn turnId: String) {
-        guard let i = turns.firstIndex(where: { $0.id == turnId }) else { return }
-        var turn = turns[i].appending(block)
+        guard let i = liveTurns.firstIndex(where: { $0.id == turnId }) else { return }
+        var turn = liveTurns[i].appending(block)
         if turn.blocks.count > Self.maxBlocksPerTurn {
             turn = DaemonTurn(id: turn.id, userInput: turn.userInput, timestamp: turn.timestamp,
                               blocks: Array(turn.blocks.suffix(Self.maxBlocksPerTurn)),
                               isComplete: turn.isComplete, origin: turn.origin, userParts: turn.userParts,
                               sentFrom: turn.sentFrom, imageCount: turn.imageCount)
         }
-        turns[i] = turn
+        liveTurns[i] = turn
     }
 
     // MARK: - Default scheduler

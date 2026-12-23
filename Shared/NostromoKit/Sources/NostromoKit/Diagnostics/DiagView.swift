@@ -14,6 +14,10 @@ public enum DiagView: String, Codable, CaseIterable, Sendable {
     case queueList = "queue_list"
     case focusList = "focus_list"
     case rootTabs = "root_tabs"
+    /// One `TurnCard` body run (the hosted chat's and the paired machine's transcript rows).
+    case turnCard = "turn_card"
+    /// Not a view: one publish of `HostedChatStore.turns`, the change that redraws the transcript.
+    case chatTurnsChanged = "chat_turns_changed"
     case other
 
     public init(from decoder: Decoder) throws {

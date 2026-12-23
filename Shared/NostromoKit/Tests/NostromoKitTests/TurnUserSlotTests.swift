@@ -264,7 +264,7 @@ final class TurnUserSlotTests: XCTestCase {
 
     // MARK: Store rig (see HostedChatStoreTests)
 
-    private struct Rig { let store: HostedChatStore; let transport: ChatFakeTransport }
+    private struct Rig { let store: HostedChatStore; let transport: ChatFakeTransport; let scheduler: ChatTestScheduler }
 
     private func makeStore() -> Rig {
         let transport = ChatFakeTransport()
@@ -273,7 +273,7 @@ final class TurnUserSlotTests: XCTestCase {
         let store = HostedChatStore(host: "studio", tag: "cody-1", client: transport, cache: nil,
                                     connected: true, hostPresent: true, now: clock.now,
                                     schedule: { delay, action in scheduler.schedule(delay, action) })
-        return Rig(store: store, transport: transport)
+        return Rig(store: store, transport: transport, scheduler: scheduler)
     }
 
     private func deliver(_ json: String, _ rig: Rig) async {
@@ -283,5 +283,7 @@ final class TurnUserSlotTests: XCTestCase {
                 RunLoop.main.perform { c.resume() }
             }
         }
+        // An origin frame reaches `turns` when the publish window closes.
+        rig.scheduler.fire(delay: HostedChatStore.publishInterval)
     }
 }

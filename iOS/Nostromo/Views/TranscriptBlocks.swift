@@ -38,6 +38,7 @@ struct TurnCard: View {
     @State private var foldChoices: [String: Bool] = [:]
 
     var body: some View {
+        let _ = DiagProbe.render(.turnCard)
         VStack(alignment: .leading, spacing: 8) {
             // A turn the daemon says the user did not type (a Mother or PR notice, a subscription, a
             // skill, a summary, other injected context, another session's message, a background-task

@@ -34,7 +34,11 @@ struct HostedChatView: View {
             if let chat, let actions {
                 HostedChatContent(chat: chat, actions: actions, actStore: store.deviceActStore,
                                   host: host, tag: tag, label: label, arrival: arrival, hostEgress: store.hostEgress[host],
-                                  hasPendingDecision: (store.hostedDecisions[host] ?? []).contains { $0.tag == tag })
+                                  hasPendingDecision: (store.hostedDecisions[host] ?? []).contains { $0.tag == tag },
+                                  store: store, inputs: store.hostedChatInputs(host: host, tag: tag))
+                    // This view redraws on every `DaemonStore` change; the chat redraws only when one of
+                    // its own inputs did (the transcript must not be rebuilt for another session's news).
+                    .equatable()
                     // A new store (after a wipe or another window's chat) is a new view, so
                     // its scroll position and state start clean.
                     .id(ObjectIdentifier(chat))
@@ -62,7 +66,7 @@ struct HostedChatView: View {
     }
 }
 
-private struct HostedChatContent: View {
+private struct HostedChatContent: View, Equatable {
     @ObservedObject var chat: HostedChatStore
     @ObservedObject var actions: HostedChatActions
     @ObservedObject var actStore: DeviceActStore
@@ -73,6 +77,19 @@ private struct HostedChatContent: View {
     /// What the host last said it may do with content (nil: never heard from, treated as work).
     let hostEgress: HostEgress?
     let hasPendingDecision: Bool
+    /// Not observed: only asked to do things (choose the view mode, follow the seen marker). What the
+    /// chat reads from it comes in as `inputs`, so another session's change never redraws this chat.
+    let store: DaemonStore
+    let inputs: HostedChatInputs
+
+    /// Drawn again for its parent only when an input changed; its own state and the stores it observes
+    /// redraw it as usual.
+    static func == (lhs: HostedChatContent, rhs: HostedChatContent) -> Bool {
+        lhs.chat === rhs.chat && lhs.actions === rhs.actions && lhs.actStore === rhs.actStore
+            && lhs.store === rhs.store && lhs.inputs == rhs.inputs
+            && lhs.host == rhs.host && lhs.tag == rhs.tag && lhs.label == rhs.label && lhs.arrival == rhs.arrival
+            && lhs.hostEgress == rhs.hostEgress && lhs.hasPendingDecision == rhs.hasPendingDecision
+    }
 
     /// Whether the chat follows the newest content: true at the end and past it, false only when a person
     /// scrolled up (`ConversationScroll.follows`). Drives the automatic scrolls, the Latest button and the
@@ -104,7 +121,6 @@ private struct HostedChatContent: View {
     /// Whether the message box has focus (an agent's show is held while he types).
     @State private var composerFocused = false
     @State private var marker = ConversationScroll.LatestMarker()
-    @EnvironmentObject private var store: DaemonStore
     /// Tells the store when this session's end is on screen (the new-content marker clears then).
     @State private var seen = SessionSeenReporter()
     /// Whether anything covers the chat (the same fact the approval cards are handed).
@@ -124,7 +140,7 @@ private struct HostedChatContent: View {
 
     var body: some View {
         let _ = DiagProbe.render(.chatContent)
-        let pr = store.focusPR(host: host, tag: tag)
+        let pr = inputs.focusPR
         // Another Mac's focus has no panes until its layout reaches the phone: `layout: nil`, never the
         // paired machine's (a satellite's tag can equal a primary tag).
         FocusScreenFrame(
@@ -148,17 +164,17 @@ private struct HostedChatContent: View {
                 Button {
                     showingModeMenu = true
                 } label: {
-                    Image(systemName: store.chatViewMode == .focus ? "text.line.first.and.arrowtriangle.forward" : "list.bullet")
+                    Image(systemName: inputs.chatViewMode == .focus ? "text.line.first.and.arrowtriangle.forward" : "list.bullet")
                 }
                 .accessibilityLabel(ChatReadingCopy.menuLabel)
-                .accessibilityValue(ChatReadingCopy.accessibilityValue(store.chatViewMode))
+                .accessibilityValue(ChatReadingCopy.accessibilityValue(inputs.chatViewMode))
                 // A popover (not a system `Menu`, which cannot report being open) so it registers as a
                 // cover like the attach popover: a card under it is not being read while it is up.
                 .popover(isPresented: $showingModeMenu) {
                     VStack(alignment: .leading, spacing: 0) {
                         ForEach([TranscriptViewMode.focus, TranscriptViewMode.allActivity], id: \.self) { mode in
                             Button {
-                                if mode != store.chatViewMode {
+                                if mode != inputs.chatViewMode {
                                     tracker.followedBeforeSwitch = ConversationScroll.follows(tracker.place)
                                 }
                                 store.selectChatViewMode(mode)
@@ -167,13 +183,13 @@ private struct HostedChatContent: View {
                                 HStack {
                                     Text(mode == .focus ? ChatReadingCopy.focus : ChatReadingCopy.allActivity)
                                     Spacer(minLength: 16)
-                                    if mode == store.chatViewMode { Image(systemName: "checkmark").accessibilityHidden(true) }
+                                    if mode == inputs.chatViewMode { Image(systemName: "checkmark").accessibilityHidden(true) }
                                 }
                                 .frame(minHeight: 44)
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
-                            .accessibilityAddTraits(mode == store.chatViewMode ? .isSelected : [])
+                            .accessibilityAddTraits(mode == inputs.chatViewMode ? .isSelected : [])
                         }
                     }
                     .padding(.horizontal, 16)
@@ -230,9 +246,9 @@ private struct HostedChatContent: View {
         }
         .onChange(of: SessionSeenReporter.Inputs(sceneActive: scenePhase == .active,
                                                   coverUp: seenCoverUp || !shown,
-                                                  contentLive: chat.phase == .live), initial: true) { _, inputs in
+                                                  contentLive: chat.phase == .live), initial: true) { _, seenInputs in
             seen.follow(store.sessionActivity, key: SessionKey(host: host, tag: tag))
-            seen.inputs = inputs
+            seen.inputs = seenInputs
         }
     }
 
@@ -241,7 +257,7 @@ private struct HostedChatContent: View {
     @ViewBuilder
     private var footer: some View {
         let availability = actions.canSend
-        let kind = QuietReconnect.footer(availability: availability, quiet: store.isReconnectingQuietly)
+        let kind = QuietReconnect.footer(availability: availability, quiet: inputs.isReconnectingQuietly)
         if kind == .box {
             HostedChatComposer(actions: actions, draft: actions.composerDraft, host: host, hostEgress: hostEgress,
                                onFocusChange: { composerFocused = $0 })
@@ -451,9 +467,22 @@ private struct HostedChatContent: View {
 
     private var transcriptTail: ConversationScroll.Tail {
         // Only the main agent's blocks count: a background agent's progress is not new content.
+        // `contentVersion`: every publish of the turns is a change of the tail, so this one scroll follows
+        // all of them (the store publishes at most once per `publishInterval`).
         ConversationScroll.Tail(turnCount: chat.turns.count, lastTurnId: chat.turns.last?.id,
                                 lastTurnBlockCount: chat.layout.turns.last?.ownBlockCount ?? 0,
-                                stallCount: chat.stalls.count, messageCount: actions.messages.count)
+                                stallCount: chat.stalls.count, messageCount: actions.messages.count,
+                                contentVersion: chat.turnsVersion)
+    }
+
+    /// One plain-value row per turn. The device name is read once (it is not free).
+    private var turnRows: [HostedTurnRow] {
+        let context = questionContext
+        let deviceName = actStore.deviceName
+        return chat.layout.turns.map { laidOut in
+            HostedTurnRow(laidOut: laidOut, host: host, context: context, actions: actions,
+                          ownDeviceName: deviceName, focusReading: inputs.chatViewMode == .focus)
+        }
     }
 
     /// Dim and "Not current" lines: the phase is not current, except while the link comes back quietly
@@ -461,7 +490,7 @@ private struct HostedChatContent: View {
     private var isNotCurrent: Bool {
         guard case .notCurrent(let reason) = chat.phase else { return false }
         return QuietReconnect.showsNotCurrent(notCurrent: true, reasonIsNoConnection: reason == .noConnection,
-                                              quiet: store.isReconnectingQuietly)
+                                              quiet: inputs.isReconnectingQuietly)
     }
 
     /// The one automatic scroll to the newest content: now, and once more on the next main-queue turn, after
@@ -517,17 +546,9 @@ private struct HostedChatContent: View {
         return ScrollViewReader { proxy in
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
-                    Text(HostedChatCopy.earlierOnHost(host))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .center)
-                    ForEach(chat.layout.turns, id: \.turn.id) { laidOut in
-                        let _ = DiagProbe.render(.transcriptRows)
-                        TurnCard(turn: laidOut.turn, canAnswer: false, onAnswer: { _ in }, expandableTools: host,
-                                 hostedQuestions: questionContext, ownDeviceName: actStore.deviceName,
-                                 hostedItems: laidOut.items,
-                                 readingRows: store.chatViewMode == .focus ? laidOut.readingRows : nil)
-                    }
+                    // Redrawn only when a turn, its questions, the mode or the device name changed.
+                    TranscriptTurns(host: host, rows: turnRows)
+                        .equatable()
                     ForEach(OutgoingRow.visible(actions.messages, turns: chat.turns,
                                                        deviceName: actStore.deviceName)) { message in
                         OutgoingMessageRow(message: message, actions: actions)
@@ -602,9 +623,6 @@ private struct HostedChatContent: View {
                 if let new, new != old { context.noteArrival() }
             }
             .opacity(isNotCurrent ? 0.55 : 1)
-            .onChange(of: chat.lastUpdated) { _, _ in
-                if atBottom { scrollToLatest(proxy) }
-            }
             // This phone's own message was added: the chat follows, whatever the place was.
             .onChange(of: messageEnd) { old, new in
                 // Keyed on the newest id: at the message cap an append is trimmed in the same call, so the count
@@ -622,11 +640,12 @@ private struct HostedChatContent: View {
             }
             // The view mode was switched: the content height changes at once. Following: put the end back.
             // Scrolled up: no programmatic scroll (the scroll view keeps its offset).
-            .onChange(of: store.chatViewMode) { _, _ in
+            .onChange(of: inputs.chatViewMode) { _, _ in
                 let ownSwitchFollowed = tracker.followedBeforeSwitch == true
                 tracker.followedBeforeSwitch = nil
                 if ownSwitchFollowed { atBottom = true; scrollToLatest(proxy) }
             }
+            // The one automatic scroll for new content: once per published change, while following.
             .onChange(of: transcriptTail) { old, new in
                 if ConversationScroll.showsDot(from: old, to: new, atBottom: atBottom) {
                     marker.contentArrived(atBottom: false)
@@ -635,5 +654,74 @@ private struct HostedChatContent: View {
                 if atBottom { scrollToLatest(proxy) }
             }
         }
+    }
+}
+
+// MARK: - The turns
+
+/// The top of the conversation and its turns, as plain values: it observes nothing. Drawn with
+/// `.equatable()`, so the rows are built only when one of them changed, however often the chat redraws.
+private struct TranscriptTurns: View, Equatable {
+    let host: String
+    let rows: [HostedTurnRow]
+
+    static func == (lhs: TranscriptTurns, rhs: TranscriptTurns) -> Bool {
+        lhs.host == rhs.host && lhs.rows == rhs.rows
+    }
+
+    var body: some View {
+        // The conversation's own spacing, so the turns sit exactly as they did as its direct children.
+        VStack(alignment: .leading, spacing: 12) {
+            Text(HostedChatCopy.earlierOnHost(host))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .center)
+            ForEach(rows, id: \.laidOut.turn.id) { row in
+                let _ = DiagProbe.render(.transcriptRows)
+                row.equatable()
+            }
+        }
+    }
+}
+
+/// One turn, as plain values. Drawn with `.equatable()`: a turn that did not change keeps its card when
+/// another turn changes.
+private struct HostedTurnRow: View, Equatable {
+    let laidOut: HostedChatLayout.Turn
+    let host: String
+    /// The chat's question context. Its closures act through `actions` alone, so a context from an earlier
+    /// draw acts exactly as a new one while `actions` is the same object; what the turn's cards show of it
+    /// is `questions`.
+    let context: HostedQuestionContext
+    let actions: HostedChatActions
+    /// The turn's own questions: what the comparison looks at instead of the context.
+    let questions: HostedTurnQuestions
+    let ownDeviceName: String
+    /// The Focus reading (fold rows), or every item (All activity).
+    let focusReading: Bool
+
+    init(laidOut: HostedChatLayout.Turn, host: String, context: HostedQuestionContext, actions: HostedChatActions,
+         ownDeviceName: String, focusReading: Bool) {
+        self.laidOut = laidOut
+        self.host = host
+        self.context = context
+        self.actions = actions
+        self.ownDeviceName = ownDeviceName
+        self.focusReading = focusReading
+        questions = HostedTurnQuestions(keys: laidOut.questionKeys, states: context.states, progress: context.progress,
+                                        canAnswer: context.canAnswer, unlocking: context.unlocking,
+                                        inFlight: context.inFlight)
+    }
+
+    static func == (lhs: HostedTurnRow, rhs: HostedTurnRow) -> Bool {
+        lhs.laidOut == rhs.laidOut && lhs.questions == rhs.questions && lhs.actions === rhs.actions
+            && lhs.host == rhs.host && lhs.ownDeviceName == rhs.ownDeviceName && lhs.focusReading == rhs.focusReading
+    }
+
+    var body: some View {
+        TurnCard(turn: laidOut.turn, canAnswer: false, onAnswer: { _ in }, expandableTools: host,
+                 hostedQuestions: context, ownDeviceName: ownDeviceName,
+                 hostedItems: laidOut.items,
+                 readingRows: focusReading ? laidOut.readingRows : nil)
     }
 }

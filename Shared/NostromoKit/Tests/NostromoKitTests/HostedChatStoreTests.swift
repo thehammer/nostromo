@@ -87,6 +87,15 @@ final class ChatTestScheduler {
             item.action()
         }
     }
+
+    /// Fires only what was scheduled with exactly `delay` (the publish window), so the 10 s answer
+    /// deadline and the 30 s stall expiry are not fired by accident.
+    @MainActor func fire(delay: TimeInterval) {
+        for item in items where !item.cancelled && !item.fired && item.delay == delay {
+            item.fired = true
+            item.action()
+        }
+    }
 }
 
 /// The wire frames of a hosted chat, as the primary sends them.
@@ -226,9 +235,13 @@ final class HostedChatStoreTests: XCTestCase {
         await pump()
     }
 
+    /// Delivers a frame, then lets the publish window close: deltas reach `turns` only when it does
+    /// (`HostedChatRenderStormTests` holds the coalescing itself; these tests are about what the chat
+    /// shows once it has caught up).
     private func deliver(_ json: String, _ rig: Rig) async {
         rig.transport.frames.send(ServerMsg.decodeHosted(from: Data(json.utf8)))
         await pump()
+        rig.scheduler.fire(delay: HostedChatStore.publishInterval)
     }
 
     private func fixtureFrame(_ file: String) throws -> HostedServerMsg {
@@ -1204,6 +1217,7 @@ final class HostedChatStoreTests: XCTestCase {
     private func deliver(_ frame: HostedServerMsg, _ rig: Rig) async {
         rig.transport.frames.send(frame)
         await pump()
+        rig.scheduler.fire(delay: HostedChatStore.publishInterval)
     }
 
     private func stallFrame(host: String? = "studio", tag: String = "cody-1", id: String,
