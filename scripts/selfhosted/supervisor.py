@@ -39,6 +39,8 @@ import urllib.request
 LABEL = "nostromo-macos-vm"
 MAX_SLOTS = 2
 RUN_PREFIX = "nostromo-ci-run-"
+# `selftest` / `image verify` clones: a prefix prune never touches (not RUN_PREFIX, not IMAGE_PREFIX).
+VERIFY_PREFIX = "nostromo-ci-verify-"
 IMAGE_PREFIX = "nostromo-ci-xcode-"
 AGENT_LABEL = "dev.nostromo.ci-runner-supervisor"
 HEARTBEAT_PREFIX = "SELF_HOSTED_MACOS_HB_"
@@ -48,6 +50,9 @@ JIT_ONLINE_GRACE_S = 120
 HEARTBEAT_EVERY_S = 60
 PRUNE_EVERY_S = 3600
 POLL_EVERY_S = 15
+# Queued-job polling costs 2 + (active runs) API calls. The next poll is delayed so that cost stays
+# under this many calls an hour (GitHub allows 5,000; the heartbeat and runner-status polls use ~600).
+QUEUE_API_BUDGET_PER_HOUR = 3000
 LOG_MAX_BYTES = 10 * 1024 * 1024
 TART_CACHE_MAX_AGE_DAYS = 7
 # Repo-level runner group "Default".
@@ -351,6 +356,7 @@ class GitHub:
         self._token = token
         self.transport = transport
         self.base = base
+        self.last_queue_calls = 0
 
     def call(self, method, path, body=None, ok=(200, 201, 204)):
         headers = {
@@ -412,13 +418,16 @@ class GitHub:
         """Queued jobs on `label` across queued and in-progress runs (latest attempt)."""
         count = 0
         seen = set()
+        self.last_queue_calls = 0
         for status in ("queued", "in_progress"):
+            self.last_queue_calls += 1
             _s, data = self.call("GET", self._r("/actions/runs?status=%s&per_page=50" % status))
             for run in (data or {}).get("workflow_runs") or []:
                 run_id = int(run["id"])
                 if run_id in seen:
                     continue
                 seen.add(run_id)
+                self.last_queue_calls += 1
                 _s, jobs = self.call("GET", self._r("/actions/runs/%d/jobs?filter=latest&per_page=100" % run_id))
                 count += sum(1 for j in (jobs or {}).get("jobs") or []
                              if j.get("status") == "queued" and label in (j.get("labels") or ()))
@@ -488,6 +497,15 @@ class Tart:
         r = self._ok(["list", "--source", "local", "--quiet"], timeout=60)
         return [line.strip() for line in r.stdout.splitlines() if line.strip()]
 
+    def running_vms(self):
+        """Names of the local VMs whose process is running (`tart list --format json`)."""
+        r = self._ok(["list", "--source", "local", "--format", "json"], timeout=60)
+        try:
+            rows = json.loads(r.stdout or "[]")
+            return {str(row["Name"]) for row in rows if row.get("Running") or row.get("State") == "running"}
+        except (ValueError, TypeError, KeyError, AttributeError):
+            raise RuntimeError("tart list --format json returned something unexpected")
+
     def clone(self, source, name):
         self._ok(["clone", source, name], timeout=1800)
 
@@ -547,6 +565,21 @@ def prune(tart, config, live_vms, log):
     return deleted
 
 
+def prune_jit_dirs(jit_root, live_vms, log):
+    """Remove `<jit_root>/nostromo-ci-run-*` folders of VMs that are not live (left by a crash)."""
+    removed = []
+    try:
+        entries = sorted(os.listdir(jit_root))
+    except OSError:
+        return removed
+    for entry in entries:
+        if entry.startswith(RUN_PREFIX) and entry not in live_vms:
+            shutil.rmtree(os.path.join(jit_root, entry), ignore_errors=True)
+            removed.append(entry)
+            log("prune: removed orphan JIT folder %s" % entry)
+    return removed
+
+
 def prune_registrations(github, config, live_runner_ids, log):
     """Delete this host's leftover runner registrations (name `<HOST_ID>-s…`, not live)."""
     deleted = []
@@ -596,6 +629,7 @@ class Supervisor:
         self.last_heartbeat = None
         self.last_prune = None
         self.last_capacity = None
+        self.next_queue_poll = None
         self.exit_requested = False
 
     # -- capacity and heartbeat -------------------------------------------------------------------
@@ -648,14 +682,15 @@ class Supervisor:
             self.teardown(vm, reason)
             return
         age = now - vm.started
-        runner = self._runner_status(vm)
+        status_read, runner = self._runner_status(vm)
         if runner is not None and runner.get("busy"):
             vm.busy_seen = True
         online = runner is not None and runner.get("status") == "online"
         if vm.jit_file is not None and (online or age >= JIT_ONLINE_GRACE_S):
             self._remove_jit_file(vm)
         idle_limit = not self.config.warm or stop is not None
-        if idle_limit and not vm.busy_seen and age >= self.config.idle_timeout_s:
+        # Only with a status actually read: during a GitHub outage a job may be running unseen.
+        if status_read and idle_limit and not vm.busy_seen and age >= self.config.idle_timeout_s:
             self.teardown(vm, "no job within IDLE_TIMEOUT_MIN")
 
     def _end_reason(self, vm, now, stop):
@@ -670,12 +705,12 @@ class Supervisor:
         return None
 
     def _runner_status(self, vm):
-        """The runner's GitHub record, or None when it is gone or could not be read."""
+        """(read, runner): `read` is False when the call failed; runner is None once it is gone."""
         try:
-            return self.github.runner(vm.runner_id)
+            return True, self.github.runner(vm.runner_id)
         except Exception as exc:  # noqa: BLE001
             self.log("%s: runner status unknown (%s)" % (vm.name, exc))
-            return None
+            return False, None
 
     def _free_slots(self):
         return [s for s in range(1, self.config.slots + 1) if s not in self.vms]
@@ -690,11 +725,14 @@ class Supervisor:
         if self.config.warm:
             wanted = len(free)
         else:
+            if self.next_queue_poll is not None and self.clock() < self.next_queue_poll:
+                return
             try:
                 queued = self.github.queued_jobs(LABEL)
             except Exception as exc:  # noqa: BLE001
                 self.log("could not read queued jobs: %s" % exc)
                 return
+            self.next_queue_poll = self.clock() + self.github.last_queue_calls * 3600.0 / QUEUE_API_BUDGET_PER_HOUR
             idle = sum(1 for vm in self.vms.values() if not vm.busy_seen)
             wanted = max(0, queued - idle)
         for slot in free[:wanted]:
@@ -707,6 +745,7 @@ class Supervisor:
         runner_name = "%s-s%d-%s" % (self.config.host_id, slot, secrets.token_hex(4))
         vm = Vm(slot, RUN_PREFIX + runner_name, runner_name, self.clock())
         self.vms[slot] = vm
+        self._write_state()  # recorded before the clone, so `runnerctl prune` never sees an orphan
         try:
             self._launch(vm)
             self.log("slot %d: started %s (runner %s)" % (slot, vm.name, runner_name))
@@ -794,10 +833,12 @@ class Supervisor:
     # -- hygiene -------------------------------------------------------------------------------
     def prune(self):
         self.last_prune = self.clock()
+        live = {vm.name for vm in self.vms.values()}
         try:
-            prune(self.tart, self.config, {vm.name for vm in self.vms.values()}, self.log)
+            prune(self.tart, self.config, live, self.log)
         except Exception as exc:  # noqa: BLE001
             self.log("prune failed: %s" % exc)
+        prune_jit_dirs(self.paths.jit_root, live, self.log)
         try:
             prune_registrations(self.github, self.config,
                                 {vm.runner_id for vm in self.vms.values()}, self.log)

@@ -268,6 +268,9 @@ class FakeCommands(object):
         sub = argv[1] if len(argv) > 1 else ""
         if sub == "--version":
             return sv.Result(0, "2.30.0\n")
+        if sub == "list" and "--format" in argv:
+            live = {p.vm for p in self.spawned if p.returncode is None}
+            return sv.Result(0, json.dumps([{"Name": n, "Running": n in live} for n in self.vms]))
         if sub == "list":
             return sv.Result(0, "".join(n + "\n" for n in self.vms))
         if sub == "clone":
@@ -289,7 +292,7 @@ class FakeCommands(object):
             return sv.Result(0, "OPTIONS:\n  --no-graphics\n  --no-clipboard\n  --net-softnet\n"
                                 "  --dir <dir>\n  --no-audio\n")
         if sub == "ip":
-            return sv.Result(0, "192.168.64.7\n")
+            return sv.Result(0, "192.0.2.7\n")
         if sub == "exec":
             return self.exec_result
         return sv.Result(0)

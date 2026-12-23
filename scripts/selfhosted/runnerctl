@@ -8,7 +8,7 @@
     runnerctl use-image <image>
     runnerctl selftest
     runnerctl install-agent | uninstall-agent
-    runnerctl start | stop [--now] | pause | resume | status | prune
+    runnerctl start | stop [--now] | restart [--now] | pause | resume | status | prune
     runnerctl supervise            (the LaunchAgent's entry point)
 
 The GitHub token is read from the login Keychain only (service KEYCHAIN_SERVICE, account
@@ -35,6 +35,8 @@ SHARED = "/Volumes/My Shared Files"
 PROVISION_TIMEOUT_S = 4 * 3600
 VERIFY_TIMEOUT_S = 900
 BOOT_TIMEOUT_S = 300
+DRAIN_POLL_S = 15
+DRAIN_GRACE_S = 600
 
 
 class Fail(Exception):
@@ -124,6 +126,26 @@ def _verify_in(ctx, name):
     for line in (r.stdout + r.stderr).splitlines():
         _say(ctx, "  " + line)
     return r.ok
+
+
+def _service_running(ctx):
+    r = ctx.commands.run(["launchctl", "print", _service(ctx)], timeout=30)
+    return r.ok and re.search(r"\bstate = running\b", r.stdout) is not None
+
+
+def _guard_two_vm_cap(ctx, what):
+    """`image build`, `image verify` and `selftest` each boot a macOS VM beside the pool's slots. The
+    2-VM cap (Apple's licence) leaves room only while no pool VM is live and the supervisor cannot start
+    one: refuse unless the pool is idle and paused (or the supervisor is not running at all)."""
+    live = sorted(_live_vms(ctx))
+    if live:
+        raise Fail("%s boots a macOS VM and the pool has %d live VM(s) (%s); at most 2 macOS VMs may run "
+                   "at once. Run `runnerctl pause`, wait until `runnerctl status` shows no VMs, then retry."
+                   % (what, len(live), ", ".join(live)))
+    if _service_running(ctx) and not os.path.exists(ctx.paths.pause_flag):
+        raise Fail("%s boots a macOS VM and the supervisor could start two more. Run `runnerctl pause` "
+                   "first, wait until `runnerctl status` shows no VMs, then retry (`runnerctl resume` after)."
+                   % what)
 
 
 def _no_host_window(ctx):
@@ -234,6 +256,7 @@ def cmd_image_build(ctx, args):
     config = _config(ctx)
     if args.name in _local_vms(ctx):
         raise Fail("%s already exists" % args.name)
+    _guard_two_vm_cap(ctx, "image build")
     stage = _stage_provisioning(ctx, config, args.name)
     xip_dir = stage + "-xcode"
     dirs = [("prov", stage)]
@@ -281,8 +304,9 @@ def _boot_clone_and_verify(ctx, image, check_window):
     config = _config(ctx)
     if image not in _local_vms(ctx):
         raise Fail("no such image: %s" % image)
+    _guard_two_vm_cap(ctx, "verifying an image")
     tart = _tart(ctx)
-    name = "%s%s-verify-%s" % (sv.RUN_PREFIX, config.host_id, os.urandom(4).hex())
+    name = "%s%s-%s" % (sv.VERIFY_PREFIX, config.host_id, os.urandom(4).hex())
     proc = None
     ok = False
     try:
@@ -320,7 +344,7 @@ def cmd_use_image(ctx, args):
         raise Fail("no such image: %s (tart list)" % args.name)
     new = _new_config(dict(config.values, IMAGE=args.name))
     sv.write_private(ctx.paths.config, new.to_text())
-    _say(ctx, "IMAGE=%s (takes effect for new VMs; restart with: runnerctl stop && runnerctl start)" % args.name)
+    _say(ctx, "IMAGE=%s (takes effect once the supervisor restarts: runnerctl restart)" % args.name)
     return 0
 
 
@@ -355,7 +379,9 @@ def cmd_uninstall_agent(ctx, _args):
     return 0
 
 
-def cmd_start(ctx, _args):
+def _start_service(ctx, replace):
+    """Clear the stop flag and make launchd run the supervisor. A running supervisor keeps the config it
+    read at its start; only `replace` (kickstart -k) swaps it for a new process."""
     _config(ctx)
     if not os.path.exists(ctx.paths.agent_plist):
         raise Fail("no LaunchAgent; run: runnerctl install-agent")
@@ -364,9 +390,56 @@ def cmd_start(ctx, _args):
         r = ctx.commands.run(["launchctl", "bootstrap", _domain(ctx), ctx.paths.agent_plist], timeout=60)
         if not r.ok:
             raise Fail("launchctl bootstrap failed: %s" % r.stderr.strip()[:200])
-    ctx.commands.run(["launchctl", "kickstart", _service(ctx)], timeout=60)
-    _say(ctx, "supervisor started%s" % (" (paused: runnerctl resume)" if os.path.exists(ctx.paths.pause_flag) else ""))
+    elif not replace and _service_running(ctx):
+        _say(ctx, "the supervisor is already running with the config it started with; to apply a changed "
+                  "config or image, use: runnerctl restart")
+        return 0
+    ctx.commands.run(["launchctl", "kickstart"] + (["-k"] if replace else []) + [_service(ctx)], timeout=60)
+    _say(ctx, "supervisor %s%s" % ("restarted" if replace else "started",
+                                   " (paused: runnerctl resume)" if os.path.exists(ctx.paths.pause_flag) else ""))
     return 0
+
+
+def cmd_start(ctx, _args):
+    return _start_service(ctx, replace=False)
+
+
+def _drained_at(ctx, since):
+    """True once the supervisor has written its state after `since` with no VM left."""
+    try:
+        with open(ctx.paths.state, "r", encoding="utf-8") as f:
+            state = json.load(f)
+    except (OSError, ValueError):
+        return False
+    return int(state.get("updated") or 0) > since and not state.get("vms")
+
+
+def _drain(ctx, config):
+    """Stop starting VMs and wait (bounded) for the running ones to finish."""
+    since = int(ctx.clock())
+    sv.write_private(ctx.paths.stop_flag, "drain\n")
+    _write_heartbeat(ctx, config, sv.STOPPED_HEARTBEAT)
+    limit = config.max_job_s + DRAIN_GRACE_S
+    deadline = ctx.clock() + limit
+    _say(ctx, "draining: no new VMs; waiting up to %d min for running jobs to finish "
+              "(`runnerctl restart --now` kills them instead)" % (limit // 60))
+    while not (_drained_at(ctx, since) or not _service_running(ctx)):
+        if ctx.clock() >= deadline:
+            raise Fail("still draining after %d min; the supervisor keeps finishing its jobs. Run "
+                       "`runnerctl restart` again later, or `runnerctl restart --now` to kill them" % (limit // 60))
+        ctx.sleep(DRAIN_POLL_S)
+    _say(ctx, "drained")
+
+
+def cmd_restart(ctx, args):
+    """Replace the supervisor process so it re-reads config.env: drain, then `kickstart -k`.
+    With --now: kill the VMs and delete their registrations first (stop --now)."""
+    config = _config(ctx)
+    if args.now:
+        cmd_stop(ctx, args)
+    elif _service_running(ctx):
+        _drain(ctx, config)
+    return _start_service(ctx, replace=True)
 
 
 def cmd_stop(ctx, args):
@@ -425,25 +498,34 @@ def cmd_status(ctx, _args):
         _say(ctx, "supervisor state (updated %s): VMs %s" % (state.get("updated"), ", ".join(state.get("vms") or []) or "none"))
     except (OSError, ValueError):
         _say(ctx, "no supervisor state yet")
-    vms = [n for n in _local_vms(ctx) if n.startswith(sv.RUN_PREFIX) or n.startswith(sv.IMAGE_PREFIX)]
+    vms = [n for n in _local_vms(ctx) if n.startswith((sv.RUN_PREFIX, sv.IMAGE_PREFIX, sv.VERIFY_PREFIX))]
     _say(ctx, "tart: %s" % (", ".join(vms) or "nothing"))
     return 0
 
 
 def _live_vms(ctx):
+    """Pool VMs that must not be touched: those the supervisor recorded in state.json (it records a VM
+    before cloning it) and any run VM whose process is running. Both count while draining too: a stop
+    flag only stops new VMs, running jobs go on."""
+    live = set()
     try:
         with open(ctx.paths.state, "r", encoding="utf-8") as f:
-            state = json.load(f)
+            live.update((json.load(f) or {}).get("vms") or [])
     except (OSError, ValueError):
-        return set()
-    if os.path.exists(ctx.paths.stop_flag):
-        return set()
-    return set(state.get("vms") or [])
+        pass
+    try:
+        live.update(n for n in _tart(ctx).running_vms() if n.startswith(sv.RUN_PREFIX))
+    except RuntimeError as exc:
+        raise Fail("cannot tell which VMs are running (%s)" % exc)
+    return live
 
 
 def cmd_prune(ctx, _args):
     config = _config(ctx)
-    deleted = sv.prune(_tart(ctx), config, _live_vms(ctx), ctx.log(echo=True))
+    live = _live_vms(ctx)
+    log = ctx.log(echo=True)
+    deleted = sv.prune(_tart(ctx), config, live, log)
+    sv.prune_jit_dirs(ctx.paths.jit_root, live, log)
     _say(ctx, "pruned %d" % len(deleted))
     return 0
 
@@ -491,6 +573,9 @@ def build_parser():
     st = sub.add_parser("stop", help="no new VMs; route new runs hosted")
     st.add_argument("--now", action="store_true", help="also kill running VMs")
     st.set_defaults(func=cmd_stop)
+    rs = sub.add_parser("restart", help="drain, then replace the supervisor so it re-reads its config")
+    rs.add_argument("--now", action="store_true", help="kill running VMs instead of waiting for them")
+    rs.set_defaults(func=cmd_restart)
     sub.add_parser("pause").set_defaults(func=cmd_pause)
     sub.add_parser("resume").set_defaults(func=cmd_resume)
     sub.add_parser("status").set_defaults(func=cmd_status)

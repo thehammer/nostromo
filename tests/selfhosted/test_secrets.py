@@ -205,6 +205,8 @@ SUBCOMMANDS = (
     ("start",),
     ("stop",),
     ("stop", "--now"),
+    ("restart",),
+    ("restart", "--now"),
     ("pause",),
     ("resume",),
     ("status",),

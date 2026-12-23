@@ -183,6 +183,29 @@ class TimeLimitTests(TeardownCase):
         self.sup.tick()
         self.assertIsNone(proc.poll())
 
+    def test_a_github_outage_never_tears_down_a_vm_whose_job_may_be_running(self):
+        vm, rid, proc = self.start_one(IDLE_TIMEOUT_MIN=3)
+        self.fg.set_runner(rid, status="online", busy=True)
+        self.sup.tick()
+        self.fg.set_runner(rid, busy=False)
+        self.fg.unreachable = True
+        self.clock.advance(20 * 60)
+        self.sup.tick()
+        self.assertIsNone(proc.poll())
+        self.assertEqual(self.fc.deleted_vms(), [])
+
+    def test_a_failing_status_call_from_the_start_does_not_idle_kill_a_running_vm(self):
+        vm, rid, proc = self.start_one(IDLE_TIMEOUT_MIN=3)
+        self.fg.unreachable = True
+        self.clock.advance(10 * 60)
+        self.sup.tick()
+        self.assertIsNone(proc.poll(), "the status was never read, so the VM is not known to be idle")
+        self.assertEqual(self.fc.deleted_vms(), [])
+        self.fg.unreachable = False
+        self.sup.tick()
+        self.assertIsNotNone(proc.poll(), "once the status reads idle, the idle timeout applies")
+        self.assert_torn_down(vm, rid)
+
 
 class JitFileTests(TeardownCase):
     def vm_and_jit(self, **over):

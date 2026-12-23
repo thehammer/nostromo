@@ -233,5 +233,32 @@ class OnDemandTests(fk.HarnessCase):
         self.assertEqual(self.fc.tart_calls("clone"), [])
 
 
+class QueuePollBackoffTests(fk.HarnessCase):
+    def run_listings(self):
+        return len(self.fg.requests_to("GET", r"/actions/runs$"))
+
+    def test_many_active_runs_slow_the_queue_poll_to_stay_under_the_hourly_budget(self):
+        self.make_supervisor(SLOTS=2)
+        for run_id in range(1, 19):
+            self.fg.add_run("in_progress", run_id, [{"id": run_id, "status": "in_progress", "labels": ["x"]}])
+        self.sup.tick()
+        after_first = self.run_listings()
+        calls = self.fg.requests_to("GET", r"/actions/runs")
+        self.assertGreater(len(calls), 18)
+        self.clock.advance(15)
+        self.sup.tick()
+        self.assertEqual(self.run_listings(), after_first, "20 calls an hour-budget of 3000 means about 24 s apart")
+        self.clock.advance(15)
+        self.sup.tick()
+        self.assertGreater(self.run_listings(), after_first)
+
+    def test_a_quiet_repo_is_polled_every_tick(self):
+        self.make_supervisor(SLOTS=2)
+        self.sup.tick()
+        self.clock.advance(15)
+        self.sup.tick()
+        self.assertEqual(self.run_listings(), 4)
+
+
 if __name__ == "__main__":
     unittest.main()

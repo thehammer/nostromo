@@ -172,16 +172,28 @@ Controls:
 - `runnerctl pause` / `resume`: no new VMs (heartbeat slots 0); running jobs finish.
 - `runnerctl stop`: no new VMs, heartbeat `0 0` at once (every new run hosted), running jobs finish, then
   the supervisor exits and launchd leaves it stopped. `runnerctl stop --now` also kills the VMs and deletes
-  this host's runner registrations. `runnerctl start` brings it back.
+  this host's runner registrations. `runnerctl start` brings it back, but a supervisor that is still
+  running keeps the config it read when it started (`start` says so and does nothing).
+- `runnerctl restart`: apply a changed `config.env` or image. It stops new VMs, waits (at most
+  `MAX_JOB_MINUTES` + 10 min, saying how many are left) for running jobs to finish, then replaces the
+  supervisor process (`launchctl kickstart -k`). If the wait runs out it fails and leaves the drain
+  running; run it again later. `runnerctl restart --now` kills the VMs first (as `stop --now`).
 - On GitHub: `gh variable set SELF_HOSTED_MACOS --body off --repo <owner>/<repo>` makes every new run hosted.
 - `runnerctl status`: config, flags, guards, live VMs.
+- API budget: the supervisor polls queued jobs every 15 s while a slot is free (2 calls, plus one per active
+  run). When that costs more than 3,000 calls an hour it spaces the polls out, so many active runs cannot
+  approach GitHub's 5,000 an hour. A runner-status call that fails never ends a VM's idle timeout early: the
+  idle timeout applies only when the status was read.
 
 ## 6. Disk hygiene
 
 - Images are named `nostromo-ci-xcode-26.4.1-<yyyymmdd>`; per-job VMs `nostromo-ci-run-<HOST_ID>-s<slot>-<hex>`.
 - No clone below `MIN_FREE_GB` free.
+- Live means recorded in the supervisor's state (written before a VM is cloned) or a run VM with a running
+  process, also while a stop drains. `selftest` and `image verify` clones are `nostromo-ci-verify-<HOST_ID>-<hex>`,
+  which prune never deletes (delete a leftover with `tart delete`).
 - At start, hourly and on `runnerctl prune`: delete every `nostromo-ci-run-*` VM that is not live
-  (orphans of a crash), `tart prune --entries=caches --older-than=7`, and delete `nostromo-ci-xcode-*`
+  (orphans of a crash) and its `$TMPDIR/nostromo-ci/<vm>/` folder, `tart prune --entries=caches --older-than=7`, and delete `nostromo-ci-xcode-*`
   images other than `IMAGE` and the newest previous one. `IMAGE`, the newest previous image and anything
   without the `nostromo-ci-` prefix are never deleted. Leftover registrations named `<HOST_ID>-s…` that
   are not busy are deleted too.
@@ -212,7 +224,9 @@ the scripts).
 
 **Monthly refresh** (and on every Xcode bump): `git -C ~/nostromo-ci-runner-src pull --ff-only`, build a new
 `<image>` with today's date (bump `runner-version.env` first if a new runner is out), `runnerctl image verify
-<image>`, `runnerctl use-image <image>`, `runnerctl stop && runnerctl start`. Prune keeps the previous image
+<image>`, `runnerctl use-image <image>`, `runnerctl restart`. `image build`, `image verify` and `selftest` each boot
+a third macOS VM, so they refuse while the pool has live VMs or the supervisor is running unpaused: run
+`runnerctl pause`, wait until `runnerctl status` shows no VMs, build and verify, then `runnerctl resume`. Prune keeps the previous image
 for a quick switch back (`runnerctl use-image <previous>`). The runner self-updates, so a stale image still
 works, only slower to start.
 
@@ -301,8 +315,7 @@ The operator does these on `<runner-host>` and on github.com. No Mother job does
    - *Rollback:* `brew uninstall tart softnet`.
 3. **A checkout of `main` for the scripts.**
    - `git clone https://github.com/<owner>/<repo>.git ~/nostromo-ci-runner-src`.
-   - Update only by `git -C ~/nostromo-ci-runner-src pull --ff-only` on `main`, then `runnerctl stop &&
-     runnerctl start`.
+   - Update only by `git -C ~/nostromo-ci-runner-src pull --ff-only` on `main`, then `runnerctl restart`.
    - *Verify:* `git -C ~/nostromo-ci-runner-src log -1 --oneline` is a commit on `main`.
    - Below, `runnerctl` is `~/nostromo-ci-runner-src/scripts/selfhosted/runnerctl`.
 4. **Xcode.** Download `Xcode_26.4.1.xip` with your Apple account (developer.apple.com → Downloads, or

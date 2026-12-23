@@ -8,6 +8,7 @@ Run with:
     python3 -I -m unittest discover -s tests/selfhosted -v
 """
 
+import os
 import unittest
 
 import selfhosted_fakes as fk
@@ -16,7 +17,8 @@ from selfhosted_fakes import sv
 IMAGE = "nostromo-ci-xcode-26.4.1-20260101"
 PREVIOUS = "nostromo-ci-xcode-26.4-20251201"
 OLD = ["nostromo-ci-xcode-26.3-20251001", "nostromo-ci-xcode-26.2-20250801"]
-NOT_OURS = ["macos-tahoe-base", "my-vm", "nostromo-other", "nostromo-ci-scratch", "tart-base-20250101"]
+NOT_OURS = ["macos-tahoe-base", "my-vm", "nostromo-other", "nostromo-ci-scratch", "tart-base-20250101",
+            "nostromo-ci-verify-MINI1-abcd1234"]
 CACHES = ["tart", "prune", "--entries=caches", "--older-than=7"]
 
 
@@ -108,6 +110,81 @@ class PruneTests(fk.HarnessCase):
         self.assertNotIn(live, self.fc.deleted_vms())
         self.assertNotIn(rid, self.fg.deleted_runner_ids())
         self.assertIsNone(self.fc.spawned[0].poll())
+
+
+class PruneLiveVmTests(fk.HarnessCase):
+    ORPHAN = "nostromo-ci-run-MINI1-s1-aaaa1111"
+    LIVE = "nostromo-ci-run-MINI1-s2-bbbb2222"
+
+    def test_runnerctl_prune_keeps_vms_in_the_state_file_while_a_stop_drains(self):
+        self.write_config()
+        self.fc.vms += [self.ORPHAN, self.LIVE]
+        self.touch(self.paths.state, '{"vms": ["%s"], "updated": 1}\n' % self.LIVE)
+        self.touch(self.paths.stop_flag, "drain\n")
+        self.assertEqual(self.run_cli("prune"), 0, self.last_err_text)
+        self.assertEqual(self.fc.deleted_vms(), [self.ORPHAN])
+
+    def test_runnerctl_prune_keeps_a_run_vm_whose_process_is_running_even_if_unrecorded(self):
+        self.write_config()
+        self.fc.vms.append(self.LIVE)
+        self.fc.spawn(["tart", "run", self.LIVE], "/dev/null")
+        self.assertEqual(self.run_cli("prune"), 0, self.last_err_text)
+        self.assertEqual(self.fc.deleted_vms(), [])
+
+    def test_runnerctl_prune_stops_when_it_cannot_tell_what_runs(self):
+        self.write_config()
+        self.fc.vms.append(self.ORPHAN)
+        self.fc.respond(("tart", "list", "--source", "local", "--format"), sv.Result(1, "", "boom"))
+        self.assertEqual(self.run_cli("prune"), 1)
+        self.assertEqual(self.fc.deleted_vms(), [])
+
+    def test_a_vm_is_recorded_in_the_state_file_before_it_is_cloned(self):
+        self.make_supervisor(SLOTS=1)
+        seen = []
+
+        def clone(argv):
+            with open(self.paths.state, "r", encoding="utf-8") as f:
+                seen.append(argv[3] in f.read())
+            self.fc.vms.append(argv[3])
+            return sv.Result(0)
+
+        self.fc.respond(("tart", "clone"), clone)
+        self.fg.set_queued(1)
+        self.sup.tick()
+        self.assertEqual(seen, [True])
+
+
+class OrphanJitFolderTests(fk.HarnessCase):
+    def make_orphan_folder(self, name):
+        path = self.jit_dir(name)
+        os.makedirs(path, mode=0o700)
+        self.touch(os.path.join(path, "jit"), "secret")
+        return path
+
+    def test_the_supervisors_prune_removes_folders_of_vms_that_no_longer_exist_and_keeps_live_ones(self):
+        self.make_supervisor(SLOTS=1)
+        gone = self.make_orphan_folder("nostromo-ci-run-MINI1-s1-dead0000")
+        deleted_vm = "nostromo-ci-run-MINI1-s1-orph0000"
+        self.fc.vms.append(deleted_vm)
+        orphan_with_vm = self.make_orphan_folder(deleted_vm)
+        other = os.path.join(self.paths.jit_root, "prov-keepme")
+        os.makedirs(other, mode=0o700)
+        self.fg.set_queued(1)
+        self.sup.tick()
+        live = self.fc.spawned[0].vm
+        self.assertFalse(os.path.exists(gone))
+        self.assertFalse(os.path.exists(orphan_with_vm))
+        self.assertTrue(os.path.isdir(self.jit_dir(live)))
+        self.assertTrue(os.path.isdir(other), "only nostromo-ci-run-* folders are pruned")
+
+    def test_runnerctl_prune_removes_orphan_folders(self):
+        self.write_config()
+        gone = self.make_orphan_folder("nostromo-ci-run-MINI1-s1-dead0000")
+        live = self.make_orphan_folder("nostromo-ci-run-MINI1-s2-live0000")
+        self.touch(self.paths.state, '{"vms": ["nostromo-ci-run-MINI1-s2-live0000"], "updated": 1}\n')
+        self.assertEqual(self.run_cli("prune"), 0, self.last_err_text)
+        self.assertFalse(os.path.exists(gone))
+        self.assertTrue(os.path.isdir(live))
 
 
 class PruneRegistrationTests(fk.HarnessCase):

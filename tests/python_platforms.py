@@ -41,6 +41,8 @@ NAMES_A_MACOS_TOOL_BUT_PORTABLE = {
     "tests/restart_guard::test_code_signing.SignOperatorAppTests": "runs scripts/sign-operator-app.sh against a fake `codesign` on PATH that logs argv and exits 1; the real tool never runs and the argv under test is the same on both platforms",
     "tests/transcript_load::test_transcript_load_tooling.EvaluateSampleFileMustContainCallGraphTests": "'sample file has no call graph' is a message asserted over canned input; the macOS sample tool never runs",
     "tests/transcript_load::test_transcript_load_tooling.ShellScriptSyntaxTests": "the shellcheck test is skipUnless(which('shellcheck')); the tool is installed on both runners (pinned release on Linux, brew on macOS) and a skip fails the PR checks via scripts/ci_python_skips.py",
+    "tests/selfhosted::test_restart.RestartTests": "fake command runner; no Apple tool runs (a stub bin/ on PATH fails the test if one is ever executed)",
+    "tests/selfhosted::test_restart.TwoVmCapTests": "fake command runner; no Apple tool runs (a stub bin/ on PATH fails the test if one is ever executed)",
     "tests/selfhosted::test_runnerctl.AgentTests": "fake command runner; no Apple tool runs (a stub bin/ on PATH fails the test if one is ever executed)",
     "tests/selfhosted::test_secrets.ChildEnvironmentTests": "fake command runner; no Apple tool runs (a stub bin/ on PATH fails the test if one is ever executed)",
     "tests/selfhosted::test_slots_and_guards.SlotLimitTests": "fake command runner; no Apple tool runs (a stub bin/ on PATH fails the test if one is ever executed)",
