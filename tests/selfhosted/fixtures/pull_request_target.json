@@ -1,0 +1,29 @@
+{
+  "action": "synchronize",
+  "number": 12,
+  "pull_request": {
+    "base": {
+      "ref": "main",
+      "repo": {
+        "full_name": "acme/widgets"
+      }
+    },
+    "head": {
+      "ref": "feature/x",
+      "repo": {
+        "full_name": "acme/widgets"
+      },
+      "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "number": 12,
+    "user": {
+      "login": "alice"
+    }
+  },
+  "repository": {
+    "full_name": "acme/widgets"
+  },
+  "sender": {
+    "login": "alice"
+  }
+}

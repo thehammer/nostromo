@@ -1,0 +1,21 @@
+{
+  "action": "opened",
+  "number": 13,
+  "pull_request": {
+    "head": {
+      "ref": "x",
+      "repo": null,
+      "sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    },
+    "number": 13,
+    "user": {
+      "login": "mallory"
+    }
+  },
+  "repository": {
+    "full_name": "acme/widgets"
+  },
+  "sender": {
+    "login": "mallory"
+  }
+}

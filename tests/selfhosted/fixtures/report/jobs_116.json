@@ -1,0 +1,41 @@
+{
+ "jobs": [
+  {
+   "id": 1161,
+   "run_id": 116,
+   "run_attempt": 1,
+   "name": "Swift tests (NostromoKit)",
+   "labels": [
+    "nostromo-macos-vm"
+   ],
+   "status": "completed",
+   "conclusion": "cancelled",
+   "created_at": "2026-12-03T10:00:00Z",
+   "started_at": "2026-12-03T10:00:00Z",
+   "completed_at": "2026-12-03T10:00:00Z",
+   "runner_name": null,
+   "steps": []
+  },
+  {
+   "id": 1162,
+   "run_id": 116,
+   "run_attempt": 2,
+   "name": "Swift tests (NostromoKit)",
+   "labels": [
+    "nostromo-macos-vm"
+   ],
+   "status": "completed",
+   "conclusion": "success",
+   "created_at": "2026-12-03T10:00:00Z",
+   "started_at": "2026-12-03T10:01:00Z",
+   "completed_at": "2026-12-03T10:13:00Z",
+   "runner_name": "MINI1-s1-abcd",
+   "steps": [
+    {
+     "name": "Set up job",
+     "conclusion": "success"
+    }
+   ]
+  }
+ ]
+}

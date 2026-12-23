@@ -1,0 +1,16 @@
+{
+  "action": "created",
+  "comment": {
+    "body": "/run"
+  },
+  "issue": {
+    "number": 12,
+    "pull_request": {}
+  },
+  "repository": {
+    "full_name": "acme/widgets"
+  },
+  "sender": {
+    "login": "alice"
+  }
+}

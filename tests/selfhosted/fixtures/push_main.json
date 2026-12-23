@@ -1,0 +1,11 @@
+{
+  "after": "cccccccccccccccccccccccccccccccccccccccc",
+  "before": "0000000000000000000000000000000000000000",
+  "ref": "refs/heads/main",
+  "repository": {
+    "full_name": "acme/widgets"
+  },
+  "sender": {
+    "login": "alice"
+  }
+}
