@@ -274,7 +274,11 @@ mkdir -p "$unpacked"
 unzip -q "$ipa" -d "$unpacked" || die "cannot unpack the exported .ipa"
 app="$(find "$unpacked/Payload" -maxdepth 1 -name '*.app' | head -n 1)"
 [ -n "$app" ] || die "the exported .ipa holds no .app"
-codesign -d --entitlements :- "$app" 2>/dev/null | "${CHECK[@]}" entitlement || die "the exported app is not signed for the production push environment"
+codesign -d --entitlements :- "$app" 2>/dev/null | "${CHECK[@]}" entitlement || die "the exported app is not signed for the production push environment and the shared app group"
+# The unsigned archive is signed only at export: check the extension carries its entitlements too.
+appex="$(find "$app/PlugIns" -maxdepth 1 -name '*.appex' 2>/dev/null | head -n 1)"
+[ -n "$appex" ] || die "the exported app holds no notification extension"
+codesign -d --entitlements :- "$appex" 2>/dev/null | "${CHECK[@]}" entitlement --no-push || die "the exported notification extension lacks the shared app group entitlement"
 
 summary="$("${CHECK[@]}" summary "$archive")" || exit 1
 

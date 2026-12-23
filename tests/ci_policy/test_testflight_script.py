@@ -75,6 +75,8 @@ FAKE_BUILD_TOOL = SHIM_PRELUDE + textwrap.dedent(
         os.makedirs(opt("-exportPath"))
         with zipfile.ZipFile(os.path.join(opt("-exportPath"), "Nostromo.ipa"), "w") as z:
             z.writestr("Payload/Nostromo.app/Info.plist", "x")
+            if not os.environ.get("FAKE_NO_APPEX"):
+                z.writestr("Payload/Nostromo.app/PlugIns/NostromoNotificationService.appex/Info.plist", "x")
     '''
 )
 
@@ -115,7 +117,10 @@ FAKE_CODESIGN = textwrap.dedent(
     '''\
     #!/usr/bin/env python3
     import os, plistlib, sys
-    sys.stdout.buffer.write(plistlib.dumps({"aps-environment": os.environ.get("FAKE_APS", "production")}))
+    ent = {"aps-environment": os.environ.get("FAKE_APS", "production")}
+    if not os.environ.get("FAKE_NO_GROUP"):
+        ent["com.apple.security.application-groups"] = ["group.com.hammer.nostromo.ios"]
+    sys.stdout.buffer.write(plistlib.dumps(ent))
     '''
 )
 
@@ -327,6 +332,18 @@ class TestflightScriptTests(unittest.TestCase):
         self.assertIn("production", r.stderr)
         self.assertEqual(self.uploads(), [])
         self.assertFalse(self.record.exists())
+
+    def test_a_missing_app_group_entitlement_in_the_export_fails_and_nothing_uploads(self):
+        r = self.run_script(env={"FAKE_NO_GROUP": "1"})
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("app group", r.stderr)
+        self.assertEqual(self.uploads(), [])
+
+    def test_an_export_without_the_extension_fails_and_nothing_uploads(self):
+        r = self.run_script(env={"FAKE_NO_APPEX": "1"})
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("extension", r.stderr)
+        self.assertEqual(self.uploads(), [])
 
     # ---- upload
 

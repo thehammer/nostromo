@@ -124,13 +124,23 @@ def check_archive(archive, commit=None, build=None):
     return problems
 
 
-def check_entitlement(data):
+APP_GROUP = "group.com.hammer.nostromo.ios"
+
+
+def check_entitlement(data, push=True):
+    """The exported bundle's entitlements: production push (the app only) and the shared app group (both)."""
     try:
         ent = plistlib.loads(data)
     except Exception:
         return ["the entitlements are not a readable plist"]
-    got = ent.get("aps-environment")
-    return [] if got == "production" else [f"aps-environment is {got!r}, not 'production'"]
+    problems = []
+    if push:
+        got = ent.get("aps-environment")
+        if got != "production":
+            problems.append(f"aps-environment is {got!r}, not 'production'")
+    if APP_GROUP not in (ent.get("com.apple.security.application-groups") or []):
+        problems.append(f"the app group {APP_GROUP} is missing from the entitlements")
+    return problems
 
 
 def check_entitlements_file(path):
@@ -226,7 +236,7 @@ def main(argv):
             return 2
         problems = check_archive(path, opts["--commit"], opts["--build"])
     elif cmd == "entitlement":
-        problems = check_entitlement(sys.stdin.buffer.read())
+        problems = check_entitlement(sys.stdin.buffer.read(), push="--no-push" not in rest)
     elif cmd == "entitlements-file" and len(rest) == 1:
         problems = check_entitlements_file(rest[0])
     elif cmd == "key-file" and len(rest) == 2:

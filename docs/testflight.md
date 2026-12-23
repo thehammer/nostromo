@@ -32,7 +32,7 @@ runs it and never calls Apple: CI's only part is an unsigned archive check (see 
      codesigning` must then list "Apple Distribution: Name (TEAMID)": that needs the private key from the same Mac.
    * Create two **App Store Connect** provisioning profiles, one for `com.hammer.nostromo.ios` and one for
      `com.hammer.nostromo.ios.NotificationService`, both with that certificate. The app's App ID needs Push
-     Notifications, App Groups, Time Sensitive Notifications and keychain sharing; the extension needs the App
+     Notifications, App Groups and Time Sensitive Notifications; the extension needs the App
      Group. Download both and double-click each to install it.
    * Set, in your shell profile: `export NOSTROMO_DIST_IDENTITY="Apple Distribution: Name (TEAMID)"`,
      `export NOSTROMO_PROFILE_APP="<the app profile's name>"`, `export NOSTROMO_PROFILE_NSE="<the extension profile's name>"`.
