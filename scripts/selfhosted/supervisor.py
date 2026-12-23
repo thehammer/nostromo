@@ -643,30 +643,39 @@ class Supervisor:
             return "drain"
 
     def _check(self, vm, now, stop):
-        code = vm.process.poll() if vm.process is not None else 0
-        if code is not None:
-            self.teardown(vm, "VM exited (%s)" % code)
-            return
-        if stop == "now":
-            self.teardown(vm, "runnerctl stop --now")
+        reason = self._end_reason(vm, now, stop)
+        if reason:
+            self.teardown(vm, reason)
             return
         age = now - vm.started
-        if age >= self.config.max_job_s:
-            self.teardown(vm, "MAX_JOB_MINUTES reached")
-            return
-        runner = None
-        try:
-            runner = self.github.runner(vm.runner_id)
-        except Exception as exc:  # noqa: BLE001
-            self.log("%s: runner status unknown (%s)" % (vm.name, exc))
+        runner = self._runner_status(vm)
         if runner is not None and runner.get("busy"):
             vm.busy_seen = True
-        if vm.jit_file is not None and (
-                (runner is not None and runner.get("status") == "online") or age >= JIT_ONLINE_GRACE_S):
+        online = runner is not None and runner.get("status") == "online"
+        if vm.jit_file is not None and (online or age >= JIT_ONLINE_GRACE_S):
             self._remove_jit_file(vm)
         idle_limit = not self.config.warm or stop is not None
         if idle_limit and not vm.busy_seen and age >= self.config.idle_timeout_s:
             self.teardown(vm, "no job within IDLE_TIMEOUT_MIN")
+
+    def _end_reason(self, vm, now, stop):
+        """Why this VM must go now (it exited, was stopped or ran too long), else None."""
+        code = vm.process.poll() if vm.process is not None else 0
+        if code is not None:
+            return "VM exited (%s)" % code
+        if stop == "now":
+            return "runnerctl stop --now"
+        if now - vm.started >= self.config.max_job_s:
+            return "MAX_JOB_MINUTES reached"
+        return None
+
+    def _runner_status(self, vm):
+        """The runner's GitHub record, or None when it is gone or could not be read."""
+        try:
+            return self.github.runner(vm.runner_id)
+        except Exception as exc:  # noqa: BLE001
+            self.log("%s: runner status unknown (%s)" % (vm.name, exc))
+            return None
 
     def _free_slots(self):
         return [s for s in range(1, self.config.slots + 1) if s not in self.vms]
@@ -695,21 +704,11 @@ class Supervisor:
 
     # -- one VM -------------------------------------------------------------------------------
     def start_vm(self, slot):
-        suffix = secrets.token_hex(4)
-        runner_name = "%s-s%d-%s" % (self.config.host_id, slot, suffix)
+        runner_name = "%s-s%d-%s" % (self.config.host_id, slot, secrets.token_hex(4))
         vm = Vm(slot, RUN_PREFIX + runner_name, runner_name, self.clock())
         self.vms[slot] = vm
         try:
-            self.tart.clone(self.config.image, vm.name)
-            self.tart.configure(vm.name, self.config.vm_cpu, self.config.vm_memory_mb, self.config.vm_display)
-            runner_id, jit = self.github.jitconfig(runner_name)
-            vm.runner_id = runner_id
-            self.log.add_secret(jit)
-            self._write_jit(vm, jit)
-            del jit
-            argv = self.tart.run_argv(vm.name, self.config.net, [("jit", vm.jit_dir)])
-            vm.process = self.commands.spawn(argv, os.path.join(self.paths.log_dir, "vm-%s.log" % vm.name))
-            vm.started = self.clock()
+            self._launch(vm)
             self.log("slot %d: started %s (runner %s)" % (slot, vm.name, runner_name))
             if self.renice:
                 self._renice_vms()
@@ -718,6 +717,19 @@ class Supervisor:
             self.teardown(vm, "start failed")
             return None
         return vm
+
+    def _launch(self, vm):
+        """Clone and size the VM, register its single-use runner, hand it the JIT config, boot it."""
+        config = self.config
+        self.tart.clone(config.image, vm.name)
+        self.tart.configure(vm.name, config.vm_cpu, config.vm_memory_mb, config.vm_display)
+        vm.runner_id, jit = self.github.jitconfig(vm.runner_name)
+        self.log.add_secret(jit)
+        self._write_jit(vm, jit)
+        del jit
+        argv = self.tart.run_argv(vm.name, config.net, [("jit", vm.jit_dir)])
+        vm.process = self.commands.spawn(argv, os.path.join(self.paths.log_dir, "vm-%s.log" % vm.name))
+        vm.started = self.clock()
 
     def _write_jit(self, vm, jit):
         os.makedirs(self.paths.jit_root, mode=0o700, exist_ok=True)
@@ -826,7 +838,6 @@ class Supervisor:
         self._write_state()
         self.log("supervisor stopped")
         return 0
-
 
 
 # ---------------------------------------------------------------------------

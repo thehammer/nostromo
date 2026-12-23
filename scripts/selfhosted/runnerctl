@@ -56,6 +56,18 @@ def _config(ctx):
         raise Fail(str(exc))
 
 
+def _new_config(values):
+    try:
+        return sv.Config(values)
+    except sv.ConfigError as exc:
+        raise Fail(str(exc))
+
+
+def _remove_if_exists(path):
+    if os.path.exists(path):
+        os.unlink(path)
+
+
 def _tart(ctx):
     return sv.Tart(ctx.commands)
 
@@ -129,12 +141,9 @@ def cmd_init(ctx, args):
     if args.slots is not None:
         values["SLOTS"] = str(args.slots)
     if os.path.exists(ctx.paths.config):
-        values = dict(sv.parse_env_text(open(ctx.paths.config, encoding="utf-8").read()), **values)
-    try:
-        config = sv.Config(values)
-    except sv.ConfigError as exc:
-        raise Fail(str(exc))
-    sv.write_private(ctx.paths.config, config.to_text())
+        with open(ctx.paths.config, encoding="utf-8") as f:
+            values = dict(sv.parse_env_text(f.read()), **values)
+    sv.write_private(ctx.paths.config, _new_config(values).to_text())
     _say(ctx, "wrote %s" % ctx.paths.config)
     return 0
 
@@ -173,7 +182,7 @@ def cmd_doctor(ctx, _args):
     except Exception as exc:  # noqa: BLE001
         line(False, "token", str(exc))
     try:
-        names = sv.Tart(ctx.commands).local_vms()
+        names = _tart(ctx).local_vms()
         line(config.image in names, "image %s" % config.image, "build it: runnerctl image build")
     except RuntimeError as exc:
         line(False, "tart list", str(exc))
@@ -192,43 +201,63 @@ def cmd_doctor(ctx, _args):
     return 1 if failures else 0
 
 
+def _stage_provisioning(ctx, config, name):
+    """The 0700 directory the provisioning VM mounts read-only as `prov`."""
+    stage = os.path.join(ctx.paths.jit_root, "prov-" + name)
+    shutil.rmtree(stage, ignore_errors=True)
+    os.makedirs(stage, mode=0o700)
+    for entry in os.listdir(VM_DIR):
+        shutil.copy2(os.path.join(VM_DIR, entry), os.path.join(stage, entry))
+    shutil.copy2(os.path.join(HERE, "trust.py"), os.path.join(stage, "trust.py"))
+    shutil.copy2(os.path.join(HERE, "runner-version.env"), os.path.join(stage, "runner-version.env"))
+    commit = ctx.commands.run(["git", "-C", ctx.src_dir, "rev-parse", "HEAD"], timeout=30)
+    with open(os.path.join(stage, "build.env"), "w", encoding="utf-8") as f:
+        f.write("REPO=%s\nSCRIPTS_COMMIT=%s\n" % (config.repo, commit.stdout.strip() if commit.ok else "unknown"))
+    return stage
+
+
+def _stage_xip(xip, xip_dir):
+    """Share only the xip, never the folder it sits in (often ~/Downloads): a hard link in a 0700
+    directory of its own (a copy when the link crosses volumes)."""
+    shutil.rmtree(xip_dir, ignore_errors=True)
+    os.makedirs(xip_dir, mode=0o700)
+    target = os.path.join(xip_dir, os.path.basename(xip))
+    try:
+        os.link(xip, target)
+    except OSError:
+        shutil.copy2(xip, target)
+
+
 def cmd_image_build(ctx, args):
     if not re.match(r"^%s[A-Za-z0-9._-]+$" % re.escape(sv.IMAGE_PREFIX), args.name):
         raise Fail("image name must start with %s" % sv.IMAGE_PREFIX)
     config = _config(ctx)
     if args.name in _local_vms(ctx):
         raise Fail("%s already exists" % args.name)
-    dirs = []
-    stage = os.path.join(ctx.paths.jit_root, "prov-" + args.name)
-    shutil.rmtree(stage, ignore_errors=True)
-    os.makedirs(stage, mode=0o700)
-    for name in os.listdir(VM_DIR):
-        shutil.copy2(os.path.join(VM_DIR, name), os.path.join(stage, name))
-    shutil.copy2(os.path.join(HERE, "trust.py"), os.path.join(stage, "trust.py"))
-    shutil.copy2(os.path.join(HERE, "runner-version.env"), os.path.join(stage, "runner-version.env"))
-    commit = ctx.commands.run(["git", "-C", ctx.src_dir, "rev-parse", "HEAD"], timeout=30)
-    with open(os.path.join(stage, "build.env"), "w", encoding="utf-8") as f:
-        f.write("REPO=%s\nSCRIPTS_COMMIT=%s\n" % (config.repo, commit.stdout.strip() if commit.ok else "unknown"))
-    dirs.append(("prov", stage))
+    stage = _stage_provisioning(ctx, config, args.name)
+    xip_dir = stage + "-xcode"
+    dirs = [("prov", stage)]
     xip_arg = []
-    if args.xcode_xip:
-        xip = os.path.abspath(args.xcode_xip)
-        if not os.path.isfile(xip):
-            raise Fail("no such file: %s" % xip)
-        # Share only the xip, never the folder it sits in (often ~/Downloads): a hard link in a
-        # 0700 directory of its own (a copy when the link crosses volumes).
-        xip_dir = os.path.join(stage + "-xcode")
+    try:
+        if args.xcode_xip:
+            xip = os.path.abspath(args.xcode_xip)
+            if not os.path.isfile(xip):
+                raise Fail("no such file: %s" % xip)
+            _stage_xip(xip, xip_dir)
+            dirs.append(("xcode", xip_dir))
+            xip_arg = ["--xcode-xip", "%s/xcode/%s" % (SHARED, os.path.basename(xip))]
+        _provision_image(ctx, config, args, dirs, xip_arg)
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
         shutil.rmtree(xip_dir, ignore_errors=True)
-        os.makedirs(xip_dir, mode=0o700)
-        try:
-            os.link(xip, os.path.join(xip_dir, os.path.basename(xip)))
-        except OSError:
-            shutil.copy2(xip, os.path.join(xip_dir, os.path.basename(xip)))
-        dirs.append(("xcode", xip_dir))
-        xip_arg = ["--xcode-xip", "%s/xcode/%s" % (SHARED, os.path.basename(xip))]
-    tart = _tart(ctx)
+    _say(ctx, "image %s built and verified: all OK. Use it with: runnerctl use-image %s" % (args.name, args.name))
+    return 0
+
+
+def _provision_image(ctx, config, args, dirs, xip_arg):
+    """Clone the base, boot it with `dirs` shared, run provision.sh and verify-image.sh in it."""
     _say(ctx, "cloning %s -> %s (pulls the base image the first time)" % (args.base, args.name))
-    tart.clone(args.base, args.name)
+    _tart(ctx).clone(args.base, args.name)
     ctx.commands.run(["tart", "set", args.name, "--cpu", str(config.vm_cpu), "--memory",
                       str(config.vm_memory_mb), "--display", config.vm_display, "--disk-size", "200"], timeout=60)
     proc = None
@@ -246,10 +275,6 @@ def cmd_image_build(ctx, args):
     finally:
         if proc is not None:
             _shutdown(ctx, args.name, proc)
-        shutil.rmtree(stage, ignore_errors=True)
-        shutil.rmtree(stage + "-xcode", ignore_errors=True)
-    _say(ctx, "image %s built and verified: all OK. Use it with: runnerctl use-image %s" % (args.name, args.name))
-    return 0
 
 
 def _boot_clone_and_verify(ctx, image, check_window):
@@ -293,11 +318,7 @@ def cmd_use_image(ctx, args):
     config = _config(ctx)
     if args.name not in _local_vms(ctx):
         raise Fail("no such image: %s (tart list)" % args.name)
-    values = dict(config.values, IMAGE=args.name)
-    try:
-        new = sv.Config(values)
-    except sv.ConfigError as exc:
-        raise Fail(str(exc))
+    new = _new_config(dict(config.values, IMAGE=args.name))
     sv.write_private(ctx.paths.config, new.to_text())
     _say(ctx, "IMAGE=%s (takes effect for new VMs; restart with: runnerctl stop && runnerctl start)" % args.name)
     return 0
@@ -329,8 +350,7 @@ def cmd_install_agent(ctx, _args):
 
 def cmd_uninstall_agent(ctx, _args):
     ctx.commands.run(["launchctl", "bootout", _service(ctx)], timeout=120)
-    if os.path.exists(ctx.paths.agent_plist):
-        os.unlink(ctx.paths.agent_plist)
+    _remove_if_exists(ctx.paths.agent_plist)
     _say(ctx, "LaunchAgent removed")
     return 0
 
@@ -339,9 +359,7 @@ def cmd_start(ctx, _args):
     _config(ctx)
     if not os.path.exists(ctx.paths.agent_plist):
         raise Fail("no LaunchAgent; run: runnerctl install-agent")
-    for flag in (ctx.paths.stop_flag,):
-        if os.path.exists(flag):
-            os.unlink(flag)
+    _remove_if_exists(ctx.paths.stop_flag)
     if not ctx.commands.run(["launchctl", "print", _service(ctx)], timeout=30).ok:
         r = ctx.commands.run(["launchctl", "bootstrap", _domain(ctx), ctx.paths.agent_plist], timeout=60)
         if not r.ok:
@@ -390,8 +408,7 @@ def cmd_pause(ctx, _args):
 
 def cmd_resume(ctx, _args):
     _config(ctx)
-    if os.path.exists(ctx.paths.pause_flag):
-        os.unlink(ctx.paths.pause_flag)
+    _remove_if_exists(ctx.paths.pause_flag)
     _say(ctx, "resumed")
     return 0
 
