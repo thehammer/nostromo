@@ -9,7 +9,8 @@
   ios_archive_check.py entitlement          read an entitlements plist on stdin: aps-environment must be production
   ios_archive_check.py key-file <path> <key id>   the file exists, only its owner can read it (never reads it)
       and it keeps the name Apple gave it, AuthKey_<key id>.p8 (altool finds the key by that name)
-  ios_archive_check.py export-options <in> <out> export   copy ExportOptions.plist with its destination set
+  ios_archive_check.py export-options <in> <out> export <cert> <app profile> <ext profile>   copy ExportOptions.plist, destination and manual signing set
+  ios_archive_check.py profile-installed <name>   an installed, unexpired provisioning profile has that name
   ios_archive_check.py summary <X.xcarchive>   print `key=value` lines: version, build, commit
   ios_archive_check.py disk-free <path> <min GB>   at least that much space is free where <path> would be written
   ios_archive_check.py record <file> <commit> <build> <version>   write the last-upload record (atomically, 0600)
@@ -30,6 +31,12 @@ import stat
 import sys
 import tempfile
 
+APP_ID = "com.hammer.nostromo.ios"
+NSE_ID = "com.hammer.nostromo.ios.NotificationService"
+PROFILE_DIRS = (
+    "~/Library/Developer/Xcode/UserData/Provisioning Profiles",
+    "~/Library/MobileDevice/Provisioning Profiles",
+)
 APP = "Products/Applications"
 MANIFEST = "PrivacyInfo.xcprivacy"
 
@@ -37,6 +44,32 @@ MANIFEST = "PrivacyInfo.xcprivacy"
 def _plist(path):
     with open(path, "rb") as fh:
         return plistlib.load(fh)
+
+
+def _profile_installed(name):
+    """True when an installed .mobileprovision has this Name and has not expired. Reads names and dates only."""
+    import subprocess
+    now = datetime.datetime.now(datetime.timezone.utc)
+    for d in PROFILE_DIRS:
+        d = os.path.expanduser(d)
+        if not os.path.isdir(d):
+            continue
+        for f in sorted(os.listdir(d)):
+            if not f.endswith(".mobileprovision"):
+                continue
+            r = subprocess.run(["security", "cms", "-D", "-i", os.path.join(d, f)], capture_output=True)
+            if r.returncode != 0:
+                continue
+            try:
+                info = plistlib.loads(r.stdout)
+            except Exception:
+                continue
+            exp = info.get("ExpirationDate")
+            if exp is not None and exp.tzinfo is None:
+                exp = exp.replace(tzinfo=datetime.timezone.utc)
+            if info.get("Name") == name and (exp is None or exp > now):
+                return True
+    return False
 
 
 def _bundles(archive):
@@ -206,11 +239,17 @@ def main(argv):
         lines, problems = read_record(rest[0])
         if lines:
             print("\n".join(lines))
-    elif cmd == "export-options" and len(rest) == 3 and rest[2] == "export":
+    elif cmd == "export-options" and len(rest) == 6 and rest[2] == "export":
         opts = _plist(rest[0])
         opts["destination"] = rest[2]
+        opts["signingStyle"] = "manual"
+        opts["signingCertificate"] = rest[3]
+        opts["provisioningProfiles"] = {APP_ID: rest[4], NSE_ID: rest[5]}
         with open(rest[1], "wb") as fh:
             plistlib.dump(opts, fh)
+    elif cmd == "profile-installed" and len(rest) == 1:
+        if not _profile_installed(rest[0]):
+            problems.append("no installed, unexpired provisioning profile with that name")
     elif cmd == "summary" and len(rest) == 1:
         app, _, problems = _bundles(rest[0])
         if not problems:

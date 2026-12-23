@@ -22,9 +22,24 @@ runs it and never calls Apple: CI's only part is an unsigned archive check (see 
 6. **Encryption answer.** The app declares `ITSAppUsesNonExemptEncryption = NO` because it uses only the
    operating system's encryption (HTTPS through `URLSession`, CryptoKit hashing and signing, the Keychain).
    Confirm that answer when App Store Connect asks on the first build.
-7. **Xcode** is signed in (Settings, Accounts) to the team that owns the bundle id. The export is signed
-   through that Apple ID session, which creates the distribution profile; the API key is not used for signing,
-   only for the upload.
+7. **Signing (no Xcode account needed).** The export is signed manually, from the login keychain and two
+   installed profiles; Xcode's Apple sign-in is never used, and the API key is not used for signing (Apple
+   allows cloud signing only for an Admin key).
+   * Create an **Apple Distribution** certificate (Keychain Access ▸ Certificate Assistant ▸ Request a
+     Certificate From a Certificate Authority, saved to disk; then developer.apple.com ▸ Certificates ▸ +).
+     Install the `.cer` into the **login** keychain
+     (`security import file.cer -k ~/Library/Keychains/login.keychain-db`). `security find-identity -v -p
+     codesigning` must then list "Apple Distribution: Name (TEAMID)": that needs the private key from the same Mac.
+   * Create two **App Store Connect** provisioning profiles, one for `com.hammer.nostromo.ios` and one for
+     `com.hammer.nostromo.ios.NotificationService`, both with that certificate. The app's App ID needs Push
+     Notifications, App Groups, Time Sensitive Notifications and keychain sharing; the extension needs the App
+     Group. Download both and double-click each to install it.
+   * Set, in your shell profile: `export NOSTROMO_DIST_IDENTITY="Apple Distribution: Name (TEAMID)"`,
+     `export NOSTROMO_PROFILE_APP="<the app profile's name>"`, `export NOSTROMO_PROFILE_NSE="<the extension profile's name>"`.
+   * Another Mac: export the certificate with its private key as a `.p12` (strong passphrase), move it yourself,
+     import it into that Mac's login keychain, delete the file, and copy the two profiles.
+   * Profiles expire after a year and need re-downloading when capabilities change; `make testflight-check`
+     says whether the certificate and both profiles are present and unexpired.
 
 ## Each release
 
@@ -36,9 +51,9 @@ make testflight                      # archive, verify, export, upload
 
 `make testflight-check` is `scripts/testflight.sh --check`: HEAD is `origin/main` and up to date, no tracked
 edits, `ASC_KEY_ID`, `ASC_ISSUER_ID` and `ASC_KEY_PATH` set, the key file present with mode 0600 under its
-Apple filename, an upload tool present, and at least 10 GB of free disk (an archive needs several GB). It
-prints no value, and it cannot tell whether Xcode is signed in to the team, so it says so: look in Settings,
-Accounts. If it lists tracked edits, set them aside with `git stash` (then `git stash pop`); do not discard them.
+Apple filename, an upload tool present, the three signing variables set, the distribution certificate in the keychain,
+both profiles installed and unexpired, and at least 10 GB of free disk (an archive needs several GB). It
+prints no value. If it lists tracked edits, set them aside with `git stash` (then `git stash pop`); do not discard them.
 
 Other forms: `scripts/testflight.sh --dry-run` (what it would do, touches nothing) and
 `scripts/testflight.sh --no-upload` (archive, verify, export; nothing leaves the Mac). `make testflight
@@ -63,7 +78,7 @@ at archive time as `CURRENT_PROJECT_VERSION`; it is never committed, so every ne
 higher number. A branch build (`--allow-branch`) counts that branch's commits, so it can collide with a main
 build of the same count: build from main when you can.
 
-The archive is exported once, signed by the Xcode account; the upload then sends that `.ipa` with
+The archive is built unsigned and exported once with manual signing (above); the upload then sends that `.ipa` with
 `xcrun altool --upload-app` (`xcrun iTMSTransporter` if this Xcode's altool cannot upload; if neither is there
 the script stops before the archive and says so). The script reads the key file by path only and never prints
 the key, its id or the issuer id. `altool` takes the key id and issuer on its command line, so other users of
@@ -90,15 +105,15 @@ failure's output goes to `iOS/build/testflight/upload.log` (untracked) rather th
 * **Duplicate build number** (App Store Connect rejects the upload): the number was already used, usually a
   branch build with the same commit count. Land a commit on main and run again.
 * **`aps-environment` is not `production`**: the export did not use the distribution profile; check that
-  Xcode is signed in to the right team and run again.
+  the profile names point at App Store profiles for this app and run `make testflight-check`.
 * **Refuses a loose key file**: `chmod 600` it.
 * **Refuses the key file's name** (`rename the key file to the name Apple gave it`): the file must be called
   `AuthKey_<key id>.p8` for the `ASC_KEY_ID` you set.
-* **`Cloud signing permission error` / `No signing certificate "iOS Distribution" found`**: this means an old
-  version of the script, or an upload attempted with `xcodebuild -exportArchive -authenticationKey*`.
-  Xcode uses cloud-managed signing for an export authenticated with an API key, which Apple allows only for
-  an Admin key. Do not create an Admin key: update the script (it exports with the signed-in Xcode account and
-  uploads with `altool`, which an App Manager key can do).
+* **`Cloud signing permission error` / `No signing certificate "iOS Distribution" found`**: an old script,
+  or an export tried with `xcodebuild -exportArchive -authenticationKey*`. Cloud signing needs an Admin key,
+  which we do not create; the script signs manually from the keychain instead.
+* **`No profile for team … matching …`**: the profile name in `NOSTROMO_PROFILE_APP`/`_NSE` does not match an
+  installed profile exactly, or the profile does not include the certificate.
 * **A new required-reason API in the code** fails `tests/ios_policy` until its category (and an Apple-listed
   reason code) is added to both `PrivacyInfo.xcprivacy` files.
 

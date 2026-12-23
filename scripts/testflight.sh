@@ -14,7 +14,14 @@
 #   --check         one OK/FAIL line per precondition (never a value); exit 0 only when none is FAIL
 #   --since-last    read-only: reads ~/.nostromo/testflight/last-upload.json, no network; always exit 0
 #
-# The archive is exported once, signed through the Xcode account that is signed in to the team. Uploading
+# The archive is built unsigned, then exported once with MANUAL signing: an Apple Distribution certificate in the
+# login keychain and two App Store provisioning profiles installed on this Mac. Nothing depends on Xcode being
+# signed in to an Apple account, and the API key is never used for signing (cloud signing needs an Admin key).
+# The signing setup comes from the environment (names only, no secrets):
+#   NOSTROMO_DIST_IDENTITY   the certificate's name, e.g. "Apple Distribution: Your Name (TEAMID)"
+#   NOSTROMO_PROFILE_APP     the App Store profile's name for the app (com.hammer.nostromo.ios)
+#   NOSTROMO_PROFILE_NSE     the App Store profile's name for the notification extension
+# Uploading
 # sends that .ipa with `xcrun altool --upload-app` (iTMSTransporter if this Xcode's altool cannot upload),
 # authenticating with an App Store Connect API key from the environment:
 #   ASC_KEY_ID, ASC_ISSUER_ID, ASC_KEY_PATH (the .p8 under its Apple name AuthKey_<ASC_KEY_ID>.p8,
@@ -111,6 +118,26 @@ run_check() {
     bad "key file not checked: ASC_KEY_ID and ASC_KEY_PATH are both needed"
   fi
 
+  for n in NOSTROMO_DIST_IDENTITY NOSTROMO_PROFILE_APP NOSTROMO_PROFILE_NSE; do
+    if [ -n "${!n:-}" ]; then ok "$n is set"; else bad "$n is not set (see $DOCS)"; fi
+  done
+  if [ -n "${NOSTROMO_DIST_IDENTITY:-}" ]; then
+    if security find-identity -v -p codesigning 2>/dev/null | grep -qF -- "\"$NOSTROMO_DIST_IDENTITY\""; then
+      ok "the distribution certificate is in the keychain with its private key"
+    else
+      bad "no valid code-signing identity named as NOSTROMO_DIST_IDENTITY in the keychain (security find-identity -v -p codesigning)"
+    fi
+  fi
+  for n in NOSTROMO_PROFILE_APP NOSTROMO_PROFILE_NSE; do
+    if [ -n "${!n:-}" ]; then
+      if "${CHECK[@]}" profile-installed "${!n}" >/dev/null 2>&1; then
+        ok "$n: that provisioning profile is installed and not expired"
+      else
+        bad "$n: no installed, unexpired provisioning profile has that name (double-click the downloaded .mobileprovision)"
+      fi
+    fi
+  done
+
   if tool="$(upload_tool)"; then
     ok "upload tool: $tool"
   else
@@ -123,7 +150,7 @@ run_check() {
     bad "${line#ios_archive_check: }"
   fi
 
-  echo "NOTE the Xcode account signed in to the team cannot be checked offline: look in Xcode > Settings > Accounts"
+  echo "NOTE signing uses the keychain certificate and the installed profiles only; Xcode's Apple account is not used"
   return "$failed"
 }
 
@@ -191,16 +218,22 @@ if [ "$upload" = 1 ]; then
   "${CHECK[@]}" key-file "$ASC_KEY_PATH" "$ASC_KEY_ID" || exit 1
 fi
 
+if [ "$dry" = 0 ]; then
+  : "${NOSTROMO_DIST_IDENTITY:?NOSTROMO_DIST_IDENTITY is not set (see docs/testflight.md)}"
+  : "${NOSTROMO_PROFILE_APP:?NOSTROMO_PROFILE_APP is not set (see docs/testflight.md)}"
+  : "${NOSTROMO_PROFILE_NSE:?NOSTROMO_PROFILE_NSE is not set (see docs/testflight.md)}"
+fi
+
 build="$(build_number)" || exit 1
 archive="$OUT/Nostromo.xcarchive"
 export_dir="$OUT/export"
 project="$REPO/iOS/Nostromo.xcodeproj"
 
 archive_cmd=(xcodebuild archive -project "$project" -scheme Nostromo -configuration Release
-  -destination 'generic/platform=iOS' -archivePath "$archive" -allowProvisioningUpdates
-  "CURRENT_PROJECT_VERSION=$build")
+  -destination 'generic/platform=iOS' -archivePath "$archive"
+  "CURRENT_PROJECT_VERSION=$build" CODE_SIGNING_ALLOWED=NO)
 export_cmd=(xcodebuild -exportArchive -archivePath "$archive" -exportPath "$export_dir"
-  -exportOptionsPlist "$OUT/ExportOptions.export.plist" -allowProvisioningUpdates)
+  -exportOptionsPlist "$OUT/ExportOptions.export.plist")
 
 if [ "$dry" = 1 ]; then
   echo "dry run: nothing below is executed"
@@ -208,7 +241,7 @@ if [ "$dry" = 1 ]; then
   echo "build number: $build"
   echo "1. ${archive_cmd[*]}"
   echo "2. verify the archive: clean commit, matching versions, privacy manifests, encryption declaration"
-  echo "3. ${export_cmd[*]}"
+  echo "3. ${export_cmd[*]} (manual signing: the certificate and profiles named in NOSTROMO_DIST_IDENTITY, NOSTROMO_PROFILE_APP, NOSTROMO_PROFILE_NSE)"
   echo "4. check aps-environment = production in the exported app"
   if [ "$upload" = 1 ]; then
     echo "5. upload the exported .ipa with xcrun altool --upload-app (xcrun iTMSTransporter if this Xcode's altool cannot upload), authenticating with the App Store Connect API key from the environment; then record the upload in ~/.nostromo/testflight/last-upload.json"
@@ -231,7 +264,7 @@ mkdir -p "$OUT" || die "cannot create the output directory"
 
 "${CHECK[@]}" archive "$archive" --commit "$head_sha" --build "$build" || die "the archive failed verification; nothing was exported"
 
-"${CHECK[@]}" export-options "$HERE/ExportOptions.plist" "$OUT/ExportOptions.export.plist" export || die "cannot write the export options"
+"${CHECK[@]}" export-options "$HERE/ExportOptions.plist" "$OUT/ExportOptions.export.plist" export "$NOSTROMO_DIST_IDENTITY" "$NOSTROMO_PROFILE_APP" "$NOSTROMO_PROFILE_NSE" || die "cannot write the export options"
 "${export_cmd[@]}" || die "the export failed"
 
 ipa="$(find "$export_dir" -maxdepth 1 -name '*.ipa' | head -n 1)"
