@@ -386,8 +386,10 @@ fake clock. Check each item during stage 1 (`runnerctl selftest`, the first pilo
 - **`tart list --source local --quiet`** prints one VM name per line.
 - **A JIT runner's queued job lists `labels`**, so busy counting and the supervisor's queued-job poll see it.
 - **A job on a label with no registered runner queues** (rather than failing) until a JIT runner appears.
-- **The runner fails a job when the job-started hook exits non-zero, and the hook's VM power-off wins** the
-  race against the first step.
+- **The job-started hook sees the job's `GITHUB_*` variables** (`GITHUB_REPOSITORY`, `GITHUB_WORKFLOW_REF`,
+  `GITHUB_EVENT_NAME`, `GITHUB_EVENT_PATH`, ...), and the runner only runs hook files named `*.sh`.
+- **The hook's VM power-off wins the race** against the first step after a refusal (the hook never
+  returns, so the runner should not reach a step at all).
 - **`renice` on the Virtualization XPC process** has any effect.
 - **Image and clone sizes** (70-90 GB per image, 10-20 GB per job).
 - **GUI test parity with hosted `macos-26`:** display size and scale, Metal in the guest, TCC prompts, font

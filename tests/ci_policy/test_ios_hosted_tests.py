@@ -40,8 +40,11 @@ SCHEME = os.path.join(ROOT, "iOS", "Nostromo.xcodeproj", "xcshareddata", "xcsche
 JOB = "ios-simulator-build"
 REQUIRED_NAME = "iOS simulator build"
 IOS_GATE = "needs.changes.outputs.ios == 'true'"
+# The macOS branch picks the optional self-hosted pool's label when the `changes` job routed this group
+# there (docs/self-hosted-runners.md); otherwise `macos-26`, exactly as before.
 IOS_RUNS_ON = (
-    "${{ needs.changes.outputs.ios == 'true' && needs.rust-fmt.result != 'failure' && 'macos-26' || 'ubuntu-24.04' }}"
+    "${{ needs.changes.outputs.ios == 'true' && needs.rust-fmt.result != 'failure' && "
+    "(needs.changes.outputs.sh_rest == 'true' && 'nostromo-macos-vm' || 'macos-26') || 'ubuntu-24.04' }}"
 )
 DISPATCH_NAME_RE = re.compile(
     r"^\s*\$\{\{\s*github\.event_name\s*==\s*'workflow_dispatch'\s*&&\s*'(?P<dispatch>[^']*)'"

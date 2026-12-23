@@ -42,7 +42,8 @@ changed paths are in this set):
     `scripts/<dir>/` prefixes (see "Scripts" below). A script on no list runs every Swift group.
 
 Scripts. `_SWIFT_JOB_SCRIPTS` names the scripts the Swift jobs run or read (this gate, `mac_shards.py`,
-`ci_mac_aggregate.py`, `build-identity.sh`, `ci_watchos_sdk.sh`, `ios_archive_check.py`); they are never
+`ci_mac_aggregate.py`, `build-identity.sh`, `ci_watchos_sdk.sh`, `ios_archive_check.py`, and the runner-pool
+step's `ci_mac_runner.py` and `selfhosted/trust.py`); they are never
 skippable. The classifier does not decide from that set: it skips a script only when it is on
 `_SCRIPTS_NOT_READ_BY_SWIFT`. The rule is NOT "`scripts/**` minus a keep-list": a new script, a new
 directory, `scripts/__pycache__/...`, a lookalike (`Scripts/x`, `scripts/ci_remote.py.bak`) and a bare
@@ -190,6 +191,8 @@ _SWIFT_JOB_SCRIPTS = frozenset(
         "scripts/build-identity.sh",  # run-script phase of both Xcode projects
         "scripts/ci_watchos_sdk.sh",  # Kit and iOS jobs: SDK check, `--kit-decision`
         "scripts/ios_archive_check.py",  # iOS job: archive and entitlements checks
+        "scripts/ci_mac_runner.py",  # the `changes` job's pool step picks every macOS job's runner
+        "scripts/selfhosted/trust.py",  # the pool step's rules (imported by ci_mac_runner.py)
     )
 )
 

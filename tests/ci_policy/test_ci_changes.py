@@ -4543,7 +4543,11 @@ class ScriptAllowListTests(unittest.TestCase):
             with self.subTest(script=script):
                 self.assertIn(script, self.files)
                 self.assertTrue(script.startswith("scripts/"))
-                self.assertNotIn("/", script[len("scripts/"):], "a Swift job script is a top-level script")
+                # Top-level, except the runner-pool rules the `changes` job imports by path
+                # (scripts/selfhosted/trust.py); none may be skippable by the classifier.
+                if "/" in script[len("scripts/"):]:
+                    self.assertEqual(script, "scripts/selfhosted/trust.py", "a Swift job script is a top-level script")
+                self.assertFalse(self.module._script_not_read_by_swift(script))
 
     def test_the_classifier_function_matches_exact_files_and_slash_terminated_directories_only(self):
         fn = self.module._script_not_read_by_swift
