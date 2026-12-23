@@ -541,6 +541,114 @@ class DecideTableTests(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
+# Jobs on the self-hosted macOS pool (label `nostromo-macos-vm`)
+#
+# A lost hosted runner is a platform fault that a re-run fixes. A self-hosted job that did not pass is
+# different: the pool may be down or the VM may be broken, and re-running only the failed jobs would pin
+# them to the same label. The only safe move is a person (or a re-run of ALL jobs, which decides the
+# routing again after checking the pool), so such a job is never recovered here.
+# ---------------------------------------------------------------------------
+
+POOL = ["nostromo-macos-vm"]
+POOL_FULL = ["self-hosted", "macOS", "ARM64", "nostromo-macos-vm"]
+POOL_VETO_REASON = "self-hosted job: re-run all jobs after checking the pool, so routing is decided again"
+
+
+def pool_shard(n, conclusion, steps=None, notes=(), labels=POOL):
+    return J("Mac tests shard %d/3" % n, conclusion, labels, steps, notes)
+
+
+class SelfHostedPoolJobTests(unittest.TestCase):
+    def test_a_job_on_the_pool_label_is_a_macos_job(self):
+        for labels in (POOL, POOL_FULL, ["macos-26", "nostromo-macos-vm"]):
+            with self.subTest(labels=labels):
+                self.assertTrue(rc().is_macos({"labels": labels}))
+
+    def test_only_the_exact_pool_label_counts(self):
+        for labels in (["nostromo-macos-vm2"], ["nostromo-macos"], ["self-hosted"], ["my-mac"], ["ubuntu-24.04"], []):
+            with self.subTest(labels=labels):
+                self.assertFalse(rc().is_macos({"labels": labels}))
+
+    def test_hosted_macos_labels_are_still_macos(self):
+        self.assertTrue(rc().is_macos({"labels": ["macos-26"]}))
+        self.assertTrue(rc().is_macos({"labels": ["macos-15"]}))
+
+    def test_a_job_with_no_labels_key_is_not_macos(self):
+        self.assertFalse(rc().is_macos({}))
+        self.assertFalse(rc().is_macos({"labels": None}))
+
+    def test_a_non_passing_pool_job_is_a_veto_whatever_its_conclusion_or_annotations(self):
+        evidence = {
+            "no annotations": [],
+            "not acquired": [NOT_ACQUIRED],
+            "step timeout": [STEP_TIMEOUT],
+            "shutdown": [SHUTDOWN],
+            "lost communication": [LOST_COMM],
+            "max execution time": [MAX_EXEC],
+        }
+        shapes = {
+            "failure, no step failed": ("failure", steps_ok()),
+            "failure, no steps": ("failure", []),
+            "failure, step failed": ("failure", steps_failed("make mac-test (shard)")),
+            "cancelled": ("cancelled", []),
+            "timed_out": ("timed_out", []),
+        }
+        for shape, (conclusion, steps) in shapes.items():
+            for what, notes in evidence.items():
+                with self.subTest(conclusion=shape, annotations=what):
+                    rerun, reasons = decide(run_dict(), [pool_shard(1, conclusion, steps, notes)])
+                    self.assertFalse(rerun, reasons)
+                    self.assertTrue(any(POOL_VETO_REASON in r for r in reasons), reasons)
+
+    def test_the_veto_names_the_pool_job_that_caused_it(self):
+        _, reasons = decide(run_dict(), [pool_shard(2, "cancelled", [], [NOT_ACQUIRED])])
+        self.assertTrue(any("Mac tests shard 2/3" in r and POOL_VETO_REASON in r for r in reasons), reasons)
+
+    def test_the_full_runner_label_set_is_vetoed_too(self):
+        rerun, reasons = decide(run_dict(), [pool_shard(1, "cancelled", [], [NOT_ACQUIRED], labels=POOL_FULL)])
+        self.assertFalse(rerun)
+        self.assertTrue(any(POOL_VETO_REASON in r for r in reasons), reasons)
+
+    def test_a_pool_veto_stops_the_rerun_of_a_lost_hosted_macos_job_in_the_same_run(self):
+        rerun, reasons = decide(
+            run_dict(),
+            healthy_linux() + [lost_shard(1), pool_shard(2, "cancelled", [], [NOT_ACQUIRED]), failed_aggregate()],
+        )
+        self.assertFalse(rerun)
+        self.assertTrue(any(POOL_VETO_REASON in r for r in reasons), reasons)
+
+    def test_a_pool_veto_also_applies_to_a_push_run(self):
+        rerun, _ = decide(
+            run_dict(event="push", head_branch="main"), [pool_shard(1, "failure", steps_ok(), [])]
+        )
+        self.assertFalse(rerun)
+
+    def test_a_passing_pool_job_is_not_a_veto(self):
+        rerun, reasons = decide(run_dict(), healthy_linux() + [pool_shard(1, "success"), lost_shard(2)])
+        self.assertTrue(rerun, reasons)
+        self.assertFalse(any(POOL_VETO_REASON in r for r in reasons), reasons)
+
+    def test_skipped_and_neutral_pool_jobs_are_not_a_veto(self):
+        for conclusion in ("skipped", "neutral"):
+            with self.subTest(conclusion=conclusion):
+                rerun, reasons = decide(run_dict(), [pool_shard(1, conclusion, []), lost_shard(2)])
+                self.assertTrue(rerun, reasons)
+
+    def test_a_run_with_one_lost_hosted_macos_job_and_a_passing_pool_job_is_still_rerun(self):
+        rerun, reasons = decide(
+            run_dict(),
+            healthy_linux()
+            + [pool_shard(1, "success"), pool_shard(2, "success"), lost_shard(3), failed_aggregate()],
+        )
+        self.assertTrue(rerun, reasons)
+        self.assertTrue(any("Mac tests shard 3/3" in r for r in reasons), reasons)
+
+    def test_passing_pool_jobs_alone_are_no_lost_runner_to_rerun(self):
+        rerun, _ = decide(run_dict(), healthy_linux() + [pool_shard(n, "success") for n in (1, 2, 3)])
+        self.assertFalse(rerun)
+
+
+# ---------------------------------------------------------------------------
 # main() with a fake API
 # ---------------------------------------------------------------------------
 

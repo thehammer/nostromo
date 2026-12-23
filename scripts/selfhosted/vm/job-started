@@ -1,0 +1,8 @@
+#!/bin/sh
+# The runner's job-started hook inside a self-hosted pool VM (ACTIONS_RUNNER_HOOK_JOB_STARTED in
+# ~admin/actions-runner/.env). Installed root-owned and read-only at image-prep time, with a copy of
+# trust.py from `main`, so a pull request cannot change either. A non-zero exit fails the job before
+# any of its steps run. Absolute paths only, and the CLT python, so a job cannot shadow them through
+# PATH. docs/self-hosted-runners.md, "The security model".
+set -eu
+exec /usr/bin/python3 -I /usr/local/nostromo-ci/trust.py hook --expected-repo "$(cat /usr/local/nostromo-ci/repo)"

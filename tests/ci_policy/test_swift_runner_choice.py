@@ -8,7 +8,7 @@ posts its check under the raw `name:` expression, so a required check stays "Exp
 
 `Python tooling tests` is three jobs. `python-tooling-linux` (ubuntu-24.04, every step but checkout
 gated on `code`) and `python-tooling-macos` (the only Python job on a macOS runner: `runs-on` is
-`needs.changes.outputs.pymac == 'true' && 'macos-26' || 'ubuntu-24.04'`, every step but checkout gated
+`needs.changes.outputs.pymac == 'true' && <pool> || 'ubuntu-24.04'`, every step but checkout gated
 on `pymac`) are the parts; `python-tooling` is the aggregate that keeps the required check name
 `Python tooling tests` and judges both parts under `always()`, like `Build & Lint`. The Rust parts stay
 on ubuntu-24.04. Each Swift job is gated only on its own output (shards and the `Swift tests (Mac app)`
@@ -16,8 +16,11 @@ aggregate on `mac`, NostromoKit on `kit`, iOS on `ios`); nothing reads the old c
 
 The five jobs that can take a macOS runner (the Mac shards, NostromoKit, iOS, `python-tooling-macos`,
 `rust-macos`) also wait for `rust-fmt`: their `runs-on` switch is
-`needs.changes.outputs.<out> == 'true' && needs.rust-fmt.result != 'failure' && 'macos-26' || 'ubuntu-24.04'`,
-so a PR whose `Rust format` failed takes no macOS runner. Such a job runs on Linux and FAILS in its first
+`needs.changes.outputs.<out> == 'true' && needs.rust-fmt.result != 'failure' && <pool> || 'ubuntu-24.04'`,
+so a PR whose `Rust format` failed takes no macOS runner. `<pool>` is
+`(needs.changes.outputs.<sh_out> == 'true' && 'nostromo-macos-vm' || 'macos-26')`: the optional self-hosted
+pool (docs/self-hosted-runners.md). With the pool's output unset or `false` it is exactly `macos-26`, so
+every job runs where it ran before; tests/ci_policy/test_self_hosted_runners.py owns the pool's rules. Such a job runs on Linux and FAILS in its first
 step (tests/ci_policy/test_ci_dispatch.py owns that step); it is never skipped, because a skipped required
 check counts as passing. Check names are unchanged.
 
@@ -140,7 +143,7 @@ def check_required_names_are_produced(text):
 
 def check_macos_label_when_swift_true(text):
     expr = d._job_level(d._job_blocks(text).get(d.SHARD_JOB, ""), "runs-on") or ""
-    return [] if re.search(r"== 'true' && .*'macos-26' \|\|", expr) else ["swift=true no longer selects macos-26"]
+    return [] if re.search(r"== 'true' && .*'macos-26'\)? \|\| 'ubuntu-24.04'", expr) else ["swift=true no longer selects macos-26"]
 
 
 def _part_steps(block):
@@ -799,7 +802,8 @@ class PythonToolingBitesTests(unittest.TestCase):
         runs_on = d._job_level(d._job_blocks(self.text)[PY_MACOS], "runs-on")
         self.assertEqual(
             runs_on,
-            "${{ needs.changes.outputs.pymac == 'true' && needs.rust-fmt.result != 'failure' && 'macos-26' || 'ubuntu-24.04' }}")
+            "${{ needs.changes.outputs.pymac == 'true' && needs.rust-fmt.result != 'failure' && "
+            "(needs.changes.outputs.sh_pymac == 'true' && 'nostromo-macos-vm' || 'macos-26') || 'ubuntu-24.04' }}")
 
     def test_macos_always_linux_fails(self):
         self.bite(check_python_macos_part, PY_MACOS, d.PYMAC_RUNS_ON, "ubuntu-24.04")
@@ -820,7 +824,10 @@ class PythonToolingBitesTests(unittest.TestCase):
                           "outputs.%s == 'true' &&" % other)
 
     def test_the_macos_switch_with_the_labels_swapped_or_loose_fails(self):
-        self.bite(check_python_macos_part, PY_MACOS, "&& 'macos-26' || 'ubuntu-24.04'", "&& 'ubuntu-24.04' || 'macos-26'")
+        self.bite(check_python_macos_part, PY_MACOS, "|| 'macos-26') || 'ubuntu-24.04'", "|| 'ubuntu-24.04') || 'macos-26'")
+        self.bite(check_python_macos_part, PY_MACOS, "sh_pymac == 'true' && 'nostromo-macos-vm' || 'macos-26'",
+                  "sh_pymac == 'true' && 'macos-26' || 'nostromo-macos-vm'")
+        self.bite(check_python_macos_part, PY_MACOS, "sh_pymac == 'true'", "sh_rest == 'true'")
         self.bite(check_python_macos_part, PY_MACOS, "pymac == 'true' &&", "pymac != 'false' &&")
 
     def test_every_macos_step_gate_is_load_bearing(self):
