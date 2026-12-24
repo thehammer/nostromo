@@ -146,21 +146,23 @@ fn jobs_frame(id: &str, marker: &str, filler: usize) -> ServerMsg {
     }
 }
 
-/// A `mother_jobs` frame far larger than any socket buffer, even as the uplink
-/// sends it. The uplink cuts long text and reduces jobs to fit the primary's
-/// cap, but never leaves out a job waiting on the operator: one awaiting job
-/// per id, too many to fit even reduced, is sent anyway (and logged).
-fn wedge_frame() -> ServerMsg {
-    let jobs = (0..60_000)
-        .map(|i| {
-            serde_json::from_value(json!({
-                "id": format!("{i:016x}"), "state": "awaiting", "title": "WEDGE",
-                "repo": "/code/blog", "activity": "gate_hold",
-            }))
-            .unwrap()
-        })
-        .collect();
-    ServerMsg::MotherJobs { jobs, host: None }
+/// A burst of `mother_jobs` frames, 24 MiB in all (as the one frame this used
+/// to be), far more than any socket buffer holds: on a Linux loopback the write
+/// blocked about 8 MB in, some 3 s after the burst (publishing is paced).
+///
+/// It cannot be one frame any more: the uplink bounds every `mother_jobs`
+/// frame to what the primary accepts (cutting long text, reducing jobs), so a
+/// single huge frame is not sent as it was built, and one that stays over every
+/// buffer once bounded (tens of thousands of live jobs) takes seconds to shape
+/// in a debug build. Each frame here is one job inside the budget, which the
+/// uplink sends whole and shapes in milliseconds; it queues them all and writes
+/// them one after another, so the write that blocks is a real one.
+fn wedge_burst() -> Vec<ServerMsg> {
+    // Fewer than the 512 broadcasts the satellite's channel holds, so none is
+    // lost to a lagging reader.
+    (0..384)
+        .map(|i| jobs_frame(&format!("{i:016x}"), "WEDGE", 64 * 1024))
+        .collect()
 }
 
 // ── a hand-written primary ────────────────────────────────────────────────────
@@ -515,10 +517,18 @@ async fn a_write_that_blocks_on_a_peer_that_stopped_reading_does_not_hold_the_sa
     fake.subscribe(0, Duration::from_secs(5)).await;
 
     // More than any socket buffer holds, to a primary that reads nothing.
-    sat.server.broadcast(wedge_frame());
+    for frame in wedge_burst() {
+        sat.server.broadcast(frame);
+    }
 
     fake.connection(1, Duration::from_secs(10)).await;
     fake.subscribe(1, Duration::from_secs(5)).await;
+    // And it was the blocked write that ended the first session.
+    wait_for_log(
+        "the write's deadline ended the wedged session",
+        &["uplink ended", "took no data"],
+    )
+    .await;
 }
 
 // ── (c) frames in flight when the connection dies ─────────────────────────────
