@@ -1043,6 +1043,19 @@ final class FocusActivityRowSidebarTests: XCTestCase {
 
     private static let e2eWindowID = 9_000_011
 
+    /// Every pull request runs one representative width (the first, the real sidebar width) of each sweep; with
+    /// `NOSTROMO_FULL_SWEEP=1` (the nightly, or a dispatch) the whole list runs. docs/ci.md "Full width sweep".
+    static func sweepWidths(_ all: [CGFloat], environment: [String: String] = ProcessInfo.processInfo.environment) -> [CGFloat] {
+        environment["NOSTROMO_FULL_SWEEP"] == "1" ? all : Array(all.prefix(1))
+    }
+
+    func testTheFullWidthSweepRunsEveryWidthOnlyWhenTheFlagIsSet() {
+        let all: [CGFloat] = [Theme.sidebarWidth, 140, 220]
+        XCTAssertEqual(Self.sweepWidths(all, environment: [:]), [Theme.sidebarWidth])
+        XCTAssertEqual(Self.sweepWidths(all, environment: ["NOSTROMO_FULL_SWEEP": "0"]), [Theme.sidebarWidth])
+        XCTAssertEqual(Self.sweepWidths(all, environment: ["NOSTROMO_FULL_SWEEP": "1"]), all)
+    }
+
     private var box = StateBox()
     private var originalRefresher: SessionListRefresher!
     private var e2eTag: String?
@@ -1234,7 +1247,7 @@ final class FocusActivityRowSidebarTests: XCTestCase {
     // MARK: Nothing moves
 
     func testFlippingTheStateNeverMovesAnythingInTheRealRows() throws {
-        for width in [Theme.sidebarWidth, 140, 220] {
+        for width in Self.sweepWidths([Theme.sidebarWidth, 140, 220]) {
             for d in decorations {
                 let sidebar = makeSidebar(width: width)
                 try decorate(sidebar, d)
@@ -1287,7 +1300,7 @@ final class FocusActivityRowSidebarTests: XCTestCase {
     // MARK: Geometry that a pinned-height helper cannot fake
 
     func testTheBarsNeverTouchAnythingElseInARealRow() throws {
-        for width in [Theme.sidebarWidth, 140] {
+        for width in Self.sweepWidths([Theme.sidebarWidth, 140]) {
             for d in decorations {
                 for highlighted in [false, true] {
                     let sidebar = makeSidebar(width: width)

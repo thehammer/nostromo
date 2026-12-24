@@ -72,6 +72,7 @@ jobs:
           SHARD: ${{ matrix.shard }}
           NOSTROMO_TEST_COVERAGE_DIR: ${{ runner.temp }}/profraw
           TEST_RUNNER_NOSTROMO_TEST_COVERAGE_DIR: ${{ runner.temp }}/profraw
+          TEST_RUNNER_NOSTROMO_FULL_SWEEP: "1"
         run: |
           mkdir -p "$NOSTROMO_TEST_COVERAGE_DIR"
           make mac-test SHARD="$SHARD" MAC_TEST_EXTRA_FLAGS="-enableCodeCoverage YES NOSTROMO_COVERAGE_RECORDER_CONDITION=NOSTROMO_COVERAGE_RECORDER"
@@ -85,7 +86,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ -e "$PROFRAW_DIR/RECORDER-ERROR" ]; then
-            echo "::error::the coverage recorder could not find the profile runtime (RECORDER-ERROR)"
+            echo "::error::the coverage recorder reported RECORDER-ERROR (no profile runtime, or a class write failed): $(head -c 600 "$PROFRAW_DIR/RECORDER-ERROR" | tr '\n' ' ')"
             exit 1
           fi
           if ! grep -q "coverage-recorder: active" macOS/build/mac-test-full.log; then
@@ -95,7 +96,8 @@ jobs:
           # Per-class profiles only: _tail.profraw is the runtime's at-exit write, not a class.
           count=$(find "$PROFRAW_DIR" -maxdepth 1 -name '*.profraw' ! -name '_tail.profraw' | wc -l)
           if [ "$count" -eq 0 ]; then
-            echo "::error::the recorder wrote no per-class .profraw file"
+            echo "::error::the recorder wrote no per-class .profraw file; observed: $(grep -c 'coverage-recorder: wrote' macOS/build/mac-test-full.log || true) 'wrote' lines, dir entries: $(ls "$PROFRAW_DIR" | head -5 | tr '\n' ' '), LLVM_PROFILE_FILE in test env: see 'LLVM_PROFILE_FILE_set' in the ERROR lines"
+            grep 'coverage-recorder:' macOS/build/mac-test-full.log | head -5 || true
             exit 1
           fi
           echo "profiles: $count"

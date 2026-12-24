@@ -24,10 +24,14 @@ final class CoverageRecorder: NSObject, XCTestObservation {
 
     private let directory: URL
     private let runtime: ProfileRuntime
+    private let report: (String) -> Void
+    private var failedClasses = 0
 
-    init(directory: URL, runtime: ProfileRuntime) {
+    /// `report` receives each `coverage-recorder: ...` line (stderr by default; tests collect them).
+    init(directory: URL, runtime: ProfileRuntime, report: @escaping (String) -> Void = CoverageRecorder.printToStandardError) {
         self.directory = directory
         self.runtime = runtime
+        self.report = report
         super.init()
     }
 
@@ -91,15 +95,40 @@ final class CoverageRecorder: NSObject, XCTestObservation {
 
     func testSuiteDidFinish(_ testSuite: XCTestSuite) {
         guard Self.isClassSuite(testSuite) else { return }
-        runtime.setFilename(directory.appendingPathComponent(testSuite.name + ".profraw").path)
-        _ = runtime.write()
+        let path = directory.appendingPathComponent(testSuite.name + ".profraw").path
+        runtime.setFilename(path)
+        let result = runtime.write()
+        let exists = FileManager.default.fileExists(atPath: path)
+        guard result == 0, exists else {
+            recordFailure(className: testSuite.name, result: result, fileExists: exists)
+            return
+        }
+        let size = (try? FileManager.default.attributesOfItem(atPath: path)[.size] as? NSNumber)?.intValue ?? -1
+        report("coverage-recorder: wrote class=\(testSuite.name) result=\(result) bytes=\(size)")
     }
 
     func testBundleDidFinish(_ testBundle: Bundle) {
         runtime.setFilename(directory.appendingPathComponent(Self.tailName + ".profraw").path)
     }
 
-    private static func printToStandardError(_ line: String) {
+    /// One `ERROR` line with every condition the nightly's failure message needs, and the `RECORDER-ERROR` marker
+    /// (appended: later classes add their line). Never file contents, only counts, paths and flags.
+    private func recordFailure(className: String, result: Int32, fileExists: Bool) {
+        failedClasses += 1
+        var isDirectory: ObjCBool = false
+        let directoryExists = FileManager.default.fileExists(atPath: directory.path, isDirectory: &isDirectory)
+        let writable = FileManager.default.isWritableFile(atPath: directory.path)
+        let profileFileEnv = ProcessInfo.processInfo.environment["LLVM_PROFILE_FILE"] != nil
+        let line = "coverage-recorder: ERROR class=\(className) write_result=\(result) file_exists=\(fileExists) "
+            + "dir_exists=\(directoryExists && isDirectory.boolValue) dir_writable=\(writable) "
+            + "LLVM_PROFILE_FILE_set=\(profileFileEnv) failed_classes=\(failedClasses)"
+        report(line)
+        let marker = directory.appendingPathComponent(Self.errorMarker)
+        let existing = (try? String(contentsOf: marker, encoding: .utf8)) ?? ""
+        try? Data((existing + line + "\n").utf8).write(to: marker)
+    }
+
+    static func printToStandardError(_ line: String) {
         FileHandle.standardError.write(Data((line + "\n").utf8))
     }
 }
