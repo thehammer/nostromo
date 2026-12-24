@@ -69,6 +69,7 @@ pub mod tv_wall;
 pub mod uplink;
 #[cfg(test)]
 mod uplink_gate_tests;
+pub mod uplink_jobs_cap;
 pub mod uplink_redact;
 #[cfg(test)]
 mod uplink_sharing_tests;

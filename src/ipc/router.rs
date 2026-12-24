@@ -4584,4 +4584,20 @@ mod work_host_table_tests {
             "an absent host is not built for"
         );
     }
+
+    #[test]
+    fn the_primary_still_refuses_a_publish_frame_over_256_kib_and_the_jobs_budget_sits_under_it() {
+        use crate::ipc::uplink_jobs_cap::{JOBS_FRAME_BUDGET, PRIMARY_PUBLISH_CAP};
+        // The cap is not raised to make room for a long queue: the satellite
+        // shrinks what it sends instead.
+        assert_eq!(UplinkLimits::default().max_publish_bytes, 256 * 1024);
+        assert_eq!(
+            PRIMARY_PUBLISH_CAP,
+            UplinkLimits::default().max_publish_bytes
+        );
+        assert!(
+            JOBS_FRAME_BUDGET + 32 * 1024 <= PRIMARY_PUBLISH_CAP,
+            "the job list leaves headroom for the envelope and the host stamp"
+        );
+    }
 }

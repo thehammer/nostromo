@@ -867,7 +867,15 @@ impl UplinkSession {
                 }
                 if oversize {
                     router.drops.oversize.fetch_add(1, Ordering::Relaxed);
-                    router.note_drop(&name, &Router::variant_of(&msg), "over the size cap");
+                    router.note_drop(
+                        &name,
+                        &Router::variant_of(&msg),
+                        &format!(
+                            "over the size cap ({} bytes, cap {})",
+                            body.len(),
+                            self.limits.max_publish_bytes
+                        ),
+                    );
                     return Inbound::Done;
                 }
                 match ingest_from_satellite(&self.record, msg, &self.tags) {
