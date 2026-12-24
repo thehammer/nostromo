@@ -491,6 +491,17 @@ fn cache_key(msg: &ServerMsg) -> Option<String> {
     }
 }
 
+/// The length of `msg` on the wire as an [`UplinkFrame::Publish`], measured
+/// through a reference (a queue can be megabytes; it is not copied to weigh it).
+fn publish_frame_len(msg: &ServerMsg) -> usize {
+    #[derive(serde::Serialize)]
+    #[serde(tag = "uplink", rename = "publish")]
+    struct PublishRef<'a> {
+        msg: &'a ServerMsg,
+    }
+    serde_json::to_vec(&PublishRef { msg }).map_or(0, |b| b.len())
+}
+
 /// Everything the uplink applies to a frame before it leaves this machine.
 pub struct Forwarder {
     host: String,
@@ -765,8 +776,7 @@ impl Forwarder {
         let ServerMsg::MotherJobs { jobs, .. } = msg else {
             return;
         };
-        let bytes =
-            serde_json::to_vec(&UplinkFrame::Publish { msg: msg.clone() }).map_or(0, |b| b.len());
+        let bytes = publish_frame_len(msg);
         let over = (bytes > PRIMARY_PUBLISH_CAP).then_some(jobs.len());
         let mut notes = self.jobs_cap.lock().unwrap_or_else(|p| p.into_inner());
         if notes.over_cap != over {
@@ -9437,12 +9447,20 @@ mod tests {
             .collect();
         assert_eq!(errors.len(), 1, "{errors:#?}");
         assert!(!errors[0].contains("live-") && !errors[0].contains("/code/blog"));
-        if let Some(out) = first {
-            assert_eq!(
-                job_ids_of(&out).len(),
-                1500,
-                "a running job is never dropped"
-            );
-        }
+        let out = first.expect("a queue over the cap is still published");
+        assert_eq!(
+            job_ids_of(&out).len(),
+            1500,
+            "a running job is never dropped"
+        );
+    }
+
+    #[test]
+    fn a_frame_is_weighed_at_its_length_on_the_wire() {
+        let msg = ServerMsg::MotherJobs {
+            jobs: heavy_queue(20),
+            host: Some("sat".into()),
+        };
+        assert_eq!(publish_frame_len(&msg), wire(&msg).len());
     }
 }
