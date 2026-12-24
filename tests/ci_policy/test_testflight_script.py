@@ -584,13 +584,20 @@ class TestflightScriptTests(unittest.TestCase):
         self.assertEqual(self.tool_calls() and [c for c in self.tool_calls() if c[0] == "xcodebuild"], [])
         self.assert_no_secret(r)
 
-    def test_the_archive_is_unsigned_and_nothing_uses_an_xcode_account(self):
+    def test_the_archive_is_signed_per_target_and_nothing_uses_an_xcode_account(self):
         r = self.run_script("--no-upload")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         for call in self.tool_calls():
             self.assertNotIn("-allowProvisioningUpdates", call)
         archive = [c for c in self.tool_calls() if c[0] == "xcodebuild" and "archive" in c][0]
-        self.assertIn("CODE_SIGNING_ALLOWED=NO", archive)
+        self.assertNotIn("CODE_SIGNING_ALLOWED=NO", archive)
+        self.assertIn("CODE_SIGN_STYLE=Manual", archive)
+        self.assertIn("CODE_SIGN_IDENTITY=" + SIGNING["NOSTROMO_DIST_IDENTITY"], archive)
+        self.assertIn("DEVELOPMENT_TEAM=656WFH973S", archive)
+        # each target resolves its own profile through its target name
+        self.assertIn("PROVISIONING_PROFILE_SPECIFIER=$(NOSTROMO_PROFILE_FOR_$(TARGET_NAME))", archive)
+        self.assertIn("NOSTROMO_PROFILE_FOR_Nostromo=" + SIGNING["NOSTROMO_PROFILE_APP"], archive)
+        self.assertIn("NOSTROMO_PROFILE_FOR_NostromoNotificationService=" + SIGNING["NOSTROMO_PROFILE_NSE"], archive)
 
     def test_the_export_signs_manually_with_the_named_certificate_and_profiles(self):
         r = self.run_script("--no-upload")
