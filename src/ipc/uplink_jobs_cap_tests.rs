@@ -606,6 +606,29 @@ fn minimised_jobs_keep_what_the_queue_list_needs() {
 }
 
 #[test]
+fn a_minimised_job_keeps_every_path_the_primarys_phi_check_judges_by() {
+    // The primary runs its own PHI check on a satellite's job text (repo, plan
+    // path, pull request): a reduced job must give it the same verdict.
+    let n = now();
+    let input: Vec<MotherJob> = (0..20)
+        .map(|i| {
+            let mut j = open(&format!("run-{i:02}"), "running", n - Duration::days(2));
+            j.repo = "/Users/dev/Code/blog".into();
+            j.plan_path = Some(format!("/Users/dev/Code/admin-portal/plans/{i}.md"));
+            j
+        })
+        .collect();
+    let (out, trim) = bound_jobs(input.clone(), n, 6_000);
+    assert!(trim.unwrap().minimized > 0, "set-up: jobs were reduced");
+    let phi = crate::ipc::uplink::PhiScope::new(vec!["admin-portal".into()]);
+    for (o, i) in out.iter().zip(&input) {
+        assert!(phi.job_text_is_phi(i), "set-up: the plan path is PHI");
+        assert_eq!(phi.job_text_is_phi(o), phi.job_text_is_phi(i), "{}", o.id);
+        assert_eq!(o.plan_path, i.plan_path);
+    }
+}
+
+#[test]
 fn the_last_resorts_are_deterministic_and_idempotent() {
     let n = now();
     let input: Vec<MotherJob> = (0..12)

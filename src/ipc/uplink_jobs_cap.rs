@@ -12,7 +12,7 @@
 //!    dropped, by `finished_at` (else `created_at`), then `created_at`, then id;
 //! 3. still over: the free-text fields are cut to a bound;
 //! 4. still over: the surplus jobs (finished first, oldest first) keep only
-//!    their id, state, title, repo, pull request, origin and times.
+//!    their id, state, title, repo, pull request, plan path, origin and times.
 //!
 //! Every step is a pure function of the list and `now`, so the hourly replay of
 //! the same queue sends the same bytes.
@@ -82,7 +82,8 @@ pub struct JobsTrim {
     pub dropped: usize,
     /// Jobs whose free text was cut.
     pub truncated: usize,
-    /// Jobs reduced to id, state, title, repo, pull request, origin and times.
+    /// Jobs reduced to id, state, title, repo, pull request, plan path, origin
+    /// and times.
     pub minimized: usize,
     /// The list as shaped for the primary, before slimming.
     pub bytes_before: usize,
@@ -306,8 +307,10 @@ fn minimize_order(job: &MotherJob) -> (u8, Option<DateTime<Utc>>, &str) {
 }
 
 /// What a job is reduced to as a last resort: enough for its row (id, state,
-/// title, repo, pull request, times) and its origin, which says whether a
-/// notification may show the title.
+/// title, repo, pull request, times), its origin (which says whether a
+/// notification may show the title) and its plan path, so the primary's own
+/// PHI checks on the job's text (repo, plan path, pull request) still see
+/// every path they judge by.
 fn minimal(job: &MotherJob) -> MotherJob {
     MotherJob {
         id: job.id.clone(),
@@ -315,6 +318,7 @@ fn minimal(job: &MotherJob) -> MotherJob {
         title: job.title.clone(),
         repo: job.repo.clone(),
         pr_url: job.pr_url.clone(),
+        plan_path: job.plan_path.clone(),
         origin: job.origin.clone(),
         created_at: job.created_at,
         started_at: job.started_at,
