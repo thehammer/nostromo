@@ -13,6 +13,9 @@
 		DM2000000000000000000112 /* PublicDefaultConfig.swift in TestSources */ = {isa = PBXBuildFile; fileRef = DM2000000000000000000012 /* PublicDefaultConfig.swift */; };
 		DM2000000000000000000015 /* DaemonStatus.swift in Sources */ = {isa = PBXBuildFile; fileRef = DM2000000000000000000014 /* DaemonStatus.swift */; };
 		DM2000000000000000000114 /* DaemonStatus.swift in TestSources */ = {isa = PBXBuildFile; fileRef = DM2000000000000000000014 /* DaemonStatus.swift */; };
+		DM3000000000000000000001 /* InstallConflict.swift in Sources */ = {isa = PBXBuildFile; fileRef = DM3000000000000000000003 /* InstallConflict.swift */; };
+		DM3000000000000000000002 /* InstallConflict.swift in TestSources */ = {isa = PBXBuildFile; fileRef = DM3000000000000000000003 /* InstallConflict.swift */; };
+		DM3000000000000000000005 /* InstallConflictTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DM3000000000000000000004 /* InstallConflictTests.swift */; };
 		DM2000000000000000000017 /* FirstRunModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = DM2000000000000000000016 /* FirstRunModel.swift */; };
 		DM2000000000000000000116 /* FirstRunModel.swift in TestSources */ = {isa = PBXBuildFile; fileRef = DM2000000000000000000016 /* FirstRunModel.swift */; };
 		DM2000000000000000000019 /* DaemonUninstaller.swift in Sources */ = {isa = PBXBuildFile; fileRef = DM2000000000000000000018 /* DaemonUninstaller.swift */; };
@@ -1201,6 +1204,8 @@
 		DM2000000000000000000010 /* DaemonLoginItem.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DaemonLoginItem.swift; sourceTree = "<group>"; };
 		DM2000000000000000000012 /* PublicDefaultConfig.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PublicDefaultConfig.swift; sourceTree = "<group>"; };
 		DM2000000000000000000014 /* DaemonStatus.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DaemonStatus.swift; sourceTree = "<group>"; };
+		DM3000000000000000000003 /* InstallConflict.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InstallConflict.swift; sourceTree = "<group>"; };
+		DM3000000000000000000004 /* InstallConflictTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InstallConflictTests.swift; sourceTree = "<group>"; };
 		DM2000000000000000000016 /* FirstRunModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FirstRunModel.swift; sourceTree = "<group>"; };
 		DM2000000000000000000018 /* DaemonUninstaller.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DaemonUninstaller.swift; sourceTree = "<group>"; };
 		DM2000000000000000000020 /* FirstRunWindow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FirstRunWindow.swift; sourceTree = "<group>"; };
@@ -2067,6 +2072,7 @@
 				DM2000000000000000000012 /* PublicDefaultConfig.swift */,
 				DM2000000000000000000014 /* DaemonStatus.swift */,
 				DM2000000000000000000016 /* FirstRunModel.swift */,
+				DM3000000000000000000003 /* InstallConflict.swift */,
 				DM2000000000000000000018 /* DaemonUninstaller.swift */,
 				DM2000000000000000000020 /* FirstRunWindow.swift */,
 				DM2000000000000000000022 /* UninstallCommand.swift */,
@@ -2812,6 +2818,7 @@
 				BP0000000000000000000025 /* OperatorPresenceReporterTests.swift */,
 				BP0000000000000000000023 /* PairQRTests.swift */,
 				DM2000000000000000000040 /* FirstRunStateTests.swift */,
+				DM3000000000000000000004 /* InstallConflictTests.swift */,
 				DM2000000000000000000042 /* PublicDefaultConfigTests.swift */,
 				DM2000000000000000000044 /* DaemonUninstallerTests.swift */,
 				BP0000000000000000000021 /* DeviceWireDecodingTests.swift */,
@@ -3436,6 +3443,7 @@
 				DM2000000000000000000013 /* PublicDefaultConfig.swift in Sources */,
 				DM2000000000000000000015 /* DaemonStatus.swift in Sources */,
 				DM2000000000000000000017 /* FirstRunModel.swift in Sources */,
+				DM3000000000000000000001 /* InstallConflict.swift in Sources */,
 				DM2000000000000000000019 /* DaemonUninstaller.swift in Sources */,
 				DM2000000000000000000021 /* FirstRunWindow.swift in Sources */,
 				DM2000000000000000000023 /* UninstallCommand.swift in Sources */,
@@ -3747,6 +3755,7 @@
 				BP0000000000000000000026 /* OperatorPresenceReporterTests.swift in Sources */,
 				BP0000000000000000000024 /* PairQRTests.swift in Sources */,
 				DM2000000000000000000041 /* FirstRunStateTests.swift in Sources */,
+				DM3000000000000000000005 /* InstallConflictTests.swift in Sources */,
 				DM2000000000000000000043 /* PublicDefaultConfigTests.swift in Sources */,
 				DM2000000000000000000045 /* DaemonUninstallerTests.swift in Sources */,
 				BP0000000000000000000022 /* DeviceWireDecodingTests.swift in Sources */,
@@ -3959,6 +3968,7 @@
 				DM2000000000000000000112 /* PublicDefaultConfig.swift in TestSources */,
 				DM2000000000000000000114 /* DaemonStatus.swift in TestSources */,
 				DM2000000000000000000116 /* FirstRunModel.swift in TestSources */,
+				DM3000000000000000000002 /* InstallConflict.swift in TestSources */,
 				DM2000000000000000000118 /* DaemonUninstaller.swift in TestSources */,
 				DM2000000000000000000117 /* FirstRunWindow.swift in TestSources */,
 				BP0000000000000000000009 /* PairQR.swift in TestSources */,

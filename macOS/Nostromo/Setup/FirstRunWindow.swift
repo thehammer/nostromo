@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-/// Shown once, in a distributed build, while the bundled daemon is not registered. All rules are in
+/// Shown in a distributed build while the bundled daemon is not registered, or whenever a from-source daemon is installed beside it. All rules are in
 /// `FirstRunModel`; this only draws its state.
 final class FirstRunWindowController: NSWindowController, NSWindowDelegate {
     private let model: FirstRunModel
@@ -24,7 +24,8 @@ final class FirstRunWindowController: NSWindowController, NSWindowDelegate {
 
     @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
 
-    /// The window for a distributed build whose agent is not enabled, or nil when none is needed.
+    /// The window for a distributed build whose agent is not registered and enabled, or that finds a from-source
+    /// agent installed beside it (checked at every launch); nil for a source build or when neither applies.
     @MainActor
     static func makeIfNeeded(pairAPhone: @escaping () -> Void) -> FirstRunWindowController? {
         guard DaemonLoginItemConstants.isDistributedBuild() else { return nil }
@@ -33,7 +34,8 @@ final class FirstRunWindowController: NSWindowController, NSWindowDelegate {
             configURL: PublicDefaultConfig.configURL(applicationSupport: NostromoHome.applicationSupportDirectory),
             configTemplate: { PublicDefaultConfig.bundledTemplate() },
             daemonProbe: { DaemonStatusProbe.report() },
-            claudeProbe: { DaemonStatusProbe.claudeCode() })
+            claudeProbe: { DaemonStatusProbe.claudeCode() },
+            installConflict: .live())
         guard model.needsFirstRun else { return nil }
         model.refresh()
         return FirstRunWindowController(model: model, pairAPhone: pairAPhone)
@@ -97,6 +99,10 @@ struct FirstRunView: View {
             } else {
                 Text("Starting the daemon\u{2026}").font(.headline)
             }
+        case .conflict(let message):
+            Text("Nostromo can't start here.").font(.headline)
+            Text(message)
+            Button("Quit") { NSApp.terminate(nil) }.keyboardShortcut(.defaultAction)
         case .failed(let message):
             Text("Nostromo could not start.").font(.headline)
             Text(message)

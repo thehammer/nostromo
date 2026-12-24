@@ -10,6 +10,8 @@ run-and-skipped there: a skipped test is a vacuously passing test. Standard libr
 # `python3 -m unittest discover -s <suite dir>` reports (module.Class or module.Class.test_method),
 # or "<suite dir>::*" for a whole suite. Value: the reason, required.
 MACOS_ONLY = {
+    "tests/restart_guard::test_signing_stability.SigningStability": "signs fixture bundles ad hoc and reads them with `codesign`; skipUnless(darwin)",
+    "tests/restart_guard::test_install_daemon_conflict.Behaviour": "runs the darwin `install-daemon` recipe; on Linux the Makefile aliases it to the `-linux` recipe",
     "tests/operator_pin::*": "builds Mach-O apps and runs codesign, lipo and csrutil; checks the mac install recipes",
     "tests/restart_guard::test_launch_agent_rename.LaunchAgentMigrationTests": "asserts the darwin `install-daemon` / `uninstall-daemon` launchd recipes; on Linux the Makefile aliases these names to the `-linux` recipes",
     "tests/restart_guard::test_restart_guard.MakefileWiringTests.test_install_daemon_stages_signs_and_moves_the_bridge_after_the_other_checks": "macOS install-daemon recipe (codesign); skipUnless(darwin)",
@@ -37,6 +39,7 @@ NAMES_A_MACOS_TOOL_BUT_PORTABLE = {
     "tests/mother_contract::test_contract_fixtures.MothersOwnCheckerTests": "skipTest when there is no Mother checkout or no jq; the runner has no Mother checkout, so the skip is by design and is on the scripts/ci_python_skips.py allowlist",
     "tests/qa_instance::test_qa_instance.SnapshotTests": "'defaults export' is the text of a problem the guard reports over canned snapshots; the macOS defaults command never runs",
     "tests/restart_guard::test_restart_guard.MakefileWiringTests": "its four tests of the darwin install-daemon / uninstall-daemon recipes are registered in MACOS_ONLY on their own; the rest read `make -n` output of targets that are the same on both platforms or of the -linux recipes, and assert that the Linux recipes contain no codesign or launchctl",
+    "tests/restart_guard::test_install_daemon_conflict.Static": "reads the Makefile text for the order of the `launchctl print` check against the copies; the fake `launchctl` of the Behaviour class is registered in MACOS_ONLY on its own, and the real tool never runs here",
     "tests/restart_guard::test_code_signing": "the module names darwin only to skip the install-daemon recipe tests, which are registered in MACOS_ONLY on their own; the rest read the Makefile text, `git check-ignore`, and `make -n` output of targets that are the same on both platforms",
     "tests/restart_guard::test_code_signing.SignOperatorAppTests": "runs scripts/sign-operator-app.sh against a fake `codesign` on PATH that logs argv and exits 1; the real tool never runs and the argv under test is the same on both platforms",
     "tests/transcript_load::test_transcript_load_tooling.EvaluateSampleFileMustContainCallGraphTests": "'sample file has no call graph' is a message asserted over canned input; the macOS sample tool never runs",
