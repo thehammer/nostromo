@@ -53,6 +53,7 @@ use crate::ipc::router::{
 };
 use crate::ipc::server::{message_matches_topics, LocalDispatch};
 use crate::ipc::stream_json::TurnBlock;
+use crate::ipc::uplink_jobs_cap::{self, JOBS_FRAME_BUDGET, PRIMARY_PUBLISH_CAP};
 use crate::ipc::uplink_redact::{pseudonymous_tag, tag_ok_request_id};
 use crate::ipc::uplink_wire::UplinkFrame;
 use crate::push::wire::AgentClass;
@@ -490,6 +491,17 @@ fn cache_key(msg: &ServerMsg) -> Option<String> {
     }
 }
 
+/// The length of `msg` on the wire as an [`UplinkFrame::Publish`], measured
+/// through a reference (a queue can be megabytes; it is not copied to weigh it).
+fn publish_frame_len(msg: &ServerMsg) -> usize {
+    #[derive(serde::Serialize)]
+    #[serde(tag = "uplink", rename = "publish")]
+    struct PublishRef<'a> {
+        msg: &'a ServerMsg,
+    }
+    serde_json::to_vec(&PublishRef { msg }).map_or(0, |b| b.len())
+}
+
 /// Everything the uplink applies to a frame before it leaves this machine.
 pub struct Forwarder {
     host: String,
@@ -503,6 +515,22 @@ pub struct Forwarder {
     /// The picture store and `[uplink] share_pictures`; `None` answers every
     /// Show `pictures_off` (agent visuals).
     visuals: Option<VisualAccess>,
+    /// What was last said about bounding the job list, so a live frame and
+    /// its hourly replay are logged once.
+    jobs_cap: Mutex<JobsCapNotes>,
+}
+
+/// The last bounding of the `mother_jobs` frame that was logged.
+#[derive(Default)]
+struct JobsCapNotes {
+    /// The last trim warned about: the jobs in, and whether text was cut and
+    /// jobs reduced; `None` while the list fits. Not the number dropped: a
+    /// trimmed list sits just under the budget, so a few bytes more or less
+    /// in a live job can move it by one without anything worth saying.
+    trim: Option<(usize, bool, bool)>,
+    /// The job count of the last frame logged as over the primary's cap;
+    /// `None` while it fits.
+    over_cap: Option<usize>,
 }
 
 /// What a Show is answered from.
@@ -581,6 +609,7 @@ impl Forwarder {
             publish_topics,
             share_transcripts: true,
             visuals: None,
+            jobs_cap: Mutex::default(),
         }
     }
 
@@ -695,12 +724,72 @@ impl Forwarder {
                 outbound_for_personal_host(msg, &self.tags)?
             }
         };
+        let shaped = self.bound_jobs(shaped);
         let stamped = stamp_host(shaped, &self.host)?;
         let record = SatelliteRecord {
             name: self.host.clone(),
             egress: self.egress,
         };
-        ingest_from_satellite(&record, stamped, &self.tags).ok()
+        let out = ingest_from_satellite(&record, stamped, &self.tags).ok()?;
+        self.check_jobs_frame_size(&out);
+        Some(out)
+    }
+
+    /// A `mother_jobs` frame bounded to what the primary accepts
+    /// ([`uplink_jobs_cap::bound_jobs`]), after the egress shaping so a PHI or
+    /// sensitive job is gone before anything is weighed. A trim is warned about
+    /// once per change of the jobs in and the last resorts reached (sizes, and
+    /// with them the number dropped, move with every progress update). Any
+    /// other frame is returned as it is.
+    fn bound_jobs(&self, msg: ServerMsg) -> ServerMsg {
+        let ServerMsg::MotherJobs { jobs, host } = msg else {
+            return msg;
+        };
+        let (jobs, trim) = uplink_jobs_cap::bound_jobs(jobs, chrono::Utc::now(), JOBS_FRAME_BUDGET);
+        let counts = trim
+            .as_ref()
+            .map(|t| (t.jobs_in, t.truncated > 0, t.minimized > 0));
+        let mut notes = self.jobs_cap.lock().unwrap_or_else(|p| p.into_inner());
+        if notes.trim != counts {
+            if let Some(t) = &trim {
+                warn!(
+                    jobs_in = t.jobs_in,
+                    jobs_out = t.jobs_out,
+                    dropped = t.dropped,
+                    truncated = t.truncated,
+                    minimized = t.minimized,
+                    bytes_before = t.bytes_before,
+                    bytes_after = t.bytes_after,
+                    budget = t.budget,
+                    "uplink: the Mother queue is too big for the primary; sending it trimmed"
+                );
+            }
+            notes.trim = counts;
+        }
+        ServerMsg::MotherJobs { jobs, host }
+    }
+
+    /// Log, once per change, a `mother_jobs` frame that is still over the
+    /// primary's cap after bounding (more live jobs than fit even reduced): the
+    /// primary will drop it.
+    fn check_jobs_frame_size(&self, msg: &ServerMsg) {
+        let ServerMsg::MotherJobs { jobs, .. } = msg else {
+            return;
+        };
+        let bytes = publish_frame_len(msg);
+        let over = (bytes > PRIMARY_PUBLISH_CAP).then_some(jobs.len());
+        let mut notes = self.jobs_cap.lock().unwrap_or_else(|p| p.into_inner());
+        if notes.over_cap != over {
+            if over.is_some() {
+                error!(
+                    jobs = jobs.len(),
+                    bytes,
+                    cap = PRIMARY_PUBLISH_CAP,
+                    "uplink: the Mother queue is still over the primary's size cap after trimming; the primary will drop it"
+                );
+            }
+            notes.over_cap = over;
+        }
     }
 
     /// The frame to send as the answer to a routed read, or `None`. Only a
@@ -9065,5 +9154,313 @@ mod tests {
         );
         task.abort();
         dog.abort();
+    }
+
+    // ── a big job list is bounded to what the primary accepts ────────────────
+
+    use crate::ipc::uplink_jobs_cap::{JOBS_FRAME_BUDGET, PRIMARY_PUBLISH_CAP};
+
+    /// A job shaped like a real one (about 7 KB on the wire) in `state`, finished
+    /// (or created, for an unfinished one) `age_hours` ago.
+    fn heavy_job(id: &str, state: &str, repo: &str, age_hours: i64) -> crate::mother::MotherJob {
+        let at = chrono::Utc::now() - chrono::Duration::hours(age_hours);
+        let finished = matches!(state, "succeeded" | "cancelled" | "failed");
+        let phase = serde_json::json!({
+            "agent": "cody", "request_type": "implement", "state": "succeeded",
+            "started_at": "2026-12-01T10:00:00Z", "finished_at": "2026-12-01T10:20:00Z",
+            "findings": 3,
+        });
+        let mut job: crate::mother::MotherJob = serde_json::from_value(serde_json::json!({
+            "id": id, "state": state, "repo": repo, "isolation": "worktree",
+            "title": format!("Make the satellite queue survive a very long backlog of finished work ({id}) \
+                              without the primary dropping its frame on the floor, with a tail of words"),
+            "plan_path": format!("/Users/dev/.mother/plans/{id}.md"),
+            "adherence_notes": "Reviewed the diff against the plan and found it consistent. ".repeat(44),
+            "adherence_status": "passed", "current_tier": "tier2",
+            "current_activity": "running the cargo test gate", "kind": "pipeline",
+            "phases": [phase.clone(), phase.clone(), phase.clone()],
+            "cycles": [{"cycle": 1, "phases": [phase.clone(), phase.clone()]},
+                       {"cycle": 2, "phases": [phase.clone(), phase]}],
+            "pr_url": format!("https://github.com/example/blog/pull/{}", id.len()),
+            "activity": "gating", "crew": {"gates": {}},
+            "gates": {"status": "passed", "results": (0..6).map(|n| serde_json::json!({
+                "name": format!("gate-{n}"), "result": "passed", "blocking": true})).collect::<Vec<_>>()},
+            "review_wave": {"status": "done", "lenses": (0..4).map(|n| serde_json::json!({
+                "reviewer": format!("perri-{n}"), "lens": "correctness", "state": "done",
+                "findings": {"blocking": 0, "advisory": 1}})).collect::<Vec<_>>()},
+            "progress": {"pct": 80, "label": "reviewing", "stage": "review"},
+        }))
+        .unwrap();
+        job.created_at = Some(at - chrono::Duration::hours(2));
+        if finished {
+            job.finished_at = Some(at);
+        }
+        job
+    }
+
+    /// `old` finished jobs (all more than two days old) and 60 jobs that are
+    /// not finished, in a scrambled order. Ids: `old-NNNN`, `live-NNNN`.
+    fn heavy_queue(old: usize) -> Vec<crate::mother::MotherJob> {
+        let mut v: Vec<_> = (0..old)
+            .map(|i| {
+                heavy_job(
+                    &format!("old-{i:04}"),
+                    "succeeded",
+                    "/code/blog",
+                    50 + i as i64 * 2,
+                )
+            })
+            .collect();
+        for i in 0..60 {
+            let state = [
+                "running", "ready", "queued", "awaiting", "paused", "blocked",
+            ][i % 6];
+            v.push(heavy_job(&format!("live-{i:04}"), state, "/code/blog", 70));
+        }
+        let len = v.len();
+        let mut slots: Vec<_> = v.into_iter().map(Some).collect();
+        (0..len)
+            .map(|k| slots[(k * 7) % len].take().unwrap())
+            .collect()
+    }
+
+    fn heavy_msg(jobs: Vec<crate::mother::MotherJob>) -> ServerMsg {
+        ServerMsg::MotherJobs { jobs, host: None }
+    }
+
+    fn wire(msg: &ServerMsg) -> String {
+        serde_json::to_string(&crate::ipc::uplink_wire::UplinkFrame::Publish { msg: msg.clone() })
+            .unwrap()
+    }
+
+    fn job_ids_of(msg: &ServerMsg) -> Vec<String> {
+        match msg {
+            ServerMsg::MotherJobs { jobs, .. } => jobs.iter().map(|j| j.id.clone()).collect(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn warn_lines(logs: &LogBuf) -> Vec<String> {
+        logs.text()
+            .lines()
+            .filter(|l| l.contains("WARN"))
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[test]
+    fn a_personal_satellites_four_hundred_job_queue_fits_the_primarys_publish_cap() {
+        let queue = heavy_queue(340);
+        assert_eq!(queue.len(), 400);
+        assert!(
+            wire(&heavy_msg(queue.clone())).len() > PRIMARY_PUBLISH_CAP,
+            "set-up: the raw frame is over the cap"
+        );
+        let mut f = forwarder(Egress::Personal);
+        let out = f.publish(heavy_msg(queue)).expect("the queue is published");
+        let bytes = wire(&out).len();
+        assert!(bytes < PRIMARY_PUBLISH_CAP, "{bytes} bytes on the wire");
+        assert_eq!(server_msg_host(&out), Some(Some("kobe")));
+        let ids = job_ids_of(&out);
+        for i in 0..60 {
+            let id = format!("live-{i:04}");
+            assert!(ids.contains(&id), "{id} was lost");
+        }
+        assert!(
+            ids.iter().any(|i| i.starts_with("old-")),
+            "the newest finished work still goes up"
+        );
+        assert!(ids.len() < 400, "something old was left out");
+        // And the primary's own check takes it.
+        let record = SatelliteRecord {
+            name: "kobe".into(),
+            egress: Egress::Personal,
+        };
+        assert!(ingest_from_satellite(&record, out, &SensitiveTags::default()).is_ok());
+    }
+
+    #[test]
+    fn the_retained_frame_replayed_after_a_reconnect_is_the_same_bounded_frame() {
+        let queue = heavy_queue(340);
+        let mut f = forwarder(Egress::Personal);
+        let live = f.publish(heavy_msg(queue.clone())).unwrap();
+        let replay = f.republish(heavy_msg(queue)).unwrap();
+        assert!(wire(&replay).len() < PRIMARY_PUBLISH_CAP);
+        assert_eq!(wire(&live), wire(&replay));
+    }
+
+    #[test]
+    fn only_the_frame_sent_up_is_bounded_the_retained_broadcast_stays_whole() {
+        // The satellite's own clients are sent the broadcast itself; the uplink
+        // keeps that frame, untouched, for the replay, and bounds a copy.
+        let queue = heavy_queue(340);
+        let mut shared = Shared::new(forwarder(Egress::Personal), std::sync::Weak::new());
+        let out = shared.on_broadcast(heavy_msg(queue.clone())).unwrap();
+        assert!(job_ids_of(&out).len() < 400);
+        let retained = shared
+            .cache
+            .get("mother_jobs")
+            .expect("retained for replay");
+        assert_eq!(wire(retained), wire(&heavy_msg(queue)));
+        let replayed = shared.replay();
+        assert_eq!(replayed.len(), 1);
+        assert_eq!(wire(&replayed[0]), wire(&out));
+    }
+
+    #[test]
+    fn a_small_queue_goes_up_slimmed_but_whole() {
+        let queue: Vec<_> = (0..5)
+            .map(|i| heavy_job(&format!("job-{i}"), "running", "/code/blog", 3))
+            .collect();
+        let (logs, _guard) = capture_logs();
+        let mut f = forwarder(Egress::Personal);
+        let out = f.publish(heavy_msg(queue)).unwrap();
+        assert_eq!(
+            job_ids_of(&out),
+            ["job-0", "job-1", "job-2", "job-3", "job-4"]
+        );
+        match out {
+            ServerMsg::MotherJobs { jobs, .. } => {
+                assert!(jobs
+                    .iter()
+                    .all(|j| j.adherence_notes.is_none() && j.phases.is_empty()));
+                assert!(jobs
+                    .iter()
+                    .all(|j| j.gates.is_some() && j.title.starts_with("Make the")));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(warn_lines(&logs).is_empty(), "{}", logs.text());
+    }
+
+    #[test]
+    fn a_live_jobs_progress_moving_the_trim_by_a_job_is_not_warned_again() {
+        let (logs, _guard) = capture_logs();
+        let mut queue = heavy_queue(340);
+        let mut f = forwarder(Egress::Personal);
+        let before = job_ids_of(&f.publish(heavy_msg(queue.clone())).unwrap()).len();
+        // A running job's title grows by about one old job's worth of bytes.
+        let live = queue.iter_mut().find(|j| j.id == "live-0000").unwrap();
+        live.title.push_str(&"x".repeat(3_000));
+        let after = job_ids_of(&f.publish(heavy_msg(queue)).unwrap()).len();
+        assert!(after < before, "set-up: one more old job was left out");
+        assert_eq!(warn_lines(&logs).len(), 1, "{}", logs.text());
+    }
+
+    #[test]
+    fn the_trim_is_warned_about_once_with_counts_and_no_job_content() {
+        let (logs, _guard) = capture_logs();
+        let queue = heavy_queue(340);
+        let mut f = forwarder(Egress::Personal);
+        f.publish(heavy_msg(queue.clone())).unwrap();
+        f.publish(heavy_msg(queue.clone())).unwrap();
+        f.republish(heavy_msg(queue.clone())).unwrap();
+        let warns = warn_lines(&logs);
+        assert_eq!(warns.len(), 1, "{warns:#?}");
+        let line = &warns[0];
+        assert!(line.contains("400"), "the count of jobs in: {line}");
+        assert!(
+            line.contains(&JOBS_FRAME_BUDGET.to_string()),
+            "the budget: {line}"
+        );
+        for secret in [
+            "old-",
+            "live-",
+            "/code/blog",
+            "satellite queue",
+            "Reviewed the diff",
+            "github.com",
+            "/plans/",
+        ] {
+            assert!(!line.contains(secret), "{secret} leaked into: {line}");
+        }
+
+        // A different queue is a different trim: it warns again, once.
+        let mut bigger = queue;
+        bigger.push(heavy_job("old-extra", "succeeded", "/code/blog", 500));
+        f.publish(heavy_msg(bigger.clone())).unwrap();
+        f.republish(heavy_msg(bigger)).unwrap();
+        assert_eq!(warn_lines(&logs).len(), 2, "{}", logs.text());
+    }
+
+    #[test]
+    fn phi_work_is_withheld_before_and_whatever_the_size() {
+        // Small frame.
+        let mut f = forwarder(Egress::Personal);
+        let out = f
+            .publish(heavy_msg(vec![
+                heavy_job("phi-small", "running", "/code/admin-portal", 3),
+                heavy_job("ok-small", "running", "/code/blog", 3),
+            ]))
+            .unwrap();
+        assert_eq!(job_ids_of(&out), ["ok-small"]);
+
+        // Oversized frame: a PHI job that is not even finished is still absent,
+        // and its text is nowhere in what is sent.
+        let mut queue = heavy_queue(340);
+        queue.push(heavy_job("phi-big", "running", "/code/referral-monitor", 3));
+        queue.push(heavy_job("phi-old", "succeeded", "/code/admin-portal", 90));
+        let out = f.publish(heavy_msg(queue)).unwrap();
+        let ids = job_ids_of(&out);
+        assert!(!ids.iter().any(|i| i.starts_with("phi-")), "{ids:?}");
+        assert!(ids.contains(&"live-0000".to_string()));
+        let text = wire(&out);
+        assert!(!text.contains("admin-portal") && !text.contains("referral-monitor"));
+        assert!(text.len() < PRIMARY_PUBLISH_CAP);
+    }
+
+    #[test]
+    fn a_work_satellites_big_queue_is_still_published_as_metadata_within_the_cap() {
+        let mut f = forwarder(Egress::Work);
+        let out = f
+            .publish(heavy_msg(heavy_queue(340)))
+            .expect("a metadata job list is published");
+        assert!(wire(&out).len() < PRIMARY_PUBLISH_CAP);
+        assert!(!wire(&out).contains("Reviewed the diff"));
+        // A work host publishes pseudonymous refs and no times, so no job can be
+        // shown to be old: none is dropped, they are reduced instead.
+        let ids: HashSet<String> = job_ids_of(&out).into_iter().collect();
+        assert_eq!(ids.len(), 400, "every job is still listed");
+        let record = SatelliteRecord {
+            name: "kobe".into(),
+            egress: Egress::Work,
+        };
+        assert!(ingest_from_satellite(&record, out, &SensitiveTags::default()).is_ok());
+    }
+
+    #[test]
+    fn a_queue_that_cannot_fit_even_minimised_is_logged_as_an_error_once_and_keeps_every_live_job()
+    {
+        let (logs, _guard) = capture_logs();
+        let queue: Vec<_> = (0..1500)
+            .map(|i| heavy_job(&format!("live-{i:04}"), "running", "/code/blog", 70))
+            .collect();
+        let mut f = forwarder(Egress::Personal);
+        let first = f.publish(heavy_msg(queue.clone()));
+        f.publish(heavy_msg(queue.clone()));
+        f.republish(heavy_msg(queue));
+        let errors: Vec<String> = logs
+            .text()
+            .lines()
+            .filter(|l| l.contains("ERROR"))
+            .map(str::to_string)
+            .collect();
+        assert_eq!(errors.len(), 1, "{errors:#?}");
+        assert!(!errors[0].contains("live-") && !errors[0].contains("/code/blog"));
+        let out = first.expect("a queue over the cap is still published");
+        assert_eq!(
+            job_ids_of(&out).len(),
+            1500,
+            "a running job is never dropped"
+        );
+    }
+
+    #[test]
+    fn a_frame_is_weighed_at_its_length_on_the_wire() {
+        let msg = ServerMsg::MotherJobs {
+            jobs: heavy_queue(20),
+            host: Some("sat".into()),
+        };
+        assert_eq!(publish_frame_len(&msg), wire(&msg).len());
     }
 }

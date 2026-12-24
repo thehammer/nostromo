@@ -14,7 +14,7 @@
 //! bottom can point it at a small copy of the tree with one invariant broken
 //! and prove the guard fails. A guard that cannot fail proves nothing.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -477,6 +477,140 @@ fn the_kits_topic_table_matches_the_daemons() {
 }
 
 // ---------------------------------------------------------------------------
+// The keys a satellite's uplink keeps of a Mother job
+// ---------------------------------------------------------------------------
+
+const MOTHER_JOB_SWIFT: &str = "Shared/NostromoKit/Sources/NostromoKit/Wire/MotherJob.swift";
+const MOTHER_CREW_WIRE_SWIFT: &str =
+    "Shared/NostromoKit/Sources/NostromoKit/Mother/MotherCrewWire.swift";
+
+/// The text between the `{` that ends `header` and its matching `}`.
+fn swift_block_after<'a>(text: &'a str, header: &str, what: &str) -> Result<&'a str, String> {
+    let mut starts = text.match_indices(header).map(|(i, _)| i + header.len());
+    let start = starts
+        .next()
+        .ok_or_else(|| format!("{what}: no `{header}` found: update this test's parser"))?;
+    if starts.next().is_some() {
+        return Err(format!(
+            "{what}: more than one `{header}`: update this test's parser"
+        ));
+    }
+    let mut depth = 1usize;
+    for (i, ch) in text[start..].char_indices() {
+        match ch {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Ok(&text[start..start + i]);
+                }
+            }
+            _ => {}
+        }
+    }
+    Err(format!("{what}: `{header}` is never closed"))
+}
+
+/// The raw values of a Swift `enum ...: String, CodingKey` body: a case's
+/// `= "..."` string, else its name; several cases may share a line.
+fn swift_coding_key_values(body: &str, what: &str) -> Result<BTreeSet<String>, String> {
+    let mut out = BTreeSet::new();
+    for line in body.lines() {
+        let line = line.split("//").next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some(cases) = line.strip_prefix("case ") else {
+            return Err(format!(
+                "{what}: `{line}` is not a `case` line: update this test's parser"
+            ));
+        };
+        for item in cases.split(',') {
+            let item = item.trim();
+            let value = match item.split_once('=') {
+                Some((_, raw)) => {
+                    let raw = raw.trim();
+                    raw.strip_prefix('"')
+                        .and_then(|r| r.strip_suffix('"'))
+                        .ok_or_else(|| {
+                            format!("{what}: `{item}` has a raw value that is not a plain string")
+                        })?
+                        .to_string()
+                }
+                None => item.to_string(),
+            };
+            if value.is_empty() || !value.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                return Err(format!("{what}: `{item}` did not parse as a case"));
+            }
+            out.insert(value);
+        }
+    }
+    if out.is_empty() {
+        return Err(format!("{what}: no cases found: update this test's parser"));
+    }
+    Ok(out)
+}
+
+/// What the Swift decoders of a job read: `MotherJob.CodingKeys`, then
+/// `MotherCrewState.Keys` (the crew keys sit flat in the job), plus the two keys
+/// the Mac app reads on its own (`id`, `nostromo`).
+fn swift_job_keys(root: &Path) -> Result<BTreeSet<String>, String> {
+    let job = read(&root.join(MOTHER_JOB_SWIFT));
+    let job_keys = swift_coding_key_values(
+        swift_block_after(
+            &job,
+            "enum CodingKeys: String, CodingKey {",
+            "MotherJob.swift",
+        )?,
+        "MotherJob.CodingKeys",
+    )?;
+    let crew = read(&root.join(MOTHER_CREW_WIRE_SWIFT));
+    let after_struct = crew.find("public struct MotherCrewState").ok_or(
+        "MotherCrewWire.swift: no `public struct MotherCrewState`: update this test's parser",
+    )?;
+    let crew_keys = swift_coding_key_values(
+        swift_block_after(
+            &crew[after_struct..],
+            "enum Keys: String, CodingKey {",
+            "MotherCrewWire.swift (MotherCrewState)",
+        )?,
+        "MotherCrewState.Keys",
+    )?;
+    let mut all: BTreeSet<String> = job_keys.union(&crew_keys).cloned().collect();
+    all.insert("id".into());
+    all.insert("nostromo".into());
+    Ok(all)
+}
+
+/// Differences between what the clients decode and what the satellite's uplink
+/// keeps of a job (`KEPT_JOB_KEYS`).
+fn kept_job_keys_violations(root: &Path) -> Result<Vec<String>, String> {
+    let swift = swift_job_keys(root)?;
+    let kept: BTreeSet<String> = nostromo::ipc::uplink_jobs_cap::KEPT_JOB_KEYS
+        .iter()
+        .map(|k| k.to_string())
+        .collect();
+    let mut out = Vec::new();
+    for k in swift.difference(&kept) {
+        out.push(format!(
+            "a client reads the job key `{k}`, which the uplink strips (add it to KEPT_JOB_KEYS)"
+        ));
+    }
+    for k in kept.difference(&swift) {
+        out.push(format!(
+            "KEPT_JOB_KEYS keeps `{k}`, which no client reads (remove it, or the Swift decoder lost it)"
+        ));
+    }
+    Ok(out)
+}
+
+#[test]
+fn the_uplink_keeps_exactly_the_job_keys_the_clients_decode() {
+    let violations = kept_job_keys_violations(&repo_root()).unwrap();
+    assert!(violations.is_empty(), "{}", violations.join("\n"));
+}
+
+// ---------------------------------------------------------------------------
 // Bites: each guard fails on a small tree with its invariant broken.
 // ---------------------------------------------------------------------------
 
@@ -494,6 +628,8 @@ fn minimal_tree() -> tempfile::TempDir {
         FOCUS_SEEN_STORE_SWIFT,
         PROTOCOL_RS,
         SEQ_WIRE_SWIFT,
+        MOTHER_JOB_SWIFT,
+        MOTHER_CREW_WIRE_SWIFT,
         "src/bin/nostromo_mcp_bridge.rs",
     ] {
         copy(f);
@@ -532,6 +668,7 @@ fn bites_the_unmutated_minimal_tree_is_clean() {
     assert!(rust_defaults_key_violations(root, 1).unwrap().is_empty());
     assert!(quota_gate_violations(root).is_empty());
     assert!(topic_table_violations(root).unwrap().is_empty());
+    assert!(kept_job_keys_violations(root).unwrap().is_empty());
 }
 
 #[test]
@@ -843,4 +980,70 @@ fn bites_a_reshaped_topic_function_is_an_error_not_a_pass() {
         "static func topicOf(ofFrameType",
     );
     assert!(topic_table_violations(tree.path()).is_err());
+}
+
+#[test]
+fn bites_a_job_key_a_client_decodes_that_the_uplink_strips_is_reported() {
+    let tree = minimal_tree();
+    edit(
+        tree.path(),
+        MOTHER_JOB_SWIFT,
+        "case pausedReason = \"paused_reason\"",
+        "case pausedReason = \"paused_reason\"\n        case brandNew = \"brand_new_key\"",
+    );
+    let violations = kept_job_keys_violations(tree.path()).unwrap();
+    assert!(
+        violations.iter().any(|v| v.contains("brand_new_key")),
+        "{violations:?}"
+    );
+
+    let tree = minimal_tree();
+    edit(
+        tree.path(),
+        MOTHER_CREW_WIRE_SWIFT,
+        "case activity, gates, decision, attention, progress",
+        "case activity, gates, decision, attention, progress, freshCrewKey",
+    );
+    let violations = kept_job_keys_violations(tree.path()).unwrap();
+    assert!(
+        violations.iter().any(|v| v.contains("freshCrewKey")),
+        "{violations:?}"
+    );
+}
+
+#[test]
+fn bites_a_kept_key_no_client_decodes_any_more_is_reported() {
+    let tree = minimal_tree();
+    edit(
+        tree.path(),
+        MOTHER_JOB_SWIFT,
+        "case pausedReason = \"paused_reason\"\n",
+        "",
+    );
+    let violations = kept_job_keys_violations(tree.path()).unwrap();
+    assert!(
+        violations.iter().any(|v| v.contains("paused_reason")),
+        "{violations:?}"
+    );
+}
+
+#[test]
+fn bites_reshaped_swift_key_enums_are_an_error_not_a_pass() {
+    let tree = minimal_tree();
+    edit(
+        tree.path(),
+        MOTHER_JOB_SWIFT,
+        "enum CodingKeys: String, CodingKey {",
+        "enum WireKeys: String, CodingKey {",
+    );
+    assert!(kept_job_keys_violations(tree.path()).is_err());
+
+    let tree = minimal_tree();
+    edit(
+        tree.path(),
+        MOTHER_CREW_WIRE_SWIFT,
+        "enum Keys: String, CodingKey {\n        case crew\n",
+        "enum Keys: String, CodingKey {\n        static let crew = 1\n",
+    );
+    assert!(kept_job_keys_violations(tree.path()).is_err());
 }
