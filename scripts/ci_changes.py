@@ -107,7 +107,8 @@ Paths that cannot be read by a Rust or Python test (`code=false` when ALL
 changed paths are in this set):
   * `docs/**` and `.claude/**`, EXCEPT the docs the Rust tests read
     (`docs/terminal.md`, `docs/mcp/tools.md`: tests/terminal_agent_guide_docs.rs
-    and tests/terminal_staging_tools.rs; `docs/mcp/panes.md`: tests/pane_own_focus.rs), which stay non-skippable.
+    and tests/terminal_staging_tools.rs; `docs/mcp/panes.md`: tests/pane_own_focus.rs), and the doc the Python
+    tests read (`docs/release-mac.md`: tests/mac_release), which stay non-skippable.
 Nothing else: not `README.md`, not `scripts/`, not tests, not workflows (the script, icon and `.gitignore`
 carve-outs above are for the three Swift groups only).
 
@@ -315,7 +316,7 @@ _IOS_READS_FROM_MAC = frozenset()
 # Not read by any Rust or Python test.
 _CODE_SKIPPABLE_PREFIXES = ("docs/", ".claude/")
 # Docs that Rust tests read (include/read_to_string of these paths): never skippable.
-_CODE_READ_DOCS = frozenset(("docs/terminal.md", "docs/mcp/tools.md", "docs/mcp/panes.md"))
+_CODE_READ_DOCS = frozenset(("docs/terminal.md", "docs/mcp/tools.md", "docs/mcp/panes.md", "docs/release-mac.md"))
 
 
 # Python suites that hold a MACOS_ONLY key in tests/python_platforms.py. Kept here (the classifier

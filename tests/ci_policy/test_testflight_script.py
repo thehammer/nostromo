@@ -8,6 +8,7 @@ and log what they were asked to do. Run with:
 
 import json
 import os
+import plistlib
 import re
 import stat
 import subprocess
@@ -74,6 +75,8 @@ FAKE_BUILD_TOOL = SHIM_PRELUDE + textwrap.dedent(
         os.makedirs(opt("-exportPath"))
         with zipfile.ZipFile(os.path.join(opt("-exportPath"), "Nostromo.ipa"), "w") as z:
             z.writestr("Payload/Nostromo.app/Info.plist", "x")
+            if not os.environ.get("FAKE_NO_APPEX"):
+                z.writestr("Payload/Nostromo.app/PlugIns/NostromoNotificationService.appex/Info.plist", "x")
     '''
 )
 
@@ -114,9 +117,34 @@ FAKE_CODESIGN = textwrap.dedent(
     '''\
     #!/usr/bin/env python3
     import os, plistlib, sys
-    sys.stdout.buffer.write(plistlib.dumps({"aps-environment": os.environ.get("FAKE_APS", "production")}))
+    ent = {"aps-environment": os.environ.get("FAKE_APS", "production")}
+    if not os.environ.get("FAKE_NO_GROUP"):
+        ent["com.apple.security.application-groups"] = ["group.com.hammer.nostromo.ios"]
+    sys.stdout.buffer.write(plistlib.dumps(ent))
     '''
 )
+
+FAKE_SECURITY = SHIM_PRELUDE + textwrap.dedent(
+    '''\
+    record()
+    if argv[:1] == ["find-identity"]:
+        if not os.environ.get("FAKE_NO_IDENTITY"):
+            print('  1) AAAA "Apple Distribution: Test Person (TEAM123456)"')
+    elif argv[:2] == ["cms", "-D"]:
+        import datetime
+        name = open(argv[3]).read().strip()
+        exp = datetime.datetime(2999, 1, 1) if not os.environ.get("FAKE_PROFILE_EXPIRED") else datetime.datetime(2000, 1, 1)
+        sys.stdout.buffer.write(plistlib.dumps({"Name": name, "ExpirationDate": exp}))
+    else:
+        violation("unexpected security call " + json.dumps(argv))
+    '''
+)
+
+SIGNING = {
+    "NOSTROMO_DIST_IDENTITY": "Apple Distribution: Test Person (TEAM123456)",
+    "NOSTROMO_PROFILE_APP": "Test App Profile",
+    "NOSTROMO_PROFILE_NSE": "Test NSE Profile",
+}
 
 KEY_NAME = "AuthKey_SENTINELKEYID123.p8"
 TIME_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$")
@@ -147,7 +175,7 @@ class TestflightScriptTests(unittest.TestCase):
         self.bin = self.tmp / "bin"
         self.bin.mkdir()
         for name, body in (("xcodebuild", FAKE_BUILD_TOOL), ("xcrun", FAKE_XCRUN),
-                           ("unzip", FAKE_UNZIP), ("codesign", FAKE_CODESIGN)):
+                           ("unzip", FAKE_UNZIP), ("codesign", FAKE_CODESIGN), ("security", FAKE_SECURITY)):
             (self.bin / name).write_text(body)
             (self.bin / name).chmod(0o755)
         self.log = self.tmp / "tool.log"
@@ -160,6 +188,10 @@ class TestflightScriptTests(unittest.TestCase):
         self.key = self.keys / KEY_NAME
         self.key.write_text(KEY_BODY)
         self.key.chmod(0o600)
+        profiles = self.home / "Library" / "Developer" / "Xcode" / "UserData" / "Provisioning Profiles"
+        profiles.mkdir(parents=True)
+        for i, name in enumerate((SIGNING["NOSTROMO_PROFILE_APP"], SIGNING["NOSTROMO_PROFILE_NSE"])):
+            (profiles / f"p{i}.mobileprovision").write_text(name)
 
     def head(self):
         return git(self.repo, "rev-parse", "HEAD")
@@ -172,6 +204,7 @@ class TestflightScriptTests(unittest.TestCase):
             "NOSTROMO_TESTFLIGHT_OUT": str(self.out),
             "FAKE_LOG": str(self.log),
             "FAKE_COMMIT": self.head()[:12],
+            **SIGNING,
         }
         if with_asc:
             e.update(SENTINELS, ASC_KEY_PATH=str(self.key))
@@ -299,6 +332,18 @@ class TestflightScriptTests(unittest.TestCase):
         self.assertIn("production", r.stderr)
         self.assertEqual(self.uploads(), [])
         self.assertFalse(self.record.exists())
+
+    def test_a_missing_app_group_entitlement_in_the_export_fails_and_nothing_uploads(self):
+        r = self.run_script(env={"FAKE_NO_GROUP": "1"})
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("app group", r.stderr)
+        self.assertEqual(self.uploads(), [])
+
+    def test_an_export_without_the_extension_fails_and_nothing_uploads(self):
+        r = self.run_script(env={"FAKE_NO_APPEX": "1"})
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("extension", r.stderr)
+        self.assertEqual(self.uploads(), [])
 
     # ---- upload
 
@@ -538,6 +583,53 @@ class TestflightScriptTests(unittest.TestCase):
         self.assertTrue(any(all(n in l for n in needles) for l in fails), (needles, r.stdout))
         self.assertEqual(self.tool_calls() and [c for c in self.tool_calls() if c[0] == "xcodebuild"], [])
         self.assert_no_secret(r)
+
+    def test_the_archive_is_signed_per_target_and_nothing_uses_an_xcode_account(self):
+        r = self.run_script("--no-upload")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        for call in self.tool_calls():
+            self.assertNotIn("-allowProvisioningUpdates", call)
+        archive = [c for c in self.tool_calls() if c[0] == "xcodebuild" and "archive" in c][0]
+        self.assertNotIn("CODE_SIGNING_ALLOWED=NO", archive)
+        self.assertIn("CODE_SIGN_STYLE=Manual", archive)
+        self.assertIn("CODE_SIGN_IDENTITY=" + SIGNING["NOSTROMO_DIST_IDENTITY"], archive)
+        self.assertIn("DEVELOPMENT_TEAM=656WFH973S", archive)
+        # each target resolves its own profile through its target name
+        self.assertIn("PROVISIONING_PROFILE_SPECIFIER=$(NOSTROMO_PROFILE_FOR_$(TARGET_NAME))", archive)
+        self.assertIn("NOSTROMO_PROFILE_FOR_Nostromo=" + SIGNING["NOSTROMO_PROFILE_APP"], archive)
+        self.assertIn("NOSTROMO_PROFILE_FOR_NostromoNotificationService=" + SIGNING["NOSTROMO_PROFILE_NSE"], archive)
+
+    def test_the_export_signs_manually_with_the_named_certificate_and_profiles(self):
+        r = self.run_script("--no-upload")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        with open(self.out / "ExportOptions.export.plist", "rb") as fh:
+            opts = plistlib.load(fh)
+        self.assertEqual(opts["signingStyle"], "manual")
+        self.assertEqual(opts["signingCertificate"], SIGNING["NOSTROMO_DIST_IDENTITY"])
+        self.assertEqual(opts["provisioningProfiles"], {
+            "com.hammer.nostromo.ios": SIGNING["NOSTROMO_PROFILE_APP"],
+            "com.hammer.nostromo.ios.NotificationService": SIGNING["NOSTROMO_PROFILE_NSE"],
+        })
+
+    def test_a_missing_signing_variable_stops_before_any_build(self):
+        for name in SIGNING:
+            self.log.unlink(missing_ok=True)
+            r = self.run_script("--no-upload", env={name: ""})
+            self.assertNotEqual(r.returncode, 0, name)
+            self.assertIn(name, r.stderr)
+            self.assertEqual([c for c in self.tool_calls() if c[0] == "xcodebuild"], [], name)
+
+    def test_check_fails_when_the_certificate_is_not_in_the_keychain(self):
+        r = self.check(env={"FAKE_NO_IDENTITY": "1"})
+        self.assert_check_failed(r, "code-signing identity")
+
+    def test_check_fails_when_a_profile_is_not_installed(self):
+        r = self.check(env={"NOSTROMO_PROFILE_NSE": "Some Other Profile"})
+        self.assert_check_failed(r, "NOSTROMO_PROFILE_NSE", "no installed")
+
+    def test_check_fails_when_a_profile_has_expired(self):
+        r = self.check(env={"FAKE_PROFILE_EXPIRED": "1"})
+        self.assert_check_failed(r, "no installed")
 
     def test_check_passes_and_prints_only_ok_fail_and_note_lines(self):
         r = self.check()

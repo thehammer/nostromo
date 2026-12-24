@@ -1,6 +1,9 @@
 install-daemon: install-daemon-linux
 ---
 install-daemon: daemon
+	@# A distributed Nostromo.app registers its own agent (dev.nostromo.nostromd.app). Two daemons would
+	@# fight over the socket, so stop before replacing anything (distribution B10).
+	@scripts/check-bundled-agent.sh
 	@$(RESTART_GUARD)
 	@mkdir -p "$(HOME)/.local/bin"
 	@mkdir -p "$(HOME)/Library/LaunchAgents"

@@ -51,8 +51,15 @@ public struct DiscoveredDaemon: Identifiable, Equatable {
     /// scratch.
     public let endpoint: NWEndpoint
 
+    /// The service's Bonjour TXT record (`version`, `platform`, and `device_port` on a daemon that
+    /// advertises its device listener). Empty when the browse result carried none.
+    public let txt: [String: String]
+
+    /// The device listener's HTTPS port for the Apple TV: the TXT `device_port`, else 47101.
+    public var devicePort: UInt16 { TvDevicePort.resolve(txt: txt) }
+
     public static func == (lhs: DiscoveredDaemon, rhs: DiscoveredDaemon) -> Bool {
-        lhs.id == rhs.id
+        lhs.id == rhs.id && lhs.txt == rhs.txt
     }
 
     /// Derive a `DiscoveredDaemon` from a Bonjour service endpoint.
@@ -61,14 +68,15 @@ public struct DiscoveredDaemon: Identifiable, Equatable {
     /// The hostname is derived from the service name: the daemon advertises
     /// its machine hostname as the Bonjour instance name, so
     /// `<name>.local` is the resolvable host.
-    static func from(endpoint: NWEndpoint) -> DiscoveredDaemon? {
+    static func from(endpoint: NWEndpoint, txt: [String: String] = [:]) -> DiscoveredDaemon? {
         guard case .service(let name, _, _, _) = endpoint else { return nil }
         let hostName = deriveHostName(from: name)
         return DiscoveredDaemon(
             id:       name,
             name:     name,
             hostName: hostName,
-            endpoint: endpoint
+            endpoint: endpoint,
+            txt:      txt
         )
     }
 
@@ -149,9 +157,9 @@ public final class DaemonDiscovery: ObservableObject {
         self.browser = browser
 
         browser.browseResultsChangedHandler = { [weak self] results, changes in
-            let endpoints = results.map(\.endpoint)
+            let found = results.map { ($0.endpoint, Self.txt(of: $0.metadata)) }
             Task { @MainActor [weak self] in
-                self?.handleResults(endpoints)
+                self?.handleResults(found)
             }
         }
 
@@ -186,10 +194,15 @@ public final class DaemonDiscovery: ObservableObject {
 
     // MARK: - Private
 
-    private func handleResults(_ endpoints: [NWEndpoint]) {
+    private nonisolated static func txt(of metadata: NWBrowser.Result.Metadata) -> [String: String] {
+        guard case .bonjour(let record) = metadata else { return [:] }
+        return record.dictionary
+    }
+
+    private func handleResults(_ results: [(NWEndpoint, [String: String])]) {
         // Map each endpoint to a DiscoveredDaemon, deduplicating by name.
         var seen   = Set<String>()
-        let fresh  = endpoints.compactMap { DiscoveredDaemon.from(endpoint: $0) }
+        let fresh  = results.compactMap { DiscoveredDaemon.from(endpoint: $0.0, txt: $0.1) }
             .filter { seen.insert($0.id).inserted }
 
         guard !fresh.isEmpty else { return }
@@ -197,7 +210,9 @@ public final class DaemonDiscovery: ObservableObject {
         // Merge with any previously seen daemons (browser may report subsets).
         var merged = daemons
         for daemon in fresh {
-            if !merged.contains(where: { $0.id == daemon.id }) {
+            if let index = merged.firstIndex(where: { $0.id == daemon.id }) {
+                merged[index] = daemon  // the TXT record may have changed (a listener coming up)
+            } else {
                 merged.append(daemon)
             }
         }

@@ -108,13 +108,14 @@ python-test:
 	python3 -m unittest discover -s tests/gates -v
 	python3 -m unittest discover -s tests/restart_guard -v
 	python3 -m unittest discover -s tests/selfhosted -v
+	python3 -m unittest discover -s tests/mac_release -v
 
 ## `python-test` is unchanged: every suite, serially, in this order (CI runs it, and
 ## tests/restart_guard reads this recipe). The lists below split the same suites into fast and
 ## slow for the extra targets; tests/gates/test_python_test_split.py fails if the recipe and the
 ## two lists ever disagree, so nothing can drop out. The `-par` targets run a list in parallel
 ## (scripts/python-test-parallel.sh, PY_JOBS=4 by default); each suite's output is printed whole.
-PY_FAST_SUITES := tests/transcript_load tests/doctor tests/doctor_preflight tests/ios_policy tests/hit_test_policy tests/state_path_policy tests/vendor_policy tests/app_control tests/launch_smoke scripts/tracker/tests tests/gates tests/restart_guard tests/selfhosted
+PY_FAST_SUITES := tests/transcript_load tests/doctor tests/doctor_preflight tests/ios_policy tests/hit_test_policy tests/state_path_policy tests/vendor_policy tests/app_control tests/launch_smoke scripts/tracker/tests tests/gates tests/restart_guard tests/selfhosted tests/mac_release
 PY_SLOW_SUITES := tests/fake_mother tests/fake_claude_perm tests/mother_contract tests/mother_policy tests/qa_instance tests/ci_policy tests/operator_pin tests/ci_remote tests/mac_shards scripts/qa/tests
 
 python-test-fast:
@@ -193,6 +194,9 @@ install-daemon: install-daemon-linux
 uninstall-daemon: uninstall-daemon-linux
 else
 install-daemon: daemon
+	@# A distributed Nostromo.app registers its own agent (dev.nostromo.nostromd.app). Two daemons would
+	@# fight over the socket, so stop before replacing anything (distribution B10).
+	@scripts/check-bundled-agent.sh
 	@$(RESTART_GUARD)
 	@mkdir -p "$(HOME)/.local/bin"
 	@mkdir -p "$(HOME)/Library/LaunchAgents"
@@ -565,6 +569,17 @@ ios-test:
 	  CODE_SIGN_IDENTITY=- CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=YES 2>&1 | tee iOS/build/ios-test-full.log \
 	  | grep --line-buffered -E "error:|Executed [0-9]+ tests|Test Case .* failed|\*\* TEST|exceeded its execution time"
 	@grep -Eq "Executed [1-9][0-9]* tests?" iOS/build/ios-test-full.log || { echo "ios-test: no tests executed (see iOS/build/ios-test-full.log)"; exit 1; }
+
+## Notarized Mac release (docs/release-mac.md): `mac-notarized-release-check` says whether a release can go now;
+## `mac-notarized-release` builds, Developer ID signs, notarizes, staples, zips and renders the Homebrew cask. The
+## operator runs it on his Mac with his credentials in the environment; CI only runs it with ARGS=--dry-run.
+## (`mac-release` is taken: it is the unsigned Release build `mac-install` uses.)
+.PHONY: mac-notarized-release mac-notarized-release-check
+mac-notarized-release:
+	scripts/release/mac-release.sh $(ARGS)
+
+mac-notarized-release-check:
+	scripts/release/mac-release.sh --check $(ARGS)
 
 ## TestFlight (docs/testflight.md): the `testflight-check` target says whether a release can go now (runs
 ## no archive or upload); `testflight` archives, verifies, exports and uploads. Pass ARGS=--dry-run,

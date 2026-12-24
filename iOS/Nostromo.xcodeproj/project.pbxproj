@@ -100,6 +100,10 @@
 		TV0000000000000000000002 /* NostromoTVApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = TV0000000000000000000001 /* NostromoTVApp.swift */; };
 		TV0000000000000000000006 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = TV0000000000000000000005 /* Assets.xcassets */; };
 		TV000000000000000000000B /* NostromoKit in Frameworks */ = {isa = PBXBuildFile; productRef = TV000000000000000000000C /* NostromoKit */; };
+		TV1000000000000000000011 /* ServerListView.swift in Sources */ = {isa = PBXBuildFile; fileRef = TV1000000000000000000001 /* ServerListView.swift */; };
+		TV1000000000000000000012 /* PairingCodeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = TV1000000000000000000002 /* PairingCodeView.swift */; };
+		TV1000000000000000000013 /* NotPairedView.swift in Sources */ = {isa = PBXBuildFile; fileRef = TV1000000000000000000003 /* NotPairedView.swift */; };
+		TV1000000000000000000014 /* TvSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = TV1000000000000000000004 /* TvSettingsView.swift */; };
 		CD2000000000000000000003 /* DiagProbe.swift in Sources */ = {isa = PBXBuildFile; fileRef = CD2000000000000000000002 /* DiagProbe.swift */; };
 		CD2000000000000000000005 /* MainThreadWatchdog.swift in Sources */ = {isa = PBXBuildFile; fileRef = CD2000000000000000000004 /* MainThreadWatchdog.swift */; };
 		CD2000000000000000000007 /* PhoneStateSampler.swift in Sources */ = {isa = PBXBuildFile; fileRef = CD2000000000000000000006 /* PhoneStateSampler.swift */; };
@@ -241,6 +245,10 @@
 		TV0000000000000000000004 /* NostromoTV.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = NostromoTV.entitlements; sourceTree = "<group>"; };
 		TV0000000000000000000005 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		TV0000000000000000000007 /* NostromoTV.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = NostromoTV.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		TV1000000000000000000001 /* ServerListView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ServerListView.swift; sourceTree = "<group>"; };
+		TV1000000000000000000002 /* PairingCodeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PairingCodeView.swift; sourceTree = "<group>"; };
+		TV1000000000000000000003 /* NotPairedView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotPairedView.swift; sourceTree = "<group>"; };
+		TV1000000000000000000004 /* TvSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TvSettingsView.swift; sourceTree = "<group>"; };
 		CD2000000000000000000002 /* DiagProbe.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DiagProbe.swift; sourceTree = "<group>"; };
 		CD2000000000000000000004 /* MainThreadWatchdog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MainThreadWatchdog.swift; sourceTree = "<group>"; };
 		CD2000000000000000000006 /* PhoneStateSampler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneStateSampler.swift; sourceTree = "<group>"; };
@@ -460,11 +468,23 @@
 			isa = PBXGroup;
 			children = (
 				TV0000000000000000000001 /* NostromoTVApp.swift */,
+				TV1000000000000000000099 /* Pairing */,
 				TV0000000000000000000005 /* Assets.xcassets */,
 				TV0000000000000000000003 /* Info.plist */,
 				TV0000000000000000000004 /* NostromoTV.entitlements */,
 			);
 			path = NostromoTV;
+			sourceTree = "<group>";
+		};
+		TV1000000000000000000099 /* Pairing */ = {
+			isa = PBXGroup;
+			children = (
+				TV1000000000000000000001 /* ServerListView.swift */,
+				TV1000000000000000000002 /* PairingCodeView.swift */,
+				TV1000000000000000000003 /* NotPairedView.swift */,
+				TV1000000000000000000004 /* TvSettingsView.swift */,
+			);
+			path = Pairing;
 			sourceTree = "<group>";
 		};
 		CD2000000000000000000012 /* Diagnostics */ = {
@@ -781,6 +801,10 @@
 			buildActionMask = 2147483647;
 			files = (
 				TV0000000000000000000002 /* NostromoTVApp.swift in Sources */,
+				TV1000000000000000000011 /* ServerListView.swift in Sources */,
+				TV1000000000000000000012 /* PairingCodeView.swift in Sources */,
+				TV1000000000000000000013 /* NotPairedView.swift in Sources */,
+				TV1000000000000000000014 /* TvSettingsView.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

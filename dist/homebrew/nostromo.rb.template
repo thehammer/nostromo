@@ -1,0 +1,29 @@
+# Rendered by scripts/release/mac-release.sh into dist/homebrew/out/nostromo.rb (git-ignored); the operator
+# copies the result into the tap as Casks/nostromo.rb. Do not edit the rendered copy.
+cask "nostromo" do
+  version "@VERSION@"
+  sha256 "@SHA256@"
+
+  url "https://github.com/@GITHUB_REPO@/releases/download/v#{version}/Nostromo-#{version}.zip"
+  name "Nostromo"
+  desc "Mac control surface for AI coding agents, with a bundled background daemon"
+  homepage "https://github.com/@GITHUB_REPO@"
+
+  depends_on macos: ">= :sonoma"
+
+  auto_updates false
+
+  app "Nostromo.app"
+
+  uninstall launchctl: "dev.nostromo.nostromd.app",
+            quit:      "dev.nostromo.mac"
+
+  zap trash: [
+@ZAP_TRASH@
+  ]
+
+  caveats <<~EOS
+    Nostromo is provided as is, best effort. Report problems as GitHub issues:
+    https://github.com/@GITHUB_REPO@/issues
+  EOS
+end
