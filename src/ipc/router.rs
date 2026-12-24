@@ -4595,9 +4595,11 @@ mod work_host_table_tests {
             PRIMARY_PUBLISH_CAP,
             UplinkLimits::default().max_publish_bytes
         );
-        assert!(
-            JOBS_FRAME_BUDGET + 32 * 1024 <= PRIMARY_PUBLISH_CAP,
-            "the job list leaves headroom for the envelope and the host stamp"
-        );
+        const {
+            assert!(
+                JOBS_FRAME_BUDGET + 32 * 1024 <= PRIMARY_PUBLISH_CAP,
+                "the job list leaves headroom for the envelope and the host stamp"
+            )
+        };
     }
 }
