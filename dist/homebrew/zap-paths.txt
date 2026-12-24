@@ -1,0 +1,16 @@
+# Every path Nostromo.app and its bundled daemon write under the user's home. One per line; `#` starts a comment.
+# This list is B8's contract: dist/homebrew/nostromo.rb.template gets it at render time (`zap trash:`),
+# docs/release-mac.md cites it, and tests/mac_release checks all three agree.
+# Add a path here when the app or daemon starts writing one; tests/mac_release lists where each comes from.
+~/.config/nostromo
+~/.nostromo
+~/.nostromo-spaces
+~/.cache/nostromo
+~/.cache/nostromd
+~/Library/Application Support/nostromo
+~/Library/Application Support/Nostromo
+~/Library/Preferences/dev.nostromo.mac.plist
+~/Library/Caches/dev.nostromo.mac
+~/Library/HTTPStorages/dev.nostromo.mac
+~/Library/Saved Application State/dev.nostromo.mac.savedState
+~/Library/WebKit/dev.nostromo.mac

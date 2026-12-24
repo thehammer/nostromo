@@ -29,6 +29,8 @@ MACOS_ONLY = {
 # "<suite dir>::<module>" (every flagged class in that module); value: why. Read by
 # tests/ci_policy/test_python_platforms.py. Filled from the first run of its scan.
 NAMES_A_MACOS_TOOL_BUT_PORTABLE = {
+    "tests/mac_release::test_no_signing_secrets.PatternSelfTests": "prints commands or matches text; no Apple tool runs",
+    "tests/mac_release::test_release_script.DryRunTests": "prints commands or matches text; no Apple tool runs",
     "scripts/qa/tests::test_scripts_lint.TestShellcheck": "skipUnless(which('shellcheck')); the tool is installed on both runners (pinned release on Linux, brew on macOS) and a skip fails the PR checks via scripts/ci_python_skips.py",
     "tests/ci_policy::test_test_selection_map.FakeRun": "a fake command runner that answers canned `xcrun llvm-profdata` / `llvm-cov` output; Apple's tools never run",
     "tests/ci_policy::test_test_selection_map.ShardTests": "drives `test_selection_map.py shard` through the FakeRun command runner; xcrun never runs",
