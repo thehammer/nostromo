@@ -11,8 +11,10 @@
 //!    (`succeeded` or `cancelled`, finished more than [`RECENT_FINISH`] ago) is
 //!    dropped, by `finished_at` (else `created_at`), then `created_at`, then id;
 //! 3. still over: the free-text fields are cut to a bound;
-//! 4. still over: the surplus jobs (finished first, oldest first) keep only
-//!    their id, state, title, repo, pull request, plan path, origin and times.
+//! 4. still over: the surplus jobs (finished first, jobs waiting on the
+//!    operator last, oldest first) keep only their row (id, state, title,
+//!    repo, pull request, plan path, origin, times) and the short fields the
+//!    primary's push engine decides by (see [`minimal`]).
 //!
 //! Every step is a pure function of the list and `now`, so the hourly replay of
 //! the same queue sends the same bytes.
@@ -82,8 +84,7 @@ pub struct JobsTrim {
     pub dropped: usize,
     /// Jobs whose free text was cut.
     pub truncated: usize,
-    /// Jobs reduced to id, state, title, repo, pull request, plan path, origin
-    /// and times.
+    /// Jobs reduced to their row and push facts (see [`minimal`]).
     pub minimized: usize,
     /// The list as shaped for the primary, before slimming.
     pub bytes_before: usize,
@@ -295,22 +296,26 @@ fn drop_order(job: &MotherJob) -> (Option<DateTime<Utc>>, Option<DateTime<Utc>>,
     (job.finished_at.or(job.created_at), job.created_at, &job.id)
 }
 
-/// Done work first, then failed work, then everything else; oldest first in
-/// each.
+/// Done work first, then failed work, then other live work, and the jobs
+/// waiting on the operator (awaiting, or with an open decision) last; oldest
+/// first in each.
 fn minimize_order(job: &MotherJob) -> (u8, Option<DateTime<Utc>>, &str) {
     let rank = match job.state.as_str() {
         _ if is_done(job) => 0,
         "failed" => 1,
+        _ if job.is_awaiting() || job.open_decision().is_some() => 3,
         _ => 2,
     };
     (rank, job.finished_at.or(job.created_at), &job.id)
 }
 
-/// What a job is reduced to as a last resort: enough for its row (id, state,
-/// title, repo, pull request, times), its origin (which says whether a
-/// notification may show the title) and its plan path, so the primary's own
-/// PHI checks on the job's text (repo, plan path, pull request) still see
-/// every path they judge by.
+/// What a job is reduced to as a last resort. Its row: id, state, title, repo,
+/// pull request and times. Its origin, which says whether a notification may
+/// show the title. Its plan path, so the primary's own PHI checks on the job's
+/// text (repo, plan path, pull request) still see every path they judge by.
+/// And the short fields the primary's push engine decides by: why it paused,
+/// what it is doing, its open decision and its attention flags (a quota pause
+/// that lost its reason would be pushed as a job waiting on the operator).
 fn minimal(job: &MotherJob) -> MotherJob {
     MotherJob {
         id: job.id.clone(),
@@ -324,6 +329,11 @@ fn minimal(job: &MotherJob) -> MotherJob {
         started_at: job.started_at,
         finished_at: job.finished_at,
         paused_at: job.paused_at,
+        paused_reason: job.paused_reason.clone(),
+        activity: job.activity.clone(),
+        decision: job.decision.clone(),
+        attention: job.attention.clone(),
+        attention_reasons: job.attention_reasons.clone(),
         ..MotherJob::default()
     }
 }

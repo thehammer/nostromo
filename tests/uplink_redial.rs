@@ -146,6 +146,23 @@ fn jobs_frame(id: &str, marker: &str, filler: usize) -> ServerMsg {
     }
 }
 
+/// A `mother_jobs` frame far larger than any socket buffer, even as the uplink
+/// sends it. The uplink cuts long text and reduces jobs to fit the primary's
+/// cap, but never leaves out a job waiting on the operator: one awaiting job
+/// per id, too many to fit even reduced, is sent anyway (and logged).
+fn wedge_frame() -> ServerMsg {
+    let jobs = (0..60_000)
+        .map(|i| {
+            serde_json::from_value(json!({
+                "id": format!("{i:016x}"), "state": "awaiting", "title": "WEDGE",
+                "repo": "/code/blog", "activity": "gate_hold",
+            }))
+            .unwrap()
+        })
+        .collect();
+    ServerMsg::MotherJobs { jobs, host: None }
+}
+
 // ── a hand-written primary ────────────────────────────────────────────────────
 
 /// What a hand-written primary does with the n-th connection it accepts.
@@ -498,8 +515,7 @@ async fn a_write_that_blocks_on_a_peer_that_stopped_reading_does_not_hold_the_sa
     fake.subscribe(0, Duration::from_secs(5)).await;
 
     // More than any socket buffer holds, to a primary that reads nothing.
-    sat.server
-        .broadcast(jobs_frame("0123456789abcdef", "WEDGE", 24 * 1024 * 1024));
+    sat.server.broadcast(wedge_frame());
 
     fake.connection(1, Duration::from_secs(10)).await;
     fake.subscribe(1, Duration::from_secs(5)).await;

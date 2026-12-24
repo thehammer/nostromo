@@ -629,6 +629,35 @@ fn a_minimised_job_keeps_every_path_the_primarys_phi_check_judges_by() {
 }
 
 #[test]
+fn a_reduced_job_keeps_what_push_decides_by_and_waiting_jobs_are_reduced_last() {
+    let n = now();
+    let mut input: Vec<MotherJob> = (0..10)
+        .map(|i| open(&format!("run-{i:02}"), "running", n - Duration::days(9)))
+        .collect();
+    let mut quota = open("wait-quota", "awaiting", n - Duration::days(30));
+    quota.paused_reason = Some("quota_5h".into());
+    quota.attention = vec![crate::mother::crew::AttentionEntry {
+        reason: "progress_stalled".into(),
+        ..Default::default()
+    }];
+    input.insert(0, quota.clone());
+    // Room for the waiting job whole once every other job is reduced.
+    let others: Vec<MotherJob> = input[1..].iter().map(minimal).collect();
+    let budget = json_len(&others) + 1 + json_len(&[slim_job(quota.clone())]);
+    let (out, trim) = bound_jobs(input, n, budget);
+    assert!(trim.unwrap().minimized > 0, "set-up: jobs were reduced");
+    assert_eq!(
+        out[0],
+        slim_job(quota.clone()),
+        "the waiting job is reduced last"
+    );
+    let reduced = minimal(&quota);
+    assert_eq!(reduced.paused_reason.as_deref(), Some("quota_5h"));
+    assert_eq!(reduced.activity, quota.activity);
+    assert_eq!(reduced.attention, quota.attention);
+}
+
+#[test]
 fn the_last_resorts_are_deterministic_and_idempotent() {
     let n = now();
     let input: Vec<MotherJob> = (0..12)

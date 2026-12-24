@@ -512,8 +512,11 @@ pub struct Forwarder {
 /// The last bounding of the `mother_jobs` frame that was logged.
 #[derive(Default)]
 struct JobsCapNotes {
-    /// The counts of the last trim warned about; `None` while the list fits.
-    trim: Option<(usize, usize, usize, usize, usize)>,
+    /// The last trim warned about: the jobs in, and whether text was cut and
+    /// jobs reduced; `None` while the list fits. Not the number dropped: a
+    /// trimmed list sits just under the budget, so a few bytes more or less
+    /// in a live job can move it by one without anything worth saying.
+    trim: Option<(usize, bool, bool)>,
     /// The job count of the last frame logged as over the primary's cap;
     /// `None` while it fits.
     over_cap: Option<usize>,
@@ -724,8 +727,9 @@ impl Forwarder {
     /// A `mother_jobs` frame bounded to what the primary accepts
     /// ([`uplink_jobs_cap::bound_jobs`]), after the egress shaping so a PHI or
     /// sensitive job is gone before anything is weighed. A trim is warned about
-    /// once per change of its counts (sizes alone move with every progress
-    /// update). Any other frame is returned as it is.
+    /// once per change of the jobs in and the last resorts reached (sizes, and
+    /// with them the number dropped, move with every progress update). Any
+    /// other frame is returned as it is.
     fn bound_jobs(&self, msg: ServerMsg) -> ServerMsg {
         let ServerMsg::MotherJobs { jobs, host } = msg else {
             return msg;
@@ -733,7 +737,7 @@ impl Forwarder {
         let (jobs, trim) = uplink_jobs_cap::bound_jobs(jobs, chrono::Utc::now(), JOBS_FRAME_BUDGET);
         let counts = trim
             .as_ref()
-            .map(|t| (t.jobs_in, t.jobs_out, t.dropped, t.truncated, t.minimized));
+            .map(|t| (t.jobs_in, t.truncated > 0, t.minimized > 0));
         let mut notes = self.jobs_cap.lock().unwrap_or_else(|p| p.into_inner());
         if notes.trim != counts {
             if let Some(t) = &trim {
@@ -9317,6 +9321,20 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert!(warn_lines(&logs).is_empty(), "{}", logs.text());
+    }
+
+    #[test]
+    fn a_live_jobs_progress_moving_the_trim_by_a_job_is_not_warned_again() {
+        let (logs, _guard) = capture_logs();
+        let mut queue = heavy_queue(340);
+        let mut f = forwarder(Egress::Personal);
+        let before = job_ids_of(&f.publish(heavy_msg(queue.clone())).unwrap()).len();
+        // A running job's title grows by about one old job's worth of bytes.
+        let live = queue.iter_mut().find(|j| j.id == "live-0000").unwrap();
+        live.title.push_str(&"x".repeat(3_000));
+        let after = job_ids_of(&f.publish(heavy_msg(queue)).unwrap()).len();
+        assert!(after < before, "set-up: one more old job was left out");
+        assert_eq!(warn_lines(&logs).len(), 1, "{}", logs.text());
     }
 
     #[test]

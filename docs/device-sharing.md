@@ -161,10 +161,12 @@ first, exactly as before. Each remaining job is slimmed to the keys the clients 
 `plan_path`, which the primary's push engine reads. If the list is still over 192 KiB, finished jobs (`succeeded`,
 `cancelled`) that finished more than 24 hours ago are left out, oldest first. Running, ready, queued, awaiting,
 paused, blocked and failed jobs are never left out, nor is anything finished in the last day. If that is not enough,
-titles and questions are cut, and as a last resort the surplus jobs keep only their row (id, state, title, repo, pull
-request, plan path, origin, times). The same queue always gives the same frame, so the hourly replay does not flap. The
-satellite's own Mac app still gets the full list. A trim is logged on the satellite as a warning, once per change of its
-counts (jobs in and out, bytes, budget; never job content). A frame still over the cap after all that is logged as
+titles and questions are cut. As a last resort the surplus jobs (finished work first, jobs waiting on the operator
+last) keep only their row (id, state, title, repo, pull request, plan path, origin, times) and the short fields push
+decides by (pause reason, activity, open decision, attention flags). The same queue always gives the same frame, so the
+hourly replay does not flap. The satellite's own Mac app still gets the full list. A trim is logged on the satellite as
+a warning (jobs in and out, bytes, budget; never job content), once per change of the jobs in or of the last resorts
+reached. A frame still over the cap after all that is logged as
 an error. On the primary, a dropped oversize frame is in the log as `a satellite sent a frame the primary does not
 accept`, with its size and the cap, once per host and frame type per hour.
 
