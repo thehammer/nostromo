@@ -78,7 +78,9 @@ at archive time as `CURRENT_PROJECT_VERSION`; it is never committed, so every ne
 higher number. A branch build (`--allow-branch`) counts that branch's commits, so it can collide with a main
 build of the same count: build from main when you can.
 
-The archive is built unsigned and exported once with manual signing (above); the upload then sends that `.ipa` with
+The archive is signed at archive time with the Distribution certificate, each target using its own profile (an
+unsigned archive loses the app's entitlements and the export is rejected), then exported once with manual signing
+(above); the upload then sends that `.ipa` with
 `xcrun altool --upload-app` (`xcrun iTMSTransporter` if this Xcode's altool cannot upload; if neither is there
 the script stops before the archive and says so). The script reads the key file by path only and never prints
 the key, its id or the issuer id. `altool` takes the key id and issuer on its command line, so other users of

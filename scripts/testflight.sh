@@ -14,7 +14,8 @@
 #   --check         one OK/FAIL line per precondition (never a value); exit 0 only when none is FAIL
 #   --since-last    read-only: reads ~/.nostromo/testflight/last-upload.json, no network; always exit 0
 #
-# The archive is built unsigned, then exported once with MANUAL signing: an Apple Distribution certificate in the
+# The archive is signed at archive time (the entitlements are embedded then; an unsigned archive loses them and the
+# export is rejected) and exported once with MANUAL signing: an Apple Distribution certificate in the
 # login keychain and two App Store provisioning profiles installed on this Mac. Nothing depends on Xcode being
 # signed in to an Apple account, and the API key is never used for signing (cloud signing needs an Admin key).
 # The signing setup comes from the environment (names only, no secrets):
@@ -229,9 +230,15 @@ archive="$OUT/Nostromo.xcarchive"
 export_dir="$OUT/export"
 project="$REPO/iOS/Nostromo.xcodeproj"
 
+# Each target picks its own profile: the specifier expands NOSTROMO_PROFILE_FOR_<target name> (set just below).
+team_id="$(python3 -I -c 'import plistlib,sys; print(plistlib.load(open(sys.argv[1], "rb")).get("teamID", ""))' "$HERE/ExportOptions.plist" 2>/dev/null)"
+[ -n "$team_id" ] || die "cannot read the team id from scripts/ExportOptions.plist"
 archive_cmd=(xcodebuild archive -project "$project" -scheme Nostromo -configuration Release
   -destination 'generic/platform=iOS' -archivePath "$archive"
-  "CURRENT_PROJECT_VERSION=$build" CODE_SIGNING_ALLOWED=NO)
+  "CURRENT_PROJECT_VERSION=$build" CODE_SIGN_STYLE=Manual "CODE_SIGN_IDENTITY=${NOSTROMO_DIST_IDENTITY:-}"
+  "DEVELOPMENT_TEAM=$team_id" 'PROVISIONING_PROFILE_SPECIFIER=$(NOSTROMO_PROFILE_FOR_$(TARGET_NAME))'
+  "NOSTROMO_PROFILE_FOR_Nostromo=${NOSTROMO_PROFILE_APP:-}"
+  "NOSTROMO_PROFILE_FOR_NostromoNotificationService=${NOSTROMO_PROFILE_NSE:-}")
 export_cmd=(xcodebuild -exportArchive -archivePath "$archive" -exportPath "$export_dir"
   -exportOptionsPlist "$OUT/ExportOptions.export.plist")
 
@@ -275,7 +282,7 @@ unzip -q "$ipa" -d "$unpacked" || die "cannot unpack the exported .ipa"
 app="$(find "$unpacked/Payload" -maxdepth 1 -name '*.app' | head -n 1)"
 [ -n "$app" ] || die "the exported .ipa holds no .app"
 codesign -d --entitlements :- "$app" 2>/dev/null | "${CHECK[@]}" entitlement || die "the exported app is not signed for the production push environment and the shared app group"
-# The unsigned archive is signed only at export: check the extension carries its entitlements too.
+# Re-check after the export that both bundles carry their entitlements (the extension too).
 appex="$(find "$app/PlugIns" -maxdepth 1 -name '*.appex' 2>/dev/null | head -n 1)"
 [ -n "$appex" ] || die "the exported app holds no notification extension"
 codesign -d --entitlements :- "$appex" 2>/dev/null | "${CHECK[@]}" entitlement --no-push || die "the exported notification extension lacks the shared app group entitlement"
