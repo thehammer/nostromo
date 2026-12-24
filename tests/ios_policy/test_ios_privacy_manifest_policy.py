@@ -171,7 +171,7 @@ def export_options_violations(root):
     problems = []
     opts = _plist(root, EXPORT_OPTIONS)
     team = re.search(r"DEVELOPMENT_TEAM = (\w+);", _read(root, PBXPROJ))
-    expected = {"method": "app-store-connect", "signingStyle": "automatic", "destination": "export", "uploadSymbols": True,
+    expected = {"method": "app-store-connect", "signingStyle": "manual", "destination": "export", "uploadSymbols": True,
                 "teamID": team.group(1) if team else None}
     for key, want in expected.items():
         if opts.get(key) != want:
