@@ -28,6 +28,7 @@ pub mod pane_scope;
 pub mod perri;
 pub mod perri_mutators;
 pub mod perri_queue_ops;
+pub mod perri_decisions;
 pub mod perri_verdict;
 pub mod refresh_pane;
 pub mod remote_shell;
@@ -670,6 +671,64 @@ pub fn tool_descriptors() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "perri.propose_decision",
+            "description": "Perri's run session only: propose a review decision for a PR (or a batch of PRs) in Perri's queue on this Mac. It records the decision in the daemon's store for the user to answer later; it never posts and never answers. The daemon checks the PR is an actionable row of its queue, is not the user's own, and that head_sha is the PR's live head on GitHub; the title, author, size and CI shown to the user come from the daemon's queue, not from you. The review is posted later exactly as drafted, only if the user answers. Recommendation rules: approve and comment take a review with event approve (comment needs a body or a comment); request_changes takes a review with event request_changes and a body; discuss and skip take no review; a batch is approve only and takes no review. confidence is required. Returns { ok, decision_id, answers }. Errors: invalid_args, not_allowed, not_in_queue, own_pr, head_not_current, pr_closed, unreachable, rate_limited, duplicate (with existing_id), save_failed, not_supported.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "repo": { "type": "string", "description": "Repository in 'owner/repo' format (single PR)" },
+                    "pr": { "type": "integer", "description": "PR number (> 0) (single PR)" },
+                    "head_sha": { "type": "string", "description": "The full head commit you reviewed: 40 lowercase hex digits (single PR)" },
+                    "batch": {
+                        "type": "object",
+                        "description": "Instead of repo/pr/head_sha: 2 to 10 PRs answered together with a bare approval each",
+                        "properties": {
+                            "label": { "type": "string", "enum": ["dependency_bumps", "trivial_changes", "clean_prs"] },
+                            "members": { "type": "array", "items": { "type": "object", "properties": {
+                                "repo": { "type": "string" }, "pr": { "type": "integer" }, "head_sha": { "type": "string" }
+                            }, "required": ["repo", "pr", "head_sha"], "additionalProperties": false } }
+                        },
+                        "required": ["label", "members"],
+                        "additionalProperties": false
+                    },
+                    "recommendation": { "type": "string", "enum": ["approve", "request_changes", "comment", "discuss", "skip"] },
+                    "confidence": { "type": "string", "enum": ["high", "medium", "low"] },
+                    "checks_incomplete": { "type": "boolean", "description": "You could not verify something (a refused command, an unreadable file). Default false." },
+                    "counts": { "type": "object", "properties": {
+                        "blocking": { "type": "integer" }, "minor": { "type": "integer" }, "nit": { "type": "integer" }
+                    }, "additionalProperties": false },
+                    "reasoning": { "type": "string", "description": "Plain text, at most 280 characters" },
+                    "review": {
+                        "type": "object",
+                        "properties": {
+                            "event": { "type": "string", "enum": ["approve", "request_changes"] },
+                            "body": { "type": "string", "description": "At most 16 KiB" },
+                            "comments": { "type": "array", "items": { "type": "object", "properties": {
+                                "path": { "type": "string" }, "line": { "type": "integer" },
+                                "side": { "type": "string", "enum": ["left", "right"] }, "body": { "type": "string" }
+                            }, "required": ["path", "line", "side", "body"], "additionalProperties": false } }
+                        },
+                        "required": ["event"],
+                        "additionalProperties": false
+                    }
+                },
+                "required": ["recommendation", "confidence"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "perri.list_decisions",
+            "description": "Perri only (the run session or the Perri focus): the review decisions of the last 7 days and where they stand: id, PRs (repo, pr, short head), recommendation, state, and who answered with what. No draft text and no reasoning. Optionally filtered to one PR. Errors: invalid_args, not_allowed, not_supported.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "repo": { "type": "string", "description": "Repository in 'owner/repo' format" },
+                    "pr": { "type": "integer", "description": "PR number (> 0)" }
+                },
+                "additionalProperties": false
+            }
+        }),
+        json!({
             "name": "perri.defer_pr",
             "description": "Defer a PR in Perri's queue: someone else has it, or it can wait. It leaves Needs you and comes back when `until` passes (default 7 days), on a new commit (unless resurface_on_new_head is false), when review is requested again, or when you are mentioned. Returns { ok, row, revision }. A short note about the PR (no patient or customer details). Never sent to GitHub. Only Perri's own session may call it. Errors: invalid_args, not_permitted, unidentified_caller, not_found, no_effect_on_checks, primary_unreachable, not_on_this_mac, not_supported.",
             "inputSchema": {
@@ -948,6 +1007,10 @@ fn is_network_withheld_tool(name: &str) -> bool {
         || name == crate::visuals::SHOW_PICTURE_TOOL
         // Perri's verdict gates a merge: never recorded on a network peer's say.
         || name == RECORD_VERDICT_TOOL
+        // Perri's review decisions are posted under the operator's name: never
+        // proposed or read on a network peer's say.
+        || name == perri_decisions::PROPOSE_TOOL
+        || name == perri_decisions::LIST_TOOL
         // What Perri's queue keeps out of sight is the operator's business: never on a network peer's say.
         || perri_queue_ops::is_queue_ops_tool(name)
         // Where notices go is the operator's business: never on a network peer's say.
@@ -1409,6 +1472,14 @@ async fn dispatch_inner(
             let args = arguments.cloned().unwrap_or_default();
             perri_verdict::record_verdict(state, &args, pty_id).await
         }
+        "perri.propose_decision" => {
+            let args = arguments.cloned().unwrap_or_default();
+            perri_decisions::propose_decision(state, &args, pty_id).await
+        }
+        "perri.list_decisions" => {
+            let args = arguments.cloned().unwrap_or_default();
+            perri_decisions::list_decisions(state, &args, pty_id)
+        }
         t @ ("perri.defer_pr" | "perri.ignore_pr" | "perri.hold_pr" | "perri.unhide_pr") => {
             let args = arguments.cloned().unwrap_or_default();
             perri_queue_ops::apply(t, state, &args, pty_id).await
@@ -1650,6 +1721,17 @@ mod tests {
              or approval request and grants nothing (the merge verb reads the record, and is not \
              an MCP tool)",
         ),
+            (
+                "perri.propose_decision",
+                "records a code-review decision (approve / request changes) for the operator to \
+                 answer; it answers nothing itself, and only the operator app (or a verified \
+                 device, job 4) answers it",
+            ),
+            (
+                "perri.list_decisions",
+                "lists Perri's code-review decisions and their states; no permission or approval \
+                 request is listed, read or answered",
+            ),
         ];
 
         let mut offenders = Vec::new();

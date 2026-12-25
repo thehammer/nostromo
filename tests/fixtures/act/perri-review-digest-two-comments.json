@@ -1,0 +1,22 @@
+{
+  "bytes_b64": "bm9zdHJvbW8tcGVycmktcmV2aWV3LzEKYXBwcm92ZQoyNDpMb29rcyBnb29kIOKAlCB0d28gbml0cy4KMgoxMDpzcmMvbGliLnJzCTEyCXJpZ2h0CTE2OlByZWZlciBgP2AgaGVyZS4KMTM6ZG9jcy9jYWbDqS5tZAkzCWxlZnQJMzQ6VHlwbzogwqtyZWNpZXZlwrsg4oaSIMKrcmVjZWl2ZcK7Lgo",
+  "digest": "SEBi2-6KaiQ8afIK6JhohXwSoLrl_T8IhoZPCk5bbjE",
+  "review": {
+    "body": "Looks good — two nits.",
+    "comments": [
+      {
+        "body": "Prefer `?` here.",
+        "line": 12,
+        "path": "src/lib.rs",
+        "side": "right"
+      },
+      {
+        "body": "Typo: «recieve» → «receive».",
+        "line": 3,
+        "path": "docs/café.md",
+        "side": "left"
+      }
+    ],
+    "event": "approve"
+  }
+}

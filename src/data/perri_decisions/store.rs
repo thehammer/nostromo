@@ -67,6 +67,22 @@ pub enum AnswerResult {
     Unknown,
 }
 
+impl AnswerResult {
+    /// The wire code: closed, safe to log.
+    pub fn code(&self) -> &'static str {
+        match self {
+            AnswerResult::Accepted => "accepted",
+            AnswerResult::AnsweredElsewhere { .. } => "answered_elsewhere",
+            AnswerResult::NotOffered => "not_offered",
+            AnswerResult::Stale => "stale",
+            AnswerResult::NotOpen => "not_open",
+            AnswerResult::NotOperatorApp => "not_operator_app",
+            AnswerResult::SaveFailed => "save_failed",
+            AnswerResult::Unknown => "unknown",
+        }
+    }
+}
+
 /// The answer to [`DecisionStore::answer_auto`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AutoAnswerResult {

@@ -397,7 +397,8 @@ memory, so a daemon restart forgets a loop in progress (a PR notice still waitin
 
 The user's rule: a PR may be merged only when a human reviewer approved it on GitHub, the required checks are
 green **and** Perri (the local review agent) approved the PR's **current head commit**. Perri's verdict used to
-live only in the conversation; it is now a record.
+live only in the conversation; it is now a record. (Perri's review **decisions**, the reviews she drafts for the
+operator to answer and the daemon then posts, are a separate store: see [perri-decisions.md](perri-decisions.md).)
 
 **The verdict store** (`verdicts.rs`). `<state_root>/perri-verdicts.json`, mode 0600, written atomically
 (temp file + rename). One record per `repo + number + head_sha` (the full 40-hex head): `verdict`
