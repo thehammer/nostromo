@@ -112,7 +112,7 @@ const NOTICE_KEY_PREFIXES: [&str; 5] = [
 ];
 
 /// The notice class of `key` (its prefix); `None` when it is not a notice's.
-pub(super) fn notice_class(key: &str) -> Option<&'static str> {
+fn notice_class(key: &str) -> Option<&'static str> {
     NOTICE_KEY_PREFIXES
         .into_iter()
         .find(|prefix| key.starts_with(prefix))

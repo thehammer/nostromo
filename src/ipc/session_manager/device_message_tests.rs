@@ -2328,3 +2328,23 @@ async fn a_device_user_who_pastes_terminal_output_shaped_text_keeps_a_labelled_u
     assert_eq!(turns[0].origin, None);
     assert_eq!(turns[0].sent_from, phone_label());
 }
+
+#[tokio::test]
+async fn a_terminal_delivery_echo_the_cli_rewrote_does_not_take_the_device_frame() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_reap, shared, out) = session(&dir, "t", &Arc::new(Offer::default()));
+    write_user_message(&shared, &device_entry("from the phone")).unwrap();
+    let delivery = "<nostromo-terminal-output terminal_id=\"1\" pane=\"p\" kind=\"lines\" lines=\"2\">\na\nb\n</nostromo-terminal-output>";
+    write_user_message(
+        &shared,
+        &PendingMessage::injected("terminal:1".to_string(), delivery),
+    )
+    .unwrap();
+    wait_for_contents(&out, 2).await;
+
+    let echoed = delivery.replace("lines=\"2\"", "lines=\"3\"");
+    let author = login::on_echo_turn_started(&shared, "t", login::Echo::Prompt(&echoed));
+
+    assert_eq!(author, TurnAuthor::Cli);
+    assert_eq!(login::bound_device(&shared), None);
+}

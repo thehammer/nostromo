@@ -38,7 +38,7 @@ use crate::ipc::protocol::{
 use crate::ipc::stream_json::{
     local_command, parse_mother_origin, parse_pr_notice_origin, parse_review_request_origin,
     parse_subscription_origin, parse_terminal_origin, strip_nostromo_note, SessionState,
-    TurnOrigin, TASK_NOTIFICATION_OPEN,
+    TASK_NOTIFICATION_OPEN,
 };
 
 /// What asked for a held message to be sent again.
@@ -618,25 +618,20 @@ pub(super) fn on_echo_turn_started(shared: &Shared, tag: &str, echo: Echo<'_>) -
     bind_front(cell)
 }
 
-/// Does `text` read as a daemon-written notice (a Mother job notice, a PR
-/// notice, a review request, a subscription or a follow notice)?
+/// Does `text` read as a daemon-written event (a Mother job notice, a PR
+/// notice, a review request, a subscription, terminal output or a follow notice)?
 fn is_notice_text(text: &str) -> bool {
     parse_mother_origin(text).is_some()
         || parse_pr_notice_origin(text).is_some()
         || parse_review_request_origin(text).is_some()
         || parse_subscription_origin(text).is_some()
-        || matches!(
-            parse_terminal_origin(text),
-            Some(TurnOrigin::TerminalFollowNotice { .. })
-        )
+        || parse_terminal_origin(text).is_some()
 }
 
-/// A frame the daemon's notice engine wrote (by its queue key).
+/// A frame the daemon wrote itself (a notice, a terminal delivery): by its
+/// queue origin, never its text.
 fn is_notice_frame(w: &Written) -> bool {
-    matches!(
-        TurnAuthor::of(Some(&w.msg)),
-        TurnAuthor::Injected { key, .. } if super::inject::notice_class(&key).is_some()
-    )
+    matches!(TurnAuthor::of(Some(&w.msg)), TurnAuthor::Injected { .. })
 }
 
 /// A notice-shaped echo started a turn. It is a notice frame's (the first
