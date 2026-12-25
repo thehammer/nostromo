@@ -225,12 +225,7 @@ public enum MotherNeedsYouProducer {
 
     private static func date(_ iso: String?) -> Date? {
         guard let iso else { return nil }
-        let fractional = ISO8601DateFormatter()
-        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let d = fractional.date(from: iso) { return d }
-        let plain = ISO8601DateFormatter()
-        plain.formatOptions = [.withInternetDateTime]
-        return plain.date(from: iso)
+        return ISO8601Timestamp.parse(iso)
     }
 }
 

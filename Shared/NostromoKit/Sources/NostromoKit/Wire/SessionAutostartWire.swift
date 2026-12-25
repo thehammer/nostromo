@@ -152,11 +152,7 @@ public struct SessionAutostartState: Equatable, Sendable, Decodable {
 
         /// RFC 3339, with or without fractional seconds.
         private static func date(_ text: String) -> Date? {
-            let frac = ISO8601DateFormatter()
-            frac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-            let basic = ISO8601DateFormatter()
-            basic.formatOptions = [.withInternetDateTime]
-            return frac.date(from: text) ?? basic.date(from: text)
+            ISO8601Timestamp.parse(text)
         }
     }
 }

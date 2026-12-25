@@ -887,14 +887,11 @@ public struct DaemonToolMeta: Equatable {
 /// fractional part). An unparseable value is `nil`, never a decode failure: a
 /// time is decoration and must not cost a client the whole turn.
 enum DaemonTimestamp {
+    /// The fractional OUTPUT formatter: a one-time static (allow-listed by the ISO-8601 policy test).
+    /// Parsing goes through `ISO8601Timestamp`, which caches.
     private static let fractional: ISO8601DateFormatter = {
         let f = ISO8601DateFormatter()
         f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return f
-    }()
-    private static let whole: ISO8601DateFormatter = {
-        let f = ISO8601DateFormatter()
-        f.formatOptions = [.withInternetDateTime]
         return f
     }()
 
@@ -902,7 +899,7 @@ enum DaemonTimestamp {
 
     static func parse(_ raw: String?) -> Date? {
         guard let raw else { return nil }
-        return fractional.date(from: raw) ?? whole.date(from: raw)
+        return ISO8601Timestamp.parse(raw)
     }
 }
 
@@ -1130,15 +1127,10 @@ public enum DaemonTurnDelta: Decodable {
 public extension JSONDecoder {
     static var nostromo: JSONDecoder {
         let d = JSONDecoder()
-        let fmtFrac = ISO8601DateFormatter()
-        fmtFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let fmtBasic = ISO8601DateFormatter()
-        fmtBasic.formatOptions = [.withInternetDateTime]
         d.dateDecodingStrategy = .custom { decoder in
             let c   = try decoder.singleValueContainer()
             let str = try c.decode(String.self)
-            if let date = fmtFrac.date(from: str)  { return date }
-            if let date = fmtBasic.date(from: str) { return date }
+            if let date = ISO8601Timestamp.parse(str) { return date }
             throw DecodingError.dataCorruptedError(in: c,
                 debugDescription: "Cannot parse date: \(str)")
         }

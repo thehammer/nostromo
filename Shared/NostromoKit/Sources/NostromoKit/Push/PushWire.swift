@@ -387,11 +387,6 @@ extension ServerMsg {
 
 enum PushWireDates {
     static func parse(_ s: String) -> Date? {
-        let fractional = ISO8601DateFormatter()
-        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let d = fractional.date(from: s) { return d }
-        let plain = ISO8601DateFormatter()
-        plain.formatOptions = [.withInternetDateTime]
-        return plain.date(from: s)
+        ISO8601Timestamp.parse(s)
     }
 }

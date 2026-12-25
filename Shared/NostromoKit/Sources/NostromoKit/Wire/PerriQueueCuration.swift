@@ -629,18 +629,7 @@ enum PerriWireDate {
         return parse(raw)
     }
 
-    static func format(_ date: Date) -> String {
-        let f = ISO8601DateFormatter()
-        f.formatOptions = [.withInternetDateTime]
-        return f.string(from: date)
-    }
+    static func format(_ date: Date) -> String { ISO8601Timestamp.format(date) }
 
-    static func parse(_ raw: String) -> Date? {
-        let plain = ISO8601DateFormatter()
-        plain.formatOptions = [.withInternetDateTime]
-        if let d = plain.date(from: raw) { return d }
-        let fractional = ISO8601DateFormatter()
-        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return fractional.date(from: raw)
-    }
+    static func parse(_ raw: String) -> Date? { ISO8601Timestamp.parse(raw) }
 }

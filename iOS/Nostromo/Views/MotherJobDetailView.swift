@@ -190,11 +190,7 @@ struct MotherJobDetailView: View {
     }
 
     private func formattedDate(_ iso: String) -> String {
-        let fmtFrac  = ISO8601DateFormatter()
-        fmtFrac.formatOptions  = [.withInternetDateTime, .withFractionalSeconds]
-        let fmtBasic = ISO8601DateFormatter()
-        fmtBasic.formatOptions = [.withInternetDateTime]
-        guard let date = fmtFrac.date(from: iso) ?? fmtBasic.date(from: iso) else {
+        guard let date = ISO8601Timestamp.parse(iso) else {
             return iso
         }
         let df = DateFormatter()
