@@ -1331,6 +1331,14 @@ async fn main() -> Result<()> {
                     nostromo::mcp::views::config::nostromo_dir().join("lambert"),
                 ),
             ));
+            match nostromo::lambert_host::tasks::build_host(&config, state.plan_sources.clone()) {
+                Ok(host) => {
+                    let host = Arc::new(host);
+                    state.lambert = Some(Arc::clone(&host));
+                    nostromo::lambert_host::tasks::start(host, state.mother_jobs_rx.clone());
+                }
+                Err(e) => tracing::warn!(error = %e, "Lambert is off: the engine did not open"),
+            }
 
             // The session manager reads the same bridge registry the MCP server
             // writes, so session lists and attaches can report "tools offline".

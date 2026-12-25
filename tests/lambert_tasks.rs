@@ -1,0 +1,746 @@
+//! Lambert slice NS4: the daemon's background work.
+//!
+//! What `lambert_host::tasks::start` keeps going once the daemon is up: a status
+//! sync every minute (a task whose job is queued or running becomes
+//! `in-progress` in its own file), a pull-request refresher (first run 30 s
+//! after start, then every 10 minutes, fetching only the stale open PRs), and
+//! the failing of run records a previous daemon left `running`. A host that does
+//! not serve the tree starts none of it.
+//!
+//! Time is tokio's paused clock: nothing here waits in real time. The engine's
+//! clock is a test clock that moves with it, so PR staleness (ten minutes) can be
+//! crossed without sleeping. Engine work runs on real blocking threads, so a test
+//! polls for an effect (`eventually`) and gives "nothing happened" assertions a
+//! short real-time `settle`; neither ever awaits a timer, so paused time only
+//! moves when a test advances it.
+//!
+//! Fixtures: `tests/fixtures/lambert/host/` (a lambert root with the registered
+//! PRD `demo` and two ready tasks, plus an engine state dir seeded with every
+//! node `ready`, so one read that shows a job is a change that gets written).
+//! Mother's jobs are built per test in a temp root, so a job can arrive *after*
+//! the start-up warm-up. GitHub is a wiremock; nothing touches `~/.mother`,
+//! `~/.nostromo` or the real network.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::future::Future;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use lambert_core::clock::Clock;
+use lambert_core::config::LambertSettings;
+use lambert_core::engine::{Engine, EngineConfig};
+use lambert_core::runs::{RunRecord, RunStore};
+use lambert_core::status::FrameRunState;
+use nostromo::data::authored_prs::github::Api;
+use nostromo::data::pr_states::PrStateCache;
+use nostromo::lambert_host::tasks::start;
+use nostromo::lambert_host::{ApiFactory, Availability, LambertHost};
+use nostromo::mother::history::JobHistory;
+use nostromo::mother::plan_fingerprint::FingerprintCache;
+use nostromo::mother::MotherJob;
+use serde_json::{json, Map, Value};
+use tempfile::TempDir;
+use tokio::sync::watch;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Rig
+// ═════════════════════════════════════════════════════════════════════════════
+
+const NODE_TITLE: &str = "Zebra crossing rewrite";
+const PR_TITLE_PREFIX: &str = "Secret PR title";
+
+fn manifest_dir() -> &'static Path {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+}
+
+fn host_fixture() -> PathBuf {
+    manifest_dir().join("tests/fixtures/lambert/host")
+}
+
+/// Copy `from` into `to`, giving any `dot-claude` folder its real name.
+fn copy_tree(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name();
+        let name = if name == "dot-claude" {
+            ".claude".into()
+        } else {
+            name
+        };
+        let dest = to.join(name);
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &dest);
+        } else {
+            fs::copy(entry.path(), &dest).unwrap();
+        }
+    }
+}
+
+/// The engine's clock: moves only when the test moves it.
+struct TestClock(Mutex<DateTime<Utc>>);
+
+impl Clock for TestClock {
+    fn now(&self) -> DateTime<Utc> {
+        *self.0.lock().unwrap()
+    }
+}
+
+fn pr_url(number: u64) -> String {
+    format!("https://github.com/acme/widgets/pull/{number}")
+}
+
+/// How the PR-state cache starts out for one linked PR.
+#[derive(Clone, Copy)]
+enum Seed {
+    /// Never fetched: no cache entry at all.
+    Unseen,
+    /// Open, fetched years ago.
+    OpenStale,
+    /// Open, fetched at the start of the test.
+    OpenFresh,
+    /// Merged: final, never refetched.
+    Merged,
+}
+
+struct Spec {
+    availability: Availability,
+    api: Option<ApiFactory>,
+    /// PR number and how the cache knows it; all linked from `demo.task-b`.
+    prs: Vec<(u64, Seed)>,
+}
+
+impl Spec {
+    fn available() -> Spec {
+        Spec {
+            availability: Availability::Available,
+            api: None,
+            prs: vec![],
+        }
+    }
+}
+
+struct Rig {
+    tree: TempDir,
+    mother: TempDir,
+    prs_dir: TempDir,
+    clock: Arc<TestClock>,
+    host: Arc<LambertHost>,
+    _live_tx: watch::Sender<Vec<MotherJob>>,
+    live_rx: watch::Receiver<Vec<MotherJob>>,
+}
+
+impl Rig {
+    fn new(spec: Spec) -> Rig {
+        let tree = TempDir::new().unwrap();
+        copy_tree(&host_fixture(), tree.path());
+        let root = tree.path().join("root");
+        let mother = TempDir::new().unwrap();
+        fs::create_dir_all(mother.path().join("jobs")).unwrap();
+        fs::create_dir_all(mother.path().join("events")).unwrap();
+        let prs_dir = TempDir::new().unwrap();
+        let base = Utc::now();
+
+        // The node the PRs hang off gets a recognisable title and the links.
+        let task_b = root.join(".claude/lambert/nodes/demo/demo.task-b.md");
+        let text = fs::read_to_string(&task_b).unwrap();
+        let links: Vec<String> = spec
+            .prs
+            .iter()
+            .map(|(n, _)| format!("\"{}\"", pr_url(*n)))
+            .collect();
+        let mut linked = text.replacen("title: Task B\n", &format!("title: {NODE_TITLE}\n"), 1);
+        if !links.is_empty() {
+            linked = linked.replacen(
+                "parent_id: demo\n",
+                &format!("parent_id: demo\nprs: [{}]\n", links.join(", ")),
+                1,
+            );
+        }
+        fs::write(&task_b, linked).unwrap();
+
+        let mut seeded = Map::new();
+        for (n, seed) in &spec.prs {
+            let (status, fetched) = match seed {
+                Seed::Unseen => continue,
+                Seed::OpenStale => ("open", "2020-01-01T00:00:00Z".to_owned()),
+                Seed::OpenFresh => ("open", base.to_rfc3339()),
+                Seed::Merged => ("merged", base.to_rfc3339()),
+            };
+            seeded.insert(
+                pr_url(*n),
+                json!({
+                    "url": pr_url(*n), "number": n, "repo": "acme/widgets",
+                    "title": format!("Cached title {n}"), "status": status,
+                    "merged_at": null, "updated_at": null, "fetched_at": fetched,
+                }),
+            );
+        }
+        if !seeded.is_empty() {
+            fs::write(
+                prs_dir.path().join("pr-states.json"),
+                Value::Object(seeded).to_string(),
+            )
+            .unwrap();
+        }
+
+        let clock = Arc::new(TestClock(Mutex::new(base)));
+        let engine = Engine::open(EngineConfig {
+            root,
+            state_dir: tree.path().join("state"),
+            clock: clock.clone(),
+            settings: LambertSettings::default(),
+        })
+        .expect("the engine opens");
+        let host = Arc::new(LambertHost::new(
+            engine,
+            spec.availability,
+            JobHistory::new(mother.path()),
+            FingerprintCache::default(),
+            None,
+            PrStateCache::open(prs_dir.path()),
+            spec.api,
+            Arc::new(|| None),
+        ));
+        let (live_tx, live_rx) = watch::channel(vec![]);
+        Rig {
+            tree,
+            mother,
+            prs_dir,
+            clock,
+            host,
+            _live_tx: live_tx,
+            live_rx,
+        }
+    }
+
+    /// Starts the daemon's tasks and lets them begin their timers, so the
+    /// intervals count from now (paused time has not moved).
+    async fn start(&self) {
+        start(Arc::clone(&self.host), self.live_rx.clone());
+        settle().await;
+    }
+
+    fn task_file(&self, id: &str) -> PathBuf {
+        self.tree
+            .path()
+            .join("root/.claude/lambert/nodes/demo")
+            .join(format!("{id}.md"))
+    }
+
+    fn runs_dir(&self) -> PathBuf {
+        self.tree.path().join("state/runs")
+    }
+
+    /// Mother now holds a job in `state` whose plan names `node`.
+    fn add_job(&self, id: &str, state: &str, node: &str) {
+        let record = json!({
+            "id": id, "title": "A job", "repo": "demo", "state": state,
+            "created_at": "2026-12-24T09:00:00Z", "started_at": null,
+            "finished_at": null, "plan_path": format!("/tmp/plans/{id}.md"),
+            "pr_url": null,
+        });
+        fs::write(
+            self.mother.path().join("jobs").join(format!("{id}.json")),
+            record.to_string(),
+        )
+        .unwrap();
+        fs::write(
+            self.mother
+                .path()
+                .join("events")
+                .join(format!("{id}-plan.md")),
+            format!("# A job\n\nNode: {node}\n\nDo the work.\n"),
+        )
+        .unwrap();
+    }
+
+    /// Moves paused time and the engine's clock together.
+    async fn advance(&self, by: Duration) {
+        *self.clock.0.lock().unwrap() += chrono::Duration::from_std(by).unwrap();
+        tokio::time::advance(by).await;
+    }
+
+    /// Every file under the tree copy (root and engine state), by path.
+    fn snapshot(&self) -> BTreeMap<PathBuf, Vec<u8>> {
+        fn walk(dir: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) {
+            for entry in fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                if entry.file_type().unwrap().is_dir() {
+                    walk(&entry.path(), out);
+                } else {
+                    out.insert(entry.path(), fs::read(entry.path()).unwrap());
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        walk(self.tree.path(), &mut out);
+        out
+    }
+
+    fn cached_prs(&self) -> Value {
+        fs::read(self.prs_dir.path().join("pr-states.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_else(|| json!({}))
+    }
+}
+
+/// Lets blocking work that is already under way finish, then returns without
+/// moving paused time (it never awaits a timer).
+async fn settle() {
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Polls `cond` until it holds. Never awaits a timer, so paused time stays put.
+async fn eventually<F, Fut>(what: &str, mut cond: F)
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = bool>,
+{
+    for _ in 0..1000 {
+        if cond().await {
+            return;
+        }
+        tokio::task::yield_now().await;
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("timed out waiting for: {what}");
+}
+
+/// The value of the file's front-matter `status:` line.
+fn file_status(path: &Path) -> String {
+    fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .find_map(|l| l.strip_prefix("status: "))
+        .unwrap_or_else(|| panic!("no status line in {}", path.display()))
+        .trim()
+        .to_string()
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// GitHub, as a wiremock
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// The PR numbers one GraphQL state query asks about.
+fn numbers_asked(request: &Request) -> Vec<u64> {
+    let body: Value = request.body_json().expect("a JSON body");
+    let query = body["query"].as_str().expect("a query");
+    query
+        .lines()
+        .filter_map(|l| l.split("pullRequest(number: ").nth(1))
+        .filter_map(|rest| rest.split(')').next()?.parse().ok())
+        .collect()
+}
+
+/// Answers every PR asked about as open, with a recognisable title.
+struct EveryPrOpen;
+
+impl Respond for EveryPrOpen {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        let mut data = Map::new();
+        data.insert(
+            "rateLimit".into(),
+            json!({"cost": 1, "remaining": 4990, "limit": 5000, "resetAt": "2030-01-01T00:00:00Z"}),
+        );
+        for (i, n) in numbers_asked(request).into_iter().enumerate() {
+            data.insert(
+                format!("p{i}"),
+                json!({"pullRequest": {
+                    "number": n, "title": format!("{PR_TITLE_PREFIX} {n}"),
+                    "state": "OPEN", "merged": false, "mergedAt": null,
+                    "updatedAt": "2026-12-24T10:00:00Z", "url": pr_url(n),
+                }}),
+            );
+        }
+        ResponseTemplate::new(200).set_body_json(json!({ "data": data }))
+    }
+}
+
+/// GitHub answering every state query, except that the first `fail_first`
+/// requests get a 502.
+async fn github(fail_first: u64) -> MockServer {
+    let server = MockServer::start().await;
+    if fail_first > 0 {
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .respond_with(ResponseTemplate::new(502))
+            .up_to_n_times(fail_first)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+    }
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .respond_with(EveryPrOpen)
+        .with_priority(2)
+        .mount(&server)
+        .await;
+    server
+}
+
+fn api_factory(server: &MockServer) -> ApiFactory {
+    let uri = server.uri();
+    Arc::new(move || {
+        Some(Api::new(
+            reqwest::Client::new(),
+            "ghp_test".into(),
+            uri.clone(),
+        ))
+    })
+}
+
+/// Per request GitHub has seen, the PR numbers it asked about.
+async fn asked(server: &MockServer) -> Vec<Vec<u64>> {
+    server
+        .received_requests()
+        .await
+        .expect("request recording is on")
+        .iter()
+        .map(|r| {
+            let mut n = numbers_asked(r);
+            n.sort_unstable();
+            n
+        })
+        .collect()
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Captured logs
+// ═════════════════════════════════════════════════════════════════════════════
+
+#[derive(Clone, Default)]
+struct LogBuf(Arc<Mutex<Vec<u8>>>);
+
+impl io::Write for LogBuf {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl LogBuf {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+    }
+
+    fn warnings(&self) -> usize {
+        self.text().lines().filter(|l| l.contains("WARN")).count()
+    }
+}
+
+/// Captures what the test's own thread logs (the tasks run on it) until the
+/// guard drops.
+fn capture_logs() -> (LogBuf, tracing::subscriber::DefaultGuard) {
+    let buf = LogBuf::default();
+    let writer = buf.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    (buf, tracing::subscriber::set_default(subscriber))
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// NS4-1  the status sync
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// A task whose job arrives after start-up stays `ready` until the first
+/// 60-second tick, then reads `in-progress` in its own file.
+async fn a_job_moves_its_task_on_the_first_sync_tick(job_state: &str) {
+    let rig = Rig::new(Spec::available());
+    rig.start().await;
+    rig.add_job("job-new", job_state, "demo.task-a");
+    assert_eq!(file_status(&rig.task_file("demo.task-a")), "ready");
+
+    rig.advance(Duration::from_secs(59)).await;
+    settle().await;
+    assert_eq!(
+        file_status(&rig.task_file("demo.task-a")),
+        "ready",
+        "nothing is written before the first tick"
+    );
+
+    rig.advance(Duration::from_secs(2)).await;
+    eventually("the task file reads in-progress", || async {
+        file_status(&rig.task_file("demo.task-a")) == "in-progress"
+    })
+    .await;
+    assert_eq!(
+        file_status(&rig.task_file("demo.task-b")),
+        "ready",
+        "a task no job names is left alone"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_queued_job_moves_its_task_to_in_progress_on_the_first_sync_tick() {
+    a_job_moves_its_task_on_the_first_sync_tick("queued").await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_running_job_moves_its_task_to_in_progress_on_the_first_sync_tick() {
+    a_job_moves_its_task_on_the_first_sync_tick("running").await;
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// NS4-2  the pull-request refresher
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// PR 11 never fetched, 12 open and stale, 13 merged, 14 open and fresh.
+fn four_prs(github: &MockServer) -> Spec {
+    Spec {
+        api: Some(api_factory(github)),
+        prs: vec![
+            (11, Seed::Unseen),
+            (12, Seed::OpenStale),
+            (13, Seed::Merged),
+            (14, Seed::OpenFresh),
+        ],
+        ..Spec::available()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_refresher_first_runs_at_thirty_seconds_and_fetches_only_stale_open_prs() {
+    let gh = github(0).await;
+    let rig = Rig::new(four_prs(&gh));
+    rig.start().await;
+
+    rig.advance(Duration::from_secs(29)).await;
+    settle().await;
+    assert!(
+        asked(&gh).await.is_empty(),
+        "nothing is fetched before 30 s"
+    );
+
+    rig.advance(Duration::from_secs(1)).await;
+    eventually("the first refresh", || async {
+        !asked(&gh).await.is_empty()
+    })
+    .await;
+    settle().await;
+    assert_eq!(
+        asked(&gh).await,
+        vec![vec![11, 12]],
+        "only the never-fetched and the stale open PR: not the merged one, not the fresh one"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_refresher_runs_again_every_ten_minutes_after_the_first_run() {
+    // GitHub keeps failing, so the PRs stay stale and every run has something
+    // to fetch: the requests mark the runs.
+    let gh = github(u64::MAX).await;
+    let rig = Rig::new(Spec {
+        api: Some(api_factory(&gh)),
+        prs: vec![(11, Seed::Unseen), (12, Seed::OpenStale)],
+        ..Spec::available()
+    });
+    rig.start().await;
+    let runs = || async { asked(&gh).await.len() };
+
+    rig.advance(Duration::from_secs(29)).await;
+    settle().await;
+    assert_eq!(runs().await, 0, "not before 30 s");
+
+    rig.advance(Duration::from_secs(1)).await;
+    eventually("the run at 30 s", || async { runs().await == 1 }).await;
+
+    rig.advance(Duration::from_secs(10 * 60 - 1)).await;
+    settle().await;
+    assert_eq!(runs().await, 1, "not before ten minutes later");
+
+    rig.advance(Duration::from_secs(1)).await;
+    eventually("the run at 10 min 30 s", || async { runs().await == 2 }).await;
+
+    rig.advance(Duration::from_secs(10 * 60)).await;
+    eventually("the run at 20 min 30 s", || async { runs().await == 3 }).await;
+    settle().await;
+    assert_eq!(runs().await, 3);
+}
+
+/// The refresher against a GitHub that fails its first answer with a 5xx,
+/// with the logs captured; stopped at the end of the second interval.
+struct FailingThenRecovering {
+    rig: Rig,
+    gh: MockServer,
+    logs: LogBuf,
+    warnings_after_failure: usize,
+    requests_after_failure: usize,
+    _guard: tracing::subscriber::DefaultGuard,
+}
+
+async fn a_refresh_that_fails_then_recovers() -> FailingThenRecovering {
+    let (logs, guard) = capture_logs();
+    let gh = github(1).await;
+    let rig = Rig::new(Spec {
+        api: Some(api_factory(&gh)),
+        prs: vec![(11, Seed::Unseen), (12, Seed::OpenStale)],
+        ..Spec::available()
+    });
+    rig.start().await;
+
+    rig.advance(Duration::from_secs(30)).await;
+    eventually("the failing refresh", || async {
+        !asked(&gh).await.is_empty()
+    })
+    .await;
+    settle().await;
+    let warnings_after_failure = logs.warnings();
+    let requests_after_failure = asked(&gh).await.len();
+
+    rig.advance(Duration::from_secs(9 * 60)).await;
+    settle().await;
+    rig.advance(Duration::from_secs(60)).await;
+    eventually("the retry", || async { asked(&gh).await.len() >= 2 }).await;
+    eventually("the states are cached", || async {
+        rig.cached_prs()[pr_url(11)]["status"] == "open"
+    })
+    .await;
+    FailingThenRecovering {
+        rig,
+        gh,
+        logs,
+        warnings_after_failure,
+        requests_after_failure,
+        _guard: guard,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_github_5xx_is_logged_as_a_warning_and_retried_at_the_next_interval() {
+    let run = a_refresh_that_fails_then_recovers().await;
+
+    assert_eq!(run.requests_after_failure, 1, "one attempt at 30 s");
+    assert!(
+        run.warnings_after_failure >= 1,
+        "the failure is logged at warn:\n{}",
+        run.logs.text()
+    );
+    assert_eq!(
+        asked(&run.gh).await,
+        vec![vec![11, 12], vec![11, 12]],
+        "the same PRs are asked for again at the next interval, and no sooner"
+    );
+    let kept = run.rig.cached_prs();
+    assert_eq!(kept[pr_url(12)]["status"], "open", "{kept}");
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// NS4-3  runs left over from a previous daemon
+// ═════════════════════════════════════════════════════════════════════════════
+
+fn run_record(id: &str, state: FrameRunState) -> RunRecord {
+    let started = "2026-12-24T09:00:00Z".parse().unwrap();
+    let mut r = RunRecord::new(id, "demo", "demo", started, "a previous daemon");
+    r.state = state;
+    r
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_run_left_running_by_a_previous_daemon_is_failed_as_daemon_restarted() {
+    let rig = Rig::new(Spec::available());
+    let store = RunStore::open(rig.runs_dir());
+    store
+        .save(&run_record("run-left", FrameRunState::Running))
+        .unwrap();
+    store
+        .save(&run_record("run-done", FrameRunState::Applied))
+        .unwrap();
+
+    rig.start().await;
+
+    let fresh = RunStore::open(rig.runs_dir());
+    let left = fresh.load("run-left").unwrap().expect("the record is kept");
+    assert_eq!(left.state, FrameRunState::Failed);
+    assert_eq!(left.failure.as_deref(), Some("daemon_restarted"));
+    assert!(left.finished_at.is_some(), "it is marked finished");
+    let done = fresh.load("run-done").unwrap().unwrap();
+    assert_eq!(
+        done.state,
+        FrameRunState::Applied,
+        "a finished run is not touched"
+    );
+    assert_eq!(done.failure, None);
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// NS4-4  a host that does not serve the tree starts nothing
+// ═════════════════════════════════════════════════════════════════════════════
+
+#[tokio::test(start_paused = true)]
+async fn a_host_that_does_not_serve_the_tree_runs_no_background_work() {
+    let gh = github(0).await;
+    let detail = "the plan tree lives on mac-studio.local";
+    let rig = Rig::new(Spec {
+        availability: Availability::NotOnThisHost {
+            detail: detail.to_owned(),
+        },
+        ..four_prs(&gh)
+    });
+    // The same setup that makes an available host write and fetch.
+    rig.add_job("job-new", "queued", "demo.task-a");
+    let before = rig.snapshot();
+
+    rig.start().await;
+    for _ in 0..5 {
+        rig.advance(Duration::from_secs(60)).await;
+        settle().await;
+    }
+
+    assert_eq!(rig.snapshot(), before, "no file under the tree changed");
+    assert_eq!(file_status(&rig.task_file("demo.task-a")), "ready");
+    assert!(asked(&gh).await.is_empty(), "GitHub was never contacted");
+    assert_eq!(
+        rig.host.check(),
+        Err(json!({"error": "not_on_this_host", "detail": detail}))
+    );
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// NS4-5  logs carry counts and errors, never titles or urls
+// ═════════════════════════════════════════════════════════════════════════════
+
+#[tokio::test(start_paused = true)]
+async fn logs_across_a_failed_and_a_successful_refresh_name_no_pr_url_pr_title_or_node_title() {
+    let run = a_refresh_that_fails_then_recovers().await;
+    // The node it all hangs off was read on the sync ticks in between.
+    assert_eq!(
+        file_status(&run.rig.task_file("demo.task-b")),
+        "ready",
+        "the tree was readable throughout"
+    );
+
+    let logs = run.logs.text();
+
+    assert!(logs.contains("WARN"), "the failure was logged:\n{logs}");
+    assert!(logs.contains("INFO"), "the success was logged:\n{logs}");
+    for secret in [
+        "github.com",
+        "acme/widgets",
+        "/pull/",
+        PR_TITLE_PREFIX,
+        "Cached title",
+        NODE_TITLE,
+        "Demo widget line",
+    ] {
+        assert!(
+            !logs.contains(secret),
+            "{secret:?} leaked into the logs:\n{logs}"
+        );
+    }
+}
