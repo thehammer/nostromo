@@ -2386,3 +2386,61 @@ async fn a_message_whose_echo_the_cli_never_sent_does_not_take_the_turns_of_the_
     );
     mgr.stop("l");
 }
+
+// ── lambert-frame notices (Lambert NF1) ───────────────────────────────────────
+
+fn lambert_frame_msg(run: &str) -> String {
+    format!(
+        "<nostromo-lambert-frame run_id=\"{run}\" node_id=\"n-1\" state=\"proposed\" questions=\"0\"/>\nLambert frame run finished. Call lambert.get with node n-1 and include_context: true."
+    )
+}
+
+fn lambert_frame_key(tag: &str, run: &str) -> String {
+    format!("{LAMBERT_FRAME_KEY_PREFIX}{tag}#{run}")
+}
+
+#[tokio::test]
+async fn a_lambert_frame_notice_is_its_own_class_coalescing_only_with_its_own_kind() {
+    let mut mgr = busy_session("lf");
+    let job = notice_msg("j-1", "<<N1>>");
+    let frame1 = lambert_frame_msg("run-1");
+    mgr.inject_notice("lf", &notice_key("lf", 1), &job, &job)
+        .unwrap();
+
+    // It does not replace a waiting job notice.
+    assert_eq!(
+        mgr.inject_notice("lf", &lambert_frame_key("lf", "run-1"), &frame1, &frame1)
+            .unwrap(),
+        NoticeDelivery::Queued,
+        "a lambert-frame notice never replaces another kind's"
+    );
+    assert_eq!(queued(&mgr, "lf"), vec![job.clone(), frame1.clone()]);
+
+    // A second one replaces the first, in its place, and leaves the job notice be.
+    let frame2 = format!("{frame1}\n\n{}", lambert_frame_msg("run-2"));
+    assert_eq!(
+        mgr.inject_notice(
+            "lf",
+            &lambert_frame_key("lf", "run-2"),
+            &frame2,
+            &lambert_frame_msg("run-2")
+        )
+        .unwrap(),
+        NoticeDelivery::Replaced
+    );
+    assert_eq!(queued(&mgr, "lf"), vec![job, frame2.clone()]);
+
+    // And a job notice does not replace the waiting lambert-frame one.
+    let job2 = notice_msg("j-2", "<<N2>>");
+    assert_eq!(
+        mgr.inject_notice("lf", &notice_key("lf", 2), &job2, &job2)
+            .unwrap(),
+        NoticeDelivery::Replaced,
+        "the job notice replaces the job notice"
+    );
+    let items = queued(&mgr, "lf");
+    assert_eq!(items.len(), 2, "{items:#?}");
+    assert!(items[0].contains("<<N2>>"), "{items:#?}");
+    assert_eq!(items[1], frame2);
+    mgr.stop("lf");
+}

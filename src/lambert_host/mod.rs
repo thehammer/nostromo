@@ -26,6 +26,8 @@
 
 pub mod caller;
 pub mod cli;
+pub mod notifier;
+pub mod runner;
 pub mod sources;
 pub mod tasks;
 
