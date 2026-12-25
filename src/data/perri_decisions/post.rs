@@ -553,13 +553,18 @@ fn answer_of_review_state(state: &str) -> Answer {
     }
 }
 
-/// The own review on `head` submitted since `since`, if any.
+/// The own review on `head` submitted since `since`, if any. GitHub stamps
+/// `submitted_at` in whole seconds, so `since` is taken to the start of its
+/// second: a review posted within a second of the decision counts (erring
+/// toward "already on GitHub", the side that never posts twice).
 fn own_review_on_head<'a>(
     reviews: &'a [RawReview],
     me: &str,
     head: &str,
     since: DateTime<Utc>,
 ) -> Option<&'a RawReview> {
+    use chrono::Timelike;
+    let since = since.with_nanosecond(0).unwrap_or(since);
     reviews.iter().find(|r| {
         r.user
             .as_ref()

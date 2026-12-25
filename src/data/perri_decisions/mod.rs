@@ -27,7 +27,7 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 
 use crate::data::authored_prs::snapshot::valid_repo;
-use crate::data::authored_prs::verdicts::{is_full_sha, plain_text};
+use crate::data::authored_prs::verdicts::is_full_sha;
 use crate::data::perri_queue::CiState;
 
 /// The MCP `pty_id` of the hidden Perri run session (job 2 adds the session).
@@ -592,17 +592,20 @@ pub fn valid_comment_path(p: &str) -> bool {
     !p.is_empty()
         && p.chars().count() <= MAX_PATH
         && !p.starts_with('/')
-        && plain_text(p, usize::MAX) == p
+        && !p.chars().any(crate::data::work::untrusted::is_invisible)
         && p.split('/').all(|seg| !seg.is_empty() && seg != "..")
 }
 
 /// Text with no control character but newline, carriage return and tab, and
-/// no invisible or format character (bidi overrides, zero-width characters):
-/// what the Mac shows is then what readers of the posted review see.
+/// no invisible, format or blank-rendering character (bidi overrides,
+/// zero-width characters, fillers, variation selectors, tags: the work
+/// sources' `is_invisible` list), so what the Mac shows is what readers of the
+/// posted review see. The zero-width joiner and the emoji presentation
+/// selector (U+200D, U+FE0F) stay: they only join or style emoji.
 pub fn visible_text(s: &str) -> bool {
-    let mut buf = [0u8; 4];
     s.chars().all(|c| {
-        matches!(c, '\n' | '\r' | '\t') || !plain_text(c.encode_utf8(&mut buf), 1).is_empty()
+        matches!(c, '\n' | '\r' | '\t' | '\u{200D}' | '\u{FE0F}')
+            || !crate::data::work::untrusted::is_invisible(c)
     })
 }
 
@@ -788,8 +791,11 @@ mod tests {
 
     #[test]
     fn review_text_keeps_newlines_and_tabs_but_no_hidden_characters() {
-        assert!(visible_text("line one\n\tline two\r\n- ünïcode ✓"));
-        for bad in ["a\u{202E}b", "a\u{200B}b", "a\u{0007}b", "a\u{FEFF}"] {
+        assert!(visible_text("line one\n\tline two\r\n- ünïcode ✓ ⚠\u{FE0F} 👩\u{200D}💻"));
+        for bad in [
+            "a\u{202E}b", "a\u{200B}b", "a\u{0007}b", "a\u{FEFF}", "a\u{E0100}", "a\u{FE01}",
+            "a\u{3164}", "a\u{034F}", "a\u{2800}", "a\u{E0041}",
+        ] {
             assert!(!visible_text(bad), "{bad:?}");
         }
         let draft = |body: &str| ReviewDraft {
