@@ -262,6 +262,11 @@ pub struct McpSharedState {
     /// reports it as `env_access_watcher`: closed words only).
     pub env_watcher: Option<EnvWatcherStatusSource>,
 
+    /// The plan tree (Lambert) this daemon serves. `None` everywhere but a
+    /// primary `nostromd` that wired it, so every `lambert.*` tool answers
+    /// `not_on_this_host` (`requires nostromd`). The daemon wiring is NS4.
+    pub lambert: Option<Arc<crate::lambert_host::LambertHost>>,
+
     /// Where `mother.enqueue_job` records each job's plan file (Lambert's link
     /// source). `None` outside the daemon, so tests never write to `~/.nostromo`.
     pub plan_sources: Option<Arc<crate::mother::plan_sources::PlanSourceLedger>>,
@@ -390,6 +395,7 @@ impl McpSharedState {
             device_hub: None,
             client_diag: None,
             env_watcher: None,
+            lambert: None,
             plan_sources: None,
             perri_pr_rx,
             perri_pr_tx: None,

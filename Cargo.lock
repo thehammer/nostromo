@@ -1344,7 +1344,7 @@ dependencies = [
 [[package]]
 name = "lambert-core"
 version = "0.1.0"
-source = "git+https://github.com/thehammer/lambert?rev=3ebf9bd3d81d297d0b70e8606b1bcc22d813a2d3#3ebf9bd3d81d297d0b70e8606b1bcc22d813a2d3"
+source = "git+https://github.com/thehammer/lambert?rev=225667501a579ece5fd11c1be33649432e696438#225667501a579ece5fd11c1be33649432e696438"
 dependencies = [
  "async-trait",
  "chrono",
@@ -1352,6 +1352,7 @@ dependencies = [
  "futures",
  "serde",
  "serde_json",
+ "serde_path_to_error",
  "serde_yaml",
  "sha2",
  "uuid",

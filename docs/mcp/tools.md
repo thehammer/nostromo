@@ -1905,3 +1905,53 @@ daemon restarts.
 snapshot: check it before trusting a verdict. A snapshot with fewer than 10 keystrokes says nothing about typing
 (`composer: "insufficient"`). On a daemon with no device hub (a satellite) the tool returns `"devices": []` and a note
 that diagnostics are kept on the primary. The verdict thresholds are in `docs/client-diagnostics.md`.
+
+## Lambert
+
+Lambert is the plan tree: every PRD is a root node, child nodes are markdown files under
+`.claude/lambert/nodes/<root_id>/`, statuses follow Mother jobs and roll up, and `lambert.list` is the operator's board.
+Its logic lives in the `lambert-core` crate (`github.com/thehammer/lambert`, pinned by `rev` in `Cargo.toml`); Nostromo's
+handlers only check, guard and call `lambert_core::ops` (`src/mcp/tools/lambert_tools.rs`, and `lambert_frame.rs` for the
+two framer tools). The tool names, descriptions and input schemas come straight from `ops::descriptors()`, so the schema
+a client reads from `tools/list` is the crate's. A client sees them as `mcp__nostromo__lambert_list` and so on.
+
+Every call runs in this order: **availability, write guard, the operation**.
+
+- **Availability.** Only the primary `nostromd` serves the tree. Anywhere else (no daemon, a satellite, a primary with no
+  `docs/prds` or `.claude/prds` under the lambert root) every tool answers `{ "error": "not_on_this_host", "detail" }`.
+  The detail is `requires nostromd` outside the daemon, `the plan tree lives on <primary host>` on a satellite.
+- **Write guard.** A Mother job's own session may read the tree but never write it. The daemon decides by process
+  ancestry: a caller with a `mother-run-job` process above it is a worker. The guard fails closed: an unknown pid, an
+  unreadable process table or an ancestry that cannot be walked refuses too, with `{ "error": "not_permitted", "detail" }`.
+  It applies to `lambert.node_create`, `node_update`, `node_link`, `node_unlink`, `resolve`, `frame`, and to
+  `backfill` only when the call carries `apply` or `undo` (`backfill {}` proposes and is a read). It runs before the
+  operation checks its arguments.
+- **A network-steered session** is neither offered nor allowed any `lambert.*` tool (withheld like `fred.`, `teri.`,
+  `mother.` and `huey.`).
+
+Operation failures are `{ "error": <code>, "detail": <text>, ...extra }`. Codes shared by the tools: `invalid_args`
+(unknown or mistyped argument, missing required one), `not_found` (an unknown node id; carries `closest` when there is a
+near match), `duplicate_node_id` (with `paths`), `write_conflict` (a file changed on disk; re-read and retry),
+`io_error`. A later crate version may add codes; the crate is the authority.
+
+| Tool | Writes? | Input | Output |
+|---|---|---|---|
+| `lambert.list` | no | `{ status?, grain?, tag?, priority?, blocked_on_operator?, include_closed?, depth?, flat? }` | The board: open root nodes (children only with `depth`, or all nodes with `flat`), and `unregistered` PRDs that have no front matter. Never touches the network. |
+| `lambert.get` | no | `{ node_id, include_context?, include_body?, depth? }` | One node with its computed status, links and children, and the `path` of its file. Before answering, the pull requests linked in the node's subtree are refreshed from GitHub within 5 seconds; on a timeout, a failure or no GitHub token it answers from the cached states. `not_found` names the closest id. |
+| `lambert.node_create` | yes | `{ parent_id?, node_id?, title?, grain?, body?, approach?, done_when?, after?, ..., path?, status?, priority?, tags? }` | Creates a child under `parent_id`, or a root at `path`. |
+| `lambert.node_update` | yes | `{ node_id, title?, grain?, status?, after?, blocked_on?, ..., reason?, force? }` | Changes fields of a node. A status move the tree computes needs a `reason` or `force`. |
+| `lambert.node_link` | yes | `{ node_id, mother_job?, pr?, plan_doc? }` | Links a node to a Mother job, a pull request or a plan document. |
+| `lambert.node_unlink` | yes | `{ node_id, mother_job?, pr?, plan_doc? }` | Removes such a link. |
+| `lambert.register` | no | `{ path }` | Answers like `lambert.get` for the node in a markdown file the tree already reads; `not_covered` (a folder Lambert does not read), `not_found` (no such file or node), `front_matter_invalid` (lists every fault). |
+| `lambert.backfill` | with `apply` or `undo` | `{ apply?, overrides?, undo?, open_phrases? }` | Proposes (no `apply`, no `undo`), applies or undoes the backfill of nodes from existing plans. |
+| `lambert.frame` | yes | `{ node_id, depth?, apply?, apply_immediately? }` | Frames a node into children with the host's framer. Asynchronous. |
+| `lambert.conflicts` | no | `{ node_id }` | A goal's conflicts among its children: shared files, interfaces and semantic overlaps. |
+| `lambert.resolve` | yes | `{ node_id, between?, kind?, conflict?, first?, reason?, detail?, new_node? }` | Resolves a conflict by ordering, merging, a resolution node, acceptance or a recorded semantic note. |
+| `lambert.lineage` | no | `{ node_id, expand? }` | The session lineage of a node, from the node up to the root. `session_not_found` when a session log is missing (answered with the entries that remain). |
+| `lambert.session_log` | no | `{ session_id, event_types?, from_index? }` | Events of one session's log: `{ session_id, event_count, events }`. `session_not_found`, `store_unavailable`. |
+| `lambert.summarize_lineage` | no | `{ node_id, through_event? }` | Summarizes a node's lineage up to an event. Asynchronous. |
+
+**Pending.** `lambert.frame` and `lambert.summarize_lineage` need the host's framer (NF2): after the availability check
+(and, for `frame`, the write guard) they answer `{ "error": "not_supported", "detail": "lands with NF2" }`. A write tool
+whose operation has not landed in the pinned `lambert-core` answers `{ "error": "not_implemented", "detail": "lands
+with <slice>" }` after the guard; the daemon needs no change when it does, only a `rev` bump.
