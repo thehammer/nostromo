@@ -1160,6 +1160,11 @@ pub fn classify_server_msg(msg: &ServerMsg) -> ServerClass<'_> {
         ServerMsg::DeviceApprovalsState { .. } | ServerMsg::DeviceDecisionsState { .. } => {
             ServerClass::LocalOnly
         }
+        // Perri's review decisions, drafts and all: the operator app's alone
+        // (job 4 adds a separate, capped device projection).
+        ServerMsg::PerriDecisions { .. } | ServerMsg::PerriDecisionAnswerResult { .. } => {
+            ServerClass::LocalOnly
+        }
         // Client diagnostics: the result goes to the one paired phone that
         // reported, the response to the local asker; neither is ever broadcast
         // or uplinked.
@@ -2086,6 +2091,9 @@ pub fn network_policy(msg: &ClientMsg) -> NetworkPolicy {
         // The "Decisions from devices" switch: the same.
         | ClientMsg::DeviceDecisionsSet { .. }
         | ClientMsg::DeviceDecisionsGet { .. }
+        // Perri's review decisions: the operator app's alone.
+        | ClientMsg::PerriDecisionsGet { .. }
+        | ClientMsg::PerriDecisionAnswer { .. }
         // Device sharing: the operator app's alone; no network peer may ask or change it.
         | ClientMsg::DeviceSharingGet { .. }
         | ClientMsg::DeviceSharingSet { .. }
@@ -2201,6 +2209,9 @@ pub fn targets_sensitive_session(msg: &ClientMsg, tags: &SensitiveTags) -> bool 
         | ClientMsg::DeviceApprovalsGet { .. }
         | ClientMsg::DeviceDecisionsSet { .. }
         | ClientMsg::DeviceDecisionsGet { .. }
+        // Perri's review decisions: the operator app's alone.
+        | ClientMsg::PerriDecisionsGet { .. }
+        | ClientMsg::PerriDecisionAnswer { .. }
         | ClientMsg::DeviceSharingGet { .. }
         | ClientMsg::DeviceSharingSet { .. }
         | ClientMsg::SessionSharingSet { .. }
@@ -4513,6 +4524,15 @@ mod tests {
             ClientMsg::DeviceDecisionsGet {
                 request_id: "r".into(),
             },
+            ClientMsg::PerriDecisionsGet {
+                request_id: "r".into(),
+            },
+            ClientMsg::PerriDecisionAnswer {
+                request_id: "r".into(),
+                decision_id: "d".repeat(22),
+                answer: crate::data::perri_decisions::Answer::Approve,
+                operator_nonce: None,
+            },
             ClientMsg::FocusDeviceSendSet {
                 request_id: "r".into(),
                 tag: "t".into(),
@@ -4856,7 +4876,7 @@ mod tests {
     /// number, bump this, and add a fixture to `every_client_msg()`; the test below fails
     /// otherwise, so a verb can't be added to the Allowed arm of `network_policy` without the
     /// fixture list (and so the exactness test) covering it.
-    const CLIENT_MSG_VARIANTS: usize = 165;
+    const CLIENT_MSG_VARIANTS: usize = 167;
 
     /// Wildcard-free: a new `ClientMsg` variant does not compile until it gets an ordinal.
     fn ordinal(msg: &ClientMsg) -> usize {
@@ -5029,6 +5049,8 @@ mod tests {
             ClientMsg::DeviceTvProfile { .. } => 162,
             ClientMsg::ClientDiagnosticsReport { .. } => 163,
             ClientMsg::ClientDiagnosticsGet { .. } => 164,
+            ClientMsg::PerriDecisionsGet { .. } => 165,
+            ClientMsg::PerriDecisionAnswer { .. } => 166,
         }
     }
 

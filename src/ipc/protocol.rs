@@ -1392,6 +1392,12 @@ pub const FEATURE_DEVICE_APPROVALS: &str = "device_approvals_v1";
 /// Mac app only; `docs/device-decisions.md`). Advertised to local peers only.
 pub const FEATURE_DEVICE_DECISIONS: &str = "device_decisions_v1";
 
+/// The daemon takes `perri_decisions_get` / `perri_decision_answer` and sends
+/// `perri_decisions` / `perri_decision_answer_result`: Perri's review decisions
+/// (verified Mac app only; `docs/perri-decisions.md`). Advertised to local
+/// peers only.
+pub const FEATURE_PERRI_DECISIONS: &str = "perri_decisions_v1";
+
 /// The primary answers a decision of its own sessions for an accepted Act
 /// iPhone or iPad (`device_act_decide` with `host` = `Welcome.host`) and tells
 /// each device whether it may (`decision_request.you_may_answer`). The phone
@@ -3788,6 +3794,21 @@ pub enum ClientMsg {
     DeviceDecisionsGet {
         request_id: String,
     },
+    /// Ask for Perri's review decisions (operator app only; `docs/perri-decisions.md`).
+    /// Answered `PerriDecisions`; the connection then follows the list.
+    PerriDecisionsGet {
+        request_id: String,
+    },
+    /// Answer one of Perri's review decisions (operator app only, with the
+    /// connection's nonce). Answered `PerriDecisionAnswerResult`; the posting
+    /// outcome arrives as the decision's new state in `PerriDecisions`.
+    PerriDecisionAnswer {
+        request_id: String,
+        decision_id: String,
+        answer: crate::data::perri_decisions::Answer,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operator_nonce: Option<String>,
+    },
     /// The Mac switches device messages on or off for focus `tag` (operator
     /// app only, with the connection's nonce). Answered `FocusDeviceGates`.
     FocusDeviceSendSet {
@@ -6039,6 +6060,23 @@ pub enum ServerMsg {
         enabled: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<DeviceDecisionsError>,
+    },
+    /// Perri's review decisions, to the operator app: the whole local list
+    /// (open, posting, left, and the last 24 h of ended ones), each draft's
+    /// full text included. In reply to `perri_decisions_get` (with its
+    /// `request_id`) and sent to the operator-app connections that follow it on
+    /// every change. `LocalOnly`: never to a network peer, an uplink or the
+    /// push engine.
+    PerriDecisions {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        decisions: Vec<crate::data::perri_decisions::PerriDecisionWire>,
+    },
+    /// The answer to `perri_decision_answer`. `LocalOnly`.
+    PerriDecisionAnswerResult {
+        request_id: String,
+        decision_id: String,
+        result: crate::data::perri_decisions::AnswerResult,
     },
     /// A satellite to its local operator app: the devices (by name) that
     /// are attached to focus `tag` and accepted here. `LocalOnly`; display only.

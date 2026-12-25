@@ -28,6 +28,7 @@ pub mod http_backoff;
 pub mod keep_awake;
 pub mod perri_activity;
 pub mod perri_curation;
+pub mod perri_decisions;
 pub mod perri_current_pr;
 pub mod perri_pr;
 pub mod perri_pr_native;

@@ -5838,6 +5838,8 @@ fn handle_client_msg(
         | ClientMsg::DeviceApprovalsGet { .. }
         | ClientMsg::DeviceDecisionsSet { .. }
         | ClientMsg::DeviceDecisionsGet { .. }
+        | ClientMsg::PerriDecisionsGet { .. }
+        | ClientMsg::PerriDecisionAnswer { .. }
         | ClientMsg::DeviceSharingGet { .. }
         | ClientMsg::DeviceSharingSet { .. }
         | ClientMsg::SessionSharingSet { .. }
@@ -8588,6 +8590,8 @@ pub(super) fn message_matches_topics(msg: &ServerMsg, topics: &[Topic]) -> bool 
         | ServerMsg::DeviceActivity { .. }
         | ServerMsg::DeviceApprovalsState { .. }
         | ServerMsg::DeviceDecisionsState { .. }
+        | ServerMsg::PerriDecisions { .. }
+        | ServerMsg::PerriDecisionAnswerResult { .. }
         | ServerMsg::PairOffer { .. }
         | ServerMsg::Paired { .. }
         | ServerMsg::PairRefused { .. }

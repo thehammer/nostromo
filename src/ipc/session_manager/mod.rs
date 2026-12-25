@@ -872,6 +872,8 @@ pub struct SessionManager {
     authored_prs: Option<Arc<crate::data::authored_prs::DemandBoard>>,
     /// The hand-off verbs of that list (tell, start, link); `None` until wired.
     authored_pr_actions: Option<Arc<crate::data::authored_prs::AuthoredPrActions>>,
+    /// Perri's review decisions and their posting engine; `None` until wired.
+    perri_decisions: Option<Arc<crate::data::perri_decisions::Engine>>,
     /// The Perri queue's manual states (defer, ignore, hold); `None` unless
     /// Perri's queue runs here.
     perri_queue_handle: Option<crate::data::perri_curation::handle::HiddenStoreHandle>,
@@ -996,6 +998,7 @@ impl SessionManager {
             keep_awake: None,
             authored_prs: None,
             authored_pr_actions: None,
+            perri_decisions: None,
             perri_queue_handle: None,
             activity: ActivityBook::default(),
             commands: slash_commands::CommandBook::default(),
@@ -3334,6 +3337,19 @@ impl SessionManager {
     /// The hand-off verbs, when wired.
     pub fn authored_pr_actions(&self) -> Option<Arc<crate::data::authored_prs::AuthoredPrActions>> {
         self.authored_pr_actions.clone()
+    }
+
+    /// Wire Perri's review decisions (advertised as `perri_decisions_v1`).
+    pub fn configure_perri_decisions(
+        &mut self,
+        engine: Arc<crate::data::perri_decisions::Engine>,
+    ) {
+        self.perri_decisions = Some(engine);
+    }
+
+    /// Perri's review decisions and their posting engine, when wired.
+    pub fn perri_decisions(&self) -> Option<Arc<crate::data::perri_decisions::Engine>> {
+        self.perri_decisions.clone()
     }
 
     /// Route the Perri queue's manual-state verbs to the queue source.
