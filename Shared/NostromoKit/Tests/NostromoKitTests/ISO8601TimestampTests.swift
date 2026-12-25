@@ -62,10 +62,19 @@ final class ISO8601TimestampTests: XCTestCase {
         "",
         "garbage",
         "2026-13-45T99:99:99Z",
-        " 2026-05-30T09:30:56Z",
-        "2026-05-30T09:30:56Z ",
     ]
-    private var table: [String] { validRows + invalidRows }
+    /// Whitespace-padded rows. The OS's `ISO8601DateFormatter` decides whether these parse; the point
+    /// here is only that the answer is unchanged by `ISO8601Timestamp`, same as the old per-call code.
+    private let tolerantRows: [(padded: String, unpadded: String)] = [
+        (" 2026-05-30T09:30:56Z", "2026-05-30T09:30:56Z"),
+        ("2026-05-30T09:30:56Z ", "2026-05-30T09:30:56Z"),
+    ]
+    /// Odd-but-plausible shapes. Again the OS decides; we assert parity with the old code, not an answer.
+    private let oddRows: [String] = [
+        "2026-05-30T04:30:56-0500",
+        "2026-05-30t09:30:56z",
+    ]
+    private var table: [String] { validRows + invalidRows + tolerantRows.map(\.padded) + oddRows }
 
     // MARK: - Same answers as the old code
 
@@ -86,6 +95,18 @@ final class ISO8601TimestampTests: XCTestCase {
         }
         for text in invalidRows {
             XCTAssertNil(ISO8601Timestamp.parse(text), text.debugDescription)
+        }
+    }
+
+    func testWhitespacePaddedAndOddRowsMatchEachOldReferenceShape() {
+        for text in tolerantRows.map(\.padded) + oddRows {
+            let parsed = ISO8601Timestamp.parse(text)
+            XCTAssertEqual(parsed, referenceFractionalFirst(text), text.debugDescription)
+            XCTAssertEqual(parsed, referenceBasicFirst(text), text.debugDescription)
+            XCTAssertEqual(parsed, referenceDefaultFirst(text), text.debugDescription)
+        }
+        for row in tolerantRows {
+            XCTAssertEqual(ISO8601Timestamp.parse(row.padded), ISO8601Timestamp.parse(row.unpadded), row.padded.debugDescription)
         }
     }
 
