@@ -30,6 +30,9 @@ struct TurnCard: View {
     /// Hosted chat only: the Focus reading of `hostedItems` (the Mac's Focus rule, from the Kit). Nil
     /// draws every item as today (All activity).
     var readingRows: [ChatReading.Row]? = nil
+    /// Hosted chat only: this turn's place in a run of Mother notices (`NoticeRuns`). The last turn of a
+    /// run draws the one card for all of it; a plain turn draws its own card.
+    var noticeRole: NoticeRuns.Role = .plain
 
     /// Which tool rows are expanded (view-local, default collapsed; keyed by `tool_use_id`).
     @State private var expanded: Set<String> = []
@@ -47,7 +50,11 @@ struct TurnCard: View {
             // device is always a message.
             switch TurnUserSlot.of(turn) {
             case .marker(let marker, let leftover):
-                InjectedMarkerRow(marker: marker, isExpanded: expandedBinding("marker"))
+                if let card = WakeMarkerText.motherCard(for: turn, role: noticeRole) {
+                    MotherEventCard(card: card, selectable: readsSafe, isExpanded: expandedBinding("marker"))
+                } else {
+                    InjectedMarkerRow(marker: marker, isExpanded: expandedBinding("marker"))
+                }
                 if let leftover {
                     // Text the agent received that the marker does not explain: shown, never hidden.
                     HStack {
@@ -369,6 +376,104 @@ struct HostedSubagentRowView: View {
         .padding(.vertical, 5)
         .background(Color.secondary.opacity(0.1))
         .clipShape(RoundedRectangle(cornerRadius: 8))
+    }
+}
+
+// MARK: - MotherEventCard
+
+/// A Mother job notice, drawn as an event card (never a user bubble): an icon and tint from the job's
+/// state, the one-line headline the Kit built (title, state, cost, PR), "N updates" when it stands for a
+/// run, and a tap to open the detail lines and the text the agent received. Every string is drawn
+/// literally; the raw text is selectable only when `selectable` (`readsSafe`). The only tap target is the header.
+struct MotherEventCard: View {
+    let card: MotherNoticeCard
+    /// The raw text may be selected (the reader's reads are safe).
+    let selectable: Bool
+    @Binding var isExpanded: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Button { isExpanded.toggle() } label: { header }
+                .buttonStyle(.plain)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(card.accessibilityLabel)
+                .accessibilityHint(isExpanded ? HostedChatCopy.showLess : HostedChatCopy.showMore)
+            if isExpanded {
+                ForEach(Array(card.detailLines.enumerated()), id: \.offset) { _, line in
+                    Text(verbatim: line)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                rawText
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(tint.opacity(0.10))
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+    }
+
+    private var header: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Image(systemName: symbol)
+                .foregroundStyle(tint)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(verbatim: "MOTHER")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Text(verbatim: card.headline)
+                    .font(.subheadline)
+                    .lineLimit(2)
+                if card.updateCount > 1 {
+                    Text(verbatim: "\(card.updateCount) updates")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            Spacer(minLength: 0)
+            Text(verbatim: isExpanded ? HostedChatCopy.showLess : HostedChatCopy.showMore)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+        .contentShape(Rectangle())
+    }
+
+    @ViewBuilder private var rawText: some View {
+        if selectable {
+            Text(verbatim: card.rawText)
+                .font(.caption2.monospaced())
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+        } else {
+            Text(verbatim: card.rawText)
+                .font(.caption2.monospaced())
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private var symbol: String {
+        switch card.style {
+        case .succeeded: return "checkmark.circle.fill"
+        case .failed:    return "xmark.octagon.fill"
+        case .attention: return "exclamationmark.bubble.fill"
+        case .running:   return "arrow.triangle.2.circlepath"
+        case .cancelled: return "slash.circle"
+        case .neutral:   return "bell.fill"
+        }
+    }
+
+    private var tint: Color {
+        switch card.style {
+        case .succeeded: return .green
+        case .failed:    return .red
+        case .attention: return .orange
+        case .running:   return .blue
+        case .cancelled: return .gray
+        case .neutral:   return .secondary
+        }
     }
 }
 

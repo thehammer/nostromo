@@ -11,6 +11,10 @@ operator's bubble. The Kit decides (`TurnUserSlot.of`); these rules pin what the
   * text_sniffing_violations   -- neither file looks at text to decide marker vs message;
   * marker_row_violations      -- `InjectedMarkerRow` draws literal text and is inert (expand/collapse
     is its only tap target);
+  * mother_card_violations     -- `MotherEventCard` (a Mother notice's event card) draws literal text,
+    selects only under `if selectable`, and has no other tap target than its header button; the marker
+    case reaches it only through the Kit (`WakeMarkerText.motherCard(for:`), never by reading the origin
+    or the turn's text;
   * off_limits_violations      -- the approval cards, the chat view, the outgoing row and the Act files
     do not mention the new names;
   * kit_purity_violations      -- the Kit rule imports no UI, network or defaults.
@@ -202,6 +206,37 @@ def marker_row_violations(source):
     return out
 
 
+MOTHER_CARD_BANNED = ("AttributedString", "Link(", "openURL", "ReplyMarkdown", "onTapGesture",
+                      "contextMenu", ".sheet", ".popover", "UIPasteboard")
+
+
+def mother_card_violations(source):
+    code = code_of(source)
+    body = struct_body(code, "MotherEventCard")
+    if body is None:
+        return ["no struct MotherEventCard"]
+    out = []
+    for m in re.finditer(r"\bText\(", body):
+        if not body.startswith("Text(verbatim:", m.start()):
+            out.append("a Text( in MotherEventCard is not Text(verbatim:")
+    for needle in MOTHER_CARD_BANNED:
+        if needle in body:
+            out.append("MotherEventCard must not contain %s" % needle)
+    if body.count("Button {") != 1:
+        out.append("MotherEventCard must have exactly one Button (its header)")
+    for m in re.finditer(r"\.textSelection\(", body):
+        before = body[:m.start()]
+        guard = before.rfind("if selectable {")
+        if guard < 0 or balanced(body, before.index("{", guard)) < m.start():
+            out.append("MotherEventCard selects text outside `if selectable`")
+    card = struct_body(code, "TurnCard") or ""
+    if "WakeMarkerText.motherCard(for: turn" not in card:
+        out.append("TurnCard must ask the Kit for the Mother card (WakeMarkerText.motherCard(for: turn)")
+    if "MotherEventCard(card: card, selectable: readsSafe" not in card:
+        out.append("TurnCard must pass readsSafe as the card's `selectable`")
+    return out
+
+
 def off_limits_violations(name, source):
     return ["%s mentions %s" % (name, n) for n in ("TurnUserSlot", "InjectedMarkerRow") if n in source]
 
@@ -245,6 +280,9 @@ class RealTreeTests(unittest.TestCase):
 
     def test_marker_row_is_literal_and_inert(self):
         self.assertEqual(marker_row_violations(_read(BLOCKS)), [])
+
+    def test_mother_card_is_literal_and_selects_only_when_reads_are_safe(self):
+        self.assertEqual(mother_card_violations(_read(BLOCKS)), [])
 
     def test_off_limits_files_stay_out(self):
         files = OFF_LIMITS + _act_files()
@@ -346,6 +384,38 @@ class MarkerRowBitesTests(unittest.TestCase):
             bad = _mutate(real, "        .contentShape(Rectangle())\n    }\n}\n\n// MARK: - BlockView",
                           "        .contentShape(Rectangle())\n        // x\n        let y = %s\n    }\n}\n\n// MARK: - BlockView" % needle)
             self.assertNotEqual(marker_row_violations(bad), [], needle)
+
+
+class MotherCardBitesTests(unittest.TestCase):
+
+    def test_plain_text_is_caught(self):
+        real = _read(BLOCKS)
+        bad = _mutate(real, "Text(verbatim: card.headline)", "Text(card.headline)")
+        self.assertNotEqual(mother_card_violations(bad), [])
+
+    def test_unguarded_selection_is_caught(self):
+        real = _read(BLOCKS)
+        bad = _mutate(real, "        if selectable {\n            Text(verbatim: card.rawText)",
+                      "        if true {\n            Text(verbatim: card.rawText)")
+        self.assertNotEqual(mother_card_violations(bad), [])
+
+    def test_a_second_tap_target_is_caught(self):
+        real = _read(BLOCKS)
+        bad = _mutate(real, "            if isExpanded {\n                ForEach(Array(card.detailLines",
+                      "            Button { isExpanded = false } label: { EmptyView() }\n"
+                      "            if isExpanded {\n                ForEach(Array(card.detailLines")
+        self.assertNotEqual(mother_card_violations(bad), [])
+
+    def test_each_banned_needle_is_caught(self):
+        real = _read(BLOCKS)
+        for needle in MOTHER_CARD_BANNED:
+            bad = _mutate(real, "    private var symbol: String {", "    private var x: Int { _ = %s; return 0 }\n    private var symbol: String {" % needle)
+            self.assertNotEqual(mother_card_violations(bad), [], needle)
+
+    def test_the_card_built_without_the_kit_is_caught(self):
+        real = _read(BLOCKS)
+        bad = _mutate(real, "WakeMarkerText.motherCard(for: turn, role: noticeRole)", "nil as MotherNoticeCard?")
+        self.assertNotEqual(mother_card_violations(bad), [])
 
 
 class OffLimitsBitesTests(unittest.TestCase):
