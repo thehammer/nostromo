@@ -2158,6 +2158,22 @@ async fn an_own_pr_is_never_auto_posted() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn auto_reads_the_live_head_and_never_posts_on_a_head_that_moved() {
+    let rig = Rig::armed().await;
+    // CI on the fake is green, so only the head check stands between auto and a POST.
+    rig.fake.add_pr(REPO, 7, &head('b'), "alice");
+    let d = rig.propose(approve(pr(7, &head('a'))));
+    rig.engine.answer_auto(&d.id, GRANT);
+    rig.settle().await;
+    assert!(rig.fake.posts().is_empty());
+    let after = rig.get(&d.id);
+    assert_eq!(after.state, DecisionState::NotPosted);
+    assert_eq!(reason(&after), Some(NotPosted::HeadMoved));
+    assert!(rig.approvals().is_empty());
+    rig.fake.verify();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn auto_on_a_left_decision_is_refused_and_sends_nothing() {
     let rig = Rig::armed().await;
     let h = head('a');
