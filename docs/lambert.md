@@ -28,7 +28,8 @@ lambert-core = { git = "https://github.com/thehammer/lambert", rev = "<full 40-c
    `rwx sandbox exec -- cargo update -p lambert-core`, then `rwx sandbox exec -- cargo test`.
 
 A tool whose operation has not landed in the pinned crate answers `not_implemented`; when the crate gains it, a rev bump
-is all the daemon needs.
+is all the daemon needs. The write tools (`node_create`, `node_update`, `node_link`, `node_unlink`, `resolve`,
+`backfill`) are live.
 
 ## Nodes and where the files live
 
@@ -163,9 +164,25 @@ because Teri's briefing is a bash script that cannot call MCP.
 - **Exit contract.** Exit 0 with the board on stdout. Otherwise **exit 3, nothing on stdout and one line on stderr**:
   the daemon is not running, did not answer within 3 s, or answered with an error such as `not_on_this_host`.
 
+## Backfill
+
+`lambert.backfill` turns existing PRDs that have no front matter into nodes.
+
+1. **Propose** (`{}`): read-only. Lists a proposal per front-matter-less PRD (status, dates, linked jobs, with the
+   evidence for each value) and `skipped` files. Before proposing, the daemon refreshes, within 30 seconds, the pull
+   request states of the jobs that reach proposals; on a failure or timeout it proposes from the cache. Worker
+   sessions may propose.
+2. **Review.** Read the proposals. Correct any value with `overrides` (`{ "<node_id>": { "<field>": value } }`) and
+   pass `open_phrases` (extra phrases that mark a PRD as still open) when the inference reads a PRD wrongly.
+3. **Apply** (`{ apply: true, overrides?, open_phrases? }`): writes the front matter and returns a `backfill_id`.
+   Refused for Mother workers.
+4. **Undo** (`{ undo: "<backfill_id>" }`): restores the exact prior bytes of every file the apply touched. Refused for
+   Mother workers.
+
+The undo data is written before the first file changes, under `~/.nostromo/lambert/backfills/<id>/`. Never run apply
+on real files without the L13 procedure.
+
 ## Until the rest lands
 
-- The write tools (`node_create`, `node_update`, `node_link`, `node_unlink`, `resolve`, `backfill` apply) are wired but
-  answer `{ "error": "not_implemented", "detail": "lands with L-NW" }` until L-NW lands in the pinned crate.
 - `lambert.frame` and `lambert.summarize_lineage` need the host's framer and answer
   `{ "error": "not_supported", "detail": "lands with NF2" }` until NF2 lands.
