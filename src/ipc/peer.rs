@@ -5122,8 +5122,9 @@ mod tests {
         // 161 with the three Apple TV pairing verbs (local admin clients only).
         // 163 with the two Apple TV profile verbs (local admin clients only).
         // 165 with the two client diagnostics verbs (a paired iPhone or iPad's report, a local read).
-        assert_eq!(CLIENT_MSG_VARIANTS, 165);
-        assert_eq!(every_client_msg().len(), 165);
+        // 167 with Perri's two review-decision verbs (the verified operator app's alone).
+        assert_eq!(CLIENT_MSG_VARIANTS, 167);
+        assert_eq!(every_client_msg().len(), 167);
     }
 
     #[test]

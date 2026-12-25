@@ -635,6 +635,8 @@ impl Drop for Running {
 impl Engine {
     pub fn new(store: Arc<DecisionStore>, config: EngineConfig) -> Arc<Engine> {
         let (running_count, _) = watch::channel(0);
+        // The list nostromd resolved (the satellite's, else `[push]`'s).
+        let phi_repos = config.phi_repos;
         Arc::new(Engine {
             store,
             api: Api::new(config.api_base, config.token),
@@ -646,7 +648,7 @@ impl Engine {
             crash_after_post: AtomicBool::new(false),
             reconcile_retry: config.reconcile_retry,
             reconcile_attempts: config.reconcile_attempts,
-            phi: crate::ipc::uplink::PhiScope::new(config.phi_repos),
+            phi: crate::ipc::uplink::PhiScope::new(phi_repos),
         })
     }
 

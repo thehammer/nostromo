@@ -165,6 +165,7 @@ fn a_phi_scope_is_built_only_by_the_satellite_forwarder_and_the_push_detail_from
     assert_eq!(
         files_containing(&sources, "PhiScope::new("),
         [
+            "data/perri_decisions/post.rs",
             "ipc/glance.rs",
             "ipc/server.rs",
             "ipc/uplink.rs",
@@ -179,7 +180,9 @@ fn a_phi_scope_is_built_only_by_the_satellite_forwarder_and_the_push_detail_from
          `visuals/path_policy.rs` judge a picture's focus and file with that same list, \
          `VisualPolicy::phi_repos`; `glance.rs` (`RepoRule`) judges a shared surface's repo names and Mother jobs with the \
          `[push]` list resolved by `PushConfig::resolved_phi_repos`; `server.rs` judges \
-         the primary's own decisions with the primary's resolved `[push]` list)"
+         the primary's own decisions with the primary's resolved `[push]` list; \
+         `perri_decisions/post.rs` marks a Perri decision's protected repos with the \
+         satellite's resolved list, else the resolved `[push]` list, handed in by nostromd)"
     );
     for (rel, code) in &sources {
         for arg in call_arguments(code, "PhiScope::new(") {
