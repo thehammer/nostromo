@@ -75,6 +75,7 @@ impl Availability {
     /// `uplink_url` is `[uplink] url`, the primary's address on a satellite.
     pub fn resolve(mode: DaemonMode, uplink_url: &str, root: &Path, has_tree: bool) -> Self {
         match mode {
+            DaemonMode::Satellite if has_tree => Self::Available,
             DaemonMode::Satellite => Self::NotOnThisHost {
                 detail: format!(
                     "the plan tree lives on {}",
