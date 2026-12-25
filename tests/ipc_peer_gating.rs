@@ -4610,7 +4610,7 @@ async fn a_tcp_client_cannot_ask_for_or_change_device_sharing_and_nothing_change
     assert_eq!(tags.sharing_setting(), before, "the setting changed");
 }
 
-const SENSITIVE_TOOLS: [&str; 7] = [
+const SENSITIVE_TOOLS: [&str; 8] = [
     "fred.list_unread_emails",
     "teri.list_todos",
     "teri.list_work_items",
@@ -4618,6 +4618,7 @@ const SENSITIVE_TOOLS: [&str; 7] = [
     "teri.get_picks",
     "teri.publish_picks",
     "mother.list_jobs",
+    "lambert.list",
 ];
 
 fn tool_is_forbidden(r: &ToolResult) -> bool {
@@ -4632,7 +4633,11 @@ fn gated_tool_names(descriptors: &[Value]) -> Vec<String> {
     descriptors
         .iter()
         .filter_map(|d| d["name"].as_str())
-        .filter(|n| n.starts_with("fred.") || n.starts_with("teri.") || n.starts_with("mother."))
+        .filter(|n| {
+            ["fred.", "teri.", "mother.", "lambert."]
+                .iter()
+                .any(|prefix| n.starts_with(prefix))
+        })
         .map(str::to_string)
         .collect()
 }
@@ -4693,7 +4698,7 @@ async fn a_session_marked_network_driven_is_denied_the_fred_teri_and_mother_tool
     assert_eq!(
         gated_tool_names(&tool_descriptors_for(&state, Some("cody-a")).await),
         Vec::<String>::new(),
-        "tools/list for a network-driven session must omit fred./teri./mother. tools"
+        "tools/list for a network-driven session must omit fred./teri./mother./lambert. tools"
     );
     assert!(
         !gated_tool_names(&tool_descriptors_for(&state, Some("cody-b")).await).is_empty(),

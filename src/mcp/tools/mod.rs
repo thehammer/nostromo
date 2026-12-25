@@ -16,6 +16,8 @@ pub mod fred;
 pub mod get_self;
 pub mod get_view_state;
 pub mod huey;
+pub mod lambert_frame;
+pub mod lambert_tools;
 pub mod list_views;
 pub mod mark_pr_handled;
 pub mod mother;
@@ -54,7 +56,7 @@ use crate::mcp::state::McpSharedState;
 
 /// JSON Schema descriptors for all registered MCP tools.
 pub fn tool_descriptors() -> Vec<Value> {
-    vec![
+    let mut descriptors = vec![
         // ── Phase 1 ────────────────────────────────────────────────────────
         json!({
             "name": "nostromo.get_self",
@@ -857,7 +859,10 @@ pub fn tool_descriptors() -> Vec<Value> {
         client_diagnostics::descriptor(),
         // ── agent tracker ─────────────────────────────────────────────────
         tracker::descriptor(),
-    ]
+    ];
+    // ── Lambert, the plan tree: all 14 tools, from lambert-core ───────────
+    descriptors.extend(lambert_tools::descriptors());
+    descriptors
 }
 
 /// The tool surface a caller may see, after the operator's policy has been
@@ -949,7 +954,7 @@ fn is_network_withheld_tool(name: &str) -> bool {
         || name == CLAIM_PR_TOOL
         // Whether the operator's list says a PR is handled is never on a network peer's say.
         || name == MARK_PR_HANDLED_TOOL
-        || ["fred.", "teri.", "mother.", "huey."]
+        || ["fred.", "teri.", "mother.", "huey.", "lambert."]
             .iter()
             .any(|prefix| name.starts_with(prefix))
 }
@@ -1478,6 +1483,44 @@ async fn dispatch_inner(
         "nostromo.get_client_diagnostics" => {
             let args = arguments.cloned().unwrap_or_default();
             client_diagnostics::handle(state, &args)
+        }
+
+        // ── Lambert, the plan tree (thin wrappers over lambert_core::ops) ─────
+        "lambert.list" => lambert_tools::dispatch("lambert.list", arguments, state, pty_id).await,
+        "lambert.get" => lambert_tools::dispatch("lambert.get", arguments, state, pty_id).await,
+        "lambert.node_create" => {
+            lambert_tools::dispatch("lambert.node_create", arguments, state, pty_id).await
+        }
+        "lambert.node_update" => {
+            lambert_tools::dispatch("lambert.node_update", arguments, state, pty_id).await
+        }
+        "lambert.node_link" => {
+            lambert_tools::dispatch("lambert.node_link", arguments, state, pty_id).await
+        }
+        "lambert.node_unlink" => {
+            lambert_tools::dispatch("lambert.node_unlink", arguments, state, pty_id).await
+        }
+        "lambert.register" => {
+            lambert_tools::dispatch("lambert.register", arguments, state, pty_id).await
+        }
+        "lambert.backfill" => {
+            lambert_tools::dispatch("lambert.backfill", arguments, state, pty_id).await
+        }
+        "lambert.conflicts" => {
+            lambert_tools::dispatch("lambert.conflicts", arguments, state, pty_id).await
+        }
+        "lambert.resolve" => {
+            lambert_tools::dispatch("lambert.resolve", arguments, state, pty_id).await
+        }
+        "lambert.lineage" => {
+            lambert_tools::dispatch("lambert.lineage", arguments, state, pty_id).await
+        }
+        "lambert.session_log" => {
+            lambert_tools::dispatch("lambert.session_log", arguments, state, pty_id).await
+        }
+        "lambert.frame" => lambert_frame::dispatch("lambert.frame", arguments, state, pty_id).await,
+        "lambert.summarize_lineage" => {
+            lambert_frame::dispatch("lambert.summarize_lineage", arguments, state, pty_id).await
         }
 
         other => return ToolResult::UnknownTool(other.to_string()),
