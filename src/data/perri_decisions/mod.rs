@@ -27,7 +27,7 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 
 use crate::data::authored_prs::snapshot::valid_repo;
-use crate::data::authored_prs::verdicts::is_full_sha;
+use crate::data::authored_prs::verdicts::{is_full_sha, plain_text};
 use crate::data::perri_queue::CiState;
 
 /// The MCP `pty_id` of the hidden Perri run session (job 2 adds the session).
@@ -587,24 +587,38 @@ pub fn auto_answer(d: &PerriDecision) -> Result<Answer, AutoSkip> {
 // ── validation helpers ────────────────────────────────────────────────────────
 
 /// A relative path of at most [`MAX_PATH`] characters: no leading `/`, no `..`
-/// segment, no empty segment, no control character.
+/// segment, no empty segment, no control or invisible character.
 pub fn valid_comment_path(p: &str) -> bool {
     !p.is_empty()
         && p.chars().count() <= MAX_PATH
         && !p.starts_with('/')
-        && !p.chars().any(|c| c.is_control())
+        && plain_text(p, usize::MAX) == p
         && p.split('/').all(|seg| !seg.is_empty() && seg != "..")
+}
+
+/// Text with no control character but newline, carriage return and tab, and
+/// no invisible or format character (bidi overrides, zero-width characters):
+/// what the Mac shows is then what readers of the posted review see.
+pub fn visible_text(s: &str) -> bool {
+    let mut buf = [0u8; 4];
+    s.chars().all(|c| {
+        matches!(c, '\n' | '\r' | '\t') || !plain_text(c.encode_utf8(&mut buf), 1).is_empty()
+    })
 }
 
 /// A draft's caps: a known event, a body of at most 16 KiB, at most 30
 /// comments, each with a valid path, a line of at least 1, a known side and a
-/// body of at most 4 KiB. The error is a fixed text.
+/// body of at most 4 KiB, all of it [`visible_text`]. The error is a fixed
+/// text.
 pub fn validate_draft(d: &ReviewDraft) -> Result<(), &'static str> {
     if d.event == ReviewEvent::Unknown {
         return Err("review.event must be approve or request_changes");
     }
     if d.body.len() > MAX_BODY_BYTES {
         return Err("review.body is longer than 16 KiB");
+    }
+    if !visible_text(&d.body) || d.comments.iter().any(|c| !visible_text(&c.body)) {
+        return Err("review text must not hold control or invisible characters");
     }
     if d.comments.len() > MAX_COMMENTS {
         return Err("review has more than 30 comments");
@@ -773,11 +787,26 @@ mod tests {
     }
 
     #[test]
+    fn review_text_keeps_newlines_and_tabs_but_no_hidden_characters() {
+        assert!(visible_text("line one\n\tline two\r\n- ünïcode ✓"));
+        for bad in ["a\u{202E}b", "a\u{200B}b", "a\u{0007}b", "a\u{FEFF}"] {
+            assert!(!visible_text(bad), "{bad:?}");
+        }
+        let draft = |body: &str| ReviewDraft {
+            event: ReviewEvent::Approve,
+            body: body.to_string(),
+            comments: vec![],
+        };
+        assert!(validate_draft(&draft("fine\n")).is_ok());
+        assert!(validate_draft(&draft("evil\u{202E}txt")).is_err());
+    }
+
+    #[test]
     fn comment_paths_are_relative_without_dot_dot() {
         for ok in ["app/X.php", "a", "a/b.c/d", "..a/b", "a/..b"] {
             assert!(valid_comment_path(ok), "{ok}");
         }
-        for bad in ["", "/etc/passwd", "a/../b", "..", "a//b", "a/\nb", &"x".repeat(301)] {
+        for bad in ["", "/etc/passwd", "a/../b", "..", "a//b", "a/\nb", "a/\u{202E}b", &"x".repeat(301)] {
             assert!(!valid_comment_path(bad), "{bad}");
         }
     }

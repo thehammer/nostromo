@@ -13961,6 +13961,59 @@ mod act_send_wire_tests {
     }
 
     #[test]
+    fn the_perri_decision_verbs_and_frames_round_trip() {
+        use crate::data::perri_decisions::{Answer, AnswerResult, AnsweredBy, AnsweredByKind};
+        use serde_json::json;
+        let get = round_trip_client(ClientMsg::PerriDecisionsGet {
+            request_id: "r".into(),
+        });
+        assert_eq!(get, json!({"type": "perri_decisions_get", "request_id": "r"}));
+        let answer = round_trip_client(ClientMsg::PerriDecisionAnswer {
+            request_id: "r".into(),
+            decision_id: "d".repeat(22),
+            answer: Answer::RequestChanges,
+            operator_nonce: Some("n".into()),
+        });
+        assert_eq!(answer["type"], "perri_decision_answer");
+        assert_eq!(answer["answer"], "request_changes");
+        assert_eq!(answer["operator_nonce"], "n");
+        let list = round_trip_server(ServerMsg::PerriDecisions {
+            request_id: None,
+            decisions: vec![],
+        });
+        assert_eq!(list, json!({"type": "perri_decisions", "decisions": []}));
+        let result = round_trip_server(ServerMsg::PerriDecisionAnswerResult {
+            request_id: "r".into(),
+            decision_id: "d".into(),
+            result: AnswerResult::AnsweredElsewhere {
+                by: AnsweredBy {
+                    kind: AnsweredByKind::Mac,
+                    name: "kobe".into(),
+                },
+                answer: Answer::Approve,
+            },
+        });
+        assert_eq!(result["type"], "perri_decision_answer_result");
+        assert_eq!(
+            result["result"],
+            json!({"code": "answered_elsewhere", "by": {"kind": "mac", "name": "kobe"}, "answer": "approve"})
+        );
+        // A newer daemon's answer or result code still decodes.
+        let newer: ServerMsg = serde_json::from_value(json!({
+            "type": "perri_decision_answer_result", "request_id": "r", "decision_id": "d",
+            "result": {"code": "a_new_code"}
+        }))
+        .unwrap();
+        assert!(matches!(
+            newer,
+            ServerMsg::PerriDecisionAnswerResult {
+                result: AnswerResult::Unknown,
+                ..
+            }
+        ));
+    }
+
+    #[test]
     fn a_decision_flag_of_the_wrong_type_reads_closed_and_the_frame_still_decodes() {
         for bad in ["\"yes\"", "1", "null", "[true]", "{\"a\":1}"] {
             let text = format!(
