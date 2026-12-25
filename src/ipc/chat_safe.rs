@@ -682,6 +682,7 @@ fn origin_safe(origin: TurnOrigin, host: &str) -> TurnOrigin {
                 .into_iter()
                 .map(|mut item| {
                     item.title = short(item.title, host);
+                    item.reason = item.reason.map(|r| short(r, host));
                     item
                 })
                 .collect(),
