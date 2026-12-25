@@ -43,6 +43,45 @@ enum Command {
     /// Performance numbers the daemon holds (in memory only).
     #[command(subcommand)]
     Diag(Diag),
+    /// The plan tree (Lambert), for scripts.
+    #[command(subcommand)]
+    Lambert(Lambert),
+}
+
+#[derive(Subcommand)]
+enum Lambert {
+    /// The board `lambert.list` returns, from the daemon. Exits 3 with one
+    /// line on stderr when the daemon cannot be reached or this is not the
+    /// host with the plan tree.
+    List {
+        /// Print the tool's JSON; else one line per row.
+        #[arg(long)]
+        json: bool,
+        /// Only this computed status (repeatable).
+        #[arg(long)]
+        status: Vec<String>,
+        /// Only this grain.
+        #[arg(long)]
+        grain: Option<String>,
+        /// Only nodes with this tag.
+        #[arg(long)]
+        tag: Option<String>,
+        /// Only this priority (repeatable).
+        #[arg(long)]
+        priority: Vec<String>,
+        /// Only nodes waiting on the operator.
+        #[arg(long)]
+        blocked_on_operator: bool,
+        /// Include done and abandoned nodes.
+        #[arg(long)]
+        include_closed: bool,
+        /// Levels of children to show: a count or `all`.
+        #[arg(long)]
+        depth: Option<String>,
+        /// All nodes as one flat list.
+        #[arg(long)]
+        flat: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -292,6 +331,7 @@ async fn main() {
         Some(Command::Tunnel(tunnel)) => run_tunnel(tunnel).await,
         Some(Command::Policy(policy)) => run_policy(policy),
         Some(Command::Diag(diag)) => run_diag(diag).await,
+        Some(Command::Lambert(lambert)) => Ok(run_lambert(lambert).await),
         None => {
             use clap::CommandFactory;
             let _ = Cli::command().print_help();
@@ -451,6 +491,39 @@ fn satellite_host(config: &nostromo::config::Config) -> anyhow::Result<String> {
             ))
         }
     })
+}
+
+async fn run_lambert(lambert: Lambert) -> i32 {
+    use nostromo::lambert_host::cli;
+    let Lambert::List {
+        json,
+        status,
+        grain,
+        tag,
+        priority,
+        blocked_on_operator,
+        include_closed,
+        depth,
+        flat,
+    } = lambert;
+    let args = cli::ListArgs {
+        status,
+        grain,
+        tag,
+        priority,
+        blocked_on_operator,
+        include_closed,
+        depth,
+        flat,
+    };
+    cli::list(
+        &nostromo::mcp::socket::daemon_socket_path(),
+        &args,
+        json,
+        &mut std::io::stdout(),
+        &mut std::io::stderr(),
+    )
+    .await
 }
 
 async fn run_diag(diag: Diag) -> anyhow::Result<i32> {
