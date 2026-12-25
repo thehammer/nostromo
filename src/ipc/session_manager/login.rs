@@ -36,7 +36,9 @@ use crate::ipc::protocol::{
     ServerMsg,
 };
 use crate::ipc::stream_json::{
-    local_command, strip_nostromo_note, SessionState, TASK_NOTIFICATION_OPEN,
+    local_command, parse_mother_origin, parse_pr_notice_origin, parse_review_request_origin,
+    parse_subscription_origin, parse_terminal_origin, strip_nostromo_note, SessionState,
+    TASK_NOTIFICATION_OPEN,
 };
 
 /// What asked for a held message to be sent again.
@@ -585,6 +587,11 @@ fn echo_verdict(w: &Written, echo: &Echo<'_>) -> Verdict {
 /// among the daemon's own records: the author comes from the record.
 pub(super) fn on_echo_turn_started(shared: &Shared, tag: &str, echo: Echo<'_>) -> TurnAuthor {
     let mut cell = lock_recover(&shared.login.cell);
+    if let Echo::Prompt(text) = echo {
+        if is_notice_text(text) {
+            return bind_notice_echo(cell, tag, text.trim());
+        }
+    }
     let mut stale = 0;
     let mut matched = false;
     for w in &cell.written {
@@ -600,6 +607,56 @@ pub(super) fn on_echo_turn_started(shared: &Shared, tag: &str, echo: Echo<'_>) -
     if !matched {
         stale = 0;
     }
+    drop(cell.written.drain(..stale));
+    if stale > 0 {
+        warn!(
+            tag,
+            dropped = stale,
+            "written frames never echoed: dropped as stale"
+        );
+    }
+    bind_front(cell)
+}
+
+/// Does `text` read as a daemon-written event (a Mother job notice, a PR
+/// notice, a review request, a subscription, terminal output or a follow notice)?
+fn is_notice_text(text: &str) -> bool {
+    parse_mother_origin(text).is_some()
+        || parse_pr_notice_origin(text).is_some()
+        || parse_review_request_origin(text).is_some()
+        || parse_subscription_origin(text).is_some()
+        || parse_terminal_origin(text).is_some()
+}
+
+/// A frame the daemon wrote itself (a notice, a terminal delivery): by its
+/// queue origin, never its text.
+fn is_notice_frame(w: &Written) -> bool {
+    matches!(TurnAuthor::of(Some(&w.msg)), TurnAuthor::Injected { .. })
+}
+
+/// A notice-shaped echo started a turn. It is a notice frame's (the first
+/// whose text equals it, contains it or is contained in it: a folded echo), or
+/// the exact echo of a frame someone typed or a device sent (a pasted notice);
+/// the frames in front of that one were never echoed and are dropped. With no
+/// such frame the turn binds nothing: a device's or a person's frame is never
+/// taken for a notice by position, and stays at the front for its own echo.
+fn bind_notice_echo(
+    mut cell: std::sync::MutexGuard<'_, LoginCell>,
+    tag: &str,
+    text: &str,
+) -> TurnAuthor {
+    let at = cell.written.iter().position(|w| {
+        if is_notice_frame(w) {
+            let key = frame_key(w);
+            key.contains(text) || text.contains(key)
+        } else {
+            echo_verdict(w, &Echo::Prompt(text)) == Verdict::Match
+        }
+    });
+    let Some(stale) = at else {
+        cell.bound = None;
+        return TurnAuthor::of(None);
+    };
     drop(cell.written.drain(..stale));
     if stale > 0 {
         warn!(

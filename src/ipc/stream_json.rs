@@ -332,6 +332,23 @@ impl TurnOrigin {
         matches!(self, Self::LocalCommand { .. })
     }
 
+    /// An origin the daemon or the CLI wrote as an event, never a person: a
+    /// Mother job notice, a task wake, terminal output or a follow notice, a
+    /// PR notice, a review request or a subscription message. A turn with one
+    /// never carries a device's label ([`Turn::sent_from`]).
+    pub fn is_notice_origin(&self) -> bool {
+        match self {
+            Self::MotherJobNotice { .. }
+            | Self::TaskWake { .. }
+            | Self::TerminalDelivery { .. }
+            | Self::TerminalFollowNotice { .. } => true,
+            Self::InjectedContext { kind, .. } => {
+                kind == injected::PR_NOTICE_KIND || kind == injected::SUBSCRIPTION_KIND
+            }
+            _ => false,
+        }
+    }
+
     /// An origin the CLI created: a message the user did not type, whose
     /// provenance the session manager checks against what the daemon wrote.
     pub fn is_cli_injected(&self) -> bool {
@@ -394,6 +411,13 @@ pub struct MotherNoticeItem {
     /// The number at the end of a `…/pull/<n>` PR URL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pr_number: Option<u32>,
+    /// The job's cost in whole US cents, from the element's `cost_usd`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_cents: Option<u64>,
+    /// The element's `reason` (`failure: <class>`, or a needs-you question's
+    /// first line), capped at the notice renderer's own limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// One `<nostromo-terminal-output>` element (or, with kind `notice`, one
@@ -1345,9 +1369,37 @@ pub fn parse_mother_origin(text: &str) -> Option<TurnOrigin> {
                 .unwrap_or_default(),
             pr_number: pr_url.as_deref().and_then(pr_number_of),
             pr_url,
+            cost_cents: attr("cost_usd").as_deref().and_then(cost_cents_of),
+            reason: attr("reason")
+                .map(|r| {
+                    r.chars()
+                        .take(crate::mother::notices::element::REASON_MAX_CHARS)
+                        .collect::<String>()
+                })
+                .filter(|r| !r.is_empty()),
         });
     }
     (!items.is_empty()).then_some(TurnOrigin::MotherJobNotice { items })
+}
+
+/// Whole cents of a `cost_usd` value: a plain non-negative decimal with at
+/// most 6 integer digits and 2 fraction digits (`2.14`, `3`, `0.5`). Anything
+/// else (a sign, an exponent, more digits) is `None`.
+fn cost_cents_of(value: &str) -> Option<u64> {
+    let (whole, frac) = value.split_once('.').unwrap_or((value, ""));
+    let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+    if whole.is_empty()
+        || whole.len() > 6
+        || frac.len() > 2
+        || value.ends_with('.')
+        || !digits(whole)
+        || !digits(frac)
+    {
+        return None;
+    }
+    let dollars: u64 = whole.parse().ok()?;
+    let cents: u64 = format!("{frac:0<2}").parse().ok()?;
+    Some(dollars * 100 + cents)
 }
 
 /// `name="value"` pairs of a Mother element's head; `None` when anything in
@@ -2271,14 +2323,27 @@ impl SessionTranscript {
                 if prompt < first_retained {
                     continue;
                 }
-                let Some(&index) = counted_index.get((prompt - first_retained) as usize) else {
+                let start = (prompt - first_retained) as usize;
+                if start >= counted_index.len() {
                     continue;
-                };
-                if let (Some(turn), Some(kind)) = (self.turns.get_mut(index), note.device_kind) {
-                    turn.sent_from = Some(SentFrom {
-                        device_name: note.text.clone(),
-                        device_kind: kind,
-                    });
+                }
+                // A device's message is never an event: when the count has
+                // drifted onto a notice, the label goes to the next counted
+                // turn that is not one, and to none that already has a label.
+                let target = counted_index[start..].iter().copied().find(|&i| {
+                    !self.turns[i]
+                        .origin
+                        .as_ref()
+                        .is_some_and(TurnOrigin::is_notice_origin)
+                });
+                if let (Some(index), Some(kind)) = (target, note.device_kind) {
+                    let turn = &mut self.turns[index];
+                    if turn.sent_from.is_none() {
+                        turn.sent_from = Some(SentFrom {
+                            device_name: note.text.clone(),
+                            device_kind: kind,
+                        });
+                    }
                 }
                 continue;
             }
@@ -2757,10 +2822,19 @@ impl SessionTranscript {
     }
 
     /// Turn `turn_id` answers a message an Act device sent (from the daemon's
-    /// own queue record). Returns the turn as it now is, or `None` if it is gone.
+    /// own queue record). Returns the turn as it now is, or `None` if it is
+    /// gone or an event turn (see [`TurnOrigin::is_notice_origin`]).
     pub fn set_sent_from(&mut self, turn_id: &str, from: SentFrom) -> Option<Turn> {
         let idx = self.turns.iter().position(|t| t.id == turn_id)?;
         let turn = &mut self.turns[idx];
+        // An event is no person's message: never labelled, whatever bound it.
+        if turn
+            .origin
+            .as_ref()
+            .is_some_and(TurnOrigin::is_notice_origin)
+        {
+            return None;
+        }
         let before = turn_bytes(turn);
         turn.sent_from = Some(from);
         self.retained_bytes = self
@@ -3122,6 +3196,24 @@ impl SessionTranscript {
         if self.first_user_input.is_none() {
             self.first_user_input = Some(turn.user_input.clone());
         }
+        true
+    }
+
+    /// Turn `turn_id` answers a message an Act device sent, so it is a
+    /// person's text, whatever it says: take back a terminal delivery or
+    /// follow notice origin read from that text. Returns whether anything
+    /// changed.
+    pub fn disown_terminal_origin(&mut self, turn_id: &str) -> bool {
+        let Some(turn) = self.turns.iter_mut().find(|t| t.id == turn_id) else {
+            return false;
+        };
+        if !matches!(
+            turn.origin,
+            Some(TurnOrigin::TerminalDelivery { .. } | TurnOrigin::TerminalFollowNotice { .. })
+        ) {
+            return false;
+        }
+        turn.origin = None;
         true
     }
 

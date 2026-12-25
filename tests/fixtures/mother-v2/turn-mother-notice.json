@@ -21,13 +21,15 @@
           "pr_opened"
         ],
         "pr_url": "https://github.com/carefeed/nostromo/pull/391",
-        "pr_number": 391
+        "pr_number": 391,
+        "cost_cents": 214
       },
       {
         "job_id": "20261030T180000Z-b2bf63b2",
         "title": "Fix \"quotes\" & <tags>",
         "state": "failed",
-        "since": []
+        "since": [],
+        "reason": "failure: gates"
       }
     ]
   }

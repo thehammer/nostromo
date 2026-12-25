@@ -64,6 +64,8 @@ fn item(
         since: since.iter().map(|s| (*s).to_owned()).collect(),
         pr_url: pr_url.map(str::to_owned),
         pr_number,
+        cost_cents: None,
+        reason: None,
     }
 }
 
@@ -156,14 +158,17 @@ fn the_spec_example_is_one_item_with_its_state_title_since_and_pr() {
     assert_eq!(
         parse_mother_origin(&text),
         Some(TurnOrigin::MotherJobNotice {
-            items: vec![item(
-                "20261030T170317Z-a1ae52a1",
-                "MF4: In-pane plan viewer",
-                "succeeded",
-                &["running", "pr_opened"],
-                Some("https://github.com/…/pull/391"),
-                Some(391),
-            )]
+            items: vec![MotherNoticeItem {
+                cost_cents: Some(214),
+                ..item(
+                    "20261030T170317Z-a1ae52a1",
+                    "MF4: In-pane plan viewer",
+                    "succeeded",
+                    &["running", "pr_opened"],
+                    Some("https://github.com/…/pull/391"),
+                    Some(391),
+                )
+            }]
         })
     );
 }
@@ -297,7 +302,11 @@ fn attributes_it_does_not_read_are_ignored() {
 
     assert_eq!(
         items_of(parse_mother_origin(&text)),
-        vec![item("j-1", "T", "failed", &[], None, None)]
+        vec![MotherNoticeItem {
+            cost_cents: Some(50),
+            reason: Some("failure: agent_error".into()),
+            ..item("j-1", "T", "failed", &[], None, None)
+        }]
     );
 }
 
@@ -416,18 +425,110 @@ fn what_the_notice_renderer_writes_reads_back_as_the_same_jobs() {
         parse_mother_origin(&rendered),
         Some(TurnOrigin::MotherJobNotice {
             items: vec![
-                item(
-                    "j-1",
-                    "Ship <the> \"thing\" & 'more'",
-                    "succeeded",
-                    &["running", "pr_opened"],
-                    Some("https://github.com/carefeed/nostromo/pull/12"),
-                    Some(12),
-                ),
-                item("j-2", "Needs an answer", "awaiting", &[], None, None),
+                MotherNoticeItem {
+                    cost_cents: Some(150),
+                    ..item(
+                        "j-1",
+                        "Ship <the> \"thing\" & 'more'",
+                        "succeeded",
+                        &["running", "pr_opened"],
+                        Some("https://github.com/carefeed/nostromo/pull/12"),
+                        Some(12),
+                    )
+                },
+                MotherNoticeItem {
+                    reason: Some("Which branch should I use?".into()),
+                    ..item("j-2", "Needs an answer", "awaiting", &[], None, None)
+                },
             ]
         })
     );
+}
+
+// ── cost and reason (NB-4) ────────────────────────────────────────────────────
+
+fn first_item(attrs: &str) -> MotherNoticeItem {
+    let text = notice(&[element(&format!(
+        "id=\"j-1\" state=\"succeeded\" title=\"T\" {attrs}"
+    ))]);
+    items_of(parse_mother_origin(&text)).remove(0)
+}
+
+#[test]
+fn cost_usd_is_read_as_whole_cents() {
+    for (value, cents) in [
+        ("2.14", 214),
+        ("3", 300),
+        ("0.5", 50),
+        ("0.05", 5),
+        ("0.00", 0),
+        ("999999.99", 99_999_999),
+    ] {
+        assert_eq!(
+            first_item(&format!("cost_usd=\"{value}\"")).cost_cents,
+            Some(cents),
+            "{value}"
+        );
+    }
+}
+
+#[test]
+fn a_cost_that_is_not_a_plain_small_decimal_is_none_and_keeps_the_item() {
+    for value in [
+        "1.234", "-1", "abc", "1e3", "9999999", "", ".5", "1.", "+1", "1,5",
+    ] {
+        let item = first_item(&format!("cost_usd=\"{value}\""));
+        assert_eq!(item.cost_cents, None, "{value:?}");
+        assert_eq!(item.job_id, "j-1");
+    }
+}
+
+#[test]
+fn a_notice_without_a_cost_or_reason_has_neither() {
+    let item = first_item("");
+    assert_eq!((item.cost_cents, item.reason), (None, None));
+}
+
+#[test]
+fn reason_is_read_unescaped_and_capped_at_the_renderers_limit() {
+    use crate::mother::notices::element::REASON_MAX_CHARS;
+
+    assert_eq!(
+        first_item("reason=\"failure: gates\"").reason.as_deref(),
+        Some("failure: gates")
+    );
+    assert_eq!(
+        first_item("reason=\"a &amp; b\"").reason.as_deref(),
+        Some("a & b")
+    );
+    let long = "x".repeat(REASON_MAX_CHARS + 50);
+    let capped = first_item(&format!("reason=\"{long}\"")).reason.unwrap();
+    assert_eq!(capped.chars().count(), REASON_MAX_CHARS);
+    assert_eq!(first_item("reason=\"\"").reason, None);
+}
+
+#[test]
+fn an_item_with_cost_and_reason_round_trips_and_an_old_one_decodes_without_them() {
+    let with = MotherNoticeItem {
+        cost_cents: Some(121),
+        reason: Some("failure: gates".into()),
+        ..item("j-1", "T", "failed", &[], None, None)
+    };
+    let wire = serde_json::to_value(&with).unwrap();
+    assert_eq!(wire["cost_cents"], 121);
+    assert_eq!(wire["reason"], "failure: gates");
+    assert_eq!(
+        serde_json::from_value::<MotherNoticeItem>(wire).unwrap(),
+        with
+    );
+
+    let old = serde_json::to_value(item("j-1", "T", "failed", &[], None, None)).unwrap();
+    assert!(old.get("cost_cents").is_none() && old.get("reason").is_none());
+    let decoded: MotherNoticeItem = serde_json::from_value(
+        json!({"job_id": "j-1", "title": "T", "state": "failed", "future_key": [1]}),
+    )
+    .unwrap();
+    assert_eq!((decoded.cost_cents, decoded.reason), (None, None));
 }
 
 // ── wire form ─────────────────────────────────────────────────────────────────
@@ -768,22 +869,28 @@ fn the_golden_is_a_notice_turn_with_both_jobs_and_no_title_role() {
         turn.origin,
         Some(TurnOrigin::MotherJobNotice {
             items: vec![
-                item(
-                    "20261030T170317Z-a1ae52a1",
-                    "MF4: In-pane plan viewer",
-                    "succeeded",
-                    &["running", "pr_opened"],
-                    Some("https://github.com/carefeed/nostromo/pull/391"),
-                    Some(391),
-                ),
-                item(
-                    "20261030T180000Z-b2bf63b2",
-                    "Fix \"quotes\" & <tags>",
-                    "failed",
-                    &[],
-                    None,
-                    None,
-                ),
+                MotherNoticeItem {
+                    cost_cents: Some(214),
+                    ..item(
+                        "20261030T170317Z-a1ae52a1",
+                        "MF4: In-pane plan viewer",
+                        "succeeded",
+                        &["running", "pr_opened"],
+                        Some("https://github.com/carefeed/nostromo/pull/391"),
+                        Some(391),
+                    )
+                },
+                MotherNoticeItem {
+                    reason: Some("failure: gates".into()),
+                    ..item(
+                        "20261030T180000Z-b2bf63b2",
+                        "Fix \"quotes\" & <tags>",
+                        "failed",
+                        &[],
+                        None,
+                        None,
+                    )
+                },
             ]
         })
     );

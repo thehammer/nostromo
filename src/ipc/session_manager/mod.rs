@@ -4060,18 +4060,6 @@ fn run_reader(
                             }
                         }
                     }
-                    // A device's message: the turn is labelled with the device
-                    // from the queue entry the daemon wrote, never from text.
-                    if replayed && !is_wake {
-                        if let Some(from) = login::bound_device(&shared) {
-                            let labelled = lock_recover(&shared.transcript)
-                                .set_sent_from(&turn.id, from.clone());
-                            if let Some(labelled) = labelled {
-                                *turn = labelled;
-                            }
-                            model_switch::ledger_sent_from(&shared, &from);
-                        }
-                    }
                     auth.begin_turn();
                     // The transcript read a notice origin from the prompt's
                     // text; only a turn the daemon wrote as a notice keeps it.
@@ -4118,6 +4106,25 @@ fn run_reader(
                             {
                                 turn.origin = None;
                                 turn.user_input = raw.clone();
+                            }
+                        }
+                    }
+                    // A device's message: the turn is labelled with the device
+                    // from the queue entry the daemon wrote, never from text.
+                    // After the disowning above: text that only looks like an
+                    // event is the device's message, and an event turn (which
+                    // `set_sent_from` refuses) is never a device's.
+                    if replayed && !is_wake {
+                        if let Some(from) = login::bound_device(&shared) {
+                            let mut transcript = lock_recover(&shared.transcript);
+                            if transcript.disown_terminal_origin(&turn.id) {
+                                turn.origin = None;
+                            }
+                            let labelled = transcript.set_sent_from(&turn.id, from.clone());
+                            drop(transcript);
+                            if let Some(labelled) = labelled {
+                                *turn = labelled;
+                                model_switch::ledger_sent_from(&shared, &from);
                             }
                         }
                     }

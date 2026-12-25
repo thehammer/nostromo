@@ -18,16 +18,47 @@ public struct WakeMarkerContent: Equatable {
     public let badge: String?
     /// What the marker's Copy menu copies when it is not the turn's raw text (a peer message's body).
     public let copyText: String?
+    /// How a Mother job notice is styled (an icon and a tint, chosen by the app); nil for every other marker.
+    public let style: MotherNoticeStyle?
 
     public init(line: String, tooltipLines: [String], accessibilityLabel: String, target: WakeMarkerTarget,
-                badge: String? = nil, copyText: String? = nil) {
+                badge: String? = nil, copyText: String? = nil, style: MotherNoticeStyle? = nil) {
         self.line = line
         self.tooltipLines = tooltipLines
         self.accessibilityLabel = accessibilityLabel
         self.target = target
         self.badge = badge
         self.copyText = copyText
+        self.style = style
     }
+}
+
+/// How a Mother job notice looks: a style, never a colour, so the Mac and the phone can share it. Chosen
+/// from the job's state by `WakeMarkerText.style(forState:)`; an unknown state is `neutral`.
+public enum MotherNoticeStyle: Equatable {
+    case succeeded
+    case failed
+    /// The job needs the operator.
+    case attention
+    case running
+    case cancelled
+    case neutral
+}
+
+/// The event card the phone draws for one Mother notice, or for a run of notices for one job
+/// (`NoticeRuns`): the latest state, how many updates it stands for, and each update's detail line.
+public struct MotherNoticeCard: Equatable {
+    public let style: MotherNoticeStyle
+    /// `<title> <state words> · $1.21 · PR #195`, or `N Mother updates` for a turn with several jobs.
+    public let headline: String
+    /// How many notice turns this card stands for (1 when it is not a run).
+    public let updateCount: Int
+    /// Every update's detail lines, oldest first.
+    public let detailLines: [String]
+    /// The text the agent received for the card's own (latest) turn, as the daemon wrote it. Drawn
+    /// literally and monospaced when the card is expanded; never parsed.
+    public let rawText: String
+    public let accessibilityLabel: String
 }
 
 /// What a click on a marker opens.
@@ -60,6 +91,9 @@ public enum WakeMarkerText {
         "\u{FF02}", "\u{275D}", "\u{275E}", "\u{301D}", "\u{301E}", "\u{301F}", "\u{02BA}",
     ]
 
+    /// Longest reason shown (the daemon caps it at 160 too).
+    private static let reasonLimit = 160
+
     /// Longest unknown state shown as text.
     private static let stateLimit = 24
 
@@ -71,12 +105,12 @@ public enum WakeMarkerText {
         }
         if items.count == 1 {
             let tooltip = detail(first, titleLimit: tooltipTitleLimit)
-            let pull = first.prNumber.map { ", pull request \($0)" } ?? ""
             return WakeMarkerContent(
-                line: "\(mark) Mother: \(stateWords(first.state)) \"\(title(first, limit: lineTitleLimit))\"\(prSuffix(first))",
+                line: "\(mark) Mother: \(stateWords(first.state)) \"\(title(first, limit: lineTitleLimit))\"\(costSuffix(first))\(prSuffix(first))",
                 tooltipLines: [tooltip],
-                accessibilityLabel: "Mother update: \(stateWords(first.state)), \(title(first, limit: tooltipTitleLimit))\(pull).",
-                target: .motherJob(id: first.jobId))
+                accessibilityLabel: "Mother update: \(stateWords(first.state)), \(title(first, limit: tooltipTitleLimit))\(spokenExtras(first)).",
+                target: .motherJob(id: first.jobId),
+                style: style(forState: first.state))
         }
         var lines = items.prefix(tooltipJobLimit).map { detail($0, titleLimit: tooltipTitleLimit) }
         if items.count > tooltipJobLimit { lines.append("…and \(items.count - tooltipJobLimit) more") }
@@ -84,7 +118,62 @@ public enum WakeMarkerText {
             line: "\(mark) \(items.count) Mother updates",
             tooltipLines: lines,
             accessibilityLabel: "\(items.count) Mother updates. " + lines.joined(separator: "; "),
-            target: .motherJobs(ids: items.map(\.jobId)))
+            target: .motherJobs(ids: items.map(\.jobId)),
+            style: style(of: items))
+    }
+
+    /// The card for `turn`, a Mother notice turn, in its `role` in the list; nil for a turn that is not a
+    /// notice, one that is hidden in a run, or one sent from a device.
+    public static func motherCard(for turn: DaemonTurn, role: NoticeRuns.Role) -> MotherNoticeCard? {
+        guard turn.sentFrom == nil, case .motherJobNotice(let items)? = turn.origin else { return nil }
+        switch role {
+        case .hidden: return nil
+        case .plain: return motherCard(turns: [items], rawText: turn.userInput)
+        case .card(let updates): return motherCard(turns: updates, rawText: turn.userInput)
+        }
+    }
+
+    /// The style of a job in `state`.
+    public static func style(forState state: String) -> MotherNoticeStyle {
+        switch state {
+        case "succeeded", "pr_merged": return .succeeded
+        case "failed": return .failed
+        case "awaiting": return .attention
+        case "running", "queued", "pr_opened": return .running
+        case "cancelled", "canceled": return .cancelled
+        default: return .neutral
+        }
+    }
+
+    /// The style a turn with several jobs takes: the one that most needs a look.
+    private static func style(of items: [MotherNoticeItemWire]) -> MotherNoticeStyle {
+        let styles = items.map { style(forState: $0.state) }
+        for wanted in [MotherNoticeStyle.failed, .attention] where styles.contains(wanted) { return wanted }
+        return styles.last ?? .neutral
+    }
+
+    /// The card for the notice turns of a run, oldest first (one turn when it is not a run): the latest
+    /// turn's state as the headline, every turn's detail lines under it. Nil with no item to show.
+    public static func motherCard(turns: [[MotherNoticeItemWire]], rawText: String = "") -> MotherNoticeCard? {
+        guard let latest = turns.last, let first = latest.first else { return nil }
+        let count = turns.count
+        let headline: String
+        let spoken: String
+        if latest.count == 1 {
+            headline = "\(title(first, limit: lineTitleLimit)) \(stateWords(first.state))\(costSuffix(first))\(prSuffix(first))"
+            spoken = "\(title(first, limit: tooltipTitleLimit)) \(stateWords(first.state))\(spokenExtras(first))"
+        } else {
+            headline = "\(latest.count) Mother updates"
+            spoken = headline
+        }
+        let updates = count > 1 ? ", \(count) updates" : ""
+        return MotherNoticeCard(
+            style: latest.count == 1 ? style(forState: first.state) : style(of: latest),
+            headline: headline,
+            updateCount: count,
+            detailLines: turns.flatMap { $0.prefix(tooltipJobLimit).map { detail($0, titleLimit: tooltipTitleLimit) } },
+            rawText: rawText,
+            accessibilityLabel: "Mother: \(spoken)\(updates). Not typed by you.")
     }
 
     /// The marker for a background task wake. State-first, like the Mother marker. `omitted` counts
@@ -170,11 +259,43 @@ public enum WakeMarkerText {
 
     /// `<state words> "<title>"` (· PR #n). The state comes first so tail truncation never hides it.
     private static func detail(_ item: MotherNoticeItemWire, titleLimit: Int) -> String {
-        "\(stateWords(item.state)) \"\(title(item, limit: titleLimit))\"\(prSuffix(item))"
+        "\(stateWords(item.state)) \"\(title(item, limit: titleLimit))\"\(costSuffix(item))\(prSuffix(item))\(reasonSuffix(item))"
     }
 
     private static func prSuffix(_ item: MotherNoticeItemWire) -> String {
         item.prNumber.map { " · PR #\($0)" } ?? ""
+    }
+
+    /// ` · $1.21`, drawn by the app from whole cents; empty without a cost.
+    private static func costSuffix(_ item: MotherNoticeItemWire) -> String {
+        item.costCents.map { " · " + money($0) } ?? ""
+    }
+
+    private static func money(_ cents: Int) -> String {
+        let rest = cents % 100
+        return "$\(cents / 100)." + (rest < 10 ? "0" : "") + "\(rest)"
+    }
+
+    /// ` · <reason>`: the notice's reason as sanitised, quote-neutralised, capped text; empty without one.
+    private static func reasonSuffix(_ item: MotherNoticeItemWire) -> String {
+        guard let reason = item.reason else { return "" }
+        let clean = neutralised(reason)
+        return clean.isEmpty ? "" : " · " + capped(clean, to: reasonLimit)
+    }
+
+    /// `, 1 dollar 21, pull request 195`: what VoiceOver adds after the title; empty without either.
+    private static func spokenExtras(_ item: MotherNoticeItemWire) -> String {
+        var out = ""
+        if let cents = item.costCents { out += ", " + spokenCost(cents) }
+        if let pull = item.prNumber { out += ", pull request \(pull)" }
+        return out
+    }
+
+    private static func spokenCost(_ cents: Int) -> String {
+        let dollars = cents / 100, rest = cents % 100
+        let d = "\(dollars) dollar" + (dollars == 1 ? "" : "s")
+        if dollars == 0 { return "\(rest) cent" + (rest == 1 ? "" : "s") }
+        return rest == 0 ? d : "\(d) \(rest)"
     }
 
     private static func title(_ item: MotherNoticeItemWire, limit: Int) -> String {

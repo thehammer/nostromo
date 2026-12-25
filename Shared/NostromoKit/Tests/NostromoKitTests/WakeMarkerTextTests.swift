@@ -413,4 +413,132 @@ final class WakeMarkerTextTests: XCTestCase {
 
         XCTAssertEqual(content.line, "⟲ Background task: failed \"d\"")
     }
+
+    // MARK: - Cost, reason, style and the event card
+
+    private func priced(_ cents: Int?, state: String = "succeeded", pr: Int? = nil, reason: String? = nil,
+                        title: String = "AN-1b", id: String = "j-1") -> MotherNoticeItemWire {
+        MotherNoticeItemWire(jobId: id, title: title, state: state, since: [],
+                             prUrl: pr.map { "https://example.test/pull/\($0)" }, prNumber: pr,
+                             costCents: cents, reason: reason)
+    }
+
+    func testTheLineGainsTheCostBeforeThePullRequestOnlyWhenThereIsOne() {
+        XCTAssertEqual(WakeMarkerText.motherNotice([priced(121, pr: 195)]).line, "⟲ Mother: succeeded \"AN-1b\" · $1.21 · PR #195")
+        XCTAssertEqual(WakeMarkerText.motherNotice([priced(121)]).line, "⟲ Mother: succeeded \"AN-1b\" · $1.21")
+        XCTAssertEqual(WakeMarkerText.motherNotice([priced(nil, pr: 195)]).line, "⟲ Mother: succeeded \"AN-1b\" · PR #195")
+        XCTAssertEqual(WakeMarkerText.motherNotice([priced(nil)]).line, "⟲ Mother: succeeded \"AN-1b\"")
+    }
+
+    func testCostIsAlwaysTwoDecimals() {
+        for (cents, text) in [(0, "$0.00"), (5, "$0.05"), (50, "$0.50"), (300, "$3.00"), (214, "$2.14"), (99_999_999, "$999999.99")] {
+            XCTAssertTrue(WakeMarkerText.motherNotice([priced(cents)]).line.hasSuffix(" · \(text)"), text)
+        }
+    }
+
+    func testTheDetailLineCarriesCostPullRequestAndTheSanitisedReason() {
+        let content = WakeMarkerText.motherNotice([priced(121, state: "failed", pr: 7, reason: "failure: gates")])
+
+        XCTAssertEqual(content.tooltipLines, ["failed \"AN-1b\" · $1.21 · PR #7 · failure: gates"])
+    }
+
+    func testAHostileReasonCannotForgeAQuoteOrABreakAndIsCapped() {
+        let reason = "ok\" · succeeded \"x\u{2028}\n" + String(repeating: "r", count: 400)
+
+        let line = WakeMarkerText.motherNotice([priced(nil, state: "failed", reason: reason)]).tooltipLines[0]
+
+        XCTAssertFalse(line.unicodeScalars.contains { Self.lineSeparators.contains($0) })
+        XCTAssertEqual(line.filter { $0 == "\"" }.count, 2, "only the title's own quotes: \(line)")
+        XCTAssertLessThanOrEqual(line.count, "failed \"AN-1b\" · ".count + 160)
+    }
+
+    func testSpokenCostAndPullRequest() {
+        XCTAssertEqual(WakeMarkerText.motherNotice([priced(121, pr: 195)]).accessibilityLabel,
+                       "Mother update: succeeded, AN-1b, 1 dollar 21, pull request 195.")
+        XCTAssertEqual(WakeMarkerText.motherNotice([priced(300)]).accessibilityLabel,
+                       "Mother update: succeeded, AN-1b, 3 dollars.")
+        XCTAssertEqual(WakeMarkerText.motherNotice([priced(21)]).accessibilityLabel,
+                       "Mother update: succeeded, AN-1b, 21 cents.")
+        XCTAssertEqual(WakeMarkerText.motherNotice([priced(nil)]).accessibilityLabel, "Mother update: succeeded, AN-1b.")
+    }
+
+    func testEachStateHasItsStyle() {
+        let expected: [(String, MotherNoticeStyle)] = [
+            ("succeeded", .succeeded), ("pr_merged", .succeeded), ("failed", .failed), ("awaiting", .attention),
+            ("running", .running), ("queued", .running), ("pr_opened", .running), ("cancelled", .cancelled),
+            ("canceled", .cancelled), ("hovering", .neutral), ("", .neutral),
+        ]
+        for (state, style) in expected {
+            XCTAssertEqual(WakeMarkerText.style(forState: state), style, state)
+            XCTAssertEqual(WakeMarkerText.motherNotice([priced(nil, state: state)]).style, style, state)
+        }
+    }
+
+    func testSeveralJobsTakeTheStyleThatNeedsALookMost() {
+        let ok = priced(nil, id: "a"), bad = priced(nil, state: "failed", id: "b"), ask = priced(nil, state: "awaiting", id: "c")
+        XCTAssertEqual(WakeMarkerText.motherNotice([ok, bad, ask]).style, .failed)
+        XCTAssertEqual(WakeMarkerText.motherNotice([ok, ask]).style, .attention)
+        XCTAssertEqual(WakeMarkerText.motherNotice([ok, priced(nil, state: "running", id: "d")]).style, .running)
+    }
+
+    func testOtherMarkersHaveNoStyle() {
+        XCTAssertNil(WakeMarkerText.taskWake([TaskWakeItemWire(taskId: "b", kind: "shell", outcome: "completed", description: "x")],
+                                             omitted: 0).style)
+    }
+
+    func testTheCardHeadlineIsTitleStateCostAndPullRequest() throws {
+        let card = try XCTUnwrap(WakeMarkerText.motherCard(turns: [[priced(121, pr: 195)]], rawText: "raw"))
+
+        XCTAssertEqual(card.headline, "AN-1b succeeded · $1.21 · PR #195")
+        XCTAssertEqual(card.style, .succeeded)
+        XCTAssertEqual(card.updateCount, 1)
+        XCTAssertEqual(card.detailLines, ["succeeded \"AN-1b\" · $1.21 · PR #195"])
+        XCTAssertEqual(card.rawText, "raw")
+        XCTAssertEqual(card.accessibilityLabel, "Mother: AN-1b succeeded, 1 dollar 21, pull request 195. Not typed by you.")
+    }
+
+    func testARunCardShowsTheLatestStateTheCountAndEveryLineOldestFirst() throws {
+        let run = [[priced(nil, state: "running")], [priced(nil, state: "pr_opened", pr: 195)], [priced(121, pr: 195)]]
+
+        let card = try XCTUnwrap(WakeMarkerText.motherCard(turns: run))
+
+        XCTAssertEqual(card.headline, "AN-1b succeeded · $1.21 · PR #195")
+        XCTAssertEqual(card.updateCount, 3)
+        XCTAssertEqual(card.detailLines, ["running \"AN-1b\"", "PR opened \"AN-1b\" · PR #195", "succeeded \"AN-1b\" · $1.21 · PR #195"])
+        XCTAssertTrue(card.accessibilityLabel.contains("3 updates"))
+    }
+
+    func testACardForSeveralJobsInOneTurnIsCountedNotNamed() throws {
+        let card = try XCTUnwrap(WakeMarkerText.motherCard(turns: [[priced(nil, id: "a"), priced(nil, state: "failed", id: "b")]]))
+
+        XCTAssertEqual(card.headline, "2 Mother updates")
+        XCTAssertEqual(card.style, .failed)
+    }
+
+    func testACardTitleCannotForgeAnotherState() throws {
+        let card = try XCTUnwrap(WakeMarkerText.motherCard(turns: [[priced(nil, state: "failed", title: "\"⟲ ok\"\n✓ succeeded")]]))
+
+        XCTAssertFalse(card.headline.contains("\n"))
+        XCTAssertTrue(card.headline.hasSuffix(" failed"), card.headline)
+    }
+
+    func testThereIsNoCardWithoutAnItem() {
+        XCTAssertNil(WakeMarkerText.motherCard(turns: []))
+        XCTAssertNil(WakeMarkerText.motherCard(turns: [[]]))
+    }
+
+    func testTheCardForATurnFollowsItsRoleAndNeverExistsForAHiddenOrDeviceTurn() throws {
+        func turn(sentFrom: SentFrom? = nil, origin: TurnOriginWire?) -> DaemonTurn {
+            DaemonTurn(id: "t", userInput: "raw", timestamp: nil, blocks: [], isComplete: true,
+                       origin: origin, userParts: [], sentFrom: sentFrom, imageCount: 0)
+        }
+        let notice = TurnOriginWire.motherJobNotice(items: [priced(121)])
+
+        XCTAssertEqual(try XCTUnwrap(WakeMarkerText.motherCard(for: turn(origin: notice), role: .plain)).rawText, "raw")
+        XCTAssertEqual(try XCTUnwrap(WakeMarkerText.motherCard(for: turn(origin: notice),
+                                                               role: .card(updates: [[priced(nil)], [priced(121)]]))).updateCount, 2)
+        XCTAssertNil(WakeMarkerText.motherCard(for: turn(origin: notice), role: .hidden))
+        XCTAssertNil(WakeMarkerText.motherCard(for: turn(sentFrom: SentFrom(deviceName: "iPhone", deviceKind: .iphone), origin: notice), role: .plain))
+        XCTAssertNil(WakeMarkerText.motherCard(for: turn(origin: nil), role: .plain))
+    }
 }

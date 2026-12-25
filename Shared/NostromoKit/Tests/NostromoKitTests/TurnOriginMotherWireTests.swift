@@ -43,6 +43,53 @@ final class TurnOriginMotherWireTests: XCTestCase {
         #"{"job_id":"\#(id)","title":"\#(title)","state":"\#(state)","since":[]}"#
     }
 
+    // MARK: - Cost and reason (NB-4)
+
+    private func firstItem(_ extra: String) throws -> MotherNoticeItemWire {
+        let json = noticeTurnJSON(items: #"[{"job_id":"j1","title":"T","state":"failed","since":[]\#(extra)}]"#)
+        guard case .motherJobNotice(let items)? = try decodeTurn(json).origin else {
+            XCTFail("expected a Mother notice origin"); throw NSError(domain: "t", code: 1)
+        }
+        return try XCTUnwrap(items.first)
+    }
+
+    func testAnOldPayloadWithoutCostOrReasonDecodesWithNil() throws {
+        let item = try firstItem("")
+        XCTAssertNil(item.costCents)
+        XCTAssertNil(item.reason)
+    }
+
+    func testCostCentsAndReasonDecode() throws {
+        let item = try firstItem(#","cost_cents":121,"reason":"failure: gates""#)
+        XCTAssertEqual(item.costCents, 121)
+        XCTAssertEqual(item.reason, "failure: gates")
+    }
+
+    func testBadCostAndReasonValuesDecodeAsNilAndKeepTheItem() throws {
+        for extra in [#","cost_cents":"1.21""#, #","cost_cents":-5"#, #","cost_cents":1.5"#, #","cost_cents":null"#,
+                      #","cost_cents":[1]"#] {
+            let item = try firstItem(extra)
+            XCTAssertNil(item.costCents, extra)
+            XCTAssertEqual(item.jobId, "j1", extra)
+        }
+        for extra in [#","reason":7"#, #","reason":{"a":1}"#, #","reason":null"#] {
+            let item = try firstItem(extra)
+            XCTAssertNil(item.reason, extra)
+            XCTAssertEqual(item.jobId, "j1", extra)
+        }
+    }
+
+    func testAnExtraFutureKeyStillDecodes() throws {
+        let item = try firstItem(#","cost_cents":5,"future_key":{"a":[1,2]}"#)
+        XCTAssertEqual(item.costCents, 5)
+    }
+
+    func testCostAndReasonRoundTrip() throws {
+        let item = MotherNoticeItemWire(jobId: "j1", title: "T", state: "failed", costCents: 121, reason: "failure: gates")
+        let back = try JSONDecoder().decode(MotherNoticeItemWire.self, from: JSONEncoder().encode(item))
+        XCTAssertEqual(back, item)
+    }
+
     // MARK: - The golden fixture
 
     func testTheGoldenFixtureDecodesTwoItemsFieldForField() throws {
@@ -53,9 +100,9 @@ final class TurnOriginMotherWireTests: XCTestCase {
         XCTAssertEqual(turn.origin, .motherJobNotice(items: [
             MotherNoticeItemWire(jobId: "20261030T170317Z-a1ae52a1", title: "MF4: In-pane plan viewer", state: "succeeded",
                                  since: ["running", "pr_opened"],
-                                 prUrl: "https://github.com/carefeed/nostromo/pull/391", prNumber: 391),
+                                 prUrl: "https://github.com/carefeed/nostromo/pull/391", prNumber: 391, costCents: 214),
             MotherNoticeItemWire(jobId: "20261030T180000Z-b2bf63b2", title: "Fix \"quotes\" & <tags>", state: "failed",
-                                 since: [], prUrl: nil, prNumber: nil),
+                                 since: [], prUrl: nil, prNumber: nil, reason: "failure: gates"),
         ]))
     }
 

@@ -479,9 +479,12 @@ private struct HostedChatContent: View, Equatable {
     private var turnRows: [HostedTurnRow] {
         let context = questionContext
         let deviceName = actStore.deviceName
-        return chat.layout.turns.map { laidOut in
+        // Consecutive notices for one job collapse into the last one's card; the others keep their rows.
+        let roles = NoticeRuns.roles(for: chat.layout.turns)
+        return zip(chat.layout.turns, roles).map { laidOut, role in
             HostedTurnRow(laidOut: laidOut, host: host, context: context, actions: actions,
-                          ownDeviceName: deviceName, focusReading: inputs.chatViewMode == .focus)
+                          ownDeviceName: deviceName, focusReading: inputs.chatViewMode == .focus,
+                          noticeRole: role)
         }
     }
 
@@ -699,15 +702,18 @@ private struct HostedTurnRow: View, Equatable {
     let ownDeviceName: String
     /// The Focus reading (fold rows), or every item (All activity).
     let focusReading: Bool
+    /// The turn's place in a run of Mother notices.
+    let noticeRole: NoticeRuns.Role
 
     init(laidOut: HostedChatLayout.Turn, host: String, context: HostedQuestionContext, actions: HostedChatActions,
-         ownDeviceName: String, focusReading: Bool) {
+         ownDeviceName: String, focusReading: Bool, noticeRole: NoticeRuns.Role) {
         self.laidOut = laidOut
         self.host = host
         self.context = context
         self.actions = actions
         self.ownDeviceName = ownDeviceName
         self.focusReading = focusReading
+        self.noticeRole = noticeRole
         questions = HostedTurnQuestions(keys: laidOut.questionKeys, states: context.states, progress: context.progress,
                                         canAnswer: context.canAnswer, unlocking: context.unlocking,
                                         inFlight: context.inFlight)
@@ -716,12 +722,19 @@ private struct HostedTurnRow: View, Equatable {
     static func == (lhs: HostedTurnRow, rhs: HostedTurnRow) -> Bool {
         lhs.laidOut == rhs.laidOut && lhs.questions == rhs.questions && lhs.actions === rhs.actions
             && lhs.host == rhs.host && lhs.ownDeviceName == rhs.ownDeviceName && lhs.focusReading == rhs.focusReading
+            && lhs.noticeRole == rhs.noticeRole
     }
 
     var body: some View {
-        TurnCard(turn: laidOut.turn, canAnswer: false, onAnswer: { _ in }, expandableTools: host,
-                 hostedQuestions: context, ownDeviceName: ownDeviceName,
-                 hostedItems: laidOut.items,
-                 readingRows: focusReading ? laidOut.readingRows : nil)
+        // A notice hidden in a run keeps its row (and id) and draws nothing.
+        if noticeRole == .hidden {
+            EmptyView()
+        } else {
+            TurnCard(turn: laidOut.turn, canAnswer: false, onAnswer: { _ in }, expandableTools: host,
+                     hostedQuestions: context, ownDeviceName: ownDeviceName,
+                     hostedItems: laidOut.items,
+                     readingRows: focusReading ? laidOut.readingRows : nil,
+                     noticeRole: noticeRole)
+        }
     }
 }
