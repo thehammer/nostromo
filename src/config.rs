@@ -858,6 +858,30 @@ pub struct Config {
     /// how fast. Read only; the daemon never writes this file. See
     /// `docs/session-autostart.md`.
     pub session_autostart: SessionAutostartConfig,
+
+    /// `[lambert]`: where the plan tree lives and how its framer runs. Every key
+    /// is optional; see [`Config::lambert_root`] and [`Config::lambert_settings`].
+    pub lambert: LambertConfig,
+}
+
+/// `[lambert]` in `config.toml`. Every key is optional; an unset framer key
+/// keeps `lambert-core`'s default.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LambertConfig {
+    /// The repo whose `.claude/lambert/` holds the plan tree (default:
+    /// `<code root>/nostromo`). A leading `~` is expanded.
+    pub root: Option<PathBuf>,
+    /// The model the framer runs on (default: the crate's, `opus`).
+    pub framer_model: Option<String>,
+    /// Budget in US dollars for one framer step.
+    pub framer_step_budget_usd: Option<f64>,
+    /// Budget in US dollars for one whole framer run.
+    pub framer_run_budget_usd: Option<f64>,
+    /// How many framer steps may run in parallel.
+    pub framer_parallel_steps: Option<usize>,
+    /// Context size, in tokens, past which the framer starts a fresh session.
+    pub framer_context_threshold_tokens: Option<u64>,
 }
 
 /// `[session_autostart]` in `config.toml`: `max` (1-100, default 30) and
@@ -1004,6 +1028,7 @@ impl Default for Config {
             devices: DevicesConfig::default(),
             keep_awake: KeepAwakeConfig::default(),
             session_autostart: SessionAutostartConfig::default(),
+            lambert: LambertConfig::default(),
         }
     }
 }
@@ -1297,6 +1322,36 @@ impl Config {
             self.code_root.as_deref(),
             &home_dir(),
         )
+    }
+
+    /// The repo whose `.claude/lambert/` holds the plan tree: `[lambert] root`
+    /// (a leading `~` expanded), else `<code root>/nostromo`.
+    pub fn lambert_root(&self) -> PathBuf {
+        match self
+            .lambert
+            .root
+            .as_ref()
+            .filter(|p| !p.as_os_str().is_empty())
+        {
+            Some(p) => expand_tilde(&p.to_string_lossy(), &home_dir()),
+            None => self.code_root_dir().join("nostromo"),
+        }
+    }
+
+    /// The framer settings: each `[lambert]` value that is set, over
+    /// `lambert-core`'s defaults.
+    pub fn lambert_settings(&self) -> lambert_core::config::LambertSettings {
+        let l = &self.lambert;
+        let d = lambert_core::config::LambertSettings::default();
+        lambert_core::config::LambertSettings {
+            framer_model: l.framer_model.clone().unwrap_or(d.framer_model),
+            framer_step_budget_usd: l.framer_step_budget_usd.unwrap_or(d.framer_step_budget_usd),
+            framer_run_budget_usd: l.framer_run_budget_usd.unwrap_or(d.framer_run_budget_usd),
+            framer_parallel_steps: l.framer_parallel_steps.unwrap_or(d.framer_parallel_steps),
+            framer_context_threshold_tokens: l
+                .framer_context_threshold_tokens
+                .unwrap_or(d.framer_context_threshold_tokens),
+        }
     }
 
     /// Resolved fred state directory.
@@ -2815,5 +2870,89 @@ mod keep_awake_config_tests {
                 .enabled
         );
         assert!(parse("keep_awake = 3\n").keep_awake.enabled);
+    }
+}
+
+#[cfg(test)]
+mod lambert_config_tests {
+    use super::*;
+    use lambert_core::config::LambertSettings;
+
+    fn parse(s: &str) -> Config {
+        toml::from_str::<Config>(s).unwrap()
+    }
+
+    #[test]
+    fn the_lambert_root_defaults_to_the_nostromo_repo_under_the_code_root() {
+        let cfg = parse("");
+        assert_eq!(cfg.lambert_root(), cfg.code_root_dir().join("nostromo"));
+        assert_eq!(
+            Config::default().lambert_root(),
+            Config::default().code_root_dir().join("nostromo")
+        );
+    }
+
+    #[test]
+    fn an_absolute_lambert_root_is_honoured() {
+        let cfg = parse("[lambert]\nroot = \"/abs/path\"\n");
+        assert_eq!(cfg.lambert_root(), PathBuf::from("/abs/path"));
+    }
+
+    #[test]
+    fn a_tilde_lambert_root_is_expanded_to_the_home_directory() {
+        let cfg = parse("[lambert]\nroot = \"~/x\"\n");
+        assert_eq!(cfg.lambert_root(), home_dir().join("x"));
+    }
+
+    #[test]
+    fn an_empty_lambert_table_parses_and_changes_nothing() {
+        let cfg = parse("[lambert]\n");
+        assert_eq!(cfg.lambert_root(), parse("").lambert_root());
+        assert_eq!(cfg.lambert_settings(), LambertSettings::default());
+    }
+
+    #[test]
+    fn without_a_lambert_table_the_settings_are_the_lambert_core_defaults() {
+        assert_eq!(parse("").lambert_settings(), LambertSettings::default());
+        assert_eq!(
+            Config::default().lambert_settings(),
+            LambertSettings::default()
+        );
+    }
+
+    #[test]
+    fn every_framer_key_that_is_set_overrides_its_default() {
+        let cfg = parse(
+            "[lambert]\n\
+             framer_model = \"sonnet-test\"\n\
+             framer_step_budget_usd = 7.25\n\
+             framer_run_budget_usd = 33.5\n\
+             framer_parallel_steps = 9\n\
+             framer_context_threshold_tokens = 123456\n",
+        );
+
+        assert_eq!(
+            cfg.lambert_settings(),
+            LambertSettings {
+                framer_model: "sonnet-test".to_owned(),
+                framer_step_budget_usd: 7.25,
+                framer_run_budget_usd: 33.5,
+                framer_parallel_steps: 9,
+                framer_context_threshold_tokens: 123456,
+            }
+        );
+    }
+
+    #[test]
+    fn a_partly_set_lambert_table_keeps_the_defaults_for_the_rest() {
+        let cfg = parse("[lambert]\nframer_model = \"sonnet-test\"\n");
+
+        assert_eq!(
+            cfg.lambert_settings(),
+            LambertSettings {
+                framer_model: "sonnet-test".to_owned(),
+                ..LambertSettings::default()
+            }
+        );
     }
 }

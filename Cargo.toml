@@ -99,6 +99,10 @@ chrono = { version = "0.4", features = ["serde"] }
 # notices (src/mother/notices); jonesy-github is its GitHub source.
 jonesy-core = { git = "https://github.com/thehammer/jonesy", rev = "8725770685a0f777cb007fa057edf901bc977c6e" }
 jonesy-github = { git = "https://github.com/thehammer/jonesy", rev = "8725770685a0f777cb007fa057edf901bc977c6e" }
+
+# Lambert: the plan tree. Its engine and tool operations run the `lambert.*` tools
+# (src/lambert_host, src/mcp/tools/lambert_*).
+lambert-core = { git = "https://github.com/thehammer/lambert", rev = "3562016dcb1d99397bdcdcd17c19c6389f3283c1" }
 chrono-tz = "0.10"
 notify = "6"
 clap = { version = "4", features = ["derive"] }
