@@ -7,9 +7,11 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use lambert_core::sources::{DocPrint, JobFacts, JobState, LinkSources, PrFacts, PrStatus};
 
+use super::LambertHost;
 use crate::data::pr_states::{self, PrRef, PrStateCache};
 use crate::mother::history::{HistoricJob, HistorySnapshot};
 use crate::mother::plan_fingerprint::{Fingerprint, FingerprintCache};
@@ -77,24 +79,67 @@ impl LinkSources for NostromoSources<'_> {
     }
 
     fn canonical_pr(&self, raw: &str) -> Option<String> {
-        PrRef::parse(raw).map(|p| p.url())
+        canonical_pr(raw)
     }
 
     fn pr(&self, canonical_url: &str) -> Option<PrFacts> {
-        let state = self.prs.get(canonical_url)?;
-        Some(PrFacts {
-            url: state.url,
-            title: Some(state.title),
-            status: match state.status {
-                pr_states::PrStatus::Open => PrStatus::Open,
-                pr_states::PrStatus::Merged => PrStatus::Merged,
-                pr_states::PrStatus::Closed => PrStatus::Closed,
-                pr_states::PrStatus::Unknown => PrStatus::Unknown,
-            },
-            merged_at: state.merged_at,
-            updated_at: state.updated_at,
-        })
+        pr_facts(self.prs, canonical_url)
     }
+}
+
+/// The same facts as [`NostromoSources`], but owning its hold on the host's
+/// caches, so a framer run that outlives the tool call can keep using it.
+pub struct OwnedSources {
+    host: Arc<LambertHost>,
+    jobs: Vec<JobFacts>,
+}
+
+impl OwnedSources {
+    /// The job facts as of now (see [`LambertHost::sources`]).
+    pub fn build(host: &Arc<LambertHost>, live: &[MotherJob]) -> Self {
+        Self {
+            jobs: host.sources(live).jobs().to_vec(),
+            host: Arc::clone(host),
+        }
+    }
+}
+
+impl LinkSources for OwnedSources {
+    fn jobs(&self) -> &[JobFacts] {
+        &self.jobs
+    }
+
+    fn doc_print(&self, path: &Path) -> Option<DocPrint> {
+        self.host.fingerprints.of(path).map(doc_print)
+    }
+
+    fn canonical_pr(&self, raw: &str) -> Option<String> {
+        canonical_pr(raw)
+    }
+
+    fn pr(&self, canonical_url: &str) -> Option<PrFacts> {
+        pr_facts(&self.host.prs, canonical_url)
+    }
+}
+
+fn canonical_pr(raw: &str) -> Option<String> {
+    PrRef::parse(raw).map(|p| p.url())
+}
+
+fn pr_facts(prs: &PrStateCache, canonical_url: &str) -> Option<PrFacts> {
+    let state = prs.get(canonical_url)?;
+    Some(PrFacts {
+        url: state.url,
+        title: Some(state.title),
+        status: match state.status {
+            pr_states::PrStatus::Open => PrStatus::Open,
+            pr_states::PrStatus::Merged => PrStatus::Merged,
+            pr_states::PrStatus::Closed => PrStatus::Closed,
+            pr_states::PrStatus::Unknown => PrStatus::Unknown,
+        },
+        merged_at: state.merged_at,
+        updated_at: state.updated_at,
+    })
 }
 
 /// One job's facts: the live record when there is one (it is fresher), with
