@@ -151,9 +151,11 @@ struct TurnCard: View {
                 HostedSubagentRowView(agent: agent, isExpanded: expandedBinding("agent:" + agent.key),
                                       expandable: readsSafe)
             case .block(let index, let block):
+                // A reply that did not change is not drawn again when the turn grows (`BlockView.==`).
                 BlockView(block: block, canAnswer: canAnswer, onAnswer: onAnswer,
                           hostedQuestions: hostedQuestions, turnId: turn.id, blockIndex: index,
                           ownDeviceName: ownDeviceName, richReply: true, selectable: readsSafe)
+                    .equatable()
             }
         }
     }
@@ -534,7 +536,10 @@ struct InjectedMarkerRow: View {
 
 // MARK: - BlockView
 
-struct BlockView: View {
+/// Equatable so a streaming turn redraws only its new block: a reply's drawing depends on its text and on
+/// `richReply` and `selectable` alone. Every other kind of block compares unequal and is drawn as before
+/// (a question card reads the question context, which `==` does not see).
+struct BlockView: View, Equatable {
     let block:     DaemonTurnBlock
     let canAnswer: Bool
     let onAnswer:  (String) -> Void
@@ -548,11 +553,17 @@ struct BlockView: View {
     /// A reply may be selected and copied.
     var selectable: Bool = true
 
+    static func == (lhs: BlockView, rhs: BlockView) -> Bool {
+        guard case .text(let left, _) = lhs.block, case .text(let right, _) = rhs.block else { return false }
+        return left == right && lhs.richReply == rhs.richReply && lhs.selectable == rhs.selectable
+    }
+
     var body: some View {
         switch block {
         case .text(let s, _):
             if richReply {
                 ReplyMarkdownView(text: s, selectable: selectable)
+                    .equatable()
             } else if selectable {
                 Text(s)
                     .font(.body)

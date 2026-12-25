@@ -261,12 +261,17 @@ public enum ReplyMarkdown {
 public final class ReplyRenderingCache {
     public static let shared = ReplyRenderingCache()
 
+    /// Enough for every reply of the longest turn the hosted chat holds (400 blocks,
+    /// `HostedChatStore.maxBlocksPerTurn`), so redrawing a streaming turn never parses its replies again.
+    nonisolated public static let defaultCapacity = 512
+
     private let capacity: Int
     private let render: (String) -> ReplyRendering
     private var entries: [String: ReplyRendering] = [:]
     private var order: [String] = []
 
-    public init(capacity: Int = 256, render: @escaping (String) -> ReplyRendering = ReplyMarkdown.render) {
+    public init(capacity: Int = ReplyRenderingCache.defaultCapacity,
+                render: @escaping (String) -> ReplyRendering = ReplyMarkdown.render) {
         self.capacity = max(capacity, 1)
         self.render = render
     }

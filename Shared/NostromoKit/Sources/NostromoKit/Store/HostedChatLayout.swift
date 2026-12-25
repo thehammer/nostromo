@@ -38,12 +38,17 @@
 //
 // Building is per turn and pure, so a new layout may reuse a turn of the previous one (`reusing:`)
 // when everything that turn is built from is equal: its own daemon turn, the blocks routed to it,
-// the host, the Agent call ids and task-wake outcomes of the whole window, and whether it is older
-// than the last compaction. A reused turn is the very value a fresh build would give.
+// the host, the task-wake outcomes of its own Agent calls, which of the Agent ids its results name
+// are Agent calls in the window, and whether it is older than the last compaction. A reused turn is
+// the very value a fresh build would give. So a call or a wake in one turn rebuilds only the turns
+// it changes, not the whole window.
 
 import Foundation
 
-public struct HostedChatLayout {
+/// `@unchecked Sendable`: built off the main actor and handed to it (`HostedChatStore`). Every stored
+/// property is an immutable value (the daemon's turns and what was drawn from them); nothing refers to
+/// shared state, but the wire types it holds are not declared `Sendable`.
+public struct HostedChatLayout: @unchecked Sendable {
 
     /// One thing a turn draws, in order.
     public enum Item: Equatable {
@@ -147,8 +152,10 @@ public struct HostedChatLayout {
         var buildCount = 0
         for (t, turn) in held.enumerated() {
             let fed = kept[t] + moved[t].map { (index: nil, block: $0) }
-            let key = TurnInputs(turn: turn, fedIndices: fed.map(\.index), fedBlocks: fed.map(\.block), host: host,
-                                 wake: context.wake, agentIds: context.agentIds,
+            let fedBlocks = fed.map(\.block)
+            let key = TurnInputs(turn: turn, fedIndices: fed.map(\.index), fedBlocks: fedBlocks, host: host,
+                                 wake: Self.wake(of: fedBlocks, in: context),
+                                 answeredAgents: Self.answeredAgents(by: turn.blocks + fedBlocks, in: context),
                                  beforeCompaction: t < context.lastCompaction)
             if let previous, let j = previousAt[turn.id], previous.inputs[j] == key {
                 built.append(previous.turns[j])
@@ -163,15 +170,36 @@ public struct HostedChatLayout {
         builtTurnCount = buildCount
     }
 
-    /// Everything `build` reads for one turn. `build` is pure, so equal inputs give an equal turn.
+    /// Everything `build` reads for one turn. `build` is pure, so equal inputs give an equal turn. Of
+    /// the window-wide context it holds only what `build` reads for this turn: the wake outcomes of the
+    /// Agent calls it is fed (`HostedSubagentRow`'s `wake`), and which of the ids its own and fed results
+    /// answer are Agent calls (`answers(agents:)`, for `plainItems` and `ownBlockCount`).
     private struct TurnInputs: Equatable {
         let turn: DaemonTurn
         let fedIndices: [Int?]
         let fedBlocks: [DaemonTurnBlock]
         let host: String
         let wake: [String: String]
-        let agentIds: Set<String>
+        let answeredAgents: Set<String>
         let beforeCompaction: Bool
+    }
+
+    /// The wake outcome of each call among `blocks` that has one (only Agent calls do).
+    private static func wake(of blocks: [DaemonTurnBlock], in context: Context) -> [String: String] {
+        var found: [String: String] = [:]
+        for case .toolCall(_, _, _, let meta) in blocks {
+            if let id = meta.toolUseId, let outcome = context.wake[id] { found[id] = outcome }
+        }
+        return found
+    }
+
+    /// The ids of main-agent results among `blocks` that answer an Agent call of the window.
+    private static func answeredAgents(by blocks: [DaemonTurnBlock], in context: Context) -> Set<String> {
+        var found: Set<String> = []
+        for case .toolResult(_, _, let meta) in blocks where meta.parentToolUseId == nil {
+            if let id = meta.toolUseId, context.agentIds.contains(id) { found.insert(id) }
+        }
+        return found
     }
 
     private static func isTerminal(_ outcome: String?) -> Bool {
