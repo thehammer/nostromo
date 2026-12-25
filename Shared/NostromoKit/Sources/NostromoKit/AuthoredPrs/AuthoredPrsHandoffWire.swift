@@ -310,13 +310,7 @@ public enum AuthoredPrAnswerFrame: Equatable, Sendable {
         }
     }
 
-    private static func parseDate(_ s: String) -> Date? {
-        let plain = ISO8601DateFormatter()
-        if let d = plain.date(from: s) { return d }
-        let f = ISO8601DateFormatter()
-        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return f.date(from: s)
-    }
+    private static func parseDate(_ s: String) -> Date? { ISO8601Timestamp.parse(s) }
 }
 
 /// The words for a code. The daemon never sends prose.

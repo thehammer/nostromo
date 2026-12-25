@@ -102,13 +102,7 @@ public enum AuthoredPrsText {
 }
 
 private enum IsoDate {
-    static func parse(_ s: String) -> Date? {
-        let plain = ISO8601DateFormatter()
-        if let d = plain.date(from: s) { return d }
-        let fractional = ISO8601DateFormatter()
-        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return fractional.date(from: s)
-    }
+    static func parse(_ s: String) -> Date? { ISO8601Timestamp.parse(s) }
 }
 
 private struct Lossy<T: Decodable>: Decodable {

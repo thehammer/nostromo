@@ -66,12 +66,7 @@ public struct HostInfoWire: Equatable {
     /// An RFC 3339 timestamp as chrono writes it (with or without fractional seconds).
     static func parseTimestamp(_ text: String?) -> Date? {
         guard let text else { return nil }
-        let fractional = ISO8601DateFormatter()
-        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = fractional.date(from: text) { return date }
-        let plain = ISO8601DateFormatter()
-        plain.formatOptions = [.withInternetDateTime]
-        return plain.date(from: text)
+        return ISO8601Timestamp.parse(text)
     }
 }
 

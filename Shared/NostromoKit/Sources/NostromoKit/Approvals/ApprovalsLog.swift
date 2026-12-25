@@ -79,14 +79,7 @@ public enum ApprovalsLogText {
     }
 
     /// An RFC 3339 time, with or without fractional seconds.
-    public static func timestamp(_ text: String) -> Date? {
-        let plain = ISO8601DateFormatter()
-        plain.formatOptions = [.withInternetDateTime]
-        if let d = plain.date(from: text) { return d }
-        let fractional = ISO8601DateFormatter()
-        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return fractional.date(from: text)
-    }
+    public static func timestamp(_ text: String) -> Date? { ISO8601Timestamp.parse(text) }
 
     /// What happened to the row, in words. Reuses the transcript row's words where one exists.
     /// `withholding`: the row's text is being kept from the reader, so nothing from its summary or rule goes in the phrase.
