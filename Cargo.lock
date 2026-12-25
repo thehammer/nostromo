@@ -1342,6 +1342,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "lambert-core"
+version = "0.1.0"
+source = "git+https://github.com/thehammer/lambert?rev=3562016dcb1d99397bdcdcd17c19c6389f3283c1#3562016dcb1d99397bdcdcd17c19c6389f3283c1"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "chrono-tz",
+ "futures",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "sha2",
+ "uuid",
+]
+
+[[package]]
 name = "lazy_static"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1545,6 +1561,7 @@ dependencies = [
  "image",
  "jonesy-core",
  "jonesy-github",
+ "lambert-core",
  "libc",
  "mdns-sd",
  "nostromo",
