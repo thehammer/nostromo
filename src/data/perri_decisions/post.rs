@@ -154,13 +154,18 @@ pub enum ApiError {
     Refused,
     NotFound,
     Malformed,
+    /// More reviews than the engine reads: an own review could be among the
+    /// unread ones, so nothing is posted on that list.
+    Truncated,
 }
 
 impl ApiError {
     fn not_posted(self) -> NotPosted {
         match self {
             ApiError::RateLimited => NotPosted::RateLimited,
-            ApiError::Refused | ApiError::NotFound => NotPosted::GithubRefused,
+            ApiError::Refused | ApiError::NotFound | ApiError::Truncated => {
+                NotPosted::GithubRefused
+            }
             ApiError::Unreachable | ApiError::Malformed => NotPosted::GithubUnreachable,
         }
     }
@@ -387,10 +392,11 @@ impl Api {
             let n = batch.len();
             all.extend(batch);
             if n < 100 {
-                break;
+                return Ok(all);
             }
         }
-        Ok(all)
+        // Every page read was full: the list goes on, unread.
+        Err(ApiError::Truncated)
     }
 
     /// The head's checks rolled up: check runs and commit statuses.
@@ -425,6 +431,11 @@ impl Api {
 
     /// `POST /repos/{repo}/pulls/{n}/reviews`: the review id, or why not. Only
     /// the status decides.
+    ///
+    /// A transport error or a 5xx may come after GitHub created the review.
+    /// Re-offering the decision then is still safe: any later attempt reads
+    /// the operator's own reviews on the head (step 2) before it POSTs, and
+    /// finds this one.
     async fn post_review(
         &self,
         repo: &str,
