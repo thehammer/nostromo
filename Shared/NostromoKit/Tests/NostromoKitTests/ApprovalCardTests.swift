@@ -487,7 +487,7 @@ final class ApprovalCardStoreTests: XCTestCase {
                                     connected: true, hostPresent: true,
                                     now: { Date(timeIntervalSince1970: 1_800_000_000) },
                                     schedule: { delay, action in scheduler.schedule(delay, action) },
-                                    wantsApprovalCards: wantsCards)
+                                    wantsApprovalCards: wantsCards, layoutExecutor: .inline)
         store.open()
         return Rig(store: store, transport: transport)
     }

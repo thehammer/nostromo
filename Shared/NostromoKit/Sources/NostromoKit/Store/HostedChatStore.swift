@@ -18,11 +18,48 @@
 //
 // A busy session sends many deltas a second. Each is applied at once to `liveTurns`, but `turns` and
 // `lastUpdated` (what the view draws) are published at most once per `publishInterval`, through the
-// injected scheduler: every publish redraws the conversation. A snapshot, the cache, a retire and a
-// refusal publish at once.
+// injected scheduler: every publish redraws the conversation. Such a publish builds its layout off the
+// main actor (the injected `HostedChatLayoutExecutor`) and publishes the layout and the turns together
+// when the build is back. A snapshot, the cache, a retire and a refusal publish at once, with the layout
+// built in place, and a build still in flight then is thrown away.
 
 import Foundation
 import Combine
+
+/// Where a deferred publish builds its layout. `run` is handed the build (pure: it reads only the values
+/// copied at publish time) and a `deliver` to call on the main actor with the result.
+public struct HostedChatLayoutExecutor: Sendable {
+    public let run: @MainActor @Sendable (_ build: @escaping @Sendable () -> HostedChatLayout,
+                                          _ deliver: @escaping @MainActor @Sendable (HostedChatLayout) -> Void) -> Void
+
+    public init(_ run: @escaping @MainActor @Sendable (_ build: @escaping @Sendable () -> HostedChatLayout,
+                                                       _ deliver: @escaping @MainActor @Sendable (HostedChatLayout) -> Void) -> Void) {
+        self.run = run
+    }
+
+    /// The app's: the build runs on a detached task and the result comes back on the main actor.
+    public static let background = HostedChatLayoutExecutor { build, deliver in
+        Task.detached(priority: .userInitiated) {
+            let layout = build()
+            await deliver(layout)
+        }
+    }
+
+    /// Builds and delivers at once, before `run` returns (tests).
+    public static let inline = HostedChatLayoutExecutor { build, deliver in deliver(build()) }
+}
+
+/// What a background build reads: values copied at publish time, nothing of the store.
+///
+/// `@unchecked Sendable`: `DaemonTurn` is not declared `Sendable`, but it is an immutable value (strings,
+/// numbers, arrays and enums of them) with no reference to shared state.
+private struct HostedChatLayoutJob: @unchecked Sendable {
+    let turns: [DaemonTurn]
+    let host: String
+    let previous: HostedChatLayout
+
+    func build() -> HostedChatLayout { HostedChatLayout(turns: turns, host: host, reusing: previous) }
+}
 
 @MainActor
 public final class HostedChatStore: ObservableObject {
@@ -112,24 +149,16 @@ public final class HostedChatStore: ObservableObject {
 
     public let host: String
 
-    /// The turns as drawn (a background subagent's blocks under their Agent call). Built once per change
-    /// of `turns`, however many times a view asks, and then only the turns whose inputs changed: the
-    /// rest are the previous layout's own values.
-    public var layout: HostedChatLayout {
-        if let cached = layoutCache, cached.version == turnsVersion { return cached.layout }
-        let built = HostedChatLayout(turns: turns, host: host, reusing: layoutCache?.layout)
-        layoutCache = (turnsVersion, built)
-        layoutBuildCount += 1
-        turnLayoutBuildCount += built.builtTurnCount
-        return built
-    }
-    /// How many times `layout` was built, for tests.
+    /// The turns as drawn (a background subagent's blocks under their Agent call): `turns`' layout,
+    /// published with them (set just before them), so reading it builds nothing. Each build makes only
+    /// the turns whose inputs changed; the rest are the previous layout's own values.
+    public private(set) var layout: HostedChatLayout
+    /// How many layouts were built (one per publish of `turns`), for tests.
     public private(set) var layoutBuildCount = 0
     /// How many turns those layouts built rather than reused, for tests.
     public private(set) var turnLayoutBuildCount = 0
-    /// Goes up by one with every publish of `turns`: the scroll's and the layout cache's key.
+    /// Goes up by one with every publish of `turns`: the scroll's key.
     public private(set) var turnsVersion = 0
-    private var layoutCache: (version: Int, layout: HostedChatLayout)?
     public let tag: String
 
     private let client: any DaemonTransport
@@ -138,8 +167,10 @@ public final class HostedChatStore: ObservableObject {
     private let schedule: Scheduler
     /// Whether this device holds Act now, asked at each attach: only such a device asks for cards.
     private let wantsApprovalCards: () -> Bool
-    /// Where `chatTurnsChanged` is counted (off unless the operator measures performance).
+    /// Where `chatTurnsChanged` and `chatDeltas` are counted (off unless the operator measures performance).
     private let diag: DiagRecorder
+    /// Where a deferred publish builds its layout (off the main actor in the app).
+    private let layoutExecutor: HostedChatLayoutExecutor
 
     /// The turns with every delta applied, ahead of `turns` by at most `publishInterval`.
     private var liveTurns: [DaemonTurn] = []
@@ -150,6 +181,14 @@ public final class HostedChatStore: ObservableObject {
     /// Set before asking the scheduler, so a scheduler that runs the publish at once cannot leave a
     /// stale `publishTimer` that blocks every later publish.
     private var publishScheduled = false
+    /// A deferred publish's layout is being built. One at a time: a window that closes meanwhile waits
+    /// for it (`publishAfterBuild`), so a build is never thrown away by the next one.
+    private var layoutBuildInFlight = false
+    /// A window closed while a build was in flight: publish again as soon as it is back.
+    private var publishAfterBuild = false
+    /// Goes up with every publish at once (snapshot, cache, retire, refusal): a build started before it
+    /// is older than what is shown and is thrown away when it comes back.
+    private var publishGeneration = 0
 
     private var connected: Bool
     private var hostPresent: Bool
@@ -171,9 +210,12 @@ public final class HostedChatStore: ObservableObject {
     public init(host: String, tag: String, client: any DaemonTransport, cache: HostedChatCache?,
                 connected: Bool = true, hostPresent: Bool = true,
                 now: @escaping () -> Date = Date.init, schedule: Scheduler? = nil,
-                wantsApprovalCards: @escaping () -> Bool = { false }, diag: DiagRecorder = .shared) {
+                wantsApprovalCards: @escaping () -> Bool = { false }, diag: DiagRecorder = .shared,
+                layoutExecutor: HostedChatLayoutExecutor = .background) {
         self.wantsApprovalCards = wantsApprovalCards
         self.diag = diag
+        self.layoutExecutor = layoutExecutor
+        self.layout = HostedChatLayout(turns: [], host: host)
         self.host = host
         self.tag = tag
         self.client = client
@@ -297,6 +339,7 @@ public final class HostedChatStore: ObservableObject {
             cache?.store(host: host, tag: tag, turns: liveTurns)
         case .sessionTurnDelta(let t, let delta) where frame.host == host && t == tag:
             guard haveSnapshot else { return }
+            diag.recordRender(.chatDeltas)
             apply(delta)
             pendingUpdated = now()
             cache?.store(host: host, tag: tag, turns: liveTurns)
@@ -471,14 +514,24 @@ public final class HostedChatStore: ObservableObject {
 
     // MARK: - Publishing
 
-    /// Shows `new` now (a snapshot, the cache, a wipe): drops any publish that was waiting, since `new`
-    /// replaces the deltas it would have shown.
+    /// Shows `new` now (a snapshot, the cache, a wipe), its layout built in place: drops any publish that
+    /// was waiting and any build in flight, since `new` replaces the deltas they would have shown.
     private func publishTurnsNow(_ new: [DaemonTurn]) {
         publishTimer?.cancel()
         publishTimer = nil
         publishScheduled = false
+        publishAfterBuild = false
+        publishGeneration &+= 1
         pendingUpdated = nil
         liveTurns = new
+        publish(new, layout: HostedChatLayout(turns: new, host: host, reusing: layout))
+    }
+
+    /// The layout first, then the turns: whoever hears `turns` change reads the layout that goes with them.
+    private func publish(_ new: [DaemonTurn], layout built: HostedChatLayout) {
+        layout = built
+        layoutBuildCount += 1
+        turnLayoutBuildCount += built.builtTurnCount
         turns = new
     }
 
@@ -490,13 +543,39 @@ public final class HostedChatStore: ObservableObject {
         publishTimer = schedule(Self.publishInterval) { [weak self] in self?.publishPending() }
     }
 
+    /// The window closed: build the layout of `liveTurns` as they are now, off the main actor, and publish
+    /// it with them when it is back (unless something was published at once meanwhile).
     private func publishPending() {
         publishScheduled = false
         publishTimer = nil
-        if liveTurns != turns { turns = liveTurns }
-        if let pendingUpdated {
-            self.pendingUpdated = nil
-            lastUpdated = pendingUpdated
+        guard !layoutBuildInFlight else {
+            publishAfterBuild = true
+            return
+        }
+        let updated = pendingUpdated
+        pendingUpdated = nil
+        guard liveTurns != turns else {
+            if let updated { lastUpdated = updated }
+            return
+        }
+        let job = HostedChatLayoutJob(turns: liveTurns, host: host, previous: layout)
+        let generation = publishGeneration
+        layoutBuildInFlight = true
+        layoutExecutor.run({ job.build() }) { [weak self] built in
+            self?.buildDelivered(built, of: job.turns, generation: generation, updated: updated)
+        }
+    }
+
+    private func buildDelivered(_ built: HostedChatLayout, of new: [DaemonTurn], generation: Int, updated: Date?) {
+        layoutBuildInFlight = false
+        // Older than a snapshot, the cache, a retire or a refusal published since: never shown over it.
+        if generation == publishGeneration {
+            publish(new, layout: built)
+            if let updated { lastUpdated = updated }
+        }
+        if publishAfterBuild {
+            publishAfterBuild = false
+            publishPending()
         }
     }
 

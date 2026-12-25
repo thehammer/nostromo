@@ -213,7 +213,8 @@ final class HostedChatStoreTests: XCTestCase {
         let store = HostedChatStore(host: host, tag: tag, client: transport, cache: cache,
                                     connected: connected, hostPresent: hostPresent,
                                     now: clock.now,
-                                    schedule: { delay, action in scheduler.schedule(delay, action) })
+                                    schedule: { delay, action in scheduler.schedule(delay, action) },
+                                    layoutExecutor: .inline)
         return Rig(store: store, transport: transport, scheduler: scheduler, clock: clock)
     }
 

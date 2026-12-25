@@ -399,7 +399,8 @@ final class HostedChatCacheTests: XCTestCase {
         let cache = makeCache(clock: clock)
         let transport = ChatFakeTransport()
         let store = HostedChatStore(host: "studio", tag: "cody-1", client: transport, cache: cache,
-                                    now: clock.now, schedule: { _, _ in AnyCancellable {} })
+                                    now: clock.now, schedule: { _, _ in AnyCancellable {} },
+                                    layoutExecutor: .inline)
         store.open()
         let snapshot = ChatFrames.snapshot(turns: [
             ChatFrames.turn("t1", blocks: [

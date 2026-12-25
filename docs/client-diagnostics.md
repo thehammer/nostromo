@@ -98,11 +98,11 @@ A watchdog stamps the main queue and records how long it took to run.
 
 ### S7: `renders`
 
-An array of at most 10 rows today (the recorder sends one per `DiagView`; 16 is the daemon-side upper bound for new views), one per view that rendered at least once, in a fixed order. Empty when nothing rendered.
+An array of at most 11 rows today (the recorder sends one per `DiagView`; 16 is the daemon-side upper bound for new views), one per view that rendered at least once, in a fixed order. Empty when nothing rendered.
 
 | Key | Meaning |
 | --- | --- |
-| `view` | `chat_content`, `transcript_rows`, `composer`, `waiting_list`, `queue_list`, `focus_list`, `root_tabs`, `turn_card`, `chat_turns_changed` or `other`. An unknown value decodes as `other` (the daemon reads the last two as `other` until it learns them). |
+| `view` | `chat_content`, `transcript_rows`, `composer`, `waiting_list`, `queue_list`, `focus_list`, `root_tabs`, `turn_card`, `chat_turns_changed`, `chat_deltas` or `other`. An unknown value decodes as `other` (the daemon reads the last three as `other` until it learns them). |
 | `count` | Body runs in the window. |
 | `peak_per_s` | Most runs of this view in any one second. |
 | `mean_per_s_x10` | Runs per foreground second, times ten. |
@@ -144,7 +144,9 @@ coming back restarts them. Turning it off and on again starts a fresh window.
   row in the list. The rows are compared before they are drawn, so `turn_card` is the one that shows how
   many rows were actually rebuilt. `turn_card` counts `TurnCard` bodies that actually ran (both
   transcripts). `chat_turns_changed` is not a view: it counts each time the hosted chat published its turns,
-  which happens at most once per 100 ms however many deltas arrive.
+  which happens at most once per 100 ms however many deltas arrive. `chat_deltas` is not a view either: it
+  counts each turn delta the hosted chat applied, so beside `chat_turns_changed` it shows how many deltas
+  each publish carried, and `turn_card` beside both shows how many cards one publish redrew.
 - *Thermal state, Low Power Mode, memory*: sampled once a second.
 - *MetricKit*: the numbers the system delivers about once a day (launch and resume medians, hang counts, CPU time,
   scroll hitch ms per s). Only numbers are read; call stacks are never read.

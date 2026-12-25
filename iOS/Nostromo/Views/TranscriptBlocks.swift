@@ -151,9 +151,11 @@ struct TurnCard: View {
                 HostedSubagentRowView(agent: agent, isExpanded: expandedBinding("agent:" + agent.key),
                                       expandable: readsSafe)
             case .block(let index, let block):
+                // A reply that did not change is not drawn again when the turn grows (`BlockView.==`).
                 BlockView(block: block, canAnswer: canAnswer, onAnswer: onAnswer,
                           hostedQuestions: hostedQuestions, turnId: turn.id, blockIndex: index,
                           ownDeviceName: ownDeviceName, richReply: true, selectable: readsSafe)
+                    .equatable()
             }
         }
     }
@@ -553,6 +555,7 @@ struct BlockView: View {
         case .text(let s, _):
             if richReply {
                 ReplyMarkdownView(text: s, selectable: selectable)
+                    .equatable()
             } else if selectable {
                 Text(s)
                     .font(.body)
@@ -630,6 +633,17 @@ struct BlockView: View {
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, alignment: .center)
         }
+    }
+}
+
+/// Equatable so a streaming turn redraws only its new block: a reply is drawn from its text and
+/// `selectable` (and the markdown switch, which each call site passes as a constant, so it never differs
+/// between two draws of one row). Every other kind of block compares unequal and is drawn as before (a
+/// question card reads the question context, which `==` does not see).
+extension BlockView: Equatable {
+    static func == (lhs: BlockView, rhs: BlockView) -> Bool {
+        guard case .text(let left, _) = lhs.block, case .text(let right, _) = rhs.block else { return false }
+        return left == right && lhs.selectable == rhs.selectable
     }
 }
 

@@ -8,7 +8,8 @@
 import SwiftUI
 import NostromoKit
 
-struct ReplyMarkdownView: View {
+/// Equatable on its text and `selectable` (all it draws from), so an unchanged reply is not drawn again.
+struct ReplyMarkdownView: View, Equatable {
     let text: String
     /// False while the paired machine's reads are not safe (decision 24): the reply cannot be copied.
     var selectable: Bool = true

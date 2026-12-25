@@ -144,16 +144,24 @@ extension ServerMsg {
 
     /// `Welcome.features` (`"ws"`, `"pair"`, `"hosts"`, ...); empty when the frame has none.
     public static func welcomeFeatures(from data: Data) -> [String] {
-        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              json["type"] as? String == "welcome" else { return [] }
+        welcomeFeatures(json: try? JSONSerialization.jsonObject(with: data) as? [String: Any])
+    }
+
+    /// `welcomeFeatures(from:)` of a frame already parsed.
+    static func welcomeFeatures(json: [String: Any]?) -> [String] {
+        guard let json, json["type"] as? String == "welcome" else { return [] }
         return json["features"] as? [String] ?? []
     }
 
     /// `Welcome.host`: the name this primary answers to in a device's signed action (what a decision of its
     /// own sessions is signed for). nil when the frame has none or is not a welcome.
     public static func welcomeHost(from data: Data) -> String? {
-        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              json["type"] as? String == "welcome",
+        welcomeHost(json: try? JSONSerialization.jsonObject(with: data) as? [String: Any])
+    }
+
+    /// `welcomeHost(from:)` of a frame already parsed.
+    static func welcomeHost(json: [String: Any]?) -> String? {
+        guard let json, json["type"] as? String == "welcome",
               let host = json["host"] as? String, !host.isEmpty else { return nil }
         return host
     }
