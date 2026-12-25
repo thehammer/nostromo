@@ -209,14 +209,7 @@ public enum MergedQueue {
         SHA256.hash(data: Data(text.utf8)).prefix(4).map { String(format: "%02x", $0) }.joined()
     }
 
-    private static func parse(_ iso: String) -> Date? {
-        let fractional = ISO8601DateFormatter()
-        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let d = fractional.date(from: iso) { return d }
-        let plain = ISO8601DateFormatter()
-        plain.formatOptions = [.withInternetDateTime]
-        return plain.date(from: iso)
-    }
+    private static func parse(_ iso: String) -> Date? { ISO8601Timestamp.parse(iso) }
 }
 
 extension MergedQueueRow {
