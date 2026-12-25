@@ -96,6 +96,45 @@ public enum OutboundPolicy {
     }
 }
 
+/// One frame, decoded off the main actor: the message, what `SeqTracker` reads of it and, for a
+/// `Welcome`, its features and host. The bytes are parsed there and nowhere else.
+///
+/// `@unchecked Sendable`: `ServerMsg` is not declared `Sendable`, but this value is built once, never
+/// mutated, and handed from the decoding task to the main actor and never shared after that.
+public struct DecodedFrame: @unchecked Sendable {
+    public let hosted: HostedServerMsg
+    public let seq: SeqFrame
+    /// `ServerMsg.welcomeFeatures(from:)` of the frame: empty unless it is a `Welcome`.
+    public let welcomeFeatures: [String]
+    /// `ServerMsg.welcomeHost(from:)` of the frame.
+    public let welcomeHost: String?
+
+    public init(hosted: HostedServerMsg, seq: SeqFrame, welcomeFeatures: [String], welcomeHost: String?) {
+        self.hosted = hosted
+        self.seq = seq
+        self.welcomeFeatures = welcomeFeatures
+        self.welcomeHost = welcomeHost
+    }
+}
+
+/// Where the receive loop decodes a frame. The loop awaits each frame's decode before it reads the
+/// next one, so frames are published in the order they arrived whichever executor runs it.
+public struct FrameDecodeExecutor: Sendable {
+    public let run: @Sendable (Data) async -> DecodedFrame
+
+    public init(_ run: @escaping @Sendable (Data) async -> DecodedFrame) {
+        self.run = run
+    }
+
+    /// The app's: the JSON is parsed on a detached task, never on the main actor.
+    public static let detached = FrameDecodeExecutor { data in
+        await Task.detached(priority: .userInitiated) { WebSocketClient.decodeFrame(data) }.value
+    }
+
+    /// Decodes where it is awaited, with no task of its own (tests).
+    public static let inline = FrameDecodeExecutor { data in WebSocketClient.decodeFrame(data) }
+}
+
 @MainActor
 public final class WebSocketClient: ObservableObject {
 
@@ -171,6 +210,8 @@ public final class WebSocketClient: ObservableObject {
     private var seqTracker = SeqTracker()
     /// Opens each attempt's channel. A test replaces it to script the socket.
     var makeChannel: DeviceChannelFactory = WebSocketChannel.make
+    /// Decodes each received frame off the main actor. A test replaces it.
+    var decodeExecutor: FrameDecodeExecutor = .detached
     /// The next attempt presents the rotation's previous token (once).
     private var tryPreviousToken = false
     /// The previous token was already tried once since the last rotation.
@@ -525,7 +566,12 @@ public final class WebSocketClient: ObservableObject {
             do { data = try await channel.receive() } catch {
                 return ended(channel.failure(for: error))
             }
-            let hosted = ServerMsg.decodeHosted(from: data)
+            // Parsed off the main actor, one frame at a time (the next is not read until this one is
+            // back), so the order is the order received.
+            let frame = await decodeExecutor.run(data)
+            // Stopped while the frame was being decoded: a stopped client publishes nothing more.
+            if Task.isCancelled { break }
+            let hosted = frame.hosted
             if case .unauthorized(let reason) = hosted.msg {
                 return ended(.unauthorizedFrame(reason: reason))
             }
@@ -533,13 +579,13 @@ public final class WebSocketClient: ObservableObject {
                 wasConnected = true
                 deadline.cancel()
                 settleRotation(credential: credential, wasPrevious: isPrevious)
-                serverFeatures = Set(ServerMsg.welcomeFeatures(from: data))
-                welcomeHost = ServerMsg.welcomeHost(from: data)
+                serverFeatures = Set(frame.welcomeFeatures)
+                welcomeHost = frame.welcomeHost
                 if !subscribeAtOnce {
                     // A daemon run other than the one the numbers came from (it restarted) numbers
                     // from 1 again: the tracker drops them here, and the Subscribe asks for nothing
                     // to resume, so the snapshots come back as for a fresh client.
-                    seqTracker.observe(data)
+                    seqTracker.observe(frame.seq)
                     let sendResume = serverFeatures.contains(SeqWire.feature) ? seqTracker.resume : [:]
                     let body = try? encoder.encode(ClientSubscribe(topics: [], rendersDecisions: true,
                                                                    resume: sendResume,
@@ -556,7 +602,7 @@ public final class WebSocketClient: ObservableObject {
                 pinger = startPinging(channel)
             }
             // A number skipped where none can be withheld is a loss the daemon did not name.
-            if case .jumped(let topic, let from, let to) = seqTracker.observe(data) {
+            if case .jumped(let topic, let from, let to) = seqTracker.observe(frame.seq) {
                 let skipped = ServerMsg.gap(topic: topic, host: nil, from: from, to: to, reason: .numberJump)
                 messages.send(skipped)
                 hostedMessages.send(HostedServerMsg(host: nil, msg: skipped))
@@ -565,6 +611,17 @@ public final class WebSocketClient: ObservableObject {
             hostedMessages.send(hosted)
         }
         return Outcome(failure: .other, wasConnected: wasConnected, afterTokenReplaced: afterTokenReplaced)
+    }
+
+    /// Decodes one frame: the message and its host, what `SeqTracker` reads, and a `Welcome`'s features
+    /// and host. The JSON object is parsed once for all but the message (which `ServerMsg.decode`
+    /// parses as it always has). Pure, so the receive loop runs it off the main actor.
+    public nonisolated static func decodeFrame(_ data: Data) -> DecodedFrame {
+        let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        let hosted = HostedServerMsg(host: json?["host"] as? String, msg: ServerMsg.decode(from: data), raw: data)
+        return DecodedFrame(hosted: hosted, seq: json.map { SeqFrame(json: $0) } ?? SeqFrame.none,
+                            welcomeFeatures: ServerMsg.welcomeFeatures(json: json),
+                            welcomeHost: ServerMsg.welcomeHost(json: json))
     }
 
     /// A connection succeeded. After a rotation (`previousToken` set) this is where

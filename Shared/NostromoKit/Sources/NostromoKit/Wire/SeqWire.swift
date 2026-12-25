@@ -103,6 +103,46 @@ public enum SeqWire {
     }
 }
 
+/// What `SeqTracker` reads of one frame, parsed once: the transport parses it off the main actor
+/// with the rest of the frame (`WebSocketClient.decodeFrame`) and folds it in on the main actor.
+public enum SeqFrame: Equatable, Sendable {
+    /// Nothing the tracker uses: no topic number, or a `gap` without its topic or end.
+    case none
+    /// A `Welcome`, with the daemon run it names (nil from a daemon that predates `seq_epoch`).
+    case welcome(epoch: UInt64?)
+    case gap(topic: String, to: UInt64, reason: GapReason)
+    /// A frame that belongs to a topic and carries its number.
+    case numbered(topic: String, seq: UInt64)
+
+    public init(data: Data) {
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            self = .none
+            return
+        }
+        self.init(json: json)
+    }
+
+    init(json: [String: Any]) {
+        switch json["type"] as? String {
+        case "welcome":
+            self = .welcome(epoch: (json["seq_epoch"] as? NSNumber)?.uint64Value)
+        case "gap":
+            guard let topic = json["topic"] as? String,
+                  let to = (json["to"] as? NSNumber)?.uint64Value else {
+                self = .none
+                return
+            }
+            self = .gap(topic: topic, to: to, reason: GapReason(wire: json["reason"] as? String))
+        default:
+            guard let (topic, seq) = SeqWire.topicSeq(json: json) else {
+                self = .none
+                return
+            }
+            self = .numbered(topic: topic, seq: seq)
+        }
+    }
+}
+
 /// The last number the client saw on each topic, to send as `Subscribe.resume` on the next
 /// connection, and the daemon run (`Welcome.seq_epoch`) those numbers belong to. Pure value type:
 /// no I/O, so the resume rules are tested without a socket.
@@ -125,36 +165,39 @@ public struct SeqTracker: Equatable, Sendable {
         case jumped(topic: String, from: UInt64, to: UInt64)
     }
 
+    /// Folds one inbound frame in (parsing it first): `observe(SeqFrame(data:))`.
+    @discardableResult
+    public mutating func observe(_ data: Data) -> Observation {
+        observe(SeqFrame(data: data))
+    }
+
     /// Folds one inbound frame in: a numbered frame moves its topic's number up; a `gap` that
     /// names a point the client cannot trust (`replay_window_exceeded`, `daemon_restarted`) sets it;
     /// a `welcome` that names another daemon run than the numbers belong to drops them (a restarted
     /// daemon numbers from 1 again, so the old numbers mean nothing).
     @discardableResult
-    public mutating func observe(_ data: Data) -> Observation {
-        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return .none }
-        switch json["type"] as? String {
-        case "welcome":
-            return noteEpoch((json["seq_epoch"] as? NSNumber)?.uint64Value)
-        case "gap":
-            guard let topic = json["topic"] as? String,
-                  let to = (json["to"] as? NSNumber)?.uint64Value else { return .none }
-            switch GapReason(wire: json["reason"] as? String) {
+    public mutating func observe(_ frame: SeqFrame) -> Observation {
+        switch frame {
+        case .none:
+            return .none
+        case .welcome(let epoch):
+            return noteEpoch(epoch)
+        case .gap(let topic, let to, let reason):
+            switch reason {
             case .replayWindowExceeded, .daemonRestarted:
                 last[topic] = to
             default:
                 last[topic] = max(last[topic] ?? 0, to)
             }
             return .none
-        default:
-            break
+        case .numbered(let topic, let seq):
+            let previous = last[topic] ?? 0
+            last[topic] = max(previous, seq)
+            if previous > 0, seq > previous + 1, SeqWire.contiguousTopics.contains(topic) {
+                return .jumped(topic: topic, from: previous + 1, to: seq - 1)
+            }
+            return .none
         }
-        guard let (topic, seq) = SeqWire.topicSeq(json: json) else { return .none }
-        let previous = last[topic] ?? 0
-        last[topic] = max(previous, seq)
-        if previous > 0, seq > previous + 1, SeqWire.contiguousTopics.contains(topic) {
-            return .jumped(topic: topic, from: previous + 1, to: seq - 1)
-        }
-        return .none
     }
 
     /// The `Welcome` of a daemon run: the numbers held belong to it or are forgotten. A `Welcome`
