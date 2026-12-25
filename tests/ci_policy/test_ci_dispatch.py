@@ -134,9 +134,19 @@ BARE_WRAPPERS = ("always",)
 FMT_NOT_FAILED = "needs.rust-fmt.result != 'failure'"
 
 
-def macos_runs_on(output):
-    return "${{ needs.changes.outputs.%s == 'true' && %s && 'macos-26' || 'ubuntu-24.04' }}" % (
-        output, FMT_NOT_FAILED)
+# Inside the macOS branch, the self-hosted pool's output picks the custom label `nostromo-macos-vm`
+# instead of `macos-26` (docs/self-hosted-runners.md). With the pool output unset or `false` the switch
+# yields exactly `macos-26` or `ubuntu-24.04` under the same conditions as before; the path gate and
+# the `rust-fmt` guard stay in front of both macOS labels (test_self_hosted_runners.py owns the rest).
+POOL_OUTPUT = {"pymac": "sh_pymac", "mac": "sh_mac", "kit": "sh_rest", "ios": "sh_rest", "rsmac": "sh_rest"}
+POOL_OUTPUTS = ("sh_pymac", "sh_mac", "sh_rest")
+SELF_HOSTED_LABEL = "nostromo-macos-vm"
+
+
+def macos_runs_on(output, pool=None):
+    pool = pool or POOL_OUTPUT[output]
+    return ("${{ needs.changes.outputs.%s == 'true' && %s && (needs.changes.outputs.%s == 'true' "
+            "&& '%s' || 'macos-26') || 'ubuntu-24.04' }}") % (output, FMT_NOT_FAILED, pool, SELF_HOSTED_LABEL)
 
 
 # The first step of each macOS-capable job (before checkout).
@@ -823,7 +833,8 @@ def check_macos_jobs_wait_for_rust_fmt_and_stop_first(text):
 
 def check_macos_runs_on_stays_on_linux_when_rust_fmt_failed(text):
     """Each macOS-capable job's `runs-on` only picks macOS when `needs.rust-fmt.result != 'failure'`
-    (and `macos-26` is the branch that condition guards), so a failed format takes a Linux runner."""
+    (and both macOS labels, the self-hosted `nostromo-macos-vm` and hosted `macos-26`, are on the branch
+    that condition guards), so a failed format takes a Linux runner."""
     blocks = _job_blocks(text)
     violations = []
     for key in MACOS_JOBS:
@@ -831,12 +842,14 @@ def check_macos_runs_on_stays_on_linux_when_rust_fmt_failed(text):
             violations.append("job `%s` is missing" % key)
             continue
         runs_on = _job_level(blocks[key], "runs-on") or ""
-        at, macos = runs_on.find(FMT_NOT_FAILED), runs_on.find("'macos-26'")
-        if at < 0 or macos < 0 or at > macos:
-            violations.append(
-                "job `%s` runs-on is %r; `%s` must guard `'macos-26'` so a failed format takes a Linux runner"
-                % (key, runs_on, FMT_NOT_FAILED)
-            )
+        at = runs_on.find(FMT_NOT_FAILED)
+        for label in ("'%s'" % SELF_HOSTED_LABEL, "'macos-26'"):
+            where = runs_on.find(label)
+            if at < 0 or where < 0 or at > where:
+                violations.append(
+                    "job `%s` runs-on is %r; `%s` must guard `%s` so a failed format takes a Linux runner"
+                    % (key, runs_on, FMT_NOT_FAILED, label)
+                )
     return violations
 
 
@@ -926,8 +939,9 @@ def check_changes_declares_exactly_the_group_outputs(text):
     if m is None:
         return ["job `changes` declares no outputs"]
     declared = [l.split(":")[0].strip() for l in m.group(1).splitlines() if l.strip()]
-    if declared != list(CHANGES_OUTPUTS):
-        return ["job `changes` outputs are %r, expected exactly %r" % (declared, list(CHANGES_OUTPUTS))]
+    expected = list(CHANGES_OUTPUTS) + list(POOL_OUTPUTS)
+    if declared != expected:
+        return ["job `changes` outputs are %r, expected exactly %r" % (declared, expected)]
     return []
 
 
@@ -1340,12 +1354,25 @@ class GroupOutputsTests(unittest.TestCase):
     def good_with_changes_outputs(self, outputs):
         text = good_workflow()
         block = _job_blocks(text)["changes"]
-        lines = "".join("      %s: ${{ steps.classify.outputs.%s }}\n" % (o, o) for o in outputs)
+        lines = "".join("      %s: ${{ steps.%s.outputs.%s }}\n" % (o, "pool" if o.startswith("sh_") else "classify", o)
+                        for o in outputs)
         return text.replace(block, block.replace("    runs-on: ubuntu-24.04\n", "    runs-on: ubuntu-24.04\n    outputs:\n" + lines, 1), 1)
 
-    def test_passes_with_the_five_outputs_in_order(self):
+    def test_passes_with_the_path_and_pool_outputs_in_order(self):
         self.assertEqual(
-            check_changes_declares_exactly_the_group_outputs(self.good_with_changes_outputs(CHANGES_OUTPUTS)), [])
+            check_changes_declares_exactly_the_group_outputs(
+                self.good_with_changes_outputs(CHANGES_OUTPUTS + POOL_OUTPUTS)), [])
+
+    def test_bites_when_a_pool_output_is_missing_or_the_pool_outputs_are_reordered(self):
+        for outputs in (
+            CHANGES_OUTPUTS,
+            CHANGES_OUTPUTS + ("sh_pymac", "sh_mac"),
+            CHANGES_OUTPUTS + ("sh_mac", "sh_pymac", "sh_rest"),
+            POOL_OUTPUTS + CHANGES_OUTPUTS,
+        ):
+            with self.subTest(outputs=outputs):
+                self.assertTrue(check_changes_declares_exactly_the_group_outputs(
+                    self.good_with_changes_outputs(outputs)))
 
     def test_bites_on_the_old_swift_output(self):
         for outputs in (
@@ -2218,9 +2245,15 @@ class RustFormatFailureNeverTakesAMacRunnerTests(unittest.TestCase):
                 with self.subTest(job=key, cond=bad):
                     text = _in_job(good_workflow(), key, FMT_NOT_FAILED, bad)
                     self.assertTrue(check_macos_runs_on_stays_on_linux_when_rust_fmt_failed(text))
-        # After the macOS label it guards nothing.
-        text = _in_job(good_workflow(), "swift-tests-kit",
-                       "&& %s && 'macos-26'" % FMT_NOT_FAILED, "&& 'macos-26' && %s" % FMT_NOT_FAILED)
+        # After the macOS labels it guards nothing.
+        text = _in_job(good_workflow(), "swift-tests-kit", " && %s && (" % FMT_NOT_FAILED, " && (")
+        text = _in_job(text, "swift-tests-kit", "|| 'macos-26')", "|| 'macos-26') && %s" % FMT_NOT_FAILED)
+        self.assertTrue(check_macos_runs_on_stays_on_linux_when_rust_fmt_failed(text))
+        # The self-hosted label alone moved in front of the guard.
+        pool = "(needs.changes.outputs.sh_rest == 'true' && '%s' || 'macos-26')" % SELF_HOSTED_LABEL
+        text = _in_job(good_workflow(), "swift-tests-kit", pool, "'macos-26'")
+        text = _in_job(text, "swift-tests-kit", "runs-on: ${{ ",
+                       "runs-on: ${{ needs.changes.outputs.sh_rest == 'true' && '%s' || " % SELF_HOSTED_LABEL)
         self.assertTrue(check_macos_runs_on_stays_on_linux_when_rust_fmt_failed(text))
 
     # -- 3. no job-level `if:` reads `needs.rust-fmt` ------------------------------------------------

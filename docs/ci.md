@@ -168,6 +168,9 @@ How often each gate was `true` on the 50 pull-request runs (all are `true` on a 
 cancelled, so `iOS simulator build` was skipped at job level and posted its check under the raw `name:`
 expression, as "Skipping jobs by path" describes.
 
+The optional self-hosted pool ([docs/self-hosted-runners.md](self-hosted-runners.md)) adds macOS capacity
+for exactly this; `scripts/ci_runner_report.py` repeats the table below split by pool.
+
 What dominates:
 
 - **Minutes:** the three Mac shards are 70% of the 6,991 macOS runner minutes (4,871), shard 3 alone 28%.
@@ -241,7 +244,11 @@ It never re-runs:
   (`The run was canceled by @...`, which GitHub also puts on jobs that were still queued), or with no
   lost-runner or timeout annotation at all;
 - the advisory `Launch smoke (advisory)` (it is a separate workflow anyway);
-- attempt 2 or later, including a run someone has already re-run by hand.
+- attempt 2 or later, including a run someone has already re-run by hand;
+- a job that failed on the self-hosted pool (label `nostromo-macos-vm`), whatever its annotations: the
+  reason reads "self-hosted job: re-run all jobs after checking the pool, so routing is decided again".
+  "Re-run failed jobs" would reuse the run's routing and could queue on a dead host; a person checks the
+  pool and uses **Re-run all jobs**, so `Detect changed paths` routes again.
 
 Why only once: each attempt takes macOS runners from every other PR, and in the measured window 7 of the 8
 hand re-runs after a lost runner lost a runner again. A second infrastructure failure is left for a person.
@@ -256,6 +263,19 @@ code; the script reads the rest from the API. `tests/ci_policy/test_ci_rerun_los
 workflow gains `pull_request_target` or another trigger, a checkout of any other ref, an expression inside
 `run:` or another permission. GitHub runs a `workflow_run` workflow only from the default branch, so it
 starts working once merged.
+
+### Self-hosted macOS pool (optional)
+
+An opt-in pool of throwaway macOS VMs (Tart) on an operator's Mac can take macOS jobs from the hosted
+`macos-26` runners. It is off unless the repo variable `SELF_HOSTED_MACOS` names a tier (`pilot`: the
+macOS-only Python set; `shards`: plus the three Mac shards; `all`: every macOS job in `ci.yml`). The
+`changes` job's "Choose macOS runner pool" step routes a run to the label `nostromo-macos-vm` only for a
+trusted trigger (push to `main`, dispatch, a PR from a branch of this repo not by Dependabot), a fresh pool
+heartbeat and a pool that is not saturated; anything else, an error included, is hosted, so with the
+variable unset every job runs where it did before. Check names do not change. The in-VM job-started hook
+is the security boundary, not the routing. Design, security model, rollout and the operator's setup steps:
+[docs/self-hosted-runners.md](self-hosted-runners.md). Turn it off with
+`gh variable set SELF_HOSTED_MACOS --body off`.
 
 ### macOS jobs wait for `Rust format`
 
@@ -762,7 +782,10 @@ Nothing in CI floats.
   `Python tooling tests` was the last `macos-latest`; it is `macos-26` now, like the Swift jobs.
   `tests/ci_policy/test_linux_runner_pin.py` fails on any `*-latest`, any unversioned image and any
   `runs-on` expression that yields no literal (`${{ matrix.os }}`), over every `*.yml` and
-  `*.yaml` workflow.
+  `*.yaml` workflow. The one allowed custom label is `nostromo-macos-vm` (the optional self-hosted pool,
+  [docs/self-hosted-runners.md](self-hosted-runners.md)), only in `ci.yml` and only inside the `runs-on`
+  expressions of its seven macOS jobs, in front of `macos-26` (`tests/ci_policy/test_self_hosted_runners.py`).
+  A custom label can only match a self-hosted runner, so it never falls to a hosted image by accident.
   *To bump an image deliberately:* change the literal everywhere the policy test lists, dispatch
   the changed workflows on the branch (`gh workflow run ci.yml --ref <branch>`), merge when green.
 - **Actions.** Every `uses:` (checkout, upload/download-artifact, `taiki-e/install-action`,

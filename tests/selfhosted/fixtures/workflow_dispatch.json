@@ -1,0 +1,13 @@
+{
+  "inputs": {
+    "only": "mac"
+  },
+  "ref": "refs/heads/main",
+  "repository": {
+    "full_name": "acme/widgets"
+  },
+  "sender": {
+    "login": "alice"
+  },
+  "workflow": ".github/workflows/ci.yml"
+}

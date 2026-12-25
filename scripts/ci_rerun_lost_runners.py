@@ -15,7 +15,10 @@ only when `decide()` says every failure is infrastructure on a macOS runner:
   not-acquired, timeout, shutdown or lost-runner annotation, no step failed, or a step failed with
   such an annotation;
 * no Linux job failed, no macOS job failed a test or a build, nothing was cancelled by a person or
-  by a newer push.
+  by a newer push;
+* no job on the self-hosted pool's label (`nostromo-macos-vm`) failed for any reason: re-running
+  failed jobs would reuse the run's stale routing and could queue on a dead host, so a person checks
+  the pool and uses "Re-run all jobs", which routes again (docs/self-hosted-runners.md).
 
 docs/ci.md, "Automatic re-run of a lost macOS runner", explains why only once. Standard library
 only; Python 3.9+.
@@ -45,6 +48,10 @@ INFRA_EVIDENCE = (
     "lost communication with the server",
     "not acquired by Runner",
 )
+# The self-hosted macOS pool's custom label (docs/self-hosted-runners.md). Kept here, not imported:
+# the rerun workflow checks out only this one file.
+SELF_HOSTED_LABEL = "nostromo-macos-vm"
+SELF_HOSTED_VETO = "self-hosted job: re-run all jobs after checking the pool, so routing is decided again"
 _REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
 
@@ -52,8 +59,12 @@ _REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 # Pure decision
 # ---------------------------------------------------------------------------
 
+def is_self_hosted(job):
+    return SELF_HOSTED_LABEL in [str(label) for label in job.get("labels") or ()]
+
+
 def is_macos(job):
-    return any(str(label).startswith("macos-") for label in job.get("labels") or ())
+    return is_self_hosted(job) or any(str(label).startswith("macos-") for label in job.get("labels") or ())
 
 
 def _messages(annotations, job):
@@ -72,6 +83,8 @@ def classify_job(job, annotations):
         if name in AGGREGATE_JOBS:
             return "ignore", "%s follows its parts" % name
         return "veto", "%s failed on a Linux runner (%s)" % (name, conclusion)
+    if is_self_hosted(job):
+        return "veto", "%s (%s) %s" % (name, conclusion, SELF_HOSTED_VETO)
     messages = _messages(annotations, job)
     if any(SUPERSEDED in m for m in messages):
         return "veto", "%s was cancelled by a newer push" % name

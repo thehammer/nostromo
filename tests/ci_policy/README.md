@@ -41,3 +41,13 @@ evaluation cap, the rate-limit floor), and the no-auth-on-redirect handler), and
 condition (set only on the NostromoTests target and only by the nightly; the profile-runtime symbols only
 inside its `#if`), and that `ci.yml` never mentions any of it).
 The Swift side, `macOS/NostromoTests/CoverageRecorderTests.swift`, only runs on CI.
+
+The optional self-hosted macOS pool (docs/self-hosted-runners.md) has two modules, stdlib only, every check
+paired with a "bites" test: `test_ci_mac_runner.py` (the routing decision table over
+`scripts/selfhosted/trust.py` and `scripts/ci_mac_runner.py`: trusted triggers, tiers, heartbeats,
+saturation, API errors, timeouts and the call cap, against a fake transport and a fake clock) and
+`test_self_hosted_runners.py` (the label `nostromo-macos-vm` only in the seven `runs-on` expressions of
+`ci.yml`, behind the path gate and the `Rust format` guard; no `pull_request_target`; no `secrets.`;
+`persist-credentials: false`; only `changes` has job-level permissions; the routing step cannot fail the job;
+job timeouts; unchanged required check names). The host supervisor, `runnerctl`, the in-VM hook and the VM
+scripts are tested in `tests/selfhosted/`.

@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Rendered by `runnerctl install-agent` (docs/self-hosted-runners.md). The supervisor runs in the
+     operator's login session (Tart needs it, and the Keychain holds the token). KeepAlive restarts it
+     after a crash but not after `runnerctl stop`, which makes it exit 0. Nice 5 keeps it below the
+     operator's own work. -->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>{{LABEL}}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/python3</string>
+    <string>{{RUNNERCTL}}</string>
+    <string>supervise</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+  <key>ThrottleInterval</key>
+  <integer>30</integer>
+  <key>Nice</key>
+  <integer>5</integer>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key>
+    <string>{{HOME}}</string>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <key>StandardOutPath</key>
+  <string>{{LOG_DIR}}/launchd.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>{{LOG_DIR}}/launchd.err.log</string>
+</dict>
+</plist>

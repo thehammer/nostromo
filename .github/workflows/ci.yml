@@ -55,6 +55,12 @@ jobs:
     # Pinned, not ubuntu-latest: a moving image broke the PTY tests on 2026-11-16; bump on purpose, after the tests tolerate it.
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    # The only job with its own permissions: `actions: read` lets the pool step count the jobs queued
+    # on the self-hosted label (public data anyway). Job-level permissions replace the workflow's, so
+    # `contents: read` is repeated for the checkout.
+    permissions:
+      contents: read
+      actions: read
     outputs:
       mac: ${{ steps.classify.outputs.mac }}
       kit: ${{ steps.classify.outputs.kit }}
@@ -62,6 +68,11 @@ jobs:
       code: ${{ steps.classify.outputs.code }}
       pymac: ${{ steps.classify.outputs.pymac }}
       rsmac: ${{ steps.classify.outputs.rsmac }}
+      # Self-hosted macOS pool (docs/self-hosted-runners.md): `true` sends that group's macOS jobs to
+      # the `nostromo-macos-vm` label instead of `macos-26`. Anything else (unset included) is hosted.
+      sh_pymac: ${{ steps.pool.outputs.sh_pymac }}
+      sh_mac: ${{ steps.pool.outputs.sh_mac }}
+      sh_rest: ${{ steps.pool.outputs.sh_rest }}
 
     steps:
       # The pull_request checkout is the merge commit of the PR head into the
@@ -112,6 +123,43 @@ jobs:
           echo "Python macOS-only set needed: $pymac"
           echo "Rust macOS job needed: $rsmac"
           git diff --no-renames --name-only 'HEAD^1' HEAD 2>/dev/null | head -50 || true
+
+      # Routes this run's macOS jobs to the self-hosted pool or to hosted `macos-26`, once per run,
+      # all or nothing (scripts/ci_mac_runner.py, rules in scripts/selfhosted/trust.py). Hosted unless
+      # vars.SELF_HOSTED_MACOS names a tier, the trigger is trusted (push to main, dispatch, a PR from
+      # this repository not by Dependabot), a pool heartbeat is fresh and the pool is not saturated.
+      # This is a convenience, not the security boundary: the hook baked into the VM image is.
+      # Every output is `false` before the script runs and is set `true` only from an exact line, and
+      # the step cannot fail the job (the call ends `|| true`; every later line is an `if`), so any
+      # error means hosted. No continue-on-error: the workflow allows none (test_ci_dispatch.py).
+      # Inputs reach the script only through `env:`, never as `${{ }}` inside `run:`.
+      - name: Choose macOS runner pool
+        id: pool
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          REPO: ${{ github.repository }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          ACTOR: ${{ github.actor }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          TIER: ${{ vars.SELF_HOSTED_MACOS }}
+          VARS_JSON: ${{ toJSON(vars) }}
+          GH_TOKEN: ${{ github.token }}
+          MAC: ${{ steps.classify.outputs.mac }}
+          KIT: ${{ steps.classify.outputs.kit }}
+          IOS: ${{ steps.classify.outputs.ios }}
+          PYMAC: ${{ steps.classify.outputs.pymac }}
+          RSMAC: ${{ steps.classify.outputs.rsmac }}
+        run: |
+          # shellcheck disable=SC2129 # one line per output keeps each name greppable
+          echo "sh_pymac=false" >> "$GITHUB_OUTPUT"
+          echo "sh_mac=false" >> "$GITHUB_OUTPUT"
+          echo "sh_rest=false" >> "$GITHUB_OUTPUT"
+          out=$(python3 -I scripts/ci_mac_runner.py decide) || true
+          # A later line for the same output replaces the earlier one.
+          if printf '%s\n' "$out" | grep -qx 'sh_pymac=true'; then echo "sh_pymac=true" >> "$GITHUB_OUTPUT"; fi
+          if printf '%s\n' "$out" | grep -qx 'sh_mac=true'; then echo "sh_mac=true" >> "$GITHUB_OUTPUT"; fi
+          if printf '%s\n' "$out" | grep -qx 'sh_rest=true'; then echo "sh_rest=true" >> "$GITHUB_OUTPUT"; fi
 
   # ---------------------------------------------------------------------------
   # Rust. Four independent jobs run in parallel (the fourth, `rust-macos`, only
@@ -282,7 +330,7 @@ jobs:
     name: ${{ github.event_name == 'workflow_dispatch' && 'Rust macOS (platform code) (dispatch)' || 'Rust macOS (platform code)' }}
     # Pinned to macos-26 like the Swift jobs, not macos-latest. No job-level `if:` on the classifier:
     # a job-level skip posts its check under the raw `name:` expression.
-    runs-on: ${{ needs.changes.outputs.rsmac == 'true' && needs.rust-fmt.result != 'failure' && 'macos-26' || 'ubuntu-24.04' }}
+    runs-on: ${{ needs.changes.outputs.rsmac == 'true' && needs.rust-fmt.result != 'failure' && (needs.changes.outputs.sh_rest == 'true' && 'nostromo-macos-vm' || 'macos-26') || 'ubuntu-24.04' }}
     timeout-minutes: 40
     # A newer push to a PR supersedes this job. Per event, and only pull_request runs are cancelled.
     concurrency:
@@ -300,6 +348,8 @@ jobs:
           exit 1
 
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain
         if: needs.changes.outputs.rsmac == 'true'
@@ -435,7 +485,9 @@ jobs:
     # as a diff here, not as an unexplained red. The runner follows `pymac`, like the Swift jobs
     # follow their gates: when every step is skipped the job runs on Linux. No job-level `if:` on
     # the classifier: a job-level skip posts its check under the raw `name:` expression.
-    runs-on: ${{ needs.changes.outputs.pymac == 'true' && needs.rust-fmt.result != 'failure' && 'macos-26' || 'ubuntu-24.04' }}
+    runs-on: ${{ needs.changes.outputs.pymac == 'true' && needs.rust-fmt.result != 'failure' && (needs.changes.outputs.sh_pymac == 'true' && 'nostromo-macos-vm' || 'macos-26') || 'ubuntu-24.04' }}
+    # A hung job on a self-hosted VM must end; the set takes a few minutes on hosted macOS.
+    timeout-minutes: 15
     concurrency:
       group: python-tooling-macos-${{ github.event_name }}-${{ github.ref }}
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -451,6 +503,8 @@ jobs:
           exit 1
 
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       # operator_pin's shellcheck test is the only one that needs it on macOS.
       - name: Install shellcheck
@@ -532,6 +586,13 @@ jobs:
   #     dispatch where `rust-fmt` is skipped (`only=swift`) running, and `needs.changes.result ==
   #     'success'` keeps them skipped when the classifier job failed, as before. iOS keeps its own
   #     `if:` unchanged. docs/ci.md, "macOS jobs wait for `Rust format`".
+  #   * Self-hosted pool (optional, off unless vars.SELF_HOSTED_MACOS names a tier): inside the macOS
+  #     branch of each switch, `needs.changes.outputs.sh_<group> == 'true'` picks the custom label
+  #     `nostromo-macos-vm` (ephemeral Tart VMs on an operator's Mac) instead of `macos-26`. The
+  #     `changes` job's "Choose macOS runner pool" step sets `sh_pymac`, `sh_mac` and `sh_rest`, and
+  #     any doubt (an untrusted trigger, no fresh heartbeat, a saturated pool, an API error) leaves
+  #     them `false`, so the jobs run exactly as before. docs/self-hosted-runners.md has the design
+  #     and security model; tests/ci_policy/test_self_hosted_runners.py guards the expressions.
   #   * `macos-26` + an explicitly selected Xcode, same pins as
   #     macos-launch-smoke.yml, so a runner-image rollover shows up as a diff
   #     here rather than as an unexplained red.
@@ -572,7 +633,7 @@ jobs:
     if: ${{ !cancelled() && needs.changes.result == 'success' && (github.event_name != 'workflow_dispatch' || contains(fromJSON('["all","swift","mac"]'), inputs.only)) }}
     name: ${{ github.event_name == 'workflow_dispatch' && format('Mac tests shard {0}/3 (dispatch)', matrix.shard) || format('Mac tests shard {0}/3', matrix.shard) }}
     # Linux when the classifier skipped the Swift steps: see "Runner choice" above.
-    runs-on: ${{ needs.changes.outputs.mac == 'true' && needs.rust-fmt.result != 'failure' && 'macos-26' || 'ubuntu-24.04' }}
+    runs-on: ${{ needs.changes.outputs.mac == 'true' && needs.rust-fmt.result != 'failure' && (needs.changes.outputs.sh_mac == 'true' && 'nostromo-macos-vm' || 'macos-26') || 'ubuntu-24.04' }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -593,6 +654,8 @@ jobs:
           exit 1
 
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Select Xcode
         if: needs.changes.outputs.mac == 'true'
@@ -724,7 +787,7 @@ jobs:
     needs: [changes, rust-fmt]
     if: ${{ !cancelled() && needs.changes.result == 'success' && (github.event_name != 'workflow_dispatch' || contains(fromJSON('["all","swift","mac"]'), inputs.only)) }}
     name: ${{ github.event_name == 'workflow_dispatch' && 'Distributed app bundle (dispatch)' || 'Distributed app bundle' }}
-    runs-on: ${{ needs.changes.outputs.mac == 'true' && needs.rust-fmt.result != 'failure' && 'macos-26' || 'ubuntu-24.04' }}
+    runs-on: ${{ needs.changes.outputs.mac == 'true' && needs.rust-fmt.result != 'failure' && (needs.changes.outputs.sh_rest == 'true' && 'nostromo-macos-vm' || 'macos-26') || 'ubuntu-24.04' }}
     timeout-minutes: 60
     steps:
       - name: Stop when Rust format failed
@@ -734,6 +797,8 @@ jobs:
           exit 1
 
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Select Xcode
         if: needs.changes.outputs.mac == 'true'
@@ -784,7 +849,7 @@ jobs:
     if: ${{ !cancelled() && needs.changes.result == 'success' && (github.event_name != 'workflow_dispatch' || contains(fromJSON('["all","swift","kit"]'), inputs.only)) }}
     name: ${{ github.event_name == 'workflow_dispatch' && 'Swift tests (NostromoKit) (dispatch)' || 'Swift tests (NostromoKit)' }}
     # Linux when the classifier skipped the Swift steps: see "Runner choice" above.
-    runs-on: ${{ needs.changes.outputs.kit == 'true' && needs.rust-fmt.result != 'failure' && 'macos-26' || 'ubuntu-24.04' }}
+    runs-on: ${{ needs.changes.outputs.kit == 'true' && needs.rust-fmt.result != 'failure' && (needs.changes.outputs.sh_rest == 'true' && 'nostromo-macos-vm' || 'macos-26') || 'ubuntu-24.04' }}
     timeout-minutes: 30
     concurrency:
       group: swift-tests-kit-${{ github.event_name }}-${{ github.ref }}
@@ -801,6 +866,8 @@ jobs:
           exit 1
 
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Select Xcode
         if: needs.changes.outputs.kit == 'true'
@@ -865,7 +932,7 @@ jobs:
     if: ${{ !cancelled() && needs.swift-tests-kit.result != 'cancelled' && (github.event_name != 'workflow_dispatch' || contains(fromJSON('["all","swift","ios"]'), inputs.only)) }}
     name: ${{ github.event_name == 'workflow_dispatch' && 'iOS simulator build (dispatch)' || 'iOS simulator build' }}
     # Linux when the classifier skipped the Swift steps: see "Runner choice" above.
-    runs-on: ${{ needs.changes.outputs.ios == 'true' && needs.rust-fmt.result != 'failure' && 'macos-26' || 'ubuntu-24.04' }}
+    runs-on: ${{ needs.changes.outputs.ios == 'true' && needs.rust-fmt.result != 'failure' && (needs.changes.outputs.sh_rest == 'true' && 'nostromo-macos-vm' || 'macos-26') || 'ubuntu-24.04' }}
     timeout-minutes: 30
     concurrency:
       group: ios-simulator-build-${{ github.event_name }}-${{ github.ref }}
@@ -882,6 +949,8 @@ jobs:
           exit 1
 
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Select Xcode
         if: needs.changes.outputs.ios == 'true'
@@ -960,7 +1029,7 @@ jobs:
     if: ${{ !cancelled() && needs.swift-tests-kit.result != 'cancelled' && (github.event_name != 'workflow_dispatch' || contains(fromJSON('["all","swift","tv"]'), inputs.only)) }}
     name: ${{ github.event_name == 'workflow_dispatch' && 'tvOS simulator build (dispatch)' || 'tvOS simulator build' }}
     # Linux when the classifier skipped the Swift steps: see "Runner choice" above.
-    runs-on: ${{ needs.changes.outputs.ios == 'true' && needs.rust-fmt.result != 'failure' && 'macos-26' || 'ubuntu-24.04' }}
+    runs-on: ${{ needs.changes.outputs.ios == 'true' && needs.rust-fmt.result != 'failure' && (needs.changes.outputs.sh_rest == 'true' && 'nostromo-macos-vm' || 'macos-26') || 'ubuntu-24.04' }}
     timeout-minutes: 30
     concurrency:
       group: tvos-simulator-build-${{ github.event_name }}-${{ github.ref }}
@@ -975,6 +1044,8 @@ jobs:
           exit 1
 
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Select Xcode
         if: needs.changes.outputs.ios == 'true'

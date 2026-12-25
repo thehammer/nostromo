@@ -1,0 +1,601 @@
+#!/usr/bin/python3
+"""runnerctl: operate the self-hosted macOS pool on this Mac (docs/self-hosted-runners.md).
+
+    runnerctl init --repo OWNER/NAME --host-id MINI1 --image nostromo-ci-xcode-26.4.1-<yyyymmdd>
+    runnerctl doctor
+    runnerctl image build --base <oci image> [--xcode-xip <path>] --name <image>
+    runnerctl image verify <image>
+    runnerctl use-image <image>
+    runnerctl selftest
+    runnerctl install-agent | uninstall-agent
+    runnerctl start | stop [--now] | restart [--now] | pause | resume | status | prune
+    runnerctl supervise            (the LaunchAgent's entry point)
+
+The GitHub token is read from the login Keychain only (service KEYCHAIN_SERVICE, account
+`github`); there is deliberately no option or environment variable for it. Standard library
+only; runs on the host's /usr/bin/python3 (3.9).
+"""
+
+import argparse
+import json
+import os
+import re
+import shutil
+import sys
+
+HERE = os.path.dirname(os.path.realpath(os.path.abspath(__file__)))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+
+import supervisor as sv  # noqa: E402
+
+VM_DIR = os.path.join(HERE, "vm")
+PLIST_TEMPLATE = os.path.join(HERE, "launchd", sv.AGENT_LABEL + ".plist.template")
+SHARED = "/Volumes/My Shared Files"
+PROVISION_TIMEOUT_S = 4 * 3600
+VERIFY_TIMEOUT_S = 900
+BOOT_TIMEOUT_S = 300
+DRAIN_POLL_S = 15
+DRAIN_GRACE_S = 600
+
+
+class Fail(Exception):
+    """A clear, one-line failure for the operator; exit code 1."""
+
+
+# ---------------------------------------------------------------------------
+# helpers
+# ---------------------------------------------------------------------------
+
+def _say(ctx, msg):
+    ctx.out.write(msg + "\n")
+
+
+def _config(ctx):
+    try:
+        return sv.load_config(ctx.paths.config)
+    except sv.ConfigError as exc:
+        raise Fail(str(exc))
+
+
+def _new_config(values):
+    try:
+        return sv.Config(values)
+    except sv.ConfigError as exc:
+        raise Fail(str(exc))
+
+
+def _remove_if_exists(path):
+    if os.path.exists(path):
+        os.unlink(path)
+
+
+def _tart(ctx):
+    return sv.Tart(ctx.commands)
+
+
+def _local_vms(ctx):
+    try:
+        return _tart(ctx).local_vms()
+    except RuntimeError as exc:
+        raise Fail(str(exc))
+
+
+def _domain(ctx):
+    return "gui/%d" % ctx.uid
+
+
+def _service(ctx):
+    return "%s/%s" % (_domain(ctx), sv.AGENT_LABEL)
+
+
+def _write_heartbeat(ctx, config, value):
+    try:
+        ctx.github(config).set_variable(config.heartbeat_var, value)
+        _say(ctx, "heartbeat %s = %s" % (config.heartbeat_var, value))
+        return True
+    except Exception as exc:  # noqa: BLE001
+        ctx.err.write("could not write the heartbeat: %s\n" % exc)
+        return False
+
+
+def _boot(ctx, name, dirs, net):
+    """Start `name` headless; return (process, ip)."""
+    tart = _tart(ctx)
+    log_path = os.path.join(ctx.paths.log_dir, "vm-%s.log" % name)
+    proc = ctx.commands.spawn(tart.run_argv(name, net, dirs), log_path)
+    r = ctx.commands.run(["tart", "ip", name, "--wait", str(BOOT_TIMEOUT_S)], timeout=BOOT_TIMEOUT_S + 30)
+    if not r.ok:
+        raise Fail("%s did not boot within %d s (log: %s)" % (name, BOOT_TIMEOUT_S, log_path))
+    return proc, r.stdout.strip()
+
+
+def _exec(ctx, name, argv, timeout):
+    """Run a command inside the VM through the Tart guest agent (`tart exec`)."""
+    return ctx.commands.run(["tart", "exec", name] + argv, timeout=timeout)
+
+
+def _shutdown(ctx, name, proc):
+    _tart(ctx).stop(name)
+    if proc is not None and proc.poll() is None:
+        proc.terminate()
+
+
+def _verify_in(ctx, name):
+    r = _exec(ctx, name, ["/bin/bash", "/usr/local/nostromo-ci/verify-image.sh"], VERIFY_TIMEOUT_S)
+    for line in (r.stdout + r.stderr).splitlines():
+        _say(ctx, "  " + line)
+    return r.ok
+
+
+def _service_running(ctx):
+    r = ctx.commands.run(["launchctl", "print", _service(ctx)], timeout=30)
+    return r.ok and re.search(r"\bstate = running\b", r.stdout) is not None
+
+
+def _guard_two_vm_cap(ctx, what):
+    """`image build`, `image verify` and `selftest` each boot a macOS VM beside the pool's slots. The
+    2-VM cap (Apple's licence) leaves room only while no pool VM is live and the supervisor cannot start
+    one: refuse unless the pool is idle and paused (or the supervisor is not running at all)."""
+    live = sorted(_live_vms(ctx))
+    if live:
+        raise Fail("%s boots a macOS VM and the pool has %d live VM(s) (%s); at most 2 macOS VMs may run "
+                   "at once. Run `runnerctl pause`, wait until `runnerctl status` shows no VMs, then retry."
+                   % (what, len(live), ", ".join(live)))
+    if _service_running(ctx) and not os.path.exists(ctx.paths.pause_flag):
+        raise Fail("%s boots a macOS VM and the supervisor could start two more. Run `runnerctl pause` "
+                   "first, wait until `runnerctl status` shows no VMs, then retry (`runnerctl resume` after)."
+                   % what)
+
+
+def _no_host_window(ctx):
+    """Best effort (unverified): no Tart window among the host's visible apps."""
+    r = ctx.commands.run(["lsappinfo", "visibleProcessList"], timeout=10)
+    return not (r.ok and re.search(r'"tart"', r.stdout, re.I))
+
+
+# ---------------------------------------------------------------------------
+# subcommands
+# ---------------------------------------------------------------------------
+
+def cmd_init(ctx, args):
+    values = {"REPO": args.repo, "HOST_ID": args.host_id, "IMAGE": args.image}
+    if args.slots is not None:
+        values["SLOTS"] = str(args.slots)
+    if os.path.exists(ctx.paths.config):
+        with open(ctx.paths.config, encoding="utf-8") as f:
+            values = dict(sv.parse_env_text(f.read()), **values)
+    sv.write_private(ctx.paths.config, _new_config(values).to_text())
+    _say(ctx, "wrote %s" % ctx.paths.config)
+    return 0
+
+
+def cmd_doctor(ctx, _args):
+    failures = 0
+
+    def line(ok, what, hint=""):
+        nonlocal failures
+        if ok is False:
+            failures += 1
+        tag = {True: "OK  ", False: "FAIL", None: "WARN"}[ok]
+        _say(ctx, "%s %s%s" % (tag, what, (": " + hint) if hint and ok is not True else ""))
+
+    r = ctx.commands.run(["tart", "--version"], timeout=30)
+    line(r.ok, "tart %s" % r.stdout.strip() if r.ok else "tart", "brew install cirruslabs/cli/tart")
+    r = ctx.commands.run(["tart", "run", "--help"], timeout=30)
+    for flag in ("--no-graphics", "--no-clipboard", "--net-softnet", "--dir"):
+        line(r.ok and flag in r.stdout, "tart run %s" % flag, "upgrade Tart (brew upgrade tart)")
+    try:
+        config = sv.load_config(ctx.paths.config)
+    except sv.ConfigError as exc:
+        line(False, "config", str(exc))
+        _say(ctx, "%d check(s) failed" % failures)
+        return 1
+    line(True, "config %s (%s, %d slot(s) of %d vCPU / %d MB)" % (
+        ctx.paths.config, config.host_id, config.slots, config.vm_cpu, config.vm_memory_mb))
+    if config.net == "softnet":
+        line(bool(ctx.commands.which("softnet")), "softnet", "brew install cirruslabs/cli/softnet; make it setuid")
+    else:
+        line(None, "NET=nat", "VMs can reach the host's LAN; softnet is the default")
+    try:
+        gh = ctx.github(config)
+        gh.list_runners()
+        line(True, "token: can list runners")
+    except Exception as exc:  # noqa: BLE001
+        line(False, "token", str(exc))
+    try:
+        names = _tart(ctx).local_vms()
+        line(config.image in names, "image %s" % config.image, "build it: runnerctl image build")
+    except RuntimeError as exc:
+        line(False, "tart list", str(exc))
+    host = ctx.host()
+    free = host.free_gb()
+    line(free >= config.min_free_gb, "free disk %.0f GB (MIN_FREE_GB %d)" % (free, config.min_free_gb),
+         "free space or lower MIN_FREE_GB")
+    r = ctx.commands.run(["defaults", "read", "/Library/Preferences/com.apple.loginwindow", "autoLoginUser"],
+                         timeout=10)
+    line(True if r.ok and r.stdout.strip() else None, "automatic login",
+         "without it the pool stays down after a reboot until you log in (FileVault prevents it)")
+    r = ctx.commands.run(["pmset", "-g"], timeout=10)
+    line(True if r.ok and re.search(r"(?m)^\s*sleep\s+0\b", r.stdout) else None, "pmset sleep 0",
+         "sudo pmset -a sleep 0 disksleep 0 autorestart 1 womp 1")
+    _say(ctx, "all checks passed" if not failures else "%d check(s) failed" % failures)
+    return 1 if failures else 0
+
+
+def _stage_provisioning(ctx, config, name):
+    """The 0700 directory the provisioning VM mounts read-only as `prov`."""
+    stage = os.path.join(ctx.paths.jit_root, "prov-" + name)
+    shutil.rmtree(stage, ignore_errors=True)
+    os.makedirs(stage, mode=0o700)
+    for entry in os.listdir(VM_DIR):
+        shutil.copy2(os.path.join(VM_DIR, entry), os.path.join(stage, entry))
+    shutil.copy2(os.path.join(HERE, "trust.py"), os.path.join(stage, "trust.py"))
+    shutil.copy2(os.path.join(HERE, "runner-version.env"), os.path.join(stage, "runner-version.env"))
+    commit = ctx.commands.run(["git", "-C", ctx.src_dir, "rev-parse", "HEAD"], timeout=30)
+    with open(os.path.join(stage, "build.env"), "w", encoding="utf-8") as f:
+        f.write("REPO=%s\nSCRIPTS_COMMIT=%s\n" % (config.repo, commit.stdout.strip() if commit.ok else "unknown"))
+    return stage
+
+
+def _stage_xip(xip, xip_dir):
+    """Share only the xip, never the folder it sits in (often ~/Downloads): a hard link in a 0700
+    directory of its own (a copy when the link crosses volumes)."""
+    shutil.rmtree(xip_dir, ignore_errors=True)
+    os.makedirs(xip_dir, mode=0o700)
+    target = os.path.join(xip_dir, os.path.basename(xip))
+    try:
+        os.link(xip, target)
+    except OSError:
+        shutil.copy2(xip, target)
+
+
+def cmd_image_build(ctx, args):
+    if not re.match(r"^%s[A-Za-z0-9._-]+$" % re.escape(sv.IMAGE_PREFIX), args.name):
+        raise Fail("image name must start with %s" % sv.IMAGE_PREFIX)
+    config = _config(ctx)
+    if args.name in _local_vms(ctx):
+        raise Fail("%s already exists" % args.name)
+    _guard_two_vm_cap(ctx, "image build")
+    stage = _stage_provisioning(ctx, config, args.name)
+    xip_dir = stage + "-xcode"
+    dirs = [("prov", stage)]
+    xip_arg = []
+    try:
+        if args.xcode_xip:
+            xip = os.path.abspath(args.xcode_xip)
+            if not os.path.isfile(xip):
+                raise Fail("no such file: %s" % xip)
+            _stage_xip(xip, xip_dir)
+            dirs.append(("xcode", xip_dir))
+            xip_arg = ["--xcode-xip", "%s/xcode/%s" % (SHARED, os.path.basename(xip))]
+        _provision_image(ctx, config, args, dirs, xip_arg)
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+        shutil.rmtree(xip_dir, ignore_errors=True)
+    _say(ctx, "image %s built and verified: all OK. Use it with: runnerctl use-image %s" % (args.name, args.name))
+    return 0
+
+
+def _provision_image(ctx, config, args, dirs, xip_arg):
+    """Clone the base, boot it with `dirs` shared, run provision.sh and verify-image.sh in it."""
+    _say(ctx, "cloning %s -> %s (pulls the base image the first time)" % (args.base, args.name))
+    _tart(ctx).clone(args.base, args.name)
+    ctx.commands.run(["tart", "set", args.name, "--cpu", str(config.vm_cpu), "--memory",
+                      str(config.vm_memory_mb), "--display", config.vm_display, "--disk-size", "200"], timeout=60)
+    proc = None
+    try:
+        proc, _ip = _boot(ctx, args.name, dirs, net=config.net)
+        _say(ctx, "provisioning (1-2 h)")
+        r = _exec(ctx, args.name, ["sudo", "-n", "/bin/bash", "%s/prov/provision.sh" % SHARED] + xip_arg,
+                  PROVISION_TIMEOUT_S)
+        if not r.ok:
+            raise Fail("provisioning failed (%s); see %s. Delete with: tart delete %s"
+                       % (r.code, ctx.paths.log_dir, args.name))
+        _say(ctx, "verifying")
+        if not _verify_in(ctx, args.name):
+            raise Fail("verify failed; fix and rebuild, or delete with: tart delete %s" % args.name)
+    finally:
+        if proc is not None:
+            _shutdown(ctx, args.name, proc)
+
+
+def _boot_clone_and_verify(ctx, image, check_window):
+    config = _config(ctx)
+    if image not in _local_vms(ctx):
+        raise Fail("no such image: %s" % image)
+    _guard_two_vm_cap(ctx, "verifying an image")
+    tart = _tart(ctx)
+    name = "%s%s-%s" % (sv.VERIFY_PREFIX, config.host_id, os.urandom(4).hex())
+    proc = None
+    ok = False
+    try:
+        tart.clone(image, name)
+        tart.configure(name, config.vm_cpu, config.vm_memory_mb, config.vm_display)
+        proc, _ip = _boot(ctx, name, [], net=config.net)
+        ok = _verify_in(ctx, name)
+        if check_window:
+            window_ok = _no_host_window(ctx)
+            _say(ctx, "%s no window on the host display" % ("OK  " if window_ok else "FAIL"))
+            ok = ok and window_ok
+    finally:
+        if proc is not None:
+            _shutdown(ctx, name, proc)
+        tart.delete(name)
+    leftovers = [n for n in _local_vms(ctx) if n == name]
+    if leftovers:
+        _say(ctx, "FAIL clone %s was not deleted" % name)
+        ok = False
+    _say(ctx, "%s: %s" % (image, "OK" if ok else "FAILED"))
+    return 0 if ok else 1
+
+
+def cmd_image_verify(ctx, args):
+    return _boot_clone_and_verify(ctx, args.name, check_window=False)
+
+
+def cmd_selftest(ctx, _args):
+    return _boot_clone_and_verify(ctx, _config(ctx).image, check_window=True)
+
+
+def cmd_use_image(ctx, args):
+    config = _config(ctx)
+    if args.name not in _local_vms(ctx):
+        raise Fail("no such image: %s (tart list)" % args.name)
+    new = _new_config(dict(config.values, IMAGE=args.name))
+    sv.write_private(ctx.paths.config, new.to_text())
+    _say(ctx, "IMAGE=%s (takes effect once the supervisor restarts: runnerctl restart)" % args.name)
+    return 0
+
+
+def _xml(text):
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def render_plist(ctx):
+    with open(PLIST_TEMPLATE, "r", encoding="utf-8") as f:
+        template = f.read()
+    return (template.replace("{{LABEL}}", sv.AGENT_LABEL)
+            .replace("{{RUNNERCTL}}", _xml(os.path.join(HERE, "runnerctl")))
+            .replace("{{LOG_DIR}}", _xml(ctx.paths.log_dir))
+            .replace("{{HOME}}", _xml(ctx.paths.home)))
+
+
+def cmd_install_agent(ctx, _args):
+    _config(ctx)
+    os.makedirs(os.path.dirname(ctx.paths.agent_plist), exist_ok=True)
+    os.makedirs(ctx.paths.log_dir, mode=0o700, exist_ok=True)
+    with open(ctx.paths.agent_plist, "w", encoding="utf-8") as f:
+        f.write(render_plist(ctx))
+    os.chmod(ctx.paths.agent_plist, 0o644)
+    _say(ctx, "wrote %s; start with: runnerctl start" % ctx.paths.agent_plist)
+    return 0
+
+
+def cmd_uninstall_agent(ctx, _args):
+    ctx.commands.run(["launchctl", "bootout", _service(ctx)], timeout=120)
+    _remove_if_exists(ctx.paths.agent_plist)
+    _say(ctx, "LaunchAgent removed")
+    return 0
+
+
+def _start_service(ctx, replace):
+    """Clear the stop flag and make launchd run the supervisor. A running supervisor keeps the config it
+    read at its start; only `replace` (kickstart -k) swaps it for a new process."""
+    _config(ctx)
+    if not os.path.exists(ctx.paths.agent_plist):
+        raise Fail("no LaunchAgent; run: runnerctl install-agent")
+    _remove_if_exists(ctx.paths.stop_flag)
+    if not ctx.commands.run(["launchctl", "print", _service(ctx)], timeout=30).ok:
+        r = ctx.commands.run(["launchctl", "bootstrap", _domain(ctx), ctx.paths.agent_plist], timeout=60)
+        if not r.ok:
+            raise Fail("launchctl bootstrap failed: %s" % r.stderr.strip()[:200])
+    elif not replace and _service_running(ctx):
+        _say(ctx, "the supervisor is already running with the config it started with; to apply a changed "
+                  "config or image, use: runnerctl restart")
+        return 0
+    ctx.commands.run(["launchctl", "kickstart"] + (["-k"] if replace else []) + [_service(ctx)], timeout=60)
+    _say(ctx, "supervisor %s%s" % ("restarted" if replace else "started",
+                                   " (paused: runnerctl resume)" if os.path.exists(ctx.paths.pause_flag) else ""))
+    return 0
+
+
+def cmd_start(ctx, _args):
+    return _start_service(ctx, replace=False)
+
+
+def _drained_at(ctx, since):
+    """True once the supervisor has written its state after `since` with no VM left."""
+    try:
+        with open(ctx.paths.state, "r", encoding="utf-8") as f:
+            state = json.load(f)
+    except (OSError, ValueError):
+        return False
+    return int(state.get("updated") or 0) > since and not state.get("vms")
+
+
+def _drain(ctx, config):
+    """Stop starting VMs and wait (bounded) for the running ones to finish."""
+    since = int(ctx.clock())
+    sv.write_private(ctx.paths.stop_flag, "drain\n")
+    _write_heartbeat(ctx, config, sv.STOPPED_HEARTBEAT)
+    limit = config.max_job_s + DRAIN_GRACE_S
+    deadline = ctx.clock() + limit
+    _say(ctx, "draining: no new VMs; waiting up to %d min for running jobs to finish "
+              "(`runnerctl restart --now` kills them instead)" % (limit // 60))
+    while not (_drained_at(ctx, since) or not _service_running(ctx)):
+        if ctx.clock() >= deadline:
+            raise Fail("still draining after %d min; the supervisor keeps finishing its jobs. Run "
+                       "`runnerctl restart` again later, or `runnerctl restart --now` to kill them" % (limit // 60))
+        ctx.sleep(DRAIN_POLL_S)
+    _say(ctx, "drained")
+
+
+def cmd_restart(ctx, args):
+    """Replace the supervisor process so it re-reads config.env: drain, then `kickstart -k`.
+    With --now: kill the VMs and delete their registrations first (stop --now)."""
+    config = _config(ctx)
+    if args.now:
+        cmd_stop(ctx, args)
+    elif _service_running(ctx):
+        _drain(ctx, config)
+    return _start_service(ctx, replace=True)
+
+
+def cmd_stop(ctx, args):
+    """Start no new VM, route new runs hosted now (heartbeat `0 0`), let running jobs finish.
+    With --now: also kill the VMs and delete their registrations."""
+    config = _config(ctx)
+    sv.write_private(ctx.paths.stop_flag, "now\n" if args.now else "drain\n")
+    _write_heartbeat(ctx, config, sv.STOPPED_HEARTBEAT)
+    if not args.now:
+        _say(ctx, "stopping: no new VMs; running jobs finish, then the supervisor exits")
+        return 0
+    ctx.commands.run(["launchctl", "bootout", _service(ctx)], timeout=120)
+    tart = _tart(ctx)
+    for name in _local_vms(ctx):
+        if name.startswith(sv.RUN_PREFIX + config.host_id + "-"):
+            tart.stop(name)
+            tart.delete(name)
+            _say(ctx, "deleted %s" % name)
+    try:
+        gh = ctx.github(config)
+        for runner in gh.list_runners():
+            if str(runner.get("name") or "").startswith(config.runner_prefix):
+                gh.delete_runner(runner["id"])
+                _say(ctx, "deleted runner registration %s" % runner.get("name"))
+    except Exception as exc:  # noqa: BLE001
+        ctx.err.write("could not delete runner registrations: %s\n" % exc)
+    shutil.rmtree(ctx.paths.jit_root, ignore_errors=True)
+    _say(ctx, "stopped now")
+    return 0
+
+
+def cmd_pause(ctx, _args):
+    config = _config(ctx)
+    sv.write_private(ctx.paths.pause_flag, "paused\n")
+    _write_heartbeat(ctx, config, "%d 0" % int(ctx.clock()))
+    _say(ctx, "paused: no new VMs; running jobs finish")
+    return 0
+
+
+def cmd_resume(ctx, _args):
+    _config(ctx)
+    _remove_if_exists(ctx.paths.pause_flag)
+    _say(ctx, "resumed")
+    return 0
+
+
+def cmd_status(ctx, _args):
+    config = _config(ctx)
+    _say(ctx, "host %s, repo %s, image %s, %d slot(s)" % (config.host_id, config.repo, config.image, config.slots))
+    _say(ctx, "stopped: %s, paused: %s" % (os.path.exists(ctx.paths.stop_flag), os.path.exists(ctx.paths.pause_flag)))
+    blocker = sv.start_blocker(config, ctx.paths, ctx.host())
+    _say(ctx, "new VMs: %s" % ("blocked (%s)" % blocker if blocker else "allowed"))
+    try:
+        with open(ctx.paths.state, "r", encoding="utf-8") as f:
+            state = json.load(f)
+        _say(ctx, "supervisor state (updated %s): VMs %s" % (state.get("updated"), ", ".join(state.get("vms") or []) or "none"))
+    except (OSError, ValueError):
+        _say(ctx, "no supervisor state yet")
+    vms = [n for n in _local_vms(ctx) if n.startswith((sv.RUN_PREFIX, sv.IMAGE_PREFIX, sv.VERIFY_PREFIX))]
+    _say(ctx, "tart: %s" % (", ".join(vms) or "nothing"))
+    return 0
+
+
+def _live_vms(ctx):
+    """Pool VMs that must not be touched: those the supervisor recorded in state.json (it records a VM
+    before cloning it) and any run VM whose process is running. Both count while draining too: a stop
+    flag only stops new VMs, running jobs go on."""
+    live = set()
+    try:
+        with open(ctx.paths.state, "r", encoding="utf-8") as f:
+            live.update((json.load(f) or {}).get("vms") or [])
+    except (OSError, ValueError):
+        pass
+    try:
+        live.update(n for n in _tart(ctx).running_vms() if n.startswith(sv.RUN_PREFIX))
+    except RuntimeError as exc:
+        raise Fail("cannot tell which VMs are running (%s)" % exc)
+    return live
+
+
+def cmd_prune(ctx, _args):
+    config = _config(ctx)
+    live = _live_vms(ctx)
+    log = ctx.log(echo=True)
+    deleted = sv.prune(_tart(ctx), config, live, log)
+    sv.prune_jit_dirs(ctx.paths.jit_root, live, log)
+    _say(ctx, "pruned %d" % len(deleted))
+    return 0
+
+
+def cmd_supervise(ctx, _args):
+    config = _config(ctx)
+    log = ctx.log()
+    github = ctx.github(config)
+    sup = sv.Supervisor(config, ctx.paths, ctx.commands, github, ctx.host(), log, clock=ctx.clock,
+                        sleep=ctx.sleep, renice=ctx.renice)
+    sup.prune()
+    return sup.run()
+
+
+# ---------------------------------------------------------------------------
+# entry point
+# ---------------------------------------------------------------------------
+
+def build_parser():
+    p = argparse.ArgumentParser(prog="runnerctl", description="Operate the self-hosted macOS pool on this Mac.")
+    sub = p.add_subparsers(dest="cmd", metavar="COMMAND")
+    s = sub.add_parser("init", help="write the config")
+    s.add_argument("--repo", required=True)
+    s.add_argument("--host-id", required=True)
+    s.add_argument("--image", required=True)
+    s.add_argument("--slots", type=int)
+    s.set_defaults(func=cmd_init)
+    sub.add_parser("doctor", help="check this host").set_defaults(func=cmd_doctor)
+    img = sub.add_parser("image", help="build or verify an image").add_subparsers(dest="image_cmd", metavar="ACTION")
+    b = img.add_parser("build")
+    b.add_argument("--base", required=True)
+    b.add_argument("--xcode-xip")
+    b.add_argument("--name", required=True)
+    b.set_defaults(func=cmd_image_build)
+    v = img.add_parser("verify")
+    v.add_argument("name")
+    v.set_defaults(func=cmd_image_verify)
+    u = sub.add_parser("use-image", help="switch IMAGE")
+    u.add_argument("name")
+    u.set_defaults(func=cmd_use_image)
+    sub.add_parser("selftest", help="boot a clone of IMAGE, verify it, delete it").set_defaults(func=cmd_selftest)
+    sub.add_parser("install-agent").set_defaults(func=cmd_install_agent)
+    sub.add_parser("uninstall-agent").set_defaults(func=cmd_uninstall_agent)
+    sub.add_parser("start").set_defaults(func=cmd_start)
+    st = sub.add_parser("stop", help="no new VMs; route new runs hosted")
+    st.add_argument("--now", action="store_true", help="also kill running VMs")
+    st.set_defaults(func=cmd_stop)
+    rs = sub.add_parser("restart", help="drain, then replace the supervisor so it re-reads its config")
+    rs.add_argument("--now", action="store_true", help="kill running VMs instead of waiting for them")
+    rs.set_defaults(func=cmd_restart)
+    sub.add_parser("pause").set_defaults(func=cmd_pause)
+    sub.add_parser("resume").set_defaults(func=cmd_resume)
+    sub.add_parser("status").set_defaults(func=cmd_status)
+    sub.add_parser("prune").set_defaults(func=cmd_prune)
+    sub.add_parser("supervise", help="the LaunchAgent's entry point").set_defaults(func=cmd_supervise)
+    return p
+
+
+def main(argv=None, ctx=None):
+    args = build_parser().parse_args(argv)
+    if not getattr(args, "func", None):
+        build_parser().print_help()
+        return 2
+    ctx = ctx or sv.Context()
+    try:
+        return args.func(ctx, args)
+    except Fail as exc:
+        ctx.err.write("runnerctl: %s\n" % exc)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

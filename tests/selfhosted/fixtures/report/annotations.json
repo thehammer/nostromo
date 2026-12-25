@@ -1,0 +1,72 @@
+{
+ "1081": [
+  {
+   "message": "Process completed with exit code 1."
+  }
+ ],
+ "1091": [
+  {
+   "message": "The job running on runner MINI1-s1-abcd has exceeded the maximum execution time of 90 minutes."
+  }
+ ],
+ "1101": [
+  {
+   "message": "The self-hosted runner: MINI1-s1-abcd lost communication with the server. Verify the machine is running and has a healthy network connection."
+  }
+ ],
+ "1121": [
+  {
+   "message": "Canceling since a higher priority waiting request for 'CI-refs/heads/x' exists"
+  }
+ ],
+ "1132": [
+  {
+   "message": "Process completed with exit code 101."
+  }
+ ],
+ "1141": [
+  {
+   "message": "Process completed with exit code 1."
+  }
+ ],
+ "1151": [
+  {
+   "message": "Process completed with exit code 1."
+  }
+ ],
+ "1161": [
+  {
+   "message": "The job was not acquired by Runner of type self-hosted even after multiple attempts"
+  }
+ ],
+ "1171": [
+  {
+   "message": "Process completed with exit code 1."
+  }
+ ],
+ "1172": [
+  {
+   "message": "Process completed with exit code 1."
+  }
+ ],
+ "1181": [
+  {
+   "message": "Process completed with exit code 1."
+  }
+ ],
+ "1191": [
+  {
+   "message": "Process completed with exit code 1."
+  }
+ ],
+ "1211": [
+  {
+   "message": "Process completed with exit code 1."
+  }
+ ],
+ "1201": [
+  {
+   "message": "Process completed with exit code 1."
+  }
+ ]
+}

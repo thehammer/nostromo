@@ -1,0 +1,9 @@
+{
+  "ref": "refs/heads/main",
+  "repository": {
+    "full_name": "evil/widgets"
+  },
+  "sender": {
+    "login": "alice"
+  }
+}
