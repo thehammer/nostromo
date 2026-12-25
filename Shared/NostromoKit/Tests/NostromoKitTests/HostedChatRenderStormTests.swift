@@ -15,7 +15,13 @@
 //   * a turn's question state compares equal unless one of ITS questions changed;
 //   * the chat reads only three values from `DaemonStore`, and they do not move with unrelated frames;
 //   * the Latest scroll's tail follows every publish without calling it content;
-//   * the two new diagnostics names.
+//   * the two new diagnostics names;
+//   * (stage 2) a deferred publish builds its layout off the main actor: one build in flight at a time,
+//     the window that closed meanwhile remembered, a stale build never overwriting a newer publish;
+//   * (stage 2) while the last turn streams, the other turns' layout values, question state and notice
+//     roles stay equal, so their rows are not redrawn; a new Agent call or a task wake in the last turn
+//     builds only the turns whose own inputs changed;
+//   * (stage 2) `chat_deltas` counts applied turn deltas; the reply cache holds a turn's worth of blocks.
 //
 // Time is the tests': a manual clock and a manual scheduler. Nothing sleeps.
 
@@ -53,14 +59,15 @@ final class HostedChatRenderStormTests: XCTestCase {
 
     private var window: TimeInterval { HostedChatStore.publishInterval }
 
-    private func makeRig(cache: HostedChatCache? = nil, diag: DiagRecorder = DiagRecorder()) -> Rig {
+    private func makeRig(cache: HostedChatCache? = nil, diag: DiagRecorder = DiagRecorder(),
+                         layoutExecutor: HostedChatLayoutExecutor = .inline) -> Rig {
         let transport = ChatFakeTransport()
         let scheduler = ChatTestScheduler()
         let clock = ChatTestClock()
         let store = HostedChatStore(host: "studio", tag: "cody-1", client: transport, cache: cache,
                                     connected: true, hostPresent: true, now: clock.now,
                                     schedule: { delay, action in scheduler.schedule(delay, action) },
-                                    diag: diag)
+                                    diag: diag, layoutExecutor: layoutExecutor)
         return Rig(store: store, transport: transport, scheduler: scheduler, clock: clock)
     }
 
@@ -805,31 +812,616 @@ final class HostedChatRenderStormTests: XCTestCase {
 
     // MARK: - The two new diagnostics names
 
-    func testTheTwoNewViewNamesHaveTheirWireSpellingAndSitBeforeOther() {
+    func testTheNewViewNamesHaveTheirWireSpellingAndSitBeforeOther() {
         XCTAssertEqual(DiagView.turnCard.rawValue, "turn_card")
         XCTAssertEqual(DiagView.chatTurnsChanged.rawValue, "chat_turns_changed")
+        XCTAssertEqual(DiagView.chatDeltas.rawValue, "chat_deltas")
         XCTAssertEqual(DiagView(rawValue: "turn_card"), .turnCard)
         XCTAssertEqual(DiagView(rawValue: "chat_turns_changed"), .chatTurnsChanged)
-        XCTAssertEqual(Array(DiagView.allCases.suffix(3)), [.turnCard, .chatTurnsChanged, .other])
+        XCTAssertEqual(DiagView(rawValue: "chat_deltas"), .chatDeltas)
+        XCTAssertEqual(Array(DiagView.allCases.suffix(4)), [.turnCard, .chatTurnsChanged, .chatDeltas, .other])
         XCTAssertEqual(DiagView.allCases.first, .chatContent, "the existing names keep their places")
     }
 
     func testRecordedRendersOfTheNewNamesComeBackInAllCasesOrderAndOnTheWireByName() throws {
         let recorder = DiagRecorder(clock: ManualDiagClock(), isEnabled: true)
         recorder.recordRender(.other)
+        recorder.recordRender(.chatDeltas)
         recorder.recordRender(.chatTurnsChanged)
         recorder.recordRender(.turnCard)
         recorder.recordRender(.turnCard)
+        recorder.recordRender(.chatDeltas)
         recorder.recordRender(.chatContent)
 
         let snapshot = recorder.snapshot(reason: .manual, identity: diagTestIdentity)
 
-        XCTAssertEqual(snapshot.renders.map(\.view), [.chatContent, .turnCard, .chatTurnsChanged, .other])
+        XCTAssertEqual(snapshot.renders.map(\.view), [.chatContent, .turnCard, .chatTurnsChanged, .chatDeltas, .other])
         XCTAssertEqual(snapshot.renders.first { $0.view == .turnCard }?.count, 2)
+        XCTAssertEqual(snapshot.renders.first { $0.view == .chatDeltas }?.count, 2)
         let json = String(decoding: snapshot.encodedJSON(), as: UTF8.self)
         XCTAssertTrue(json.contains(#""view":"turn_card""#), json)
         XCTAssertTrue(json.contains(#""view":"chat_turns_changed""#), json)
+        XCTAssertTrue(json.contains(#""view":"chat_deltas""#), json)
         let decoded = try JSONDecoder().decode(ClientDiagSnapshot.self, from: snapshot.encodedJSON())
-        XCTAssertEqual(decoded.renders.map(\.view), [.chatContent, .turnCard, .chatTurnsChanged, .other])
+        XCTAssertEqual(decoded.renders.map(\.view), [.chatContent, .turnCard, .chatTurnsChanged, .chatDeltas, .other],
+                       "chat_deltas decodes as itself, not as other")
+    }
+
+    func testASnapshotThatCountedEveryViewStillFitsItsBudget() {
+        let recorder = DiagRecorder(clock: ManualDiagClock(), isEnabled: true)
+        for view in DiagView.allCases { recorder.recordRender(view) }
+
+        let snapshot = recorder.snapshot(reason: .manual, identity: diagTestIdentity)
+
+        XCTAssertEqual(snapshot.renders.map(\.view), DiagView.allCases)
+        XCTAssertLessThanOrEqual(snapshot.encodedJSON().count, ClientDiagSnapshot.maxEncodedBytes)
+    }
+
+    // MARK: - The layout is built off the main actor (stage 2)
+
+    /// What the one-at-a-time reference ends with: the snapshot, then each frame with the window closed.
+    private func referenceTurns(snapshotIds: [String], frames: [String]) async -> [DaemonTurn] {
+        let reference = makeRig()
+        reference.store.open()
+        await deliverClosingTheWindow(snapshot(snapshotIds), reference)
+        for frame in frames { await deliverClosingTheWindow(frame, reference) }
+        return reference.store.turns
+    }
+
+    /// A new turn that gets thirty blocks and completes: a burst in one window.
+    private func burst(of turnId: String = "t2", blocks: Int = 30, prefix: String = "b") -> [String] {
+        [started(turnId)] + (0..<blocks).map { said(turnId, "\(prefix)\($0)") } + [ChatFrames.turnCompleted(turnId: turnId)]
+    }
+
+    private func freshLayoutTurns(_ store: HostedChatStore) -> [HostedChatLayout.Turn] {
+        HostedChatLayout(turns: store.turns, host: "studio").turns
+    }
+
+    func testAThirtyDeltaBurstStartsOneLayoutBuildAndPublishesNothingUntilItIsDelivered() async {
+        let manual = ManualLayoutExecutor()
+        let rig = makeRig(layoutExecutor: manual.executor)
+        rig.store.open()
+        await deliver(snapshot(["t1"]), rig)
+        XCTAssertEqual(manual.started, 0, "a snapshot is built and published at once, not handed to the executor")
+        let shown = rig.store.turns
+        let shownLayout = rig.store.layout.turns
+        let shownAt = rig.store.lastUpdated
+        let version = rig.store.turnsVersion
+        let builds = rig.store.layoutBuildCount
+        let turnBuilds = rig.store.turnLayoutBuildCount
+
+        for frame in burst() {
+            rig.clock.advance(0.01)
+            await deliver(frame, rig)
+        }
+        let lastDeltaAt = rig.clock.date
+        XCTAssertEqual(manual.started, 0, "no build while the window is open")
+        rig.clock.advance(0.05)
+        rig.scheduler.fire(delay: window)
+
+        XCTAssertEqual(manual.started, 1, "the whole burst is one build")
+        XCTAssertEqual(manual.pending, 1)
+        XCTAssertEqual(rig.store.turns, shown, "nothing is published until the build is delivered")
+        XCTAssertEqual(rig.store.layout.turns, shownLayout)
+        XCTAssertEqual(rig.store.turnsVersion, version)
+        XCTAssertEqual(rig.store.lastUpdated, shownAt)
+
+        manual.deliverOldest()
+
+        let expected = await referenceTurns(snapshotIds: ["t1"], frames: burst())
+        XCTAssertEqual(rig.store.turns, expected, "ends where applying the frames one at a time ends")
+        XCTAssertEqual(rig.store.turns.map(\.id), ["t1", "t2"])
+        XCTAssertEqual(rig.store.layout.turns, freshLayoutTurns(rig.store), "the delivered layout is a full build's output")
+        XCTAssertEqual(rig.store.turnsVersion, version + 1)
+        XCTAssertEqual(rig.store.layoutBuildCount, builds + 1, "one layout build per publish")
+        XCTAssertEqual(rig.store.turnLayoutBuildCount, turnBuilds + 1, "only the new turn was built; the first was reused")
+        XCTAssertEqual(rig.store.lastUpdated, lastDeltaAt)
+        XCTAssertEqual(manual.pending, 0)
+    }
+
+    func testAWindowThatClosesWhileABuildIsInFlightStartsNoSecondBuildUntilTheFirstIsDelivered() async {
+        let manual = ManualLayoutExecutor()
+        let rig = makeRig(layoutExecutor: manual.executor)
+        rig.store.open()
+        await deliver(snapshot(["t1"]), rig)
+        let version = rig.store.turnsVersion
+        await deliver(started("t2"), rig)
+        await deliver(said("t2", "a"), rig)
+        rig.scheduler.fire(delay: window)
+        XCTAssertEqual(manual.pending, 1)
+
+        await deliver(said("t2", "b"), rig)
+        rig.scheduler.fire(delay: window)
+        await deliver(said("t2", "c"), rig)
+        rig.scheduler.fire(delay: window)
+
+        XCTAssertEqual(manual.started, 1, "two windows closed while the first build was out: still one build")
+        XCTAssertEqual(manual.pending, 1)
+
+        manual.deliverOldest()
+
+        XCTAssertEqual(texts(rig.store.turns[1]), ["a"], "the first delivery shows what the first build was made from")
+        XCTAssertEqual(rig.store.turnsVersion, version + 1)
+        XCTAssertEqual(manual.started, 2, "exactly one more build starts right after the delivery")
+        XCTAssertEqual(manual.pending, 1)
+
+        manual.deliverOldest()
+
+        XCTAssertEqual(texts(rig.store.turns[1]), ["a", "b", "c"], "after it the store shows the newest state")
+        XCTAssertEqual(rig.store.turnsVersion, version + 2)
+        XCTAssertEqual(rig.store.layout.turns, freshLayoutTurns(rig.store))
+        XCTAssertEqual(manual.started, 2)
+        XCTAssertEqual(manual.pending, 0, "and nothing more is built")
+    }
+
+    func testADeliveredBuildWithNothingNewBehindItStartsNoMoreBuilds() async {
+        let manual = ManualLayoutExecutor()
+        let rig = makeRig(layoutExecutor: manual.executor)
+        rig.store.open()
+        await deliver(snapshot(["t1"]), rig)
+        await deliver(said("t1", "a"), rig)
+        rig.scheduler.fire(delay: window)
+
+        manual.deliverOldest()
+        rig.scheduler.fire(delay: window)
+
+        XCTAssertEqual(manual.started, 1)
+        XCTAssertEqual(texts(rig.store.turns[0]), ["hi t1", "a"])
+    }
+
+    func testAStaleBuildNeverOverwritesANewerSnapshot() async {
+        let manual = ManualLayoutExecutor()
+        let rig = makeRig(layoutExecutor: manual.executor)
+        rig.store.open()
+        await deliver(snapshot(["t1"]), rig)
+        for frame in burst() { await deliver(frame, rig) }
+        rig.scheduler.fire(delay: window)
+        XCTAssertEqual(manual.pending, 1, "sanity: a build is in flight")
+        let before = rig.store.turnsVersion
+
+        rig.clock.advance(1)
+        await deliver(snapshot(["s1", "s2"]), rig)
+
+        XCTAssertEqual(rig.store.turns.map(\.id), ["s1", "s2"], "a snapshot publishes at once")
+        XCTAssertEqual(rig.store.layout.turns.map(\.turn.id), ["s1", "s2"])
+        XCTAssertEqual(rig.store.turnsVersion, before + 1)
+        let snapshotTurns = rig.store.turns
+        let snapshotLayout = rig.store.layout.turns
+        let snapshotAt = rig.store.lastUpdated
+        let builds = rig.store.layoutBuildCount
+
+        rig.clock.advance(1)
+        manual.deliverOldest()
+
+        XCTAssertEqual(rig.store.turns, snapshotTurns, "the stale build is discarded")
+        XCTAssertEqual(rig.store.layout.turns, snapshotLayout)
+        XCTAssertEqual(rig.store.turnsVersion, before + 1, "and publishes nothing")
+        XCTAssertEqual(rig.store.lastUpdated, snapshotAt)
+        XCTAssertEqual(rig.store.layoutBuildCount, builds)
+        XCTAssertEqual(manual.pending, 0)
+    }
+
+    func testADeltaAfterASnapshotThatDiscardedABuildStillReachesTheChat() async {
+        let manual = ManualLayoutExecutor()
+        let rig = makeRig(layoutExecutor: manual.executor)
+        rig.store.open()
+        await deliver(snapshot(["t1"]), rig)
+        await deliver(started("t2"), rig)
+        rig.scheduler.fire(delay: window)
+        XCTAssertEqual(manual.pending, 1, "sanity: a build is in flight")
+
+        await deliver(snapshot(["s1", "s2"]), rig)
+        await deliver(started("s3"), rig)
+        rig.scheduler.fire(delay: window)
+        manual.deliverAll()
+
+        XCTAssertEqual(rig.store.turns.map(\.id), ["s1", "s2", "s3"], "the stale build is dropped, the newer one shows")
+        XCTAssertEqual(rig.store.layout.turns, freshLayoutTurns(rig.store))
+        XCTAssertEqual(manual.pending, 0)
+    }
+
+    func testASnapshotMidBurstWinsAndTheDeltasAfterItPublishOnTheNextWindow() async {
+        let manual = ManualLayoutExecutor()
+        let rig = makeRig(layoutExecutor: manual.executor)
+        rig.store.open()
+        await deliver(snapshot(["t1"]), rig)
+        await deliver(started("t2"), rig)
+        await deliver(said("t2", "before the snapshot"), rig)
+        rig.clock.advance(1)
+
+        await deliver(snapshot(["s1", "s2"]), rig)
+
+        XCTAssertEqual(rig.store.turns.map(\.id), ["s1", "s2"])
+        XCTAssertEqual(rig.store.layout.turns.map(\.turn.id), ["s1", "s2"])
+        XCTAssertEqual(rig.store.lastUpdated, rig.clock.date)
+        XCTAssertFalse(rig.scheduler.pendingDelays.contains(window), "the pending flush is cancelled")
+        rig.scheduler.fire(delay: window)
+        XCTAssertEqual(manual.started, 0, "no build for the deltas the snapshot replaced")
+        XCTAssertEqual(rig.store.turns.map(\.id), ["s1", "s2"])
+
+        await deliver(started("s3"), rig)
+        rig.scheduler.fire(delay: window)
+        XCTAssertEqual(manual.started, 1)
+        XCTAssertEqual(rig.store.turns.map(\.id), ["s1", "s2"], "held until its build is delivered")
+        manual.deliverOldest()
+
+        XCTAssertEqual(rig.store.turns.map(\.id), ["s1", "s2", "s3"])
+        XCTAssertEqual(rig.store.layout.turns, freshLayoutTurns(rig.store))
+    }
+
+    func testRetiringWhileABuildIsInFlightLeavesTheChatEmptyWhenTheBuildArrives() async {
+        let manual = ManualLayoutExecutor()
+        let rig = makeRig(layoutExecutor: manual.executor)
+        rig.store.open()
+        await deliver(snapshot(["t1"]), rig)
+        await deliver(said("t1", "secret"), rig)
+        rig.scheduler.fire(delay: window)
+        XCTAssertEqual(manual.pending, 1, "sanity: a build is in flight")
+
+        rig.store.retire()
+        XCTAssertTrue(rig.store.turns.isEmpty)
+        XCTAssertTrue(rig.store.layout.turns.isEmpty)
+        let version = rig.store.turnsVersion
+        manual.deliverOldest()
+
+        XCTAssertTrue(rig.store.turns.isEmpty, "a retired chat never comes back")
+        XCTAssertTrue(rig.store.layout.turns.isEmpty)
+        XCTAssertNil(rig.store.lastUpdated)
+        XCTAssertEqual(rig.store.turnsVersion, version)
+    }
+
+    func testAStaysOnHostRefusalWhileABuildIsInFlightLeavesTheChatEmptyWhenTheBuildArrives() async {
+        let manual = ManualLayoutExecutor()
+        let rig = makeRig(layoutExecutor: manual.executor)
+        rig.store.open()
+        await deliver(snapshot(["t1"]), rig)
+        await deliver(said("t1", "secret"), rig)
+        rig.scheduler.fire(delay: window)
+        XCTAssertEqual(manual.pending, 1, "sanity: a build is in flight")
+
+        await deliver(ChatFrames.refused(reason: "stays_on_host"), rig)
+        XCTAssertEqual(rig.store.phase, .staysOnHost(nil))
+        XCTAssertTrue(rig.store.turns.isEmpty)
+        let version = rig.store.turnsVersion
+        manual.deliverOldest()
+
+        XCTAssertTrue(rig.store.turns.isEmpty, "nothing of a chat that stays on the host is shown after the refusal")
+        XCTAssertTrue(rig.store.layout.turns.isEmpty)
+        XCTAssertNil(rig.store.lastUpdated)
+        XCTAssertEqual(rig.store.turnsVersion, version)
+    }
+
+    func testWithTheInlineExecutorABurstPublishesOncePerWindowAndTheLayoutIsAFreshBuild() async {
+        let rig = makeRig(layoutExecutor: .inline)
+        rig.store.open()
+        await deliver(snapshot(["t1"]), rig)
+        let builds = rig.store.layoutBuildCount
+        var publishes = 0
+        var incoherent = 0
+        let watch = rig.store.$turns.dropFirst().sink { new in
+            publishes += 1
+            // The layout is set just before `turns`: whoever sees the new turns sees their layout.
+            if rig.store.layout.turns.map(\.turn) != new { incoherent += 1 }
+        }
+        defer { watch.cancel() }
+
+        for frame in burst() { await deliver(frame, rig) }
+        XCTAssertEqual(publishes, 0, "nothing while the window is open")
+        rig.scheduler.fire(delay: window)
+        XCTAssertEqual(publishes, 1, "at most once per window")
+        XCTAssertEqual(rig.store.layout.turns, freshLayoutTurns(rig.store))
+
+        for frame in burst(of: "t3", prefix: "c") { await deliver(frame, rig) }
+        rig.scheduler.fire(delay: window)
+
+        XCTAssertEqual(publishes, 2)
+        XCTAssertEqual(incoherent, 0, "turns and layout are published together")
+        XCTAssertEqual(rig.store.layout.turns, freshLayoutTurns(rig.store))
+        XCTAssertEqual(rig.store.layoutBuildCount, builds + 2, "one build per publish")
+    }
+
+    func testTheLayoutIsAStoredValueSoReadingItNeverBuilds() async {
+        let rig = await fiveTurnRig()
+        let builds = rig.store.layoutBuildCount
+        let turnBuilds = rig.store.turnLayoutBuildCount
+
+        for _ in 0..<5 { _ = rig.store.layout }
+
+        XCTAssertEqual(rig.store.layoutBuildCount, builds)
+        XCTAssertEqual(rig.store.turnLayoutBuildCount, turnBuilds)
+        XCTAssertEqual(rig.store.layout.turns.map(\.turn), rig.store.turns, "the snapshot's layout was ready when it was published")
+        XCTAssertEqual(builds, 1, "one publish, one build")
+        XCTAssertEqual(turnBuilds, 5)
+    }
+
+    func testAnEmptyChatHasAnEmptyLayoutAndRetiringEmptiesIt() async {
+        let rig = makeRig()
+        rig.store.open()
+        XCTAssertTrue(rig.store.layout.turns.isEmpty)
+        await deliver(snapshot(["t1", "t2"]), rig)
+        XCTAssertEqual(rig.store.layout.turns.count, 2)
+
+        rig.store.retire()
+
+        XCTAssertTrue(rig.store.layout.turns.isEmpty)
+    }
+
+    // MARK: - Rows stay equal while the last turn streams (stage 2)
+
+    private func turnJSON(_ id: String, input: String = "hi", blocks: [String] = [], complete: Bool = true,
+                          origin: String? = nil) -> String {
+        let originPart = origin.map { #","origin":\#($0)"# } ?? ""
+        return #"{"id":"\#(id)","user_input":"\#(input)","blocks":[\#(blocks.joined(separator: ","))],"is_complete":\#(complete)\#(originPart)}"#
+    }
+
+    private func noticeOrigin(job: String, state: String) -> String {
+        #"{"type":"mother_job_notice","items":[{"job_id":"\#(job)","title":"Job \#(job)","state":"\#(state)"}]}"#
+    }
+
+    private func askBlock(toolUseId: String) -> String {
+        #"{"kind":"ask_question","question":"Which database?","header":"DB","options":[{"label":"SQLite","description":"one file"}],"multi_select":false,"tool_use_id":"\#(toolUseId)"}"#
+    }
+
+    private func questionState(turnId: String, blockIndex: Int, toolUseId: String) -> String {
+        #"{"type":"session_question_state","tag":"cody-1","host":"studio","tool_use_id":"\#(toolUseId)","turn_id":"\#(turnId)","block_index":\#(blockIndex),"state":{"kind":"open","answerable":true}}"#
+    }
+
+    /// What one row of the list is drawn from, for every turn but the last.
+    private func rowInputs(_ store: HostedChatStore) -> (layout: [HostedChatLayout.Turn], questions: [HostedTurnQuestions],
+                                                         roles: [NoticeRuns.Role]) {
+        let turns = store.layout.turns
+        let roles = NoticeRuns.roles(for: turns)
+        let others = Array(turns.indices.dropLast())
+        return (others.map { turns[$0] },
+                others.map { i in
+                    HostedTurnQuestions(keys: turns[i].questionKeys, states: store.questionStates, progress: [:],
+                                        canAnswer: true, unlocking: false, inFlight: { _ in false })
+                },
+                others.map { roles[$0] })
+    }
+
+    func testStreamingIntoTheLastTurnLeavesEveryOtherRowsLayoutQuestionsAndNoticeRoleEqual() async {
+        let rig = makeRig()
+        rig.store.open()
+        await deliver(ChatFrames.snapshot(turns: [
+            turnJSON("t1", blocks: [ChatFrames.text("one")]),
+            turnJSON("t2", blocks: [ChatFrames.text("pick one"), askBlock(toolUseId: "toolu_q1")]),
+            turnJSON("t3", input: "", origin: noticeOrigin(job: "a", state: "running")),
+            turnJSON("t4", input: "", origin: noticeOrigin(job: "a", state: "succeeded")),
+            turnJSON("t5", blocks: [ChatFrames.text("five")]),
+            turnJSON("t6", blocks: [ChatFrames.text("six")], complete: false),
+        ]), rig)
+        await deliver(questionState(turnId: "t2", blockIndex: 1, toolUseId: "toolu_q1"), rig)
+        let key = QuestionKey(toolUseId: "toolu_q1", turnId: "t2", blockIndex: 1)
+        let before = rowInputs(rig.store)
+        let roles = NoticeRuns.roles(for: rig.store.layout.turns)
+        XCTAssertEqual(rig.store.layout.turns[1].questionKeys, [key], "sanity: the question card is keyed by its place")
+        XCTAssertEqual(rig.store.questionStates[key], .open(answerable: true), "sanity: its state arrived")
+        XCTAssertEqual(roles[2], .hidden, "sanity: two notices for one job collapse into the last")
+        guard case .card = roles[3] else { return XCTFail("sanity: the last notice of the run draws the card") }
+        XCTAssertEqual(before.layout.count, 5)
+
+        for round in 0..<4 {
+            let builds = rig.store.turnLayoutBuildCount
+            let version = rig.store.turnsVersion
+            for n in 0..<5 { await deliver(said("t6", "round \(round) line \(n)"), rig) }
+            rig.scheduler.fire(delay: window)
+
+            let after = rowInputs(rig.store)
+            XCTAssertEqual(after.layout, before.layout, "round \(round): layout values of the turns before the last")
+            XCTAssertEqual(after.questions, before.questions, "round \(round): their question state")
+            XCTAssertEqual(after.roles, before.roles, "round \(round): their notice roles")
+            XCTAssertEqual(rig.store.turnLayoutBuildCount, builds + 1, "round \(round): one turn built per publish")
+            XCTAssertEqual(rig.store.turnsVersion, version + 1)
+            XCTAssertEqual(texts(rig.store.turns[5]).count, 1 + 5 * (round + 1), "round \(round): the last turn did grow")
+        }
+        XCTAssertEqual(rig.store.layout.turns, freshLayoutTurns(rig.store))
+    }
+
+    func testAStreamingBackgroundSubagentChangesOnlyItsOwnRowAndTheLastTurn() async {
+        let rig = makeRig()
+        rig.store.open()
+        await deliver(ChatFrames.snapshot(turns: [
+            ChatFrames.turn("t1", blocks: [ChatFrames.text("Running Perri"), agentCallJSON("ag1"),
+                                           ChatFrames.toolResult(id: "ag1", content: "Async agent launched successfully.")]),
+            ChatFrames.turn("t2", blocks: [ChatFrames.text("Understood.")]),
+            ChatFrames.turn("t3", blocks: [ChatFrames.text("later")]),
+            ChatFrames.turn("t4", blocks: [ChatFrames.text("now")], complete: false),
+        ]), rig)
+        var previous = rig.store.layout.turns
+        XCTAssertEqual(agents(previous[0]).first?.state, .runningInBackground, "sanity: the launch ack leaves it running")
+
+        for n in 0..<4 {
+            let builds = rig.store.turnLayoutBuildCount
+            let late = #"{"kind":"text","text":"finding \#(n)","parent_tool_use_id":"ag1"}"#
+            await deliver(ChatFrames.blockAppended(turnId: "t4", block: late), rig)
+            rig.scheduler.fire(delay: window)
+            let layout = rig.store.layout.turns
+
+            XCTAssertEqual(layout.count, 4)
+            for i in [1, 2] { XCTAssertEqual(layout[i], previous[i], "publish \(n): turn t\(i + 1) is untouched") }
+            // t1: everything but the agent row is the value it was.
+            XCTAssertEqual(layout[0].items.count, previous[0].items.count)
+            for (i, item) in layout[0].items.enumerated() {
+                if case .agent = item { continue }
+                XCTAssertEqual(item, previous[0].items[i], "publish \(n): t1 item \(i) that is not the agent row")
+            }
+            XCTAssertEqual(agents(layout[0]).map(\.key), agents(previous[0]).map(\.key))
+            XCTAssertNotEqual(agents(layout[0]), agents(previous[0]), "publish \(n): the agent row took the new text")
+            let expectedEntries: [HostedSubagentRow.Entry] = (0...n).map { .text("finding \($0)") }
+            XCTAssertEqual(agents(layout[0]).first?.entries, expectedEntries)
+            XCTAssertEqual(layout[0].ownBlockCount, previous[0].ownBlockCount, "the agent's progress is not new content")
+            XCTAssertEqual(layout[0].plainItems.count, previous[0].plainItems.count)
+            for (i, item) in layout[0].plainItems.enumerated() {
+                if case .agent = item { continue }
+                XCTAssertEqual(item, previous[0].plainItems[i], "publish \(n): t1 plain item \(i) that is not the agent row")
+            }
+            XCTAssertEqual(layout[3].ownBlockCount, previous[3].ownBlockCount, "nor in the turn it arrived in")
+            XCTAssertEqual(rig.store.turnLayoutBuildCount, builds + 2, "publish \(n): the call's turn and the arrival turn only")
+            XCTAssertEqual(layout, HostedChatLayout(turns: rig.store.turns, host: "studio").turns)
+            previous = layout
+        }
+    }
+
+    func testANewAgentCallInTheLastTurnBuildsOnlyThatTurn() async {
+        let rig = makeRig()
+        rig.store.open()
+        await deliver(ChatFrames.snapshot(turns: [
+            ChatFrames.turn("t1", blocks: [agentCallJSON("ag1"),
+                                           ChatFrames.toolResult(id: "ag1", content: "Async agent launched successfully.")]),
+            ChatFrames.turn("t2", blocks: [ChatFrames.text("two")]),
+            ChatFrames.turn("t3", blocks: [ChatFrames.text("three")]),
+            ChatFrames.turn("t4", blocks: [ChatFrames.text("four")], complete: false),
+        ]), rig)
+        let before = rig.store.layout.turns
+        let builds = rig.store.turnLayoutBuildCount
+
+        await deliver(ChatFrames.blockAppended(turnId: "t4", block: agentCallJSON("ag2")), rig)
+        rig.scheduler.fire(delay: window)
+
+        XCTAssertEqual(rig.store.turnLayoutBuildCount, builds + 1, "only the turn that got the call is built")
+        let after = rig.store.layout.turns
+        XCTAssertEqual(Array(after.prefix(3)), Array(before.prefix(3)))
+        XCTAssertEqual(agents(after[3]).map(\.key), ["ag2"], "sanity: the new call is a row")
+        XCTAssertEqual(after, freshLayoutTurns(rig.store))
+    }
+
+    func testATaskWakeTurnArrivingBuildsOnlyItselfAndTheTurnOfTheAgentItFinishes() async {
+        let rig = makeRig()
+        rig.store.open()
+        await deliver(ChatFrames.snapshot(turns: [
+            ChatFrames.turn("t1", blocks: [agentCallJSON("ag1"),
+                                           ChatFrames.toolResult(id: "ag1", content: "Async agent launched successfully.")]),
+            ChatFrames.turn("t2", blocks: [ChatFrames.text("two")]),
+            ChatFrames.turn("t3", blocks: [ChatFrames.text("three")]),
+        ]), rig)
+        let before = rig.store.layout.turns
+        let builds = rig.store.turnLayoutBuildCount
+        XCTAssertEqual(agents(before[0]).first?.state, .runningInBackground, "sanity")
+        let wake = #"""
+        {"id":"t4","user_input":"Agent finished","timestamp":null,"blocks":[],"is_complete":true,
+         "origin":{"type":"task_wake","items":[{"task_id":"a7k2m9x1a","tool_use_id":"ag1","kind":"agent",
+         "outcome":"completed","description":"Review PR 696"}]}}
+        """#
+
+        await deliver(ChatFrames.turnStarted(turn: wake), rig)
+        rig.scheduler.fire(delay: window)
+
+        XCTAssertEqual(rig.store.turnLayoutBuildCount, builds + 2, "the wake turn, and the Agent's own turn that it finishes")
+        let after = rig.store.layout.turns
+        XCTAssertEqual(agents(after[0]).first?.state, .finished)
+        XCTAssertEqual(Array(after[1...2]), Array(before[1...2]), "the turns between are not built again")
+        XCTAssertEqual(after, freshLayoutTurns(rig.store))
+    }
+
+    // MARK: - chat_deltas (stage 2)
+
+    private func deltasCounted(_ diag: DiagRecorder) -> UInt32? {
+        diag.snapshot(reason: .manual, identity: diagTestIdentity).renders.first { $0.view == .chatDeltas }?.count
+    }
+
+    func testEachAppliedTurnDeltaIsCountedAsChatDeltasWhateverTheNumberOfPublishes() async {
+        let diag = DiagRecorder(clock: ManualDiagClock(), isEnabled: true)
+        let rig = makeRig(diag: diag)
+        rig.store.open()
+
+        await deliver(said("t1", "before the snapshot"), rig)
+        XCTAssertNil(deltasCounted(diag), "a delta before the snapshot is not applied")
+
+        await deliver(snapshot(["t1"]), rig)
+        XCTAssertNil(deltasCounted(diag), "a snapshot is not a delta")
+
+        await deliver(started("t2"), rig)
+        for n in 0..<9 { await deliver(said("t2", "b\(n)"), rig) }
+        await deliver(ChatFrames.turnCompleted(turnId: "t2"), rig)
+        XCTAssertEqual(deltasCounted(diag), 11, "eleven deltas applied, none published yet")
+
+        rig.scheduler.fire(delay: window)
+        XCTAssertEqual(deltasCounted(diag), 11, "publishing does not count a delta")
+
+        await deliver(said("t2", "more"), rig)
+        rig.scheduler.fire(delay: window)
+        await deliver(said("t2", "and more"), rig)
+        await deliver(said("t2", "and again"), rig)
+        rig.scheduler.fire(delay: window)
+        XCTAssertEqual(deltasCounted(diag), 14, "three more deltas over two more publishes")
+    }
+
+    func testADeltaForAnotherChatOrAnotherHostOrAnOriginFrameIsNotCounted() async {
+        let diag = DiagRecorder(clock: ManualDiagClock(), isEnabled: true)
+        let rig = makeRig(diag: diag)
+        rig.store.open()
+        await deliver(snapshot(["t1"]), rig)
+
+        await deliver(ChatFrames.blockAppended(tag: "other-1", turnId: "t1", block: ChatFrames.text("x")), rig)
+        await deliver(ChatFrames.blockAppended(host: "kobe", turnId: "t1", block: ChatFrames.text("x")), rig)
+        await deliver(ChatFrames.turnStarted(tag: "other-1", turn: ChatFrames.turn("tx", complete: false)), rig)
+        await deliver(ChatFrames.origin(turnId: "t1", command: "/compact"), rig)
+        XCTAssertNil(deltasCounted(diag))
+
+        await deliver(said("t1", "ours"), rig)
+        XCTAssertEqual(deltasCounted(diag), 1)
+    }
+
+    // MARK: - The reply rendering cache (stage 2)
+
+    func testTheReplyCacheHoldsAtLeastAWholeTurnsOfBlocks() {
+        XCTAssertGreaterThanOrEqual(ReplyRenderingCache.defaultCapacity, HostedChatStore.maxBlocksPerTurn)
+    }
+
+    func testACacheOfTheDefaultCapacityRendersEachOfFourHundredTextsOnceHoweverOftenTheyAreAsked() {
+        var rendered = 0
+        let cache = ReplyRenderingCache(render: { text in
+            rendered += 1
+            return ReplyMarkdown.render(text)
+        })
+        let texts = (0..<400).map { "reply number \($0) with **bold** text" }
+
+        for text in texts { _ = cache.rendering(for: text) }
+        XCTAssertEqual(rendered, 400)
+        for text in texts { _ = cache.rendering(for: text) }
+
+        XCTAssertEqual(rendered, 400, "a second pass over the same replies is all hits")
+    }
+}
+
+// MARK: - A layout executor the test drives
+
+/// Queues each build the store hands over; the test delivers them when it likes, as the background
+/// would, so a build can be in flight while other frames arrive.
+@MainActor
+private final class ManualLayoutExecutor {
+    private struct Job {
+        let build: @Sendable () -> HostedChatLayout
+        let deliver: @MainActor @Sendable (HostedChatLayout) -> Void
+    }
+
+    private var jobs: [Job] = []
+    /// How many builds the store has handed over so far.
+    private(set) var started = 0
+    /// How many of them have not been delivered.
+    var pending: Int { jobs.count }
+
+    var executor: HostedChatLayoutExecutor {
+        HostedChatLayoutExecutor { [self] build, deliver in
+            started += 1
+            jobs.append(Job(build: build, deliver: deliver))
+        }
+    }
+
+    /// Builds the oldest queued layout and delivers it to the store.
+    func deliverOldest() {
+        guard !jobs.isEmpty else { return }
+        let job = jobs.removeFirst()
+        job.deliver(job.build())
+    }
+
+    /// Delivers builds, oldest first, including any the deliveries start, until none is left.
+    func deliverAll() {
+        var guardCount = 0
+        while !jobs.isEmpty, guardCount < 20 {
+            deliverOldest()
+            guardCount += 1
+        }
     }
 }

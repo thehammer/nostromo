@@ -33,7 +33,7 @@ final class ApprovalKeptCardTests: XCTestCase {
                                     connected: true, hostPresent: true,
                                     now: { Date(timeIntervalSince1970: 1_800_000_000) },
                                     schedule: { delay, action in scheduler.schedule(delay, action) },
-                                    wantsApprovalCards: { true })
+                                    wantsApprovalCards: { true }, layoutExecutor: .inline)
         store.open()
         let act = ActRig()
         act.putAtAct(hostsAccepted: [host])

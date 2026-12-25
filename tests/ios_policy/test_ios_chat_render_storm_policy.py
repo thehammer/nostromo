@@ -14,7 +14,12 @@ Kit test can see:
         (`chat.lastUpdated` no longer scrolls), it calls `scrollToLatest(proxy)` once, and the tail
         carries `contentVersion: chat.turnsVersion`;
   CR-2/CR-5  the `turn_card` probe is the first line of `TurnCard.body` and nowhere else, and
-        `chat_turns_changed` is recorded in `HostedChatStore.swift` alone.
+        `chat_turns_changed` is recorded in `HostedChatStore.swift` alone;
+  RS-4  (stage 2) a reply that did not change is not drawn again when its turn grows: `ReplyMarkdownView`
+        and `BlockView` are `Equatable` (the latter in its declaration or an extension), hold no
+        property wrapper, and are drawn with `.equatable()` (`ReplyMarkdownView` inside `BlockView`,
+        `BlockView` in `TurnCard.hostedBlocks`);
+  RS-5  (stage 2) `chat_deltas` is recorded in `HostedChatStore.swift` alone, once.
 
 Every rule is a plain function over source text returning violations (empty == pass), bitten by a
 mutated copy of the real file (each mutation is asserted to change the text).
@@ -35,6 +40,7 @@ VIEWS = os.path.join(REPO_ROOT, "iOS", "Nostromo", "Views")
 
 CHAT_VIEW = os.path.join(VIEWS, "HostedChatView.swift")
 BLOCKS = os.path.join(VIEWS, "TranscriptBlocks.swift")
+REPLY_VIEW = os.path.join(VIEWS, "ReplyMarkdownView.swift")
 STORE = os.path.join(REPO_ROOT, "Shared", "NostromoKit", "Sources", "NostromoKit", "Store", "HostedChatStore.swift")
 
 PROPERTY_WRAPPERS = re.compile(
@@ -291,6 +297,76 @@ def turns_changed_recorded_only_in_the_store_violations(sources):
     return out
 
 
+def conforms_to_equatable(code, name):
+    """`name` is declared `Equatable`, in its declaration or in an `extension Name: Equatable`."""
+    declaration = struct_declaration(code, name)
+    if declaration and re.search(r"\bEquatable\b", declaration):
+        return True
+    return bool(re.search(r"\bextension\s+%s\s*:[^{]*\bEquatable\b[^{]*\{" % re.escape(name), code))
+
+
+def reply_markdown_view_violations(source):
+    """RS-4. `ReplyMarkdownView` is `Equatable` and holds no property wrapper."""
+    return plain_value_view_violations(source, "ReplyMarkdownView")
+
+
+def block_view_violations(source):
+    """RS-4. `BlockView` is `Equatable` (declaration or extension), declares no property wrapper, and draws
+    its `ReplyMarkdownView` through `.equatable()`."""
+    code = code_of(source)
+    body = struct_body(code, "BlockView")
+    if body is None:
+        return ["no `struct BlockView`"]
+    out = []
+    if not conforms_to_equatable(code, "BlockView"):
+        out.append("BlockView does not conform to Equatable")
+    for m in PROPERTY_WRAPPERS.finditer(body):
+        out.append(f"BlockView declares {m.group(0)}")
+    calls = constructions(body, "ReplyMarkdownView")
+    if not calls:
+        out.append("BlockView draws no `ReplyMarkdownView(`")
+    for start, end in calls:
+        if not followed_by_equatable(body, end):
+            out.append("BlockView draws a ReplyMarkdownView without .equatable()")
+    return out
+
+
+def hosted_blocks_equatable_violations(source):
+    """RS-4. Every `BlockView(` that `TurnCard.hostedBlocks` draws is followed by `.equatable()`."""
+    code = code_of(source)
+    card = struct_body(code, "TurnCard")
+    if card is None:
+        return ["no `struct TurnCard`"]
+    hosted = body_after(card, r"\bfunc hostedBlocks\([^{]*\{")
+    if hosted is None:
+        return ["TurnCard has no `func hostedBlocks`"]
+    calls = constructions(hosted, "BlockView")
+    if not calls:
+        return ["TurnCard.hostedBlocks draws no `BlockView(`"]
+    return ["a BlockView in TurnCard.hostedBlocks is not followed by .equatable()"
+            for start, end in calls if not followed_by_equatable(hosted, end)]
+
+
+def chat_deltas_recorded_only_in_the_store_violations(sources):
+    """RS-5. `.chatDeltas` is named in `HostedChatStore.swift` only, once, as `recordRender`'s argument.
+    `sources`: path -> text of every non-test Swift source of the apps and Kit."""
+    out = []
+    store_seen = 0
+    for path, text in sources.items():
+        count = len(re.findall(r"\.chatDeltas\b", code_of(text)))
+        if not count:
+            continue
+        if os.path.basename(path) != "HostedChatStore.swift":
+            out.append(f".chatDeltas is used in {os.path.relpath(path, REPO_ROOT)}")
+        else:
+            store_seen += count
+            if len(re.findall(r"recordRender\(\s*\.chatDeltas\s*\)", code_of(text))) != count:
+                out.append("HostedChatStore.swift names .chatDeltas other than as recordRender's argument")
+    if store_seen != 1:
+        out.append(f"HostedChatStore.swift names .chatDeltas {store_seen} times, want 1")
+    return out
+
+
 # --------------------------------------------------------------------------
 # The real tree
 # --------------------------------------------------------------------------
@@ -314,6 +390,7 @@ for _root in ("macOS", "Shared"):
 
 CHAT = _read(CHAT_VIEW)
 BLK = _read(BLOCKS)
+REPLY = _read(REPLY_VIEW)
 
 
 def _mutate(text, old, new, count=1):
@@ -373,9 +450,23 @@ class RealTreeTests(unittest.TestCase):
         self.assertIn(STORE, ALL_SOURCES, "the store was not scanned")
         self.assertEqual(turns_changed_recorded_only_in_the_store_violations(ALL_SOURCES), [])
 
+    def test_the_reply_view_is_equatable_and_holds_plain_values_only(self):
+        self.assertEqual(reply_markdown_view_violations(REPLY), [])
+
+    def test_the_block_view_is_equatable_holds_plain_values_only_and_draws_the_reply_equatable(self):
+        self.assertEqual(block_view_violations(BLK), [])
+
+    def test_the_turn_card_draws_its_hosted_blocks_equatable(self):
+        self.assertEqual(hosted_blocks_equatable_violations(BLK), [])
+
+    def test_chat_deltas_is_recorded_only_by_the_store(self):
+        self.assertIn(STORE, ALL_SOURCES, "the store was not scanned")
+        self.assertEqual(chat_deltas_recorded_only_in_the_store_violations(ALL_SOURCES), [])
+
     def test_the_scan_reads_the_real_tree(self):
         self.assertIn(CHAT_VIEW, IOS_SOURCES)
         self.assertIn(BLOCKS, IOS_SOURCES)
+        self.assertIn(REPLY_VIEW, IOS_SOURCES)
         self.assertGreater(len(IOS_SOURCES), 20)
         self.assertGreater(len(ALL_SOURCES), len(IOS_SOURCES))
 
@@ -518,6 +609,70 @@ class ProbePlacementBiteTests(unittest.TestCase):
         bad = _mutate(_read(STORE), "diag.recordRender(.chatTurnsChanged)",
                       "diag.recordRender(.chatTurnsChanged)\n            diag.recordRender(.chatTurnsChanged)")
         self.assertTrue(turns_changed_recorded_only_in_the_store_violations(_with(ALL_SOURCES, STORE, bad)))
+
+
+class UnchangedReplyBiteTests(unittest.TestCase):
+    def test_bites_when_the_reply_view_stops_being_equatable(self):
+        bad = _mutate(REPLY, "struct ReplyMarkdownView: View, Equatable {", "struct ReplyMarkdownView: View {")
+        self.assertTrue(reply_markdown_view_violations(bad))
+
+    def test_the_reply_view_bites_on_each_property_wrapper(self):
+        for wrapper in ("@State private var tick = 0", "@StateObject private var model = Model()",
+                        "@ObservedObject var model: Model", "@EnvironmentObject var store: DaemonStore",
+                        "@Environment(\\.dynamicTypeSize) private var size", "@Binding var flag: Bool"):
+            bad = _mutate(REPLY, "let text: String", wrapper + "\n    let text: String")
+            self.assertTrue(reply_markdown_view_violations(bad), wrapper)
+
+    def test_bites_when_the_block_view_stops_being_equatable(self):
+        bad = _mutate(BLK, "extension BlockView: Equatable {", "extension BlockView {")
+        self.assertTrue(block_view_violations(bad))
+
+    def test_the_block_view_may_be_equatable_in_its_declaration_instead(self):
+        moved = _mutate(BLK, "struct BlockView: View {", "struct BlockView: View, Equatable {")
+        moved = _mutate(moved, "extension BlockView: Equatable {", "extension BlockView {")
+        self.assertEqual(block_view_violations(moved), [])
+
+    def test_the_block_view_bites_on_each_property_wrapper(self):
+        for wrapper in ("@State private var tick = 0", "@StateObject private var model = Model()",
+                        "@ObservedObject var model: Model", "@EnvironmentObject var store: DaemonStore",
+                        "@Environment(\\.dynamicTypeSize) private var size", "@Binding var flag: Bool"):
+            bad = _mutate(BLK, "struct BlockView: View {\n", "struct BlockView: View {\n    " + wrapper + "\n")
+            self.assertTrue(block_view_violations(bad), wrapper)
+
+    def test_bites_when_the_block_view_draws_the_reply_without_equatable(self):
+        bad = _mutate(BLK, "ReplyMarkdownView(text: s, selectable: selectable)\n                    .equatable()",
+                      "ReplyMarkdownView(text: s, selectable: selectable)")
+        self.assertTrue(block_view_violations(bad))
+
+    def test_bites_when_the_hosted_blocks_draw_a_block_view_without_equatable(self):
+        bad = _mutate(BLK, "richReply: true, selectable: readsSafe)\n                    .equatable()",
+                      "richReply: true, selectable: readsSafe)")
+        self.assertTrue(hosted_blocks_equatable_violations(bad))
+
+    def test_bites_when_the_hosted_blocks_stop_drawing_block_views(self):
+        bad = _mutate(BLK, "BlockView(block: block, canAnswer: canAnswer, onAnswer: onAnswer,\n                          hostedQuestions",
+                      "Text(verbatim: \"x\"); Color(block: block, canAnswer: canAnswer, onAnswer: onAnswer,\n                          hostedQuestions")
+        self.assertTrue(hosted_blocks_equatable_violations(bad))
+
+
+class ChatDeltasBiteTests(unittest.TestCase):
+    def test_bites_when_chat_deltas_is_recorded_somewhere_else_too(self):
+        elsewhere = _mutate(CHAT, "let _ = DiagProbe.render(.chatContent)",
+                            "let _ = DiagProbe.render(.chatContent)\n        DiagRecorder.shared.recordRender(.chatDeltas)")
+        self.assertTrue(chat_deltas_recorded_only_in_the_store_violations(_with(ALL_SOURCES, CHAT_VIEW, elsewhere)))
+
+    def test_bites_when_the_store_stops_recording_it(self):
+        bad = _mutate(_read(STORE), "diag.recordRender(.chatDeltas)", "")
+        self.assertTrue(chat_deltas_recorded_only_in_the_store_violations(_with(ALL_SOURCES, STORE, bad)))
+
+    def test_bites_when_the_store_records_it_twice(self):
+        bad = _mutate(_read(STORE), "diag.recordRender(.chatDeltas)",
+                      "diag.recordRender(.chatDeltas)\n            diag.recordRender(.chatDeltas)")
+        self.assertTrue(chat_deltas_recorded_only_in_the_store_violations(_with(ALL_SOURCES, STORE, bad)))
+
+    def test_bites_when_the_store_names_it_other_than_as_the_argument(self):
+        bad = _mutate(_read(STORE), "diag.recordRender(.chatDeltas)", "diag.recordRender(.chatDeltas)\n            _ = DiagView.chatDeltas")
+        self.assertTrue(chat_deltas_recorded_only_in_the_store_violations(_with(ALL_SOURCES, STORE, bad)))
 
 
 class SuiteNeverSkipsTests(unittest.TestCase):

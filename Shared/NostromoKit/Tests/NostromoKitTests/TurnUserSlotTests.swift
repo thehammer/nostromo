@@ -272,7 +272,8 @@ final class TurnUserSlotTests: XCTestCase {
         let clock = ChatTestClock()
         let store = HostedChatStore(host: "studio", tag: "cody-1", client: transport, cache: nil,
                                     connected: true, hostPresent: true, now: clock.now,
-                                    schedule: { delay, action in scheduler.schedule(delay, action) })
+                                    schedule: { delay, action in scheduler.schedule(delay, action) },
+                                    layoutExecutor: .inline)
         return Rig(store: store, transport: transport, scheduler: scheduler)
     }
 

@@ -363,7 +363,8 @@ final class HostedChatStoreImageLimitsTests: XCTestCase {
         let clock = ChatTestClock()
         let store = HostedChatStore(host: host, tag: tag, client: transport, cache: nil, connected: true,
                                     hostPresent: true, now: clock.now,
-                                    schedule: { delay, action in scheduler.schedule(delay, action) })
+                                    schedule: { delay, action in scheduler.schedule(delay, action) },
+                                    layoutExecutor: .inline)
         return Rig(store: store, transport: transport)
     }
 
