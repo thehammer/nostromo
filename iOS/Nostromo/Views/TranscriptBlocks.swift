@@ -536,10 +536,7 @@ struct InjectedMarkerRow: View {
 
 // MARK: - BlockView
 
-/// Equatable so a streaming turn redraws only its new block: a reply's drawing depends on its text and on
-/// `richReply` and `selectable` alone. Every other kind of block compares unequal and is drawn as before
-/// (a question card reads the question context, which `==` does not see).
-struct BlockView: View, Equatable {
+struct BlockView: View {
     let block:     DaemonTurnBlock
     let canAnswer: Bool
     let onAnswer:  (String) -> Void
@@ -552,11 +549,6 @@ struct BlockView: View, Equatable {
     var richReply: Bool = false
     /// A reply may be selected and copied.
     var selectable: Bool = true
-
-    static func == (lhs: BlockView, rhs: BlockView) -> Bool {
-        guard case .text(let left, _) = lhs.block, case .text(let right, _) = rhs.block else { return false }
-        return left == right && lhs.richReply == rhs.richReply && lhs.selectable == rhs.selectable
-    }
 
     var body: some View {
         switch block {
@@ -641,6 +633,17 @@ struct BlockView: View, Equatable {
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, alignment: .center)
         }
+    }
+}
+
+/// Equatable so a streaming turn redraws only its new block: a reply is drawn from its text and
+/// `selectable` (and the markdown switch, which each call site passes as a constant, so it never differs
+/// between two draws of one row). Every other kind of block compares unequal and is drawn as before (a
+/// question card reads the question context, which `==` does not see).
+extension BlockView: Equatable {
+    static func == (lhs: BlockView, rhs: BlockView) -> Bool {
+        guard case .text(let left, _) = lhs.block, case .text(let right, _) = rhs.block else { return false }
+        return left == right && lhs.selectable == rhs.selectable
     }
 }
 
