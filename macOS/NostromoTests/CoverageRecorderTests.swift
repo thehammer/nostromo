@@ -30,6 +30,7 @@ import XCTest
 //   R10 empty value accepted as a directory              -> testTheDirectoryIsNilWhenTheVariableIsEmpty
 //   R11 a runtime is linked without the recorder condition -> testWithoutTheRecorderConditionNoProfileRuntimeIsLinked
 //   R12 install is silent when the runtime is missing      -> testInstallingWithoutTheRecorderConditionLeavesAnErrorMarker
+//   R13 write result / missing file ignored              -> testAFailingWriteReportsAnErrorLineAndLeavesTheMarker, testAWriteThatReturnsZeroButCreatesNoFileIsAnError
 // The last two only exist in a build without NOSTROMO_COVERAGE_RECORDER, which is every PR build and every local
 // run; the nightly compiles them out (it is the one build that links the real runtime).
 final class CoverageRecorderTests: XCTestCase {
@@ -40,15 +41,27 @@ final class CoverageRecorderTests: XCTestCase {
         case write
     }
 
+    /// Behaves like a healthy runtime by default: `write()` creates the named file and returns 0.
+    /// `result` and `createsFile` make it fail the two ways the real one can.
     private final class FakeProfileRuntime: ProfileRuntime {
         private(set) var calls: [Call] = []
+        private var path: String?
+        var result: Int32 = 0
+        var createsFile = true
         func reset() { calls.append(.reset) }
-        func setFilename(_ path: String) { calls.append(.setFilename(path)) }
+        func setFilename(_ path: String) {
+            calls.append(.setFilename(path))
+            self.path = path
+        }
         func write() -> Int32 {
             calls.append(.write)
-            return 0
+            if createsFile, let path { FileManager.default.createFile(atPath: path, contents: Data("x".utf8)) }
+            return result
         }
     }
+
+    private var reported: [String] = []
+    private var markerURL: URL { directory.appendingPathComponent(CoverageRecorder.errorMarker) }
 
     private var directory: URL!
     private var runtime: FakeProfileRuntime!
@@ -60,7 +73,8 @@ final class CoverageRecorderTests: XCTestCase {
             .appendingPathComponent("coverage-recorder-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         runtime = FakeProfileRuntime()
-        recorder = CoverageRecorder(directory: directory, runtime: runtime)
+        reported = []
+        recorder = CoverageRecorder(directory: directory, runtime: runtime) { [unowned self] in self.reported.append($0) }
     }
 
     override func tearDownWithError() throws {
@@ -166,6 +180,42 @@ final class CoverageRecorderTests: XCTestCase {
         XCTAssertEqual(runtime.calls.count, 4, "\(runtime.calls)")
         assertProfileCall(runtime.calls[0], named: "FooTests.profraw")
         assertProfileCall(runtime.calls[2], named: "BarTests.profraw")
+    }
+
+    // MARK: - Write failures
+
+    func testASuccessfulWriteReportsNoErrorAndLeavesNoMarker() {
+        recorder.testSuiteDidFinish(classSuite("FooTests"))
+        XCTAssertFalse(reported.contains { $0.contains("ERROR") }, "\(reported)")
+        XCTAssertTrue(reported.contains { $0.contains("wrote class=FooTests") }, "\(reported)")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: markerURL.path))
+    }
+
+    func testAFailingWriteReportsAnErrorLineAndLeavesTheMarker() throws {
+        runtime.result = -1
+        recorder.testSuiteDidFinish(classSuite("FooTests"))
+        let line = try XCTUnwrap(reported.first { $0.hasPrefix("coverage-recorder: ERROR") }, "\(reported)")
+        XCTAssertTrue(line.contains("class=FooTests"), line)
+        XCTAssertTrue(line.contains("write_result=-1"), line)
+        XCTAssertTrue(line.contains("dir_exists=true"), line)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: markerURL.path), "the workflow fails the shard on this marker")
+    }
+
+    func testAWriteThatReturnsZeroButCreatesNoFileIsAnError() throws {
+        runtime.createsFile = false
+        recorder.testSuiteDidFinish(classSuite("FooTests"))
+        let line = try XCTUnwrap(reported.first { $0.hasPrefix("coverage-recorder: ERROR") }, "\(reported)")
+        XCTAssertTrue(line.contains("write_result=0"), line)
+        XCTAssertTrue(line.contains("file_exists=false"), line)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: markerURL.path))
+    }
+
+    func testEachFailingClassAddsALineToTheMarker() throws {
+        runtime.createsFile = false
+        recorder.testSuiteDidFinish(classSuite("FooTests"))
+        recorder.testSuiteDidFinish(classSuite("BarTests"))
+        let marker = try String(contentsOf: markerURL, encoding: .utf8)
+        XCTAssertTrue(marker.contains("class=FooTests") && marker.contains("class=BarTests"), marker)
     }
 
     // MARK: - Suites that are not classes

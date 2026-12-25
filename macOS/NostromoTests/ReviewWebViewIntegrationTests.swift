@@ -48,7 +48,8 @@ final class ReviewWebViewIntegrationTests: XCTestCase {
         pane = nil
         model = nil
         window = nil
-        await spinA(0.3)
+        // No fixed wait: `removeDataStore` retries (10 x 0.3 s) until WebKit has released the store, so the
+        // wait is only as long as the teardown needs.
         await world.removeDataStore()
         world = nil
         try await super.tearDown()

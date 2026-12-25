@@ -1191,6 +1191,13 @@ slots. So by default `ci_remote.py`:
 4. with no open PR into `main`, attaches to an in-flight dispatch run of the same head,
    else dispatches as before.
 
+**Rule: a branch with an open pull request gets no dispatch run of its own.** The PR's checks already run
+the same macOS set, so a second run only holds hosted macOS capacity. Dispatch only for a branch with no PR
+yet, or with `ONLY=<group>` for one targeted job. Measured: about a quarter of recent CI runs were manual
+dispatches, many duplicating a PR's checks. `make ci-remote` already enforces this by default (steps 2-3
+attach to the PR's run and never dispatch); `DISPATCH=1` is the override, so do not set it on a branch that
+has a PR. Because the default already attaches, no extra warning was added to the Makefile.
+
 `DISPATCH=1` skips 2-4. `RUN=<id>` makes no run-list, PR or cancel calls. It reads the run's `event`
 from the same `run view` call (`status,conclusion,jobs,url,event`), so a selected job that concluded
 `skipped` is a failure on a `pull_request` run and fine on a `workflow_dispatch` run (a payload without an
@@ -1485,6 +1492,30 @@ few PRs run. **To turn it off:** `gh workflow disable test-class-map-nightly.yml
 class map (nightly)`, "Disable workflow"); `gh workflow enable` turns it back on. While it is off the
 newest map ages: the advisory reports `run all: map stale (<h>h)` after 48 hours and `run all: no map`
 once the last map's artifact expires (30 days). Nothing else depends on it.
+
+**Status of the nightly.** `Test class map (nightly)` failed on all six nights 18-23 Dec with the tests green,
+`coverage-recorder: active` in the log and `the recorder wrote no per-class .profraw file`; it is currently
+**disabled** (`gh workflow disable`). The recorder now checks every class's `write()`: it logs
+`coverage-recorder: wrote class=<C> result=0 bytes=<n>` on success, and on a non-zero result or a missing
+file prints `coverage-recorder: ERROR class=<C> write_result=<r> file_exists=<b> dir_exists=<b>
+dir_writable=<b> LLVM_PROFILE_FILE_set=<b>` to stderr and appends it to `<dir>/RECORDER-ERROR`
+(counts and flags only, never file contents). The check step prints that marker's text, or the first
+`coverage-recorder:` log lines, in its failure message, so one manual dispatch shows which condition holds:
+the write returned an error, the file was not created, the directory is missing or unwritable, or Xcode's own
+`LLVM_PROFILE_FILE` is in play. The cause was not provable by reading (the profile-runtime binding is
+unchanged); `CoverageRecorderTests` now inject a runtime whose `write()` fails and one that writes nothing,
+and assert the error line and marker. **The operator re-enables the workflow after one successful manual
+dispatch** (`gh workflow run test-class-map-nightly.yml`, then `gh workflow enable`).
+
+### Full width sweep (`NOSTROMO_FULL_SWEEP`)
+
+`FocusActivityRowSidebarTests` sweeps width x decoration x state (~149 s). A pull request runs one
+representative width (the real sidebar width) of each sweep; the other widths (140 and 220 pt) run when
+`NOSTROMO_FULL_SWEEP=1` is in the test process environment. The nightly sets it
+(`TEST_RUNNER_NOSTROMO_FULL_SWEEP=1`, which xcodebuild forwards without the prefix); to run it by hand, pass
+the same variable to the Mac test target.
+`testTheFullWidthSweepRunsEveryWidthOnlyWhenTheFlagIsSet` pins the flag's behaviour. Nothing was deleted: every
+decoration and state still runs on every PR.
 
 ### The report
 

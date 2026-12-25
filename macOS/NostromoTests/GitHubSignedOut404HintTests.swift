@@ -169,10 +169,8 @@ final class GitHubSignedOut404HintTests: XCTestCase {
 
     func testNavigatingAwayWhileTheAnswerIsOnItsWayShowsNoHintOnTheNextPage() async throws {
         // The signed-out answer takes a while; the person opens another page in that time.
-        model.environment.signedOutProbe = { _ in
-            try? await Task.sleep(nanoseconds: 700_000_000)
-            return true
-        }
+        let gate = ProbeGate()
+        model.environment.signedOutProbe = { _ in await gate.answer() }
         notFound[filesPath] = .some(nil)
         let tab = openDiff()
         let c = try XCTUnwrap(tab.controller)
@@ -182,6 +180,8 @@ final class GitHubSignedOut404HintTests: XCTestCase {
         c.webView.load(URLRequest(url: next))
         await assertTrueA(await eventually(15) { !c.webView.isLoading && c.webView.url?.path == "/acme/secret/pull/9/files" },
                           "moved on to another page")
+        gate.release()
+        await assertTrueA(await eventually(15) { gate.answered }, "the late answer arrived")
         await spinA(1.5)
         XCTAssertFalse(hintShown(tab), "the hint belongs to the 404 page, which is gone")
     }
@@ -191,10 +191,8 @@ final class GitHubSignedOut404HintTests: XCTestCase {
 
     func testAReloadOfTheSameURLWhileTheAnswerIsOnItsWayShowsNoHintOnThePageThatReplacedTheNotFound() async throws {
         // Same URL, so only the navigation counter can tell the reloaded page from the 404 page.
-        model.environment.signedOutProbe = { _ in
-            try? await Task.sleep(nanoseconds: 700_000_000)
-            return true
-        }
+        let gate = ProbeGate()
+        model.environment.signedOutProbe = { _ in await gate.answer() }
         notFound[filesPath] = .some(nil)
         let tab = openDiff()
         let c = try XCTUnwrap(tab.controller)
@@ -208,6 +206,8 @@ final class GitHubSignedOut404HintTests: XCTestCase {
             !c.webView.isLoading && world.handler.requested.filter { $0.path == self.filesPath }.count > before
         }, "the page was requested again")
         XCTAssertEqual(c.webView.url?.path, filesPath, "the very same URL")
+        gate.release()
+        await assertTrueA(await eventually(15) { gate.answered }, "the late answer arrived")
         await spinA(1.5)
         XCTAssertFalse(hintShown(tab), "the hint belongs to the 404 page, which the reload replaced")
     }
@@ -215,10 +215,8 @@ final class GitHubSignedOut404HintTests: XCTestCase {
     func testAChangeOfURLWithNoNavigationWhileTheAnswerIsOnItsWayShowsNoHint() async throws {
         // `history.pushState` changes the URL without a navigation starting or committing, so the counter
         // does not move: only the same-document check can tell the page changed.
-        model.environment.signedOutProbe = { _ in
-            try? await Task.sleep(nanoseconds: 700_000_000)
-            return true
-        }
+        let gate = ProbeGate()
+        model.environment.signedOutProbe = { _ in await gate.answer() }
         notFound[filesPath] = .some(nil)
         let tab = openDiff()
         let c = try XCTUnwrap(tab.controller)
@@ -229,6 +227,8 @@ final class GitHubSignedOut404HintTests: XCTestCase {
         await assertTrueA(await eventually(15) { c.webView.url?.path == "/acme/secret/pull/9/files" },
                           "the URL changed in place: \(String(describing: c.webView.url))")
         XCTAssertFalse(c.webView.isLoading)
+        gate.release()
+        await assertTrueA(await eventually(15) { gate.answered }, "the late answer arrived")
         await spinA(1.5)
         XCTAssertFalse(hintShown(tab), "the tab is no longer on the page that answered 404")
     }
@@ -244,5 +244,26 @@ final class GitHubSignedOut404HintTests: XCTestCase {
         let url = try XCTUnwrap(URL(string: "https://github.com/acme/secret/pull/7/files?w=1&x=a b#frag"))
         let signIn = try XCTUnwrap(ReviewTabController.signInURL(for: url))
         XCTAssertEqual(signIn.absoluteString, "https://github.com/login?return_to=%2Facme%2Fsecret%2Fpull%2F7%2Ffiles%3Fw%3D1%26x%3Da%2520b")
+    }
+}
+
+/// A signed-out probe whose answer is held back until the test releases it (instead of a fixed sleep), and that
+/// records when it has answered. The wait polls with a deadline, so a probe that is never released still ends.
+private final class ProbeGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var isReleased = false
+    private var isAnswered = false
+
+    var answered: Bool { lock.withLock { isAnswered } }
+
+    func release() { lock.withLock { isReleased = true } }
+
+    func answer() async -> Bool {
+        let deadline = Date().addingTimeInterval(30)
+        while !lock.withLock({ isReleased }), Date() < deadline {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        lock.withLock { isAnswered = true }
+        return true
     }
 }
