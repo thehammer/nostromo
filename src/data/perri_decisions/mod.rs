@@ -599,14 +599,11 @@ pub fn valid_comment_path(p: &str) -> bool {
 /// Text with no control character but newline, carriage return and tab, and
 /// no invisible, format or blank-rendering character (bidi overrides,
 /// zero-width characters, fillers, variation selectors, tags: the work
-/// sources' `is_invisible` list), so what the Mac shows is what readers of the
-/// posted review see. The zero-width joiner and the emoji presentation
-/// selector (U+200D, U+FE0F) stay: they only join or style emoji.
+/// sources' `is_invisible` list, joiners and emoji selectors included), so
+/// what the Mac shows is what readers of the posted review see.
 pub fn visible_text(s: &str) -> bool {
-    s.chars().all(|c| {
-        matches!(c, '\n' | '\r' | '\t' | '\u{200D}' | '\u{FE0F}')
-            || !crate::data::work::untrusted::is_invisible(c)
-    })
+    s.chars()
+        .all(|c| matches!(c, '\n' | '\r' | '\t') || !crate::data::work::untrusted::is_invisible(c))
 }
 
 /// A draft's caps: a known event, a body of at most 16 KiB, at most 30
@@ -791,10 +788,10 @@ mod tests {
 
     #[test]
     fn review_text_keeps_newlines_and_tabs_but_no_hidden_characters() {
-        assert!(visible_text("line one\n\tline two\r\n- ünïcode ✓ ⚠\u{FE0F} 👩\u{200D}💻"));
+        assert!(visible_text("line one\n\tline two\r\n- ünïcode ✓ ⚠ 🙂"));
         for bad in [
             "a\u{202E}b", "a\u{200B}b", "a\u{0007}b", "a\u{FEFF}", "a\u{E0100}", "a\u{FE01}",
-            "a\u{3164}", "a\u{034F}", "a\u{2800}", "a\u{E0041}",
+            "a\u{3164}", "a\u{034F}", "a\u{2800}", "a\u{E0041}", "a\u{200D}b", "a\u{FE0F}",
         ] {
             assert!(!visible_text(bad), "{bad:?}");
         }

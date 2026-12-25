@@ -4166,6 +4166,28 @@ mod urlencoding {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn snapshot_fetched_only_for_a_fetched_snapshot() {
+        use super::{client_init_failed_snapshot, snapshot_fetched};
+        let fetched = PrQueueSnapshot {
+            generated_at: Some(Utc::now()),
+            ..Default::default()
+        };
+        assert!(snapshot_fetched(&fetched));
+        assert!(!snapshot_fetched(&client_init_failed_snapshot(
+            &anyhow::anyhow!("no token")
+        )));
+        assert!(!snapshot_fetched(&PrQueueSnapshot::default()), "never fetched");
+        assert!(!snapshot_fetched(&PrQueueSnapshot {
+            stale: true,
+            ..fetched.clone()
+        }));
+        assert!(!snapshot_fetched(&PrQueueSnapshot {
+            error: Some("search failed".into()),
+            ..fetched
+        }));
+    }
+
     use super::*;
 
     /// Regression guard for the refresh-channel hot loop.
