@@ -25,6 +25,7 @@
 //! [`LambertHost::warm`] included, under `tokio::task::spawn_blocking`.
 
 pub mod caller;
+pub mod cli;
 pub mod sources;
 
 use std::path::Path;
