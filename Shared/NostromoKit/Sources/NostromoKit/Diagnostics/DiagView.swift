@@ -18,6 +18,9 @@ public enum DiagView: String, Codable, CaseIterable, Sendable {
     case turnCard = "turn_card"
     /// Not a view: one publish of `HostedChatStore.turns`, the change that redraws the transcript.
     case chatTurnsChanged = "chat_turns_changed"
+    /// Not a view: one turn delta `HostedChatStore` applied. Deltas arrive faster than the turns are
+    /// published (`chatTurnsChanged`), so the two side by side show the coalescing.
+    case chatDeltas = "chat_deltas"
     case other
 
     public init(from decoder: Decoder) throws {
