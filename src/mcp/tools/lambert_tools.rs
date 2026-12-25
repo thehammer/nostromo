@@ -33,6 +33,9 @@ const PR_REFRESH_TIMEOUT: Duration = Duration::from_secs(5);
 /// The most pull requests one `lambert.get` refreshes.
 const PR_REFRESH_BUDGET: usize = 50;
 
+/// How long `lambert.backfill` waits on GitHub before proposing from the cache.
+const BACKFILL_REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// The 14 tool descriptors, in the crate's order.
 pub fn descriptors() -> Vec<Value> {
     ops::descriptors()
@@ -63,6 +66,9 @@ pub async fn dispatch(
     let live = state.mother_jobs_rx.borrow().clone();
     if name == "lambert.get" {
         refresh_subtree_prs(&host, &live, &args).await;
+    }
+    if name == "lambert.backfill" && is_propose_or_apply(&args) {
+        refresh_backfill_prs(&host, &live).await;
     }
     let by = caller_name(state, pty_id).await;
     let name = name.to_string();
@@ -133,6 +139,45 @@ async fn refresh_subtree_prs(
         .is_err()
     {
         tracing::warn!("lambert.get: GitHub did not answer in time; using cached PR states");
+    }
+}
+
+/// Propose (`{}`) and apply read PR states; undo does not.
+fn is_propose_or_apply(args: &Value) -> bool {
+    args.get("undo").is_none()
+}
+
+/// Refreshes the stale pull requests of the jobs that reach backfill
+/// proposals, within [`BACKFILL_REFRESH_TIMEOUT`]. A failure or timeout leaves
+/// the cache as it is.
+async fn refresh_backfill_prs(host: &Arc<LambertHost>, live: &[crate::mother::MotherJob]) {
+    let urls = {
+        let (host, live) = (Arc::clone(host), live.to_vec());
+        let built = tokio::task::spawn_blocking(move || {
+            let sources = host.sources(&live);
+            host.engine.read_view(&sources).map(|view| {
+                lambert_core::backfill::pr_candidates(&view, &sources, host.engine.root())
+            })
+        })
+        .await;
+        match built {
+            Ok(Ok(urls)) => urls,
+            _ => return,
+        }
+    };
+    let stale = host.prs.stale(&urls, Utc::now());
+    if stale.is_empty() {
+        return;
+    }
+    let Some(api) = host.api.as_ref().and_then(|factory| factory()) else {
+        return;
+    };
+    let refresh = host.prs.refresh(&api, &stale, stale.len());
+    if tokio::time::timeout(BACKFILL_REFRESH_TIMEOUT, refresh)
+        .await
+        .is_err()
+    {
+        tracing::warn!("lambert.backfill: GitHub did not answer in time; using cached PR states");
     }
 }
 

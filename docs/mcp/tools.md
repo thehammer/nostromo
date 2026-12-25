@@ -1952,6 +1952,7 @@ near match), `duplicate_node_id` (with `paths`), `write_conflict` (a file change
 | `lambert.summarize_lineage` | no | `{ node_id, through_event? }` | Summarizes a node's lineage up to an event. Asynchronous. |
 
 **Pending.** `lambert.frame` and `lambert.summarize_lineage` need the host's framer (NF2): after the availability check
-(and, for `frame`, the write guard) they answer `{ "error": "not_supported", "detail": "lands with NF2" }`. A write tool
-whose operation has not landed in the pinned `lambert-core` answers `{ "error": "not_implemented", "detail": "lands
-with <slice>" }` after the guard; the daemon needs no change when it does, only a `rev` bump.
+(and, for `frame`, the write guard) they answer `{ "error": "not_supported", "detail": "lands with NF2" }`. The other
+write tools (`node_create`, `node_update`, `node_link`, `node_unlink`, `resolve`, `backfill`) are live in the pinned
+`lambert-core`. `lambert.backfill` with no `undo` first refreshes, from GitHub and within 30 seconds, the stale pull
+request states of the jobs that reach proposals, and carries on from the cache on a failure or timeout.
