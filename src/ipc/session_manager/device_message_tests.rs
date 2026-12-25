@@ -2163,10 +2163,7 @@ fn notice_frame(text: &str) -> PendingMessage {
 }
 
 /// A device frame, then a notice frame, both written and neither echoed yet.
-async fn device_then_notice(
-    dir: &tempfile::TempDir,
-    notice: &str,
-) -> (Reap, Shared) {
+async fn device_then_notice(dir: &tempfile::TempDir, notice: &str) -> (Reap, Shared) {
     let (reap, shared, out) = session(dir, "t", &Arc::new(Offer::default()));
     write_user_message(&shared, &device_entry("from the phone")).unwrap();
     write_user_message(&shared, &notice_frame(notice)).unwrap();
@@ -2184,8 +2181,16 @@ async fn a_notice_echo_the_cli_rewrote_does_not_take_the_device_frame() {
     let echoed = notice_text("succeeded", "1.22");
     let author = login::on_echo_turn_started(&shared, "t", login::Echo::Prompt(&echoed));
 
-    assert_eq!(author, TurnAuthor::Cli, "no notice frame matches: nothing bound");
-    assert_eq!(login::bound_device(&shared), None, "never the device's label");
+    assert_eq!(
+        author,
+        TurnAuthor::Cli,
+        "no notice frame matches: nothing bound"
+    );
+    assert_eq!(
+        login::bound_device(&shared),
+        None,
+        "never the device's label"
+    );
     // The device's own echo still finds its frame.
     let own = login::on_echo_turn_started(&shared, "t", login::Echo::Prompt("from the phone"));
     assert!(matches!(own, TurnAuthor::User));
@@ -2302,6 +2307,24 @@ fn set_sent_from_refuses_every_event_turn() {
 
     assert_eq!(transcript.set_sent_from(&turns[0].id, from.clone()), None);
     assert_eq!(transcript.snapshot()[0].sent_from, None);
-    let labelled = transcript.set_sent_from(&turns[1].id, from.clone()).unwrap();
+    let labelled = transcript
+        .set_sent_from(&turns[1].id, from.clone())
+        .unwrap();
     assert_eq!(labelled.sent_from, Some(from));
+}
+
+#[tokio::test]
+async fn a_device_user_who_pastes_terminal_output_shaped_text_keeps_a_labelled_user_bubble() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut reap, shared, _out) = echo_session(&dir, true);
+    let (hook, _) = recorder();
+    let pasted = "<nostromo-terminal-follow />";
+
+    reap.0
+        .send_device_message("t", pasted, sender(PHONE), hook)
+        .unwrap();
+
+    let turns = wait_complete(&shared, 1).await;
+    assert_eq!(turns[0].origin, None);
+    assert_eq!(turns[0].sent_from, phone_label());
 }

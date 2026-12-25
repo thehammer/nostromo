@@ -1388,7 +1388,13 @@ pub fn parse_mother_origin(text: &str) -> Option<TurnOrigin> {
 fn cost_cents_of(value: &str) -> Option<u64> {
     let (whole, frac) = value.split_once('.').unwrap_or((value, ""));
     let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
-    if whole.is_empty() || whole.len() > 6 || frac.len() > 2 || !digits(whole) || !digits(frac) {
+    if whole.is_empty()
+        || whole.len() > 6
+        || frac.len() > 2
+        || value.ends_with('.')
+        || !digits(whole)
+        || !digits(frac)
+    {
         return None;
     }
     let dollars: u64 = whole.parse().ok()?;
@@ -2822,7 +2828,11 @@ impl SessionTranscript {
         let idx = self.turns.iter().position(|t| t.id == turn_id)?;
         let turn = &mut self.turns[idx];
         // An event is no person's message: never labelled, whatever bound it.
-        if turn.origin.as_ref().is_some_and(TurnOrigin::is_notice_origin) {
+        if turn
+            .origin
+            .as_ref()
+            .is_some_and(TurnOrigin::is_notice_origin)
+        {
             return None;
         }
         let before = turn_bytes(turn);
@@ -3186,6 +3196,24 @@ impl SessionTranscript {
         if self.first_user_input.is_none() {
             self.first_user_input = Some(turn.user_input.clone());
         }
+        true
+    }
+
+    /// Turn `turn_id` answers a message an Act device sent, so it is a
+    /// person's text, whatever it says: take back a terminal delivery or
+    /// follow notice origin read from that text. Returns whether anything
+    /// changed.
+    pub fn disown_terminal_origin(&mut self, turn_id: &str) -> bool {
+        let Some(turn) = self.turns.iter_mut().find(|t| t.id == turn_id) else {
+            return false;
+        };
+        if !matches!(
+            turn.origin,
+            Some(TurnOrigin::TerminalDelivery { .. } | TurnOrigin::TerminalFollowNotice { .. })
+        ) {
+            return false;
+        }
+        turn.origin = None;
         true
     }
 

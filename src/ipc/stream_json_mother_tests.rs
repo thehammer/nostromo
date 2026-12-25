@@ -302,7 +302,11 @@ fn attributes_it_does_not_read_are_ignored() {
 
     assert_eq!(
         items_of(parse_mother_origin(&text)),
-        vec![item("j-1", "T", "failed", &[], None, None)]
+        vec![MotherNoticeItem {
+            cost_cents: Some(50),
+            reason: Some("failure: agent_error".into()),
+            ..item("j-1", "T", "failed", &[], None, None)
+        }]
     );
 }
 
@@ -470,7 +474,9 @@ fn cost_usd_is_read_as_whole_cents() {
 
 #[test]
 fn a_cost_that_is_not_a_plain_small_decimal_is_none_and_keeps_the_item() {
-    for value in ["1.234", "-1", "abc", "1e3", "9999999", "", ".5", "1.", "+1", "1,5"] {
+    for value in [
+        "1.234", "-1", "abc", "1e3", "9999999", "", ".5", "1.", "+1", "1,5",
+    ] {
         let item = first_item(&format!("cost_usd=\"{value}\""));
         assert_eq!(item.cost_cents, None, "{value:?}");
         assert_eq!(item.job_id, "j-1");
@@ -511,7 +517,10 @@ fn an_item_with_cost_and_reason_round_trips_and_an_old_one_decodes_without_them(
     let wire = serde_json::to_value(&with).unwrap();
     assert_eq!(wire["cost_cents"], 121);
     assert_eq!(wire["reason"], "failure: gates");
-    assert_eq!(serde_json::from_value::<MotherNoticeItem>(wire).unwrap(), with);
+    assert_eq!(
+        serde_json::from_value::<MotherNoticeItem>(wire).unwrap(),
+        with
+    );
 
     let old = serde_json::to_value(item("j-1", "T", "failed", &[], None, None)).unwrap();
     assert!(old.get("cost_cents").is_none() && old.get("reason").is_none());

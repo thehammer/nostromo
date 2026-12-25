@@ -4116,8 +4116,12 @@ fn run_reader(
                     // `set_sent_from` refuses) is never a device's.
                     if replayed && !is_wake {
                         if let Some(from) = login::bound_device(&shared) {
-                            let labelled = lock_recover(&shared.transcript)
-                                .set_sent_from(&turn.id, from.clone());
+                            let mut transcript = lock_recover(&shared.transcript);
+                            if transcript.disown_terminal_origin(&turn.id) {
+                                turn.origin = None;
+                            }
+                            let labelled = transcript.set_sent_from(&turn.id, from.clone());
+                            drop(transcript);
                             if let Some(labelled) = labelled {
                                 *turn = labelled;
                                 model_switch::ledger_sent_from(&shared, &from);
