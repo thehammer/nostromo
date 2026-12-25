@@ -297,8 +297,7 @@ impl Api {
 
     fn note_limit(&self, wait: Option<Duration>) {
         let wait = wait.unwrap_or(DEFAULT_LIMIT_WAIT).min(MAX_LIMIT_WAIT);
-        *self.limited_until.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some(Instant::now() + wait);
+        *self.limited_until.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now() + wait);
     }
 
     /// Is this 403/429 a rate limit? A limit when GitHub says so in the headers
@@ -515,7 +514,10 @@ pub fn post_body(review: &PostedReview, head: &str) -> Value {
 /// What happened to one PR.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Member {
-    Posted { review_id: u64, digest: String },
+    Posted {
+        review_id: u64,
+        digest: String,
+    },
     OnGithub(Answer),
     NotPosted(NotPosted),
     AutoRefused(AutoSkip),
@@ -545,6 +547,18 @@ impl Member {
     }
 }
 
+/// A batch's per-member results in PR order (zipped with `results`); empty for
+/// a single PR, which has no per-member outcome.
+fn batch_per_pr(
+    d: &PerriDecision,
+    results: impl Iterator<Item = PrResult>,
+) -> Vec<(u64, PrResult)> {
+    if d.kind != DecisionKind::Batch {
+        return Vec::new();
+    }
+    d.prs.iter().map(|p| p.number).zip(results).collect()
+}
+
 fn answer_of_review_state(state: &str) -> Answer {
     match state {
         "APPROVED" => Answer::Approve,
@@ -569,8 +583,7 @@ fn own_review_on_head<'a>(
         r.user
             .as_ref()
             .is_some_and(|u| u.login.eq_ignore_ascii_case(me))
-            && r
-                .commit_id
+            && r.commit_id
                 .as_deref()
                 .is_some_and(|c| c.eq_ignore_ascii_case(head))
             && r.submitted_at.is_some_and(|at| at >= since)
@@ -749,7 +762,13 @@ impl Engine {
             return;
         };
         let Some(review) = review_for(d, answered.answer) else {
-            self.end(d, trigger, None, Finish::not_posted(NotPosted::GithubRefused), &[]);
+            self.end(
+                d,
+                trigger,
+                None,
+                Finish::not_posted(NotPosted::GithubRefused),
+                &[],
+            );
             return;
         };
         let digest = review_digest(&review);
@@ -882,16 +901,7 @@ impl Engine {
         review: &PostedReview,
         members: Vec<Member>,
     ) {
-        let batch = d.kind == DecisionKind::Batch;
-        let per_pr: Vec<(u64, PrResult)> = if batch {
-            d.prs
-                .iter()
-                .zip(&members)
-                .map(|(p, m)| (p.number, m.result()))
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let per_pr = batch_per_pr(d, members.iter().map(Member::result));
         let (review_ids, digests): (Vec<u64>, Vec<String>) = members
             .iter()
             .filter_map(|m| match m {
@@ -899,12 +909,10 @@ impl Engine {
                 _ => None,
             })
             .unzip();
-        let on_github = members
-            .iter()
-            .find_map(|m| match m {
-                Member::OnGithub(a) => Some(*a),
-                _ => None,
-            });
+        let on_github = members.iter().find_map(|m| match m {
+            Member::OnGithub(a) => Some(*a),
+            _ => None,
+        });
         let first_failure = members.iter().find(|m| m.failure().is_some());
         let how = match first_failure {
             // Nothing posted and the first refusal is auto's own: back to open.
@@ -1047,14 +1055,7 @@ impl Engine {
         if d.state != DecisionState::Posting {
             return;
         }
-        let per_pr = if d.kind == DecisionKind::Batch {
-            d.prs
-                .iter()
-                .map(|p| (p.number, PrResult::OutcomeUnknown))
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let per_pr = batch_per_pr(&d, std::iter::repeat(PrResult::OutcomeUnknown));
         tracing::info!(decision = %d.id, code = "outcome_unknown", "perri decision: not posted");
         let _ = self.store.finish(
             id,
@@ -1099,24 +1100,16 @@ impl Engine {
             Some(dg) => review_ids.iter().map(|_| dg.clone()).collect(),
             None => Vec::new(),
         };
-        let per_pr: Vec<(u64, PrResult)> = if d.kind == DecisionKind::Batch {
-            d.prs
-                .iter()
-                .zip(&found)
-                .map(|(p, f)| {
-                    (
-                        p.number,
-                        if f.is_some() {
-                            PrResult::Posted
-                        } else {
-                            PrResult::OutcomeUnknown
-                        },
-                    )
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let per_pr = batch_per_pr(
+            &d,
+            found.iter().map(|f| {
+                if f.is_some() {
+                    PrResult::Posted
+                } else {
+                    PrResult::OutcomeUnknown
+                }
+            }),
+        );
         let how = if found.iter().all(Option::is_some) {
             tracing::info!(decision = %d.id, "perri decision: reconciled as posted");
             Finish::Posted {

@@ -41,7 +41,7 @@ const REPO: &str = "acme/web";
 // ── builders ──────────────────────────────────────────────────────────────────
 
 fn head(c: char) -> String {
-    std::iter::repeat(c).take(40).collect()
+    std::iter::repeat_n(c, 40).collect()
 }
 
 fn pr(repo: &str, number: u64, head_sha: &str) -> DecisionPr {

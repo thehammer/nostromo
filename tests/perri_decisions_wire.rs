@@ -231,7 +231,12 @@ fn records() -> Vec<(PerriDecision, Value)> {
         Some(approve_draft()),
         DecisionState::Posting,
     );
-    posting.answered = Some(answered(AnsweredByKind::Mac, "sample-mac", Answer::Approve, None));
+    posting.answered = Some(answered(
+        AnsweredByKind::Mac,
+        "sample-mac",
+        Answer::Approve,
+        None,
+    ));
 
     let mut posted = decision(
         "posted-device",
@@ -369,7 +374,12 @@ fn records() -> Vec<(PerriDecision, Value)> {
         DecisionState::NotPosted,
     );
     batch_partial.batch_label = Some(BatchLabel::TrivialChanges);
-    batch_partial.answered = Some(answered(AnsweredByKind::Mac, "sample-mac", Answer::Approve, None));
+    batch_partial.answered = Some(answered(
+        AnsweredByKind::Mac,
+        "sample-mac",
+        Answer::Approve,
+        None,
+    ));
     batch_partial.outcome = Some(PostOutcome {
         reason: Some(NotPosted::HeadMoved),
         review_ids: vec![303],
@@ -459,7 +469,10 @@ fn the_decisions_frame_is_committed() {
     let reply = &frames["reply"];
     assert_eq!(reply["type"], "perri_decisions");
     assert_eq!(reply["request_id"], "req-1");
-    assert!(frames["pushed"].get("request_id").is_none(), "absent, not null, when pushed");
+    assert!(
+        frames["pushed"].get("request_id").is_none(),
+        "absent, not null, when pushed"
+    );
     assert_eq!(frames["empty"]["decisions"], json!([]));
     let by_id = |stem: &str| -> Value {
         reply["decisions"]
@@ -483,8 +496,19 @@ fn the_decisions_frame_is_committed() {
     assert_eq!(open["draft"]["comments"][1]["side"], "left");
     assert_eq!(open["prs"][0]["ci"], "success");
     assert_eq!(open["counts"], json!({"blocking": 2, "minor": 1, "nit": 0}));
-    for absent in ["answered", "outcome", "ended_at", "stale_reason", "auto_skip", "batch_label", "run_id"] {
-        assert!(open.get(absent).is_none(), "an open decision has {absent}: {open}");
+    for absent in [
+        "answered",
+        "outcome",
+        "ended_at",
+        "stale_reason",
+        "auto_skip",
+        "batch_label",
+        "run_id",
+    ] {
+        assert!(
+            open.get(absent).is_none(),
+            "an open decision has {absent}: {open}"
+        );
     }
     let batch = by_id("batch-open");
     assert_eq!(batch["kind"], "batch");
@@ -496,18 +520,27 @@ fn the_decisions_frame_is_committed() {
     assert_eq!(auto["state"], "posted");
     assert_eq!(auto["answered"]["by"]["kind"], "auto");
     assert_eq!(auto["answered"]["grant_id"], "grant-0001");
-    assert_eq!(auto["outcome"]["posted_digests"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        auto["outcome"]["posted_digests"].as_array().unwrap().len(),
+        1
+    );
     let skipped = by_id("open-auto-skip");
     assert_eq!(skipped["auto_skip"], "low_confidence");
     assert_eq!(skipped["draft_secret"], true);
     assert_eq!(skipped["reasoning_redacted"], true);
     let partial = by_id("batch-partial");
     assert_eq!(partial["outcome"]["reason"], "head_moved");
-    assert_eq!(partial["outcome"]["per_pr"], json!([[7004, "posted"], [7005, "head_moved"]]));
+    assert_eq!(
+        partial["outcome"]["per_pr"],
+        json!([[7004, "posted"], [7005, "head_moved"]])
+    );
     let stale = by_id("stale-comment");
     assert_eq!(stale["stale_reason"], "left_queue");
     let device = by_id("posted-device");
-    assert_eq!(device["answered"]["by"], json!({"kind": "device", "name": "Sample iPhone"}));
+    assert_eq!(
+        device["answered"]["by"],
+        json!({"kind": "device", "name": "Sample iPhone"})
+    );
     assert!(device["answered"].get("grant_id").is_none());
 
     for name in ["reply", "pushed", "empty"] {
@@ -552,10 +585,20 @@ fn the_verbs_are_committed() {
             "operator_nonce": "nonce-1"
         })
     );
-    assert_eq!(frames["answer_request_changes"]["answer"], "request_changes");
+    assert_eq!(
+        frames["answer_request_changes"]["answer"],
+        "request_changes"
+    );
     assert_eq!(frames["answer_leave_without_nonce"]["answer"], "leave");
-    assert!(frames["answer_leave_without_nonce"].get("operator_nonce").is_none());
-    for name in ["get", "answer", "answer_request_changes", "answer_leave_without_nonce"] {
+    assert!(frames["answer_leave_without_nonce"]
+        .get("operator_nonce")
+        .is_none());
+    for name in [
+        "get",
+        "answer",
+        "answer_request_changes",
+        "answer_leave_without_nonce",
+    ] {
         round_trips_client(&frames[name]);
     }
 
@@ -617,7 +660,13 @@ fn every_answer_result_is_committed() {
         frames["answered_elsewhere_by_a_device"]["result"],
         json!({"code": "answered_elsewhere", "by": {"kind": "device", "name": "Sample iPhone"}, "answer": "request_changes"})
     );
-    for code in ["not_offered", "stale", "not_open", "not_operator_app", "save_failed"] {
+    for code in [
+        "not_offered",
+        "stale",
+        "not_open",
+        "not_operator_app",
+        "save_failed",
+    ] {
         assert_eq!(frames[code]["result"], json!({"code": code}), "{code}");
     }
     for frame in frames.as_object().unwrap().values() {
@@ -635,7 +684,12 @@ fn the_files_listed_are_the_files_committed_here() {
         return;
     }
     let mut have: Vec<String> = std::fs::read_dir(dir())
-        .unwrap_or_else(|e| panic!("{} is missing ({e}); run with UPDATE_GOLDEN=1", dir().display()))
+        .unwrap_or_else(|e| {
+            panic!(
+                "{} is missing ({e}); run with UPDATE_GOLDEN=1",
+                dir().display()
+            )
+        })
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
     for name in FILES {
@@ -644,7 +698,11 @@ fn the_files_listed_are_the_files_committed_here() {
     have.retain(|h| FILES.contains(&h.as_str()));
     assert_eq!(have.len(), FILES.len());
     let all = std::fs::read_dir(dir()).unwrap().count();
-    assert_eq!(all, FILES.len(), "a file in the directory is not listed here");
+    assert_eq!(
+        all,
+        FILES.len(),
+        "a file in the directory is not listed here"
+    );
 }
 
 #[test]
@@ -734,10 +792,20 @@ fn network_trusts() -> Vec<PeerTrust> {
 fn both_server_frames_are_local_only_and_no_network_peer_may_receive_them() {
     let tags = SensitiveTags::default();
     for frame in server_frames() {
-        assert_eq!(classify_server_msg(&frame), ServerClass::LocalOnly, "{frame:?}");
+        assert_eq!(
+            classify_server_msg(&frame),
+            ServerClass::LocalOnly,
+            "{frame:?}"
+        );
         for trust in network_trusts() {
-            assert!(trust.is_network(), "precondition: {trust:?} is a network peer");
-            assert!(!may_receive(trust, &frame, &tags), "{trust:?} may receive {frame:?}");
+            assert!(
+                trust.is_network(),
+                "precondition: {trust:?} is a network peer"
+            );
+            assert!(
+                !may_receive(trust, &frame, &tags),
+                "{trust:?} may receive {frame:?}"
+            );
             assert!(
                 outbound(trust, frame.clone(), &tags).is_none(),
                 "{trust:?} is sent {frame:?}"
@@ -786,7 +854,10 @@ fn the_push_engine_maps_neither_frame_and_handles_neither_verb() {
     )
     .expect("engine");
     for frame in server_frames() {
-        assert!(!engine.ingest(frame.clone(), Utc::now()), "{frame:?} was ingested");
+        assert!(
+            !engine.ingest(frame.clone(), Utc::now()),
+            "{frame:?} was ingested"
+        );
     }
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     for verb in client_verbs() {
@@ -796,7 +867,10 @@ fn the_push_engine_maps_neither_frame_and_handles_neither_verb() {
             "{verb:?}"
         );
     }
-    assert!(rx.try_recv().is_err(), "the push engine answered a decisions verb");
+    assert!(
+        rx.try_recv().is_err(),
+        "the push engine answered a decisions verb"
+    );
 }
 
 // ═══ the operator-app verbs over a real daemon socket ═════════════════════════
@@ -857,13 +931,19 @@ impl World {
 
     async fn app(&self) -> Conn {
         let app = self.rig.unix(vec![], true).await;
-        assert!(app.operator_nonce().is_some(), "precondition: verified as the app");
+        assert!(
+            app.operator_nonce().is_some(),
+            "precondition: verified as the app"
+        );
         app
     }
 
     async fn plain(&self) -> Conn {
         let plain = self.rig.unix(vec![], false).await;
-        assert!(plain.operator_nonce().is_none(), "precondition: not the app");
+        assert!(
+            plain.operator_nonce().is_none(),
+            "precondition: not the app"
+        );
         plain
     }
 
@@ -1004,7 +1084,10 @@ async fn the_welcome_names_perri_decisions_to_local_peers_when_the_engine_runs_a
     );
     let plain = w.plain().await;
     assert!(
-        plain.features().iter().any(|f| f == FEATURE_PERRI_DECISIONS),
+        plain
+            .features()
+            .iter()
+            .any(|f| f == FEATURE_PERRI_DECISIONS),
         "a local peer: {:?}",
         plain.features()
     );
@@ -1016,7 +1099,10 @@ async fn the_welcome_names_perri_decisions_to_local_peers_when_the_engine_runs_a
     );
     let device = w.device().await;
     assert!(
-        !device.features().iter().any(|f| f == FEATURE_PERRI_DECISIONS),
+        !device
+            .features()
+            .iter()
+            .any(|f| f == FEATURE_PERRI_DECISIONS),
         "a paired device: {:?}",
         device.features()
     );
@@ -1068,7 +1154,13 @@ async fn the_operator_app_is_sent_the_whole_list_with_the_draft_text_and_then_ev
     w.store().stale(&id, StaleReason::HeadMoved).unwrap();
     let pushed = app
         .next_matching("the changed list", |m| {
-            matches!(m, ServerMsg::PerriDecisions { request_id: None, .. })
+            matches!(
+                m,
+                ServerMsg::PerriDecisions {
+                    request_id: None,
+                    ..
+                }
+            )
         })
         .await;
     let ServerMsg::PerriDecisions { decisions, .. } = pushed else {
@@ -1081,7 +1173,11 @@ async fn the_operator_app_is_sent_the_whole_list_with_the_draft_text_and_then_ev
     assert!(decisions[0].answers.is_empty());
 
     // And no one else.
-    for (who, conn) in [("plain", &mut plain), ("tcp", &mut tcp), ("device", &mut device)] {
+    for (who, conn) in [
+        ("plain", &mut plain),
+        ("tcp", &mut tcp),
+        ("device", &mut device),
+    ] {
         conn.sync().await;
         assert!(
             !conn.inbox.iter().any(is_decisions_frame),
@@ -1089,7 +1185,10 @@ async fn the_operator_app_is_sent_the_whole_list_with_the_draft_text_and_then_ev
             conn.inbox
         );
         for mark in [body, cpath, cbody, reasoning] {
-            assert!(!conn.raw.iter().any(|r| r.contains(mark)), "{who} saw {mark}");
+            assert!(
+                !conn.raw.iter().any(|r| r.contains(mark)),
+                "{who} saw {mark}"
+            );
         }
     }
     let logs = captured_logs();
@@ -1102,12 +1201,20 @@ async fn the_operator_app_is_sent_the_whole_list_with_the_draft_text_and_then_ev
 async fn a_plain_local_process_asking_for_the_list_is_sent_an_empty_one() {
     let w = world().await;
     let body = "wire-body-marker-plain-77e0";
-    w.seed(6463, Recommendation::Approve, Some(approve_with(body)), "fine");
+    w.seed(
+        6463,
+        Recommendation::Approve,
+        Some(approve_with(body)),
+        "fine",
+    );
     w.seed(6464, Recommendation::Discuss, None, "talk");
 
     let mut plain = w.plain().await;
     let list = get(&mut plain).await;
-    assert!(list.is_empty(), "a plain local process was sent decisions: {list:?}");
+    assert!(
+        list.is_empty(),
+        "a plain local process was sent decisions: {list:?}"
+    );
     assert!(!plain.raw.iter().any(|r| r.contains(body)));
 
     // Control: the app is sent both.
@@ -1139,7 +1246,10 @@ async fn an_answer_is_taken_only_from_the_operator_app_with_its_own_nonce() {
     // The app without a nonce, with a made-up one, with another connection's.
     for (what, n) in [
         ("no nonce", None),
-        ("a made-up nonce", Some("a-nonce-that-is-not-its-own".to_string())),
+        (
+            "a made-up nonce",
+            Some("a-nonce-that-is-not-its-own".to_string()),
+        ),
         ("another connection's nonce", Some(others_nonce)),
     ] {
         assert_eq!(
@@ -1176,7 +1286,12 @@ async fn an_answer_not_offered_a_stale_decision_and_an_unknown_one_are_told_so_a
     }
     assert_eq!(w.state(&discuss), DecisionState::Open);
 
-    let stale = w.seed(6464, Recommendation::Approve, Some(approve_with("ok")), "ok");
+    let stale = w.seed(
+        6464,
+        Recommendation::Approve,
+        Some(approve_with("ok")),
+        "ok",
+    );
     w.store().stale(&stale, StaleReason::LeftQueue).unwrap();
     assert_eq!(
         answer(&mut app, &stale, Answer::Leave, Some(nonce.clone())).await,
@@ -1221,7 +1336,12 @@ async fn a_mac_approval_is_recorded_under_this_hosts_name_and_posts_the_review_o
         .mount(&github)
         .await;
     let w = world_with(github.uri(), Some("ghp_test")).await;
-    let id = w.seed(n, Recommendation::Approve, Some(approve_with("Ship it.")), "ok");
+    let id = w.seed(
+        n,
+        Recommendation::Approve,
+        Some(approve_with("Ship it.")),
+        "ok",
+    );
 
     let mut app = w.app().await;
     let nonce = app.operator_nonce().unwrap();
@@ -1230,7 +1350,11 @@ async fn a_mac_approval_is_recorded_under_this_hosts_name_and_posts_the_review_o
         (id.clone(), AnswerResult::Accepted)
     );
     let answered = w.store().get(&id).unwrap().answered.expect("answered");
-    assert_eq!(answered.by, mac(HOST), "by the Mac, under the store's host name");
+    assert_eq!(
+        answered.by,
+        mac(HOST),
+        "by the Mac, under the store's host name"
+    );
     assert_eq!(answered.answer, Answer::Approve);
 
     let store = Arc::clone(w.store());
@@ -1250,7 +1374,10 @@ async fn a_mac_approval_is_recorded_under_this_hosts_name_and_posts_the_review_o
         .collect();
     assert_eq!(posts.len(), 1, "exactly one write: {posts:?}");
     assert_eq!(posts[0].method.as_str(), "POST");
-    assert_eq!(posts[0].url.path(), format!("/repos/{REPO}/pulls/{n}/reviews"));
+    assert_eq!(
+        posts[0].url.path(),
+        format!("/repos/{REPO}/pulls/{n}/reviews")
+    );
 
     // A second answer is told who answered first, and posts nothing more.
     assert_eq!(
@@ -1333,7 +1460,14 @@ async fn a_network_peer_sending_either_verb_is_refused_and_nothing_changes() {
                 "{who}: {verb:?} was answered: {frames:?}"
             );
         }
-        assert!(!conn.raw.iter().any(|r| r.contains(body)), "{who} saw the draft");
+        assert!(
+            !conn.raw.iter().any(|r| r.contains(body)),
+            "{who} saw the draft"
+        );
     }
-    assert_eq!(w.state(&id), DecisionState::Open, "a network peer changed it");
+    assert_eq!(
+        w.state(&id),
+        DecisionState::Open,
+        "a network peer changed it"
+    );
 }

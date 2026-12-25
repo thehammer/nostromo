@@ -4177,7 +4177,10 @@ mod tests {
         assert!(!snapshot_fetched(&client_init_failed_snapshot(
             &anyhow::anyhow!("no token")
         )));
-        assert!(!snapshot_fetched(&PrQueueSnapshot::default()), "never fetched");
+        assert!(
+            !snapshot_fetched(&PrQueueSnapshot::default()),
+            "never fetched"
+        );
         assert!(!snapshot_fetched(&PrQueueSnapshot {
             stale: true,
             ..fetched.clone()

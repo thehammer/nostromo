@@ -698,8 +698,7 @@ pub fn random_id() -> String {
 /// Is `s` shaped like [`random_id`]'s output?
 pub fn valid_id(s: &str) -> bool {
     s.len() == 22
-        && s
-            .bytes()
+        && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
@@ -790,8 +789,18 @@ mod tests {
     fn review_text_keeps_newlines_and_tabs_but_no_hidden_characters() {
         assert!(visible_text("line one\n\tline two\r\n- ünïcode ✓ ⚠ 🙂"));
         for bad in [
-            "a\u{202E}b", "a\u{200B}b", "a\u{0007}b", "a\u{FEFF}", "a\u{E0100}", "a\u{FE01}",
-            "a\u{3164}", "a\u{034F}", "a\u{2800}", "a\u{E0041}", "a\u{200D}b", "a\u{FE0F}",
+            "a\u{202E}b",
+            "a\u{200B}b",
+            "a\u{0007}b",
+            "a\u{FEFF}",
+            "a\u{E0100}",
+            "a\u{FE01}",
+            "a\u{3164}",
+            "a\u{034F}",
+            "a\u{2800}",
+            "a\u{E0041}",
+            "a\u{200D}b",
+            "a\u{FE0F}",
         ] {
             assert!(!visible_text(bad), "{bad:?}");
         }
@@ -809,7 +818,16 @@ mod tests {
         for ok in ["app/X.php", "a", "a/b.c/d", "..a/b", "a/..b"] {
             assert!(valid_comment_path(ok), "{ok}");
         }
-        for bad in ["", "/etc/passwd", "a/../b", "..", "a//b", "a/\nb", "a/\u{202E}b", &"x".repeat(301)] {
+        for bad in [
+            "",
+            "/etc/passwd",
+            "a/../b",
+            "..",
+            "a//b",
+            "a/\nb",
+            "a/\u{202E}b",
+            &"x".repeat(301),
+        ] {
             assert!(!valid_comment_path(bad), "{bad}");
         }
     }

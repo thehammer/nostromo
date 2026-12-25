@@ -175,7 +175,7 @@ impl Respond for GithubResponder {
             ("GET", ["user"]) => ok(json!({"login": ME, "id": 1, "name": canary})),
             ("GET", ["repos", o, n, "pulls", num]) => {
                 let Some(k) = pr_key(o, n, num) else {
-                    return unexpected(&mut *st);
+                    return unexpected(&mut st);
                 };
                 match st.prs.get(&k) {
                     None => not_found(),
@@ -193,7 +193,7 @@ impl Respond for GithubResponder {
             }
             ("GET", ["repos", o, n, "pulls", num, "reviews"]) => {
                 let Some(k) = pr_key(o, n, num) else {
-                    return unexpected(&mut *st);
+                    return unexpected(&mut st);
                 };
                 let page = query("page").unwrap_or(1).max(1);
                 let per = query("per_page").unwrap_or(30);
@@ -216,7 +216,7 @@ impl Respond for GithubResponder {
             }
             ("POST", ["repos", o, n, "pulls", num, "reviews"]) => {
                 let Some(k) = pr_key(o, n, num) else {
-                    return unexpected(&mut *st);
+                    return unexpected(&mut st);
                 };
                 if !st.prs.contains_key(&k) {
                     return not_found();
@@ -277,7 +277,7 @@ impl Respond for GithubResponder {
                     .unwrap_or_default();
                 ok(json!({"state": "pending", "sha": sha, "statuses": statuses}))
             }
-            _ => unexpected(&mut *st),
+            _ => unexpected(&mut st),
         }
     }
 }
@@ -572,7 +572,7 @@ fn position(reqs: &[Rec], method: &str, path: &str) -> usize {
 // ── decisions ─────────────────────────────────────────────────────────────────
 
 fn head(c: char) -> String {
-    std::iter::repeat(c).take(40).collect()
+    std::iter::repeat_n(c, 40).collect()
 }
 
 fn pr(number: u64, head_sha: &str) -> DecisionPr {

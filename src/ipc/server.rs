@@ -6762,7 +6762,10 @@ fn perri_decisions_reply(
         ClientMsg::PerriDecisionsGet { request_id } => {
             let Some(engine) = engine.filter(|_| trust == PeerTrust::OperatorApp) else {
                 if trust != PeerTrust::OperatorApp {
-                    warn!(?trust, "perri decisions were refused: not the verified operator app");
+                    warn!(
+                        ?trust,
+                        "perri decisions were refused: not the verified operator app"
+                    );
                 }
                 return Some(ServerMsg::PerriDecisions {
                     request_id: Some(request_id.clone()),
@@ -6784,7 +6787,10 @@ fn perri_decisions_reply(
                 result,
             };
             if trust != PeerTrust::OperatorApp || !matches!(answer_check, Some(Ok(()))) {
-                warn!(?trust, "a perri decision answer was refused: not the verified operator app");
+                warn!(
+                    ?trust,
+                    "a perri decision answer was refused: not the verified operator app"
+                );
                 return Some(reply(AnswerResult::NotOperatorApp));
             }
             let Some(engine) = engine else {

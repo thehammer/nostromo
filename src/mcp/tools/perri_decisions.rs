@@ -89,15 +89,23 @@ fn closed(obj: &Map<String, Value>, allowed: &[&str]) -> Result<(), Value> {
     Ok(())
 }
 
+fn repo_arg(obj: &Map<String, Value>) -> Result<String, Value> {
+    match obj.get("repo").and_then(Value::as_str) {
+        Some(r) if valid_repo(r) => Ok(r.to_ascii_lowercase()),
+        _ => Err(invalid("repo must be owner/name")),
+    }
+}
+
+fn pr_arg(obj: &Map<String, Value>) -> Result<u64, Value> {
+    match obj.get("pr").and_then(Value::as_u64) {
+        Some(n) if n > 0 => Ok(n),
+        _ => Err(invalid("pr must be a positive integer")),
+    }
+}
+
 fn named(obj: &Map<String, Value>) -> Result<Named, Value> {
-    let repo = match obj.get("repo").and_then(Value::as_str) {
-        Some(r) if valid_repo(r) => r.to_ascii_lowercase(),
-        _ => return Err(invalid("repo must be owner/name")),
-    };
-    let number = match obj.get("pr").and_then(Value::as_u64) {
-        Some(n) if n > 0 => n,
-        _ => return Err(invalid("pr must be a positive integer")),
-    };
+    let repo = repo_arg(obj)?;
+    let number = pr_arg(obj)?;
     let head_sha = match obj.get("head_sha").and_then(Value::as_str) {
         Some(s) if is_full_sha(s) => s.to_owned(),
         _ => return Err(invalid("head_sha must be 40 lowercase hex digits")),
@@ -133,6 +141,36 @@ fn counts(v: Option<&Value>) -> Result<FindingCounts, Value> {
     })
 }
 
+fn inline_comment(c: &Value) -> Result<InlineComment, Value> {
+    let Some(c) = c.as_object() else {
+        return Err(invalid("each comment must be an object"));
+    };
+    closed(c, &["path", "line", "side", "body"])?;
+    let path = match c.get("path").and_then(Value::as_str) {
+        Some(p) => p.to_owned(),
+        None => return Err(invalid("a comment needs a path")),
+    };
+    let line = match c.get("line").and_then(Value::as_u64) {
+        Some(n) if n >= 1 && n <= u64::from(u32::MAX) => n as u32,
+        _ => return Err(invalid("a comment line must be at least 1")),
+    };
+    let side = match c.get("side").and_then(Value::as_str) {
+        Some("left") => Side::Left,
+        Some("right") => Side::Right,
+        _ => return Err(invalid("a comment side must be left or right")),
+    };
+    let body = match c.get("body").and_then(Value::as_str) {
+        Some(b) => b.to_owned(),
+        None => return Err(invalid("a comment needs a body")),
+    };
+    Ok(InlineComment {
+        path,
+        line,
+        side,
+        body,
+    })
+}
+
 fn review(v: Option<&Value>) -> Result<Option<ReviewDraft>, Value> {
     let Some(v) = v.filter(|v| !v.is_null()) else {
         return Ok(None);
@@ -158,39 +196,10 @@ fn review(v: Option<&Value>) -> Result<Option<ReviewDraft>, Value> {
     };
     let comments = match obj.get("comments") {
         None | Some(Value::Null) => Vec::new(),
-        Some(Value::Array(items)) => {
-            let mut out = Vec::with_capacity(items.len());
-            for c in items {
-                let Some(c) = c.as_object() else {
-                    return Err(invalid("each comment must be an object"));
-                };
-                closed(c, &["path", "line", "side", "body"])?;
-                let path = match c.get("path").and_then(Value::as_str) {
-                    Some(p) => p.to_owned(),
-                    None => return Err(invalid("a comment needs a path")),
-                };
-                let line = match c.get("line").and_then(Value::as_u64) {
-                    Some(n) if n >= 1 && n <= u64::from(u32::MAX) => n as u32,
-                    _ => return Err(invalid("a comment line must be at least 1")),
-                };
-                let side = match c.get("side").and_then(Value::as_str) {
-                    Some("left") => Side::Left,
-                    Some("right") => Side::Right,
-                    _ => return Err(invalid("a comment side must be left or right")),
-                };
-                let body = match c.get("body").and_then(Value::as_str) {
-                    Some(b) => b.to_owned(),
-                    None => return Err(invalid("a comment needs a body")),
-                };
-                out.push(InlineComment {
-                    path,
-                    line,
-                    side,
-                    body,
-                });
-            }
-            out
-        }
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(inline_comment)
+            .collect::<Result<Vec<_>, _>>()?,
         Some(_) => return Err(invalid("review.comments must be an array")),
     };
     let draft = ReviewDraft {
@@ -240,10 +249,7 @@ fn parse(args: &Value) -> Result<Parsed, Value> {
             };
             closed(m, &["repo", "pr", "head_sha"])?;
             let n = named(m)?;
-            if prs
-                .iter()
-                .any(|p| p.repo == n.repo && p.number == n.number)
-            {
+            if prs.iter().any(|p| p.repo == n.repo && p.number == n.number) {
                 return Err(invalid("batch members must be distinct PRs"));
             }
             prs.push(n);
@@ -338,11 +344,7 @@ fn looks_secret(s: &str) -> bool {
 }
 
 /// Handle `perri.propose_decision`.
-pub async fn propose_decision(
-    state: &McpSharedState,
-    args: &Value,
-    pty_id: Option<&str>,
-) -> Value {
+pub async fn propose_decision(state: &McpSharedState, args: &Value, pty_id: Option<&str>) -> Value {
     if pty_id != Some(PERRI_RUN_TAG) {
         return err(
             "not_allowed",
@@ -354,7 +356,10 @@ pub async fn propose_decision(
         Err(e) => return e,
     };
     let Some(engine) = engine_of(state) else {
-        return err("not_supported", "Perri's decisions are not on in this daemon");
+        return err(
+            "not_supported",
+            "Perri's decisions are not on in this daemon",
+        );
     };
 
     // 3. Each PR is an actionable row of the daemon's queue; the facts on the
@@ -368,9 +373,7 @@ pub async fn propose_decision(
         for n in &p.prs {
             match crate::data::perri_queue_native::find_actionable(snap, &n.repo, n.number) {
                 Some(item) => items.push(item),
-                None => {
-                    return err("not_in_queue", "a PR is not in Perri's queue on this Mac")
-                }
+                None => return err("not_in_queue", "a PR is not in Perri's queue on this Mac"),
             }
         }
         items
@@ -382,7 +385,10 @@ pub async fn propose_decision(
         Err(e) => return read_failure(e),
     };
     if items.iter().any(|i| i.author.eq_ignore_ascii_case(&me)) {
-        return err("own_pr", "a PR is the operator's own; it is never reviewed here");
+        return err(
+            "own_pr",
+            "a PR is the operator's own; it is never reviewed here",
+        );
     }
 
     // 5. The head is live.
@@ -411,8 +417,7 @@ pub async fn propose_decision(
     let reasoning_redacted = redacted != p.reasoning;
     let draft_secret = p.draft.as_ref().is_some_and(|d| {
         looks_secret(&d.body)
-            || d
-                .comments
+            || d.comments
                 .iter()
                 .any(|c| looks_secret(&c.body) || looks_secret(&c.path))
     });
@@ -496,20 +501,19 @@ pub fn list_decisions(state: &McpSharedState, args: &Value, pty_id: Option<&str>
             if let Err(e) = closed(obj, &["repo", "pr"]) {
                 return e;
             }
-            let repo = match obj.get("repo").and_then(Value::as_str) {
-                Some(r) if valid_repo(r) => r.to_ascii_lowercase(),
-                _ => return invalid("repo must be owner/name"),
-            };
-            let number = match obj.get("pr").and_then(Value::as_u64) {
-                Some(n) if n > 0 => n,
-                _ => return invalid("pr must be a positive integer"),
-            };
-            Some((repo, number))
+            let parsed = repo_arg(obj).and_then(|repo| Ok((repo, pr_arg(obj)?)));
+            match parsed {
+                Ok(filter) => Some(filter),
+                Err(e) => return e,
+            }
         }
         _ => return invalid("arguments must be an object"),
     };
     let Some(engine) = engine_of(state) else {
-        return err("not_supported", "Perri's decisions are not on in this daemon");
+        return err(
+            "not_supported",
+            "Perri's decisions are not on in this daemon",
+        );
     };
     let since = Utc::now() - Duration::days(7);
     let decisions: Vec<Value> = engine
@@ -519,9 +523,7 @@ pub fn list_decisions(state: &McpSharedState, args: &Value, pty_id: Option<&str>
         .filter(|d| d.created_at >= since)
         .filter(|d| {
             filter.as_ref().is_none_or(|(repo, number)| {
-                d.prs
-                    .iter()
-                    .any(|p| p.number == *number && p.repo == *repo)
+                d.prs.iter().any(|p| p.number == *number && p.repo == *repo)
             })
         })
         .map(|d| {

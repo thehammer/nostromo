@@ -13967,7 +13967,10 @@ mod act_send_wire_tests {
         let get = round_trip_client(ClientMsg::PerriDecisionsGet {
             request_id: "r".into(),
         });
-        assert_eq!(get, json!({"type": "perri_decisions_get", "request_id": "r"}));
+        assert_eq!(
+            get,
+            json!({"type": "perri_decisions_get", "request_id": "r"})
+        );
         let answer = round_trip_client(ClientMsg::PerriDecisionAnswer {
             request_id: "r".into(),
             decision_id: "d".repeat(22),

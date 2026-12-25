@@ -206,14 +206,26 @@ async fn fake_github() -> MockServer {
         &github,
         REPO,
         CLOSED,
-        ResponseTemplate::new(200).set_body_json(pull_json(CLOSED, "closed", false, &sha('a'), AUTHOR)),
+        ResponseTemplate::new(200).set_body_json(pull_json(
+            CLOSED,
+            "closed",
+            false,
+            &sha('a'),
+            AUTHOR,
+        )),
     )
     .await;
     mount_pull(
         &github,
         REPO,
         MERGED,
-        ResponseTemplate::new(200).set_body_json(pull_json(MERGED, "closed", true, &sha('a'), AUTHOR)),
+        ResponseTemplate::new(200).set_body_json(pull_json(
+            MERGED,
+            "closed",
+            true,
+            &sha('a'),
+            AUTHOR,
+        )),
     )
     .await;
     mount_pull(&github, REPO, BROKEN, ResponseTemplate::new(500)).await;
@@ -562,7 +574,8 @@ fn set(mut v: Value, ptr: &str, value: Value) -> Value {
     let target = if parent.is_empty() {
         &mut v
     } else {
-        v.pointer_mut(parent).unwrap_or_else(|| panic!("no {parent}"))
+        v.pointer_mut(parent)
+            .unwrap_or_else(|| panic!("no {parent}"))
     };
     match target {
         Value::Object(m) => {
@@ -636,7 +649,10 @@ async fn a_session_a_network_peer_is_steering_is_not_offered_either_tool_and_is_
     let mut ordinary = h.connect(Some(CODY)).await;
     let names = ordinary.tool_names().await;
     for tool in [PROPOSE, LIST] {
-        assert!(names.iter().any(|n| n == tool), "{tool} not listed: {names:?}");
+        assert!(
+            names.iter().any(|n| n == tool),
+            "{tool} not listed: {names:?}"
+        );
     }
 
     for tag in [PERRI_RUN_TAG, "perri"] {
@@ -807,7 +823,9 @@ async fn the_pr_facts_on_the_record_come_from_the_daemons_queue_never_from_the_a
         ("ci", json!("success")),
         ("protected", json!(false)),
     ] {
-        let r = perri.call(PROPOSE, set(approve(106), &format!("/{key}"), value)).await;
+        let r = perri
+            .call(PROPOSE, set(approve(106), &format!("/{key}"), value))
+            .await;
         assert_eq!(r["error"], "invalid_args", "{key}: {r}");
     }
     assert_eq!(h.recorded(), 2);
@@ -863,7 +881,11 @@ async fn a_batch_is_recorded_with_its_label_and_each_member_as_the_queue_has_it(
         ("trivial_changes", BatchLabel::TrivialChanges),
         ("clean_prs", BatchLabel::CleanPrs),
     ] {
-        let first = if want == BatchLabel::TrivialChanges { 113 } else { 115 };
+        let first = if want == BatchLabel::TrivialChanges {
+            113
+        } else {
+            115
+        };
         let d = h.get(
             &perri
                 .propose_ok(batch_labelled(label, &[first, first + 1]))
@@ -886,7 +908,10 @@ async fn a_proposal_that_breaks_a_shape_rule_or_a_cap_is_invalid_args_and_nothin
 
     let cases: Vec<(&str, Value)> = vec![
         // the PR
-        ("a repo without a slash", set(rc(), "/repo", json!("sample-app"))),
+        (
+            "a repo without a slash",
+            set(rc(), "/repo", json!("sample-app")),
+        ),
         ("a repo with a path", set(rc(), "/repo", json!("a/b/c"))),
         ("an empty repo", set(rc(), "/repo", json!(""))),
         ("a repo that is a number", set(rc(), "/repo", json!(5))),
@@ -898,62 +923,153 @@ async fn a_proposal_that_breaks_a_shape_rule_or_a_cap_is_invalid_args_and_nothin
         ("pr null", set(rc(), "/pr", Value::Null)),
         ("no pr", unset(rc(), "/pr")),
         ("a short head", set(rc(), "/head_sha", json!("aaaaaaaa"))),
-        ("a 39 digit head", set(rc(), "/head_sha", json!("a".repeat(39)))),
-        ("a 41 digit head", set(rc(), "/head_sha", json!("a".repeat(41)))),
-        ("an uppercase head", set(rc(), "/head_sha", json!("A".repeat(40)))),
-        ("a head that is not hex", set(rc(), "/head_sha", json!("g".repeat(40)))),
+        (
+            "a 39 digit head",
+            set(rc(), "/head_sha", json!("a".repeat(39))),
+        ),
+        (
+            "a 41 digit head",
+            set(rc(), "/head_sha", json!("a".repeat(41))),
+        ),
+        (
+            "an uppercase head",
+            set(rc(), "/head_sha", json!("A".repeat(40))),
+        ),
+        (
+            "a head that is not hex",
+            set(rc(), "/head_sha", json!("g".repeat(40))),
+        ),
         ("a head that is a number", set(rc(), "/head_sha", json!(5))),
         ("no head", unset(rc(), "/head_sha")),
         // the closed words
-        ("a recommendation nobody knows", set(rc(), "/recommendation", json!("merge"))),
-        ("a recommendation in capitals", set(rc(), "/recommendation", json!("REQUEST_CHANGES"))),
-        ("an empty recommendation", set(rc(), "/recommendation", json!(""))),
+        (
+            "a recommendation nobody knows",
+            set(rc(), "/recommendation", json!("merge")),
+        ),
+        (
+            "a recommendation in capitals",
+            set(rc(), "/recommendation", json!("REQUEST_CHANGES")),
+        ),
+        (
+            "an empty recommendation",
+            set(rc(), "/recommendation", json!("")),
+        ),
         ("no recommendation", unset(rc(), "/recommendation")),
         ("no confidence", unset(rc(), "/confidence")),
         ("a null confidence", set(rc(), "/confidence", Value::Null)),
-        ("a confidence nobody knows", set(rc(), "/confidence", json!("certain"))),
-        ("a confidence in capitals", set(rc(), "/confidence", json!("HIGH"))),
-        ("a confidence that is a number", set(rc(), "/confidence", json!(1))),
-        ("checks_incomplete as a string", set(rc(), "/checks_incomplete", json!("yes"))),
-        ("checks_incomplete as a number", set(rc(), "/checks_incomplete", json!(1))),
+        (
+            "a confidence nobody knows",
+            set(rc(), "/confidence", json!("certain")),
+        ),
+        (
+            "a confidence in capitals",
+            set(rc(), "/confidence", json!("HIGH")),
+        ),
+        (
+            "a confidence that is a number",
+            set(rc(), "/confidence", json!(1)),
+        ),
+        (
+            "checks_incomplete as a string",
+            set(rc(), "/checks_incomplete", json!("yes")),
+        ),
+        (
+            "checks_incomplete as a number",
+            set(rc(), "/checks_incomplete", json!(1)),
+        ),
         // counts
         ("a count of 100", set(rc(), "/counts/blocking", json!(100))),
         ("a negative count", set(rc(), "/counts/minor", json!(-1))),
         ("a count as a string", set(rc(), "/counts/nit", json!("1"))),
         ("a count nobody knows", set(rc(), "/counts/major", json!(1))),
-        ("counts that are not an object", set(rc(), "/counts", json!("lots"))),
+        (
+            "counts that are not an object",
+            set(rc(), "/counts", json!("lots")),
+        ),
         // reasoning
-        ("reasoning of 281 characters", set(rc(), "/reasoning", json!("r".repeat(281)))),
+        (
+            "reasoning of 281 characters",
+            set(rc(), "/reasoning", json!("r".repeat(281))),
+        ),
         (
             "reasoning of 281 two-byte characters",
             set(rc(), "/reasoning", json!("é".repeat(281))),
         ),
-        ("reasoning that is a number", set(rc(), "/reasoning", json!(5))),
+        (
+            "reasoning that is a number",
+            set(rc(), "/reasoning", json!(5)),
+        ),
         // the draft
-        ("a body of 16 KiB and one byte", set(rc(), "/review/body", json!("b".repeat(16 * 1024 + 1)))),
+        (
+            "a body of 16 KiB and one byte",
+            set(rc(), "/review/body", json!("b".repeat(16 * 1024 + 1))),
+        ),
         (
             "a body of 8193 two-byte characters (16386 bytes)",
             set(rc(), "/review/body", json!("é".repeat(8193))),
         ),
-        ("a body with a bidi override", set(rc(), "/review/body", json!("fine\u{202E}txt"))),
-        ("a body with a zero-width space", set(rc(), "/review/body", json!("a\u{200B}b"))),
-        ("a body that is a number", set(rc(), "/review/body", json!(5))),
+        (
+            "a body with a bidi override",
+            set(rc(), "/review/body", json!("fine\u{202E}txt")),
+        ),
+        (
+            "a body with a zero-width space",
+            set(rc(), "/review/body", json!("a\u{200B}b")),
+        ),
+        (
+            "a body that is a number",
+            set(rc(), "/review/body", json!(5)),
+        ),
         ("31 comments", set(rc(), "/review/comments", many(31))),
-        ("an absolute comment path", set(rc(), "/review/comments/0/path", json!("/etc/passwd"))),
-        ("a comment path with ..", set(rc(), "/review/comments/0/path", json!("app/../secrets.env"))),
-        ("a comment path that is ..", set(rc(), "/review/comments/0/path", json!(".."))),
-        ("a comment path of 301 characters", set(rc(), "/review/comments/0/path", json!("p".repeat(301)))),
-        ("an empty comment path", set(rc(), "/review/comments/0/path", json!(""))),
+        (
+            "an absolute comment path",
+            set(rc(), "/review/comments/0/path", json!("/etc/passwd")),
+        ),
+        (
+            "a comment path with ..",
+            set(rc(), "/review/comments/0/path", json!("app/../secrets.env")),
+        ),
+        (
+            "a comment path that is ..",
+            set(rc(), "/review/comments/0/path", json!("..")),
+        ),
+        (
+            "a comment path of 301 characters",
+            set(rc(), "/review/comments/0/path", json!("p".repeat(301))),
+        ),
+        (
+            "an empty comment path",
+            set(rc(), "/review/comments/0/path", json!("")),
+        ),
         ("no comment path", unset(rc(), "/review/comments/0/path")),
-        ("comment line 0", set(rc(), "/review/comments/0/line", json!(0))),
-        ("a negative comment line", set(rc(), "/review/comments/0/line", json!(-1))),
-        ("a comment line as a string", set(rc(), "/review/comments/0/line", json!("3"))),
-        ("a comment side nobody knows", set(rc(), "/review/comments/0/side", json!("center"))),
-        ("a comment side in capitals", set(rc(), "/review/comments/0/side", json!("LEFT"))),
+        (
+            "comment line 0",
+            set(rc(), "/review/comments/0/line", json!(0)),
+        ),
+        (
+            "a negative comment line",
+            set(rc(), "/review/comments/0/line", json!(-1)),
+        ),
+        (
+            "a comment line as a string",
+            set(rc(), "/review/comments/0/line", json!("3")),
+        ),
+        (
+            "a comment side nobody knows",
+            set(rc(), "/review/comments/0/side", json!("center")),
+        ),
+        (
+            "a comment side in capitals",
+            set(rc(), "/review/comments/0/side", json!("LEFT")),
+        ),
         ("no comment side", unset(rc(), "/review/comments/0/side")),
         (
             "a comment body of 4 KiB and one byte",
-            set(rc(), "/review/comments/0/body", json!("c".repeat(4 * 1024 + 1))),
+            set(
+                rc(),
+                "/review/comments/0/body",
+                json!("c".repeat(4 * 1024 + 1)),
+            ),
         ),
         (
             "a comment body of 2049 two-byte characters (4098 bytes)",
@@ -963,35 +1079,96 @@ async fn a_proposal_that_breaks_a_shape_rule_or_a_cap_is_invalid_args_and_nothin
             "a comment body with a bell character",
             set(rc(), "/review/comments/0/body", json!("ding\u{0007}")),
         ),
-        ("a COMMENT review event", set(rc(), "/review/event", json!("comment"))),
-        ("a review event nobody knows", set(rc(), "/review/event", json!("merge"))),
+        (
+            "a COMMENT review event",
+            set(rc(), "/review/event", json!("comment")),
+        ),
+        (
+            "a review event nobody knows",
+            set(rc(), "/review/event", json!("merge")),
+        ),
         ("no review event", unset(rc(), "/review/event")),
-        ("a review that is not an object", set(rc(), "/review", json!("LGTM"))),
+        (
+            "a review that is not an object",
+            set(rc(), "/review", json!("LGTM")),
+        ),
         // closed arguments
         ("an extra argument `title`", set(rc(), "/title", json!("x"))),
-        ("an extra argument `author`", set(rc(), "/author", json!("x"))),
-        ("an extra argument `force`", set(rc(), "/force", json!(true))),
-        ("an extra argument `run_id`", set(rc(), "/run_id", json!("r"))),
-        ("an extra argument `draft_secret`", set(rc(), "/draft_secret", json!(false))),
-        ("an extra argument `state`", set(rc(), "/state", json!("posting"))),
-        ("an extra argument `answered`", set(rc(), "/answered", json!({"answer": "approve"}))),
-        ("an extra review key", set(rc(), "/review/commit_id", json!(sha('a')))),
-        ("an extra comment key", set(rc(), "/review/comments/0/position", json!(3))),
+        (
+            "an extra argument `author`",
+            set(rc(), "/author", json!("x")),
+        ),
+        (
+            "an extra argument `force`",
+            set(rc(), "/force", json!(true)),
+        ),
+        (
+            "an extra argument `run_id`",
+            set(rc(), "/run_id", json!("r")),
+        ),
+        (
+            "an extra argument `draft_secret`",
+            set(rc(), "/draft_secret", json!(false)),
+        ),
+        (
+            "an extra argument `state`",
+            set(rc(), "/state", json!("posting")),
+        ),
+        (
+            "an extra argument `answered`",
+            set(rc(), "/answered", json!({"answer": "approve"})),
+        ),
+        (
+            "an extra review key",
+            set(rc(), "/review/commit_id", json!(sha('a'))),
+        ),
+        (
+            "an extra comment key",
+            set(rc(), "/review/comments/0/position", json!(3)),
+        ),
         // batches
-        ("a batch of one", set(b(), "/batch/members", json!([member(121)]))),
+        (
+            "a batch of one",
+            set(b(), "/batch/members", json!([member(121)])),
+        ),
         ("an empty batch", set(b(), "/batch/members", json!([]))),
         (
             "a batch of eleven",
-            set(b(), "/batch/members", Value::Array((121..=131).map(member).collect())),
+            set(
+                b(),
+                "/batch/members",
+                Value::Array((121..=131).map(member).collect()),
+            ),
         ),
-        ("a batch naming a PR twice", set(b(), "/batch/members", json!([member(121), member(121)]))),
-        ("a batch label nobody knows", set(b(), "/batch/label", json!("everything"))),
+        (
+            "a batch naming a PR twice",
+            set(b(), "/batch/members", json!([member(121), member(121)])),
+        ),
+        (
+            "a batch label nobody knows",
+            set(b(), "/batch/label", json!("everything")),
+        ),
         ("a batch without a label", unset(b(), "/batch/label")),
-        ("a batch member with a title", set(b(), "/batch/members/0/title", json!("x"))),
-        ("a batch member with a short head", set(b(), "/batch/members/1/head_sha", json!("aaaa"))),
-        ("a batch that also names a repo", set(b(), "/repo", json!(REPO))),
-        ("a batch with counts", set(b(), "/counts", json!({"blocking": 0}))),
-        ("a batch that is not an object", set(b(), "/batch", json!([121, 122]))),
+        (
+            "a batch member with a title",
+            set(b(), "/batch/members/0/title", json!("x")),
+        ),
+        (
+            "a batch member with a short head",
+            set(b(), "/batch/members/1/head_sha", json!("aaaa")),
+        ),
+        (
+            "a batch that also names a repo",
+            set(b(), "/repo", json!(REPO)),
+        ),
+        (
+            "a batch with counts",
+            set(b(), "/counts", json!({"blocking": 0})),
+        ),
+        (
+            "a batch that is not an object",
+            set(b(), "/batch", json!([121, 122])),
+        ),
         ("a batch without confidence", unset(b(), "/confidence")),
     ];
     for (what, args) in cases {
@@ -1026,16 +1203,32 @@ async fn every_cap_is_inclusive_and_text_limits_count_what_they_say() {
 
     // 280 characters after the control and invisible ones are stripped.
     let padded = format!("{}{}\u{0007}", "r".repeat(280), "\u{200B}".repeat(10));
-    let d = h.get(&perri.propose_ok(set(request_changes(100), "/reasoning", json!(padded))).await);
-    assert_eq!(d.reasoning, "r".repeat(280), "stored without the hidden characters");
+    let d = h.get(
+        &perri
+            .propose_ok(set(request_changes(100), "/reasoning", json!(padded)))
+            .await,
+    );
+    assert_eq!(
+        d.reasoning,
+        "r".repeat(280),
+        "stored without the hidden characters"
+    );
     // Reasoning counts characters, not bytes.
     perri
-        .propose_ok(set(request_changes(101), "/reasoning", json!("é".repeat(280))))
+        .propose_ok(set(
+            request_changes(101),
+            "/reasoning",
+            json!("é".repeat(280)),
+        ))
         .await;
     // The body and comment bodies count bytes.
     let d = h.get(
         &perri
-            .propose_ok(set(request_changes(102), "/review/body", json!("b".repeat(16 * 1024))))
+            .propose_ok(set(
+                request_changes(102),
+                "/review/body",
+                json!("b".repeat(16 * 1024)),
+            ))
             .await,
     );
     assert_eq!(d.draft.unwrap().body.len(), 16 * 1024);
@@ -1048,7 +1241,11 @@ async fn every_cap_is_inclusive_and_text_limits_count_what_they_say() {
         .await;
     // 30 comments.
     let thirty = Value::Array((0..30).map(comment_json).collect());
-    let d = h.get(&perri.propose_ok(set(request_changes(104), "/review/comments", thirty)).await);
+    let d = h.get(
+        &perri
+            .propose_ok(set(request_changes(104), "/review/comments", thirty))
+            .await,
+    );
     assert_eq!(d.draft.unwrap().comments.len(), 30);
     // A path of 300 characters, line 1, the left side.
     let d = h.get(
@@ -1062,7 +1259,10 @@ async fn every_cap_is_inclusive_and_text_limits_count_what_they_say() {
     );
     let draft = d.draft.expect("the draft is kept");
     let c = &draft.comments[0];
-    assert_eq!((c.path.chars().count(), c.line, c.side), (300, 1, Side::Left));
+    assert_eq!(
+        (c.path.chars().count(), c.line, c.side),
+        (300, 1, Side::Left)
+    );
     // Counts of 99.
     let d = h.get(
         &perri
@@ -1073,13 +1273,24 @@ async fn every_cap_is_inclusive_and_text_limits_count_what_they_say() {
             ))
             .await,
     );
-    assert_eq!((d.counts.blocking, d.counts.minor, d.counts.nit), (99, 99, 99));
+    assert_eq!(
+        (d.counts.blocking, d.counts.minor, d.counts.nit),
+        (99, 99, 99)
+    );
     // A review keeps its line breaks and tabs.
     let body = "First point.\n\n\t- detail\r\nSecond point.";
-    let d = h.get(&perri.propose_ok(set(request_changes(107), "/review/body", json!(body))).await);
+    let d = h.get(
+        &perri
+            .propose_ok(set(request_changes(107), "/review/body", json!(body)))
+            .await,
+    );
     assert_eq!(d.draft.unwrap().body, body);
     // A batch of ten (and of two, elsewhere).
-    let d = h.get(&perri.propose_ok(batch(&(110..=119).collect::<Vec<_>>())).await);
+    let d = h.get(
+        &perri
+            .propose_ok(batch(&(110..=119).collect::<Vec<_>>()))
+            .await,
+    );
     assert_eq!(d.prs.len(), 10);
     assert_eq!(h.recorded(), 9);
 }
@@ -1096,8 +1307,16 @@ async fn a_proposal_the_mapping_table_does_not_allow_is_invalid_args_naming_the_
     let a_review = json!({"event": "approve", "body": "Looks good."});
 
     let cases: Vec<(&str, Value, &str)> = vec![
-        ("discuss with a review", set(discuss(100), "/review", a_review.clone()), "discuss"),
-        ("skip with a review", set(skip(101), "/review", a_review.clone()), "skip"),
+        (
+            "discuss with a review",
+            set(discuss(100), "/review", a_review.clone()),
+            "discuss",
+        ),
+        (
+            "skip with a review",
+            set(skip(101), "/review", a_review.clone()),
+            "skip",
+        ),
         (
             "request_changes with an empty body",
             set(request_changes(102), "/review/body", json!("")),
@@ -1113,7 +1332,11 @@ async fn a_proposal_the_mapping_table_does_not_allow_is_invalid_args_naming_the_
             unset(request_changes(104), "/review"),
             "request_changes",
         ),
-        ("approve without a review", unset(approve(105), "/review"), "approve"),
+        (
+            "approve without a review",
+            unset(approve(105), "/review"),
+            "approve",
+        ),
         (
             "comment with an empty body and no comments",
             set(comment(106), "/review/body", json!("")),
@@ -1121,7 +1344,11 @@ async fn a_proposal_the_mapping_table_does_not_allow_is_invalid_args_naming_the_
         ),
         (
             "a batch recommending request_changes",
-            set(batch(&[107, 108]), "/recommendation", json!("request_changes")),
+            set(
+                batch(&[107, 108]),
+                "/recommendation",
+                json!("request_changes"),
+            ),
             "batch",
         ),
         (
@@ -1140,9 +1367,17 @@ async fn a_proposal_the_mapping_table_does_not_allow_is_invalid_args_naming_the_
     for (what, args, rule) in cases {
         let r = perri.call(PROPOSE, mark(args)).await;
         assert_eq!(r["error"], "invalid_args", "{what}: {r}");
-        let detail = r["detail"].as_str().unwrap_or_else(|| panic!("{what}: no detail: {r}"));
-        assert!(detail.contains(rule), "{what}: the detail does not name the rule: {r}");
-        assert!(!detail.contains(marker), "{what}: the detail echoes the arguments: {r}");
+        let detail = r["detail"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{what}: no detail: {r}"));
+        assert!(
+            detail.contains(rule),
+            "{what}: the detail does not name the rule: {r}"
+        );
+        assert!(
+            !detail.contains(marker),
+            "{what}: the detail echoes the arguments: {r}"
+        );
         assert_eq!(h.recorded(), 0, "{what}: something was recorded");
     }
     assert!(
@@ -1205,7 +1440,10 @@ async fn the_operators_own_pr_is_refused_whatever_the_confidence_says() {
 
     for confidence in ["high", "medium", "low"] {
         let r = perri
-            .call(PROPOSE, set(approve(OWN_PR), "/confidence", json!(confidence)))
+            .call(
+                PROPOSE,
+                set(approve(OWN_PR), "/confidence", json!(confidence)),
+            )
             .await;
         assert_eq!(r["error"], "own_pr", "{confidence}: {r}");
         assert!(r.get("ok").is_none(), "{r}");
@@ -1229,13 +1467,23 @@ async fn a_head_that_is_not_the_prs_live_head_is_head_not_current() {
     let mut perri = h.connect(Some(PERRI_RUN_TAG)).await;
 
     for (what, args) in [
-        ("a single PR", set(approve(SINGLE), "/head_sha", json!(sha('b')))),
+        (
+            "a single PR",
+            set(approve(SINGLE), "/head_sha", json!(sha('b'))),
+        ),
         (
             "a batch member",
-            set(batch(&[100, 101]), "/batch/members/1/head_sha", json!(sha('b'))),
+            set(
+                batch(&[100, 101]),
+                "/batch/members/1/head_sha",
+                json!(sha('b')),
+            ),
         ),
         // The queue's head is not the live one either.
-        ("the queue's stale head", set(approve(QUEUE_BEHIND), "/head_sha", json!(sha('b')))),
+        (
+            "the queue's stale head",
+            set(approve(QUEUE_BEHIND), "/head_sha", json!(sha('b'))),
+        ),
     ] {
         let r = perri.call(PROPOSE, args).await;
         assert_eq!(r["error"], "head_not_current", "{what}: {r}");
@@ -1372,10 +1620,17 @@ async fn reasoning_the_redactor_would_change_is_stored_redacted_and_flagged() {
     let mut perri = h.connect(Some(PERRI_RUN_TAG)).await;
     let key = aws_key();
     let reasoning = format!("The fixture hard-codes {key} in its config.");
-    assert_ne!(redact_text(&reasoning), reasoning, "precondition: the redactor catches it");
+    assert_ne!(
+        redact_text(&reasoning),
+        reasoning,
+        "precondition: the redactor catches it"
+    );
 
     let r = perri
-        .call(PROPOSE, set(request_changes(SINGLE), "/reasoning", json!(reasoning)))
+        .call(
+            PROPOSE,
+            set(request_changes(SINGLE), "/reasoning", json!(reasoning)),
+        )
         .await;
     assert_eq!(r["ok"], true, "{r}");
     assert!(!r.to_string().contains(&key), "the reply echoes it: {r}");
@@ -1402,13 +1657,32 @@ async fn a_draft_holding_something_the_redactor_would_change_is_stored_raw_and_f
 
     for (what, n, ptr, text) in [
         ("the body", 100, "/review/body", body.as_str()),
-        ("a comment body", 101, "/review/comments/0/body", comment_body.as_str()),
-        ("a comment path", 102, "/review/comments/0/path", path_text.as_str()),
+        (
+            "a comment body",
+            101,
+            "/review/comments/0/body",
+            comment_body.as_str(),
+        ),
+        (
+            "a comment path",
+            102,
+            "/review/comments/0/path",
+            path_text.as_str(),
+        ),
     ] {
-        assert_ne!(redact_text(text), text, "precondition: the redactor catches {what}");
-        let r = perri.call(PROPOSE, set(request_changes(n), ptr, json!(text))).await;
+        assert_ne!(
+            redact_text(text),
+            text,
+            "precondition: the redactor catches {what}"
+        );
+        let r = perri
+            .call(PROPOSE, set(request_changes(n), ptr, json!(text)))
+            .await;
         assert_eq!(r["ok"], true, "{what}: {r}");
-        assert!(!r.to_string().contains(&key), "{what}: the reply echoes it: {r}");
+        assert!(
+            !r.to_string().contains(&key),
+            "{what}: the reply echoes it: {r}"
+        );
         let d = h.get(r["decision_id"].as_str().unwrap());
         assert!(d.draft_secret, "{what}: not flagged");
         assert!(!d.reasoning_redacted, "{what}: the reasoning is clean");
@@ -1418,7 +1692,10 @@ async fn a_draft_holding_something_the_redactor_would_change_is_stored_raw_and_f
             "/review/comments/0/body" => draft.comments[0].body.clone(),
             _ => draft.comments[0].path.clone(),
         };
-        assert_eq!(stored, text, "{what}: the draft is what will be posted, unredacted");
+        assert_eq!(
+            stored, text,
+            "{what}: the draft is what will be posted, unredacted"
+        );
     }
 
     // Control: a clean draft is not flagged.
@@ -1481,7 +1758,10 @@ async fn the_list_says_where_each_decision_stands_and_never_what_the_draft_or_re
     let s = row(&single);
     let short_head = &SINGLE_HEAD[..8];
     assert_eq!(s["kind"], "single");
-    assert_eq!(s["prs"], json!([{"repo": REPO, "pr": SINGLE, "head": short_head}]));
+    assert_eq!(
+        s["prs"],
+        json!([{"repo": REPO, "pr": SINGLE, "head": short_head}])
+    );
     assert_eq!(s["recommendation"], "request_changes");
     assert_eq!(s["state"], "open");
     assert!(s.get("answered").is_none(), "unanswered: {s}");
@@ -1504,7 +1784,11 @@ async fn the_list_says_where_each_decision_stands_and_never_what_the_draft_or_re
 
     let a = row(&answered);
     assert_eq!(a["state"], "posting");
-    assert_eq!(a["answered"]["by"], json!({"kind": "mac", "name": HOST}), "{a}");
+    assert_eq!(
+        a["answered"]["by"],
+        json!({"kind": "mac", "name": HOST}),
+        "{a}"
+    );
     assert_eq!(a["answered"]["answer"], "approve", "{a}");
 
     let text = r.to_string();
@@ -1537,7 +1821,11 @@ async fn the_list_can_be_filtered_to_one_pr_and_refuses_unknown_arguments() {
     let r = perri.call(LIST, json!({"repo": REPO, "pr": SINGLE})).await;
     assert_eq!(ids(&r), vec![single.clone()], "{r}");
     let r = perri.call(LIST, json!({"repo": REPO, "pr": 101})).await;
-    assert_eq!(ids(&r), vec![batched.clone()], "a batch is found by any member: {r}");
+    assert_eq!(
+        ids(&r),
+        vec![batched.clone()],
+        "a batch is found by any member: {r}"
+    );
     let r = perri.call(LIST, json!({"repo": REPO, "pr": LAST})).await;
     assert!(ids(&r).is_empty(), "{r}");
 
@@ -1547,7 +1835,10 @@ async fn the_list_can_be_filtered_to_one_pr_and_refuses_unknown_arguments() {
     assert_eq!(ids(&r).len(), 3, "no arguments lists everything: {r}");
 
     for (what, args) in [
-        ("an extra key beside a filter", json!({"repo": REPO, "pr": SINGLE, "state": "open"})),
+        (
+            "an extra key beside a filter",
+            json!({"repo": REPO, "pr": SINGLE, "state": "open"}),
+        ),
         ("an unknown key alone", json!({"limit": 5})),
         ("an include_draft key", json!({"include_draft": true})),
     ] {
@@ -1622,5 +1913,9 @@ async fn the_list_holds_the_last_seven_days() {
         .map(|d| d["id"].as_str().unwrap())
         .collect();
     let recent_id = format!("{:0<22}", "sixdaysold");
-    assert_eq!(ids, vec![recent_id.as_str()], "only the six-day-old one: {r}");
+    assert_eq!(
+        ids,
+        vec![recent_id.as_str()],
+        "only the six-day-old one: {r}"
+    );
 }

@@ -91,7 +91,10 @@ pub enum AutoAnswerResult {
     /// `auto_answer` refused it; nothing changed (job 7a records the skip).
     Skipped(AutoSkip),
     /// A person answered first.
-    AnsweredElsewhere { by: AnsweredBy, answer: Answer },
+    AnsweredElsewhere {
+        by: AnsweredBy,
+        answer: Answer,
+    },
     /// Not `open` (a `left` decision is never auto-posted), or unknown.
     NotOpen,
     Stale,
@@ -365,6 +368,8 @@ impl DecisionStore {
 
     /// Record a validated proposal: `open`, or `left` for `skip`, with a new
     /// id, nonce and `offered_at_ms`.
+    // `apply`'s closure hands the whole outcome back on both arms.
+    #[allow(clippy::result_large_err)]
     pub fn propose(&self, new: NewDecision) -> Result<PerriDecision, ProposeError> {
         let offered_at_ms = self.offer_stamp(None);
         self.apply(
@@ -523,6 +528,8 @@ impl DecisionStore {
     }
 
     /// The engine ends a `posting` decision (from `posting` only).
+    // `apply`'s closure hands the whole outcome back on both arms.
+    #[allow(clippy::result_large_err)]
     pub fn finish(&self, id: &str, how: Finish) -> Result<PerriDecision, TransitionError> {
         let host = self.host.clone();
         let previous = self.get(id).map(|d| d.offered_at_ms);
@@ -561,8 +568,10 @@ impl DecisionStore {
                             posted_digests: digests,
                             per_pr,
                         };
-                        let transient =
-                            matches!(reason, NotPosted::GithubUnreachable | NotPosted::RateLimited);
+                        let transient = matches!(
+                            reason,
+                            NotPosted::GithubUnreachable | NotPosted::RateLimited
+                        );
                         if transient && outcome.review_ids.is_empty() {
                             reoffer(d, stamp);
                         } else {
@@ -599,9 +608,7 @@ impl DecisionStore {
                 if !matches!(d.state, DecisionState::Open | DecisionState::Left) {
                     return Err(Err(TransitionError::WrongState(d.state)));
                 }
-                d.state = DecisionState::Stale;
-                d.stale_reason = Some(reason);
-                d.ended_at = Some(Utc::now());
+                mark_stale(d, reason, Utc::now());
                 Ok(Ok(()))
             },
             || Err(TransitionError::SaveFailed),
@@ -651,12 +658,12 @@ impl DecisionStore {
                 let now = Utc::now();
                 let mut n = 0;
                 for (id, reason) in &reasons {
-                    if let Some(d) = records.iter_mut().find(|d| d.id == *id).filter(|d| {
-                        matches!(d.state, DecisionState::Open | DecisionState::Left)
-                    }) {
-                        d.state = DecisionState::Stale;
-                        d.stale_reason = Some(*reason);
-                        d.ended_at = Some(now);
+                    if let Some(d) = records
+                        .iter_mut()
+                        .find(|d| d.id == *id)
+                        .filter(|d| matches!(d.state, DecisionState::Open | DecisionState::Left))
+                    {
+                        mark_stale(d, *reason, now);
                         n += 1;
                     }
                 }
@@ -707,6 +714,12 @@ fn reoffer(d: &mut PerriDecision, stamp: i64) {
     d.offered_at_ms = stamp;
 }
 
+fn mark_stale(d: &mut PerriDecision, reason: StaleReason, now: DateTime<Utc>) {
+    d.state = DecisionState::Stale;
+    d.stale_reason = Some(reason);
+    d.ended_at = Some(now);
+}
+
 fn end_on_github(d: &mut PerriDecision, host: &str, answer: Answer, now: DateTime<Utc>) {
     d.state = DecisionState::AnsweredOnGithub;
     d.answered = Some(Answered {
@@ -742,10 +755,7 @@ fn prune(records: &mut Vec<PerriDecision>, now: DateTime<Utc>) {
     let cutoff = now - Duration::days(PRUNE_AFTER_DAYS);
     records.retain(|d| !d.state.is_ended() || d.ended_at.unwrap_or(d.created_at) >= cutoff);
     while records.len() > MAX_RECORDS {
-        let at = records
-            .iter()
-            .position(|d| d.state.is_ended())
-            .unwrap_or(0);
+        let at = records.iter().position(|d| d.state.is_ended()).unwrap_or(0);
         records.remove(at);
     }
 }

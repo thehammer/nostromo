@@ -3340,10 +3340,7 @@ impl SessionManager {
     }
 
     /// Wire Perri's review decisions (advertised as `perri_decisions_v1`).
-    pub fn configure_perri_decisions(
-        &mut self,
-        engine: Arc<crate::data::perri_decisions::Engine>,
-    ) {
+    pub fn configure_perri_decisions(&mut self, engine: Arc<crate::data::perri_decisions::Engine>) {
         self.perri_decisions = Some(engine);
     }
 
