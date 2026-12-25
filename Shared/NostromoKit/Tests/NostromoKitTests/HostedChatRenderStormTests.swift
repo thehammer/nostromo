@@ -1120,6 +1120,50 @@ final class HostedChatRenderStormTests: XCTestCase {
         XCTAssertEqual(rig.store.layoutBuildCount, builds + 2, "one build per publish")
     }
 
+    /// Yields until `condition` holds or `maxHops` hops passed (a bound, not a timeout): the main actor
+    /// runs the detached build's delivery in between. No sleep and no clock.
+    private func spin(maxHops: Int = 300_000, until condition: () -> Bool) async -> Bool {
+        var hops = 0
+        while !condition(), hops < maxHops {
+            await Task.yield()
+            hops += 1
+        }
+        return condition()
+    }
+
+    func testWithTheDefaultDetachedExecutorABurstPublishesTurnsAndALayoutEqualToAFreshBuild() async {
+        // The app's executor (`.background`), not the inline one the other tests use.
+        let rig = makeRig(layoutExecutor: .background)
+        rig.store.open()
+        await deliver(snapshot(["t1"]), rig)
+        let firstBurst = burst()
+        let secondBurst = burst(of: "t3", prefix: "c")
+        let expected = await referenceTurns(snapshotIds: ["t1"], frames: firstBurst + secondBurst)
+        var publishes = 0
+        var incoherent = 0
+        let watch = rig.store.$turns.dropFirst().sink { new in
+            publishes += 1
+            if rig.store.layout.turns.map(\.turn) != new { incoherent += 1 }
+        }
+        defer { watch.cancel() }
+
+        for frame in firstBurst { await deliver(frame, rig) }
+        XCTAssertEqual(publishes, 0, "nothing while the window is open")
+        rig.scheduler.fire(delay: window)
+        let firstShown = await spin { rig.store.turns.count == 2 && rig.store.turns.last?.isComplete == true }
+        XCTAssertTrue(firstShown, "the detached build was delivered back on the main actor")
+        XCTAssertEqual(publishes, 1, "one publish for the whole burst")
+        XCTAssertEqual(rig.store.layout.turns, freshLayoutTurns(rig.store))
+
+        for frame in secondBurst { await deliver(frame, rig) }
+        rig.scheduler.fire(delay: window)
+        let allShown = await spin { rig.store.turns == expected }
+        XCTAssertTrue(allShown, "the published turns equal the one-frame-at-a-time reference")
+        XCTAssertEqual(publishes, 2, "at most one publish per window")
+        XCTAssertEqual(incoherent, 0, "turns and layout are published together")
+        XCTAssertEqual(rig.store.layout.turns, freshLayoutTurns(rig.store))
+    }
+
     func testTheLayoutIsAStoredValueSoReadingItNeverBuilds() async {
         let rig = await fiveTurnRig()
         let builds = rig.store.layoutBuildCount
