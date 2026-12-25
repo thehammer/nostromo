@@ -1,0 +1,176 @@
+//! The daemon's Lambert background work: a warm-up, the status sync and the
+//! pull-request refresher. Each only schedules calls into the engine and the
+//! caches; no Lambert rule lives here.
+//!
+//! Logs carry counts and error text only: never a PR url, a PR title or a node
+//! title.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use lambert_core::clock::SystemClock;
+use lambert_core::engine::{Engine, EngineConfig, EngineError};
+use tokio::sync::watch;
+use tokio::time::{interval_at, Instant, MissedTickBehavior};
+use tracing::{info, warn};
+
+use super::{ApiFactory, Availability, LambertHost};
+use crate::config::Config;
+use crate::data::github_client::{GithubClient, GITHUB_API_BASE};
+use crate::data::pr_states::PrStateCache;
+use crate::mother::history::JobHistory;
+use crate::mother::plan_fingerprint::FingerprintCache;
+use crate::mother::plan_sources::PlanSourceLedger;
+use crate::mother::MotherJob;
+
+/// How often every node's status is recomputed from the jobs and written back.
+pub const SYNC_EVERY: Duration = Duration::from_secs(60);
+/// When the pull-request refresher first runs after start.
+pub const PR_FIRST_RUN: Duration = Duration::from_secs(30);
+/// How often it runs after that.
+pub const PR_EVERY: Duration = Duration::from_secs(10 * 60);
+/// Longest one refresh may take.
+pub const PR_TIMEOUT: Duration = Duration::from_secs(60);
+/// Most pull requests fetched per refresh.
+const PR_BUDGET: usize = 50;
+
+/// Builds the host for this daemon from its config. `ledger` is the enqueue
+/// ledger (`state.plan_sources`). Fails only when the engine cannot open.
+pub fn build_host(
+    config: &Config,
+    ledger: Option<Arc<PlanSourceLedger>>,
+) -> Result<LambertHost, EngineError> {
+    let root = config.lambert_root();
+    let state_dir = crate::mcp::views::config::nostromo_dir().join("lambert");
+    let engine = Engine::open(EngineConfig {
+        root: root.clone(),
+        state_dir: state_dir.clone(),
+        clock: Arc::new(SystemClock),
+        settings: config.lambert_settings(),
+    })?;
+    let uplink_url = config.uplink.as_ref().map_or("", |u| u.url.as_str());
+    let availability =
+        Availability::resolve(config.resolved_mode(), uplink_url, &root, engine.has_tree());
+    let token_path = config.github_token_path.clone();
+    let api: ApiFactory = Arc::new(move || {
+        let c = GithubClient::new(token_path.as_deref()).ok()?;
+        Some(crate::data::authored_prs::github::Api::new(
+            c.http.clone(),
+            c.token().to_owned(),
+            GITHUB_API_BASE.to_owned(),
+        ))
+    });
+    Ok(LambertHost::new(
+        engine,
+        availability,
+        JobHistory::new(crate::mother::mother_root()),
+        FingerprintCache::default(),
+        ledger,
+        PrStateCache::open(state_dir),
+        Some(api),
+        Arc::new(|| crate::approvals::guard::process_snapshot().ok()),
+    ))
+}
+
+/// Starts the background work when this host serves the tree; otherwise does
+/// nothing. Runs left `running` by a previous process are failed first.
+pub fn start(host: Arc<LambertHost>, live: watch::Receiver<Vec<MotherJob>>) {
+    if host.check().is_err() {
+        return;
+    }
+    let now = host.engine.clock().now();
+    match host.engine.runs().fail_leftovers("daemon_restarted", now) {
+        Ok(0) => {}
+        Ok(n) => info!(runs = n, "failed runs left running by the previous daemon"),
+        Err(e) => warn!(error = %e, "could not fail leftover runs"),
+    }
+    spawn_background(host, live);
+}
+
+/// The warm-up, the sync tick and the PR refresher, each on its own task.
+pub fn spawn_background(host: Arc<LambertHost>, live: watch::Receiver<Vec<MotherJob>>) {
+    {
+        let (host, live) = (Arc::clone(&host), live.clone());
+        tokio::spawn(async move {
+            let jobs = live.borrow().clone();
+            if let Err(e) = tokio::task::spawn_blocking(move || host.warm(&jobs)).await {
+                warn!(error = %e, "plan tree warm-up task failed");
+            }
+        });
+    }
+    {
+        let (host, live) = (Arc::clone(&host), live.clone());
+        tokio::spawn(async move {
+            let mut tick = interval_at(Instant::now() + SYNC_EVERY, SYNC_EVERY);
+            tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                match read_open_prs(&host, &live).await {
+                    Ok(urls) => info!(open_prs = urls.len(), "plan tree status sync"),
+                    Err(e) => warn!(error = %e, "plan tree status sync failed"),
+                }
+            }
+        });
+    }
+    tokio::spawn(async move {
+        let mut tick = interval_at(Instant::now() + PR_FIRST_RUN, PR_EVERY);
+        tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            refresh_prs(&host, &live).await;
+        }
+    });
+}
+
+/// One read of the tree on a blocking thread; the open PR urls it found.
+async fn read_open_prs(
+    host: &Arc<LambertHost>,
+    live: &watch::Receiver<Vec<MotherJob>>,
+) -> Result<Vec<String>, String> {
+    let jobs = live.borrow().clone();
+    let host = Arc::clone(host);
+    tokio::task::spawn_blocking(move || {
+        host.engine
+            .read_view(&host.sources(&jobs))
+            .map(|v| v.open_pr_urls())
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+async fn refresh_prs(host: &Arc<LambertHost>, live: &watch::Receiver<Vec<MotherJob>>) {
+    let Some(factory) = host.api.as_ref() else {
+        return;
+    };
+    let Some(api) = factory() else {
+        warn!("pull-request refresh skipped: no GitHub token");
+        return;
+    };
+    let urls = match read_open_prs(host, live).await {
+        Ok(u) => u,
+        Err(e) => {
+            warn!(error = %e, "pull-request refresh could not read the tree");
+            return;
+        }
+    };
+    let stale = host.prs.stale(&urls, host.engine.clock().now());
+    if stale.is_empty() {
+        return;
+    }
+    match tokio::time::timeout(PR_TIMEOUT, host.prs.refresh(&api, &stale, PR_BUDGET)).await {
+        Ok(report) if report.rate_limited => {
+            warn!(
+                fetched = report.fetched,
+                "pull-request refresh rate limited"
+            )
+        }
+        Ok(report) if report.fetched < stale.len() => warn!(
+            fetched = report.fetched,
+            wanted = stale.len(),
+            "pull-request refresh incomplete; retrying next interval"
+        ),
+        Ok(report) => info!(fetched = report.fetched, "pull-request states refreshed"),
+        Err(_) => warn!("pull-request refresh timed out"),
+    }
+}

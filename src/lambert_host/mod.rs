@@ -27,6 +27,7 @@
 pub mod caller;
 pub mod cli;
 pub mod sources;
+pub mod tasks;
 
 use std::path::Path;
 use std::sync::Arc;
