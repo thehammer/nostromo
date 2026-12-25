@@ -120,7 +120,7 @@ A Mother job's own session may read the tree and never write it. The daemon deci
 ## State under `~/.nostromo/lambert/`
 
 `history.jsonl` (tool writes), `pr-states.json` (cached PR states), `job-plan-sources.jsonl`, `derived-status.json`,
-`runs/<run_id>.json` and `backfills/<id>/`. None of these is a record for anything a node file says; deleting them loses
+`runs/<run_id>.json`, `events/`, `summaries/` and `backfills/<id>/`. None of these is a record for anything a node file says; deleting them loses
 caches and history, never plan content.
 
 ## Configuration
@@ -182,7 +182,33 @@ because Teri's briefing is a bash script that cannot call MCP.
 The undo data is written before the first file changes, under `~/.nostromo/lambert/backfills/<id>/`. Never run apply
 on real files without the L13 procedure.
 
-## Until the rest lands
+## The framer
 
-- `lambert.frame` and `lambert.summarize_lineage` need the host's framer and answer
-  `{ "error": "not_supported", "detail": "lands with NF2" }` until NF2 lands.
+`lambert.frame { node_id, depth? }` turns a node into a tree of goals and tasks. It returns `{ run_id, state: "running" }` at
+once and the run goes on in the daemon. By default a run **proposes and writes nothing**; `lambert.frame { node_id,
+apply: "<run_id>" }` then writes exactly that proposal (`apply_immediately: true` starts a run that applies its own proposal when it ends). When the run ends,
+the session that started it gets one notice (`lambert-frame:<session>#<run_id>`) saying the state and how many
+questions it left; read the result with `lambert.get { node_id, include_context: true }`. `frame` is a write, so a
+Mother worker is refused (`not_permitted`) and no run record is made.
+
+Every framer step is one headless `claude -p` call that runs in the lambert root. It sees the prompt Lambert gives it
+and may use **Read, Grep and Glob only**: no MCP servers (`--strict-mcp-config`), no Bash, no network, no write tool.
+`NOSTROMO_LAMBERT_FRAMER=1` is set in its environment so Nostromo's own hooks can tell it from a person's session.
+Nostromo holds no framer rule: the prompts, the loop, the caps and the proposal are `lambert-core`'s.
+
+Caps, from `[lambert]` (see Configuration): `framer_model`, `framer_step_budget_usd` (one step; the default is $2),
+`framer_run_budget_usd` (the whole run; $25), `framer_parallel_steps` (3) and `framer_context_threshold_tokens`
+(80,000: past it the framer starts a fresh session with a lineage summary). A run that passes its budget ends `failed`
+with `budget_exhausted`. Expect **$10 to $25** for a mid-sized PRD at the default caps.
+
+Run records are `~/.nostromo/lambert/runs/<run_id>.json` (state, proposal, cost, questions); the event log the framer
+writes, and the lineage summaries, are under `~/.nostromo/lambert/events/` and `summaries/`.
+
+`lambert.summarize_lineage { node_id, through_event? }` compresses a node's lineage events into one summary (a CLI call
+with the step budget) and appends a `LineageSummaryCreated` event. Asking again for the same range returns the stored
+summary and starts nothing. Its errors are `not_found`, `no_lineage`, `store_unavailable`, `budget_exhausted` and
+`summarize_failed`.
+
+**No `claude` CLI.** When the daemon cannot find the CLI it logs one warning at start and carries on. `lambert.frame`
+(after its availability and worker checks) and `lambert.summarize_lineage` then answer `not_supported`; every other
+tool is unaffected.

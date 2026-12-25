@@ -1371,6 +1371,12 @@ async fn main() -> Result<()> {
             ));
             match nostromo::lambert_host::tasks::build_host(&config, state.plan_sources.clone()) {
                 Ok(host) => {
+                    let host = host.with_claude(
+                        nostromo::lambert_host::runner::ProcessRunner::new(),
+                        Arc::new(nostromo::lambert_host::notifier::ManagerNoticePort::new(
+                            &session_mgr,
+                        )),
+                    );
                     let host = Arc::new(host);
                     state.lambert = Some(Arc::clone(&host));
                     nostromo::lambert_host::tasks::start(host, state.mother_jobs_rx.clone());

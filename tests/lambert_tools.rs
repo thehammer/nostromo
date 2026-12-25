@@ -25,7 +25,8 @@
 //! * NS3-7  A session a network peer is steering is offered no `lambert.*` tool
 //!   and is refused every one.
 //! * NS3-8  `lambert.frame` and `lambert.summarize_lineage` answer
-//!   `not_supported` ("lands with NF2") after their checks.
+//!   `not_supported` after their checks when the host has no framer (no
+//!   `claude` CLI); `tests/lambert_framer_host.rs` covers them live.
 //!
 //! A tool's answer, success or failure, is the JSON text of the single content
 //! item of a `ToolResult::Ok`; a failure is an object with an `error` code.
@@ -1221,12 +1222,8 @@ async fn the_refusal_to_a_network_driven_session_does_not_depend_on_the_host() {
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
-// NS3-8  frame and summarize_lineage: not yet
+// NS3-8  frame and summarize_lineage: a host with no framer
 // ═════════════════════════════════════════════════════════════════════════════
-
-fn not_supported() -> Value {
-    json!({"error": "not_supported", "detail": "lands with NF2"})
-}
 
 #[tokio::test]
 async fn frame_and_summarize_lineage_say_not_supported_for_an_ordinary_caller() {
@@ -1237,8 +1234,8 @@ async fn frame_and_summarize_lineage_say_not_supported_for_an_ordinary_caller() 
         .call("lambert.summarize_lineage", json!({"node_id": "demo"}))
         .await;
 
-    assert_eq!(frame, not_supported());
-    assert_eq!(summary, not_supported());
+    assert_error(&frame, "not_supported");
+    assert_error(&summary, "not_supported");
 }
 
 #[tokio::test]
@@ -1258,7 +1255,7 @@ async fn summarize_lineage_is_a_read_so_a_workers_session_gets_not_supported() {
         .call("lambert.summarize_lineage", json!({"node_id": "demo"}))
         .await;
 
-    assert_eq!(answer, not_supported());
+    assert_error(&answer, "not_supported");
 }
 
 #[tokio::test]

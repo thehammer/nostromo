@@ -2013,8 +2013,7 @@ near match), `duplicate_node_id` (with `paths`), `write_conflict` (a file change
 | `lambert.session_log` | no | `{ session_id, event_types?, from_index? }` | Events of one session's log: `{ session_id, event_count, events }`. `session_not_found`, `store_unavailable`. |
 | `lambert.summarize_lineage` | no | `{ node_id, through_event? }` | Summarizes a node's lineage up to an event. Asynchronous. |
 
-**Pending.** `lambert.frame` and `lambert.summarize_lineage` need the host's framer (NF2): after the availability check
-(and, for `frame`, the write guard) they answer `{ "error": "not_supported", "detail": "lands with NF2" }`. The other
-write tools (`node_create`, `node_update`, `node_link`, `node_unlink`, `resolve`, `backfill`) are live in the pinned
-`lambert-core`. `lambert.backfill` with no `undo` first refreshes, from GitHub and within 30 seconds, the stale pull
+**Framer tools.** `lambert.frame` and `lambert.summarize_lineage` need the host's framer, which runs the `claude` CLI
+(see [lambert.md](../lambert.md#the-framer)). With no CLI on the host they answer `not_supported` (`frame` after its
+availability and write checks). `lambert.backfill` with no `undo` first refreshes, from GitHub and within 30 seconds, the stale pull
 request states of the jobs that reach proposals, and carries on from the cache on a failure or timeout.
