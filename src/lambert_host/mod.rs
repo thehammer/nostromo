@@ -14,7 +14,155 @@
 //! `Cargo.toml` to the full SHA of a commit on lambert `main`, then refresh
 //! `Cargo.lock` (`rwx sandbox exec -- cargo update -p lambert-core`).
 //!
+//! * [`caller`]: who may write the tree. A Mother worker may not (B6).
 //! * [`sources`]: [`sources::NostromoSources`], the adapter that implements
 //!   the crate's `LinkSources` trait over Nostromo's Mother and GitHub facts.
+//! * [`LambertHost`] (here): the engine plus the caches the adapter reads, the
+//!   availability answer (B7) and the process table the write guard consults.
+//!
+//! **Threading.** The engine does synchronous file I/O (scan, front-matter
+//! write-back, its own state files). Async callers must run engine calls,
+//! [`LambertHost::warm`] included, under `tokio::task::spawn_blocking`.
 
+pub mod caller;
 pub mod sources;
+
+use std::path::Path;
+use std::sync::Arc;
+
+use lambert_core::engine::Engine;
+use serde_json::{json, Value};
+
+use crate::config::DaemonMode;
+use crate::data::authored_prs::github::Api;
+use crate::data::pr_states::PrStateCache;
+use crate::env_access::broker::ProcessSource;
+use crate::mother::history::JobHistory;
+use crate::mother::plan_fingerprint::FingerprintCache;
+use crate::mother::plan_sources::PlanSourceLedger;
+use crate::mother::MotherJob;
+use crate::terminal::offers::OfferCaller;
+
+use sources::NostromoSources;
+
+/// Builds a GitHub client for refreshing pull-request states, or `None` when
+/// there is no token.
+pub type ApiFactory = Arc<dyn Fn() -> Option<Api> + Send + Sync>;
+
+/// Whether this daemon serves the tree (B7): only the primary does, and only
+/// when the lambert root has a place for root nodes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Availability {
+    Available,
+    /// Every `lambert.*` tool answers `not_on_this_host` with this detail.
+    NotOnThisHost {
+        detail: String,
+    },
+}
+
+impl Availability {
+    /// `uplink_url` is `[uplink] url`, the primary's address on a satellite.
+    pub fn resolve(mode: DaemonMode, uplink_url: &str, root: &Path, has_tree: bool) -> Self {
+        match mode {
+            DaemonMode::Satellite => Self::NotOnThisHost {
+                detail: format!(
+                    "the plan tree lives on {}",
+                    uplink_host(uplink_url).unwrap_or("the primary")
+                ),
+            },
+            DaemonMode::Primary if !has_tree => Self::NotOnThisHost {
+                detail: format!(
+                    "no docs/prds or .claude/prds under {}; set [lambert] root",
+                    root.display()
+                ),
+            },
+            DaemonMode::Primary => Self::Available,
+        }
+    }
+}
+
+/// The host part of `ws://<host>[:port][/path]`, if there is one.
+fn uplink_host(url: &str) -> Option<&str> {
+    let (_, rest) = url.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let authority = authority.rsplit_once('@').map_or(authority, |(_, a)| a);
+    let host = match authority.strip_prefix('[') {
+        // `[::1]:47101`
+        Some(v6) => v6.split_once(']')?.0,
+        None => authority.split(':').next()?,
+    };
+    (!host.is_empty() && !host.contains(char::is_whitespace)).then_some(host)
+}
+
+/// The engine and everything the host side feeds it.
+pub struct LambertHost {
+    pub engine: Engine,
+    pub availability: Availability,
+    pub jobs: JobHistory,
+    pub fingerprints: FingerprintCache,
+    pub ledger: Option<Arc<PlanSourceLedger>>,
+    pub prs: PrStateCache,
+    pub api: Option<ApiFactory>,
+    pub processes: ProcessSource,
+}
+
+impl LambertHost {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        engine: Engine,
+        availability: Availability,
+        jobs: JobHistory,
+        fingerprints: FingerprintCache,
+        ledger: Option<Arc<PlanSourceLedger>>,
+        prs: PrStateCache,
+        api: Option<ApiFactory>,
+        processes: ProcessSource,
+    ) -> Self {
+        Self {
+            engine,
+            availability,
+            jobs,
+            fingerprints,
+            ledger,
+            prs,
+            api,
+            processes,
+        }
+    }
+
+    /// `Ok` when this host serves the tree; otherwise the
+    /// `{ "error": "not_on_this_host", "detail" }` answer every tool gives.
+    pub fn check(&self) -> Result<(), Value> {
+        match &self.availability {
+            Availability::Available => Ok(()),
+            Availability::NotOnThisHost { detail } => {
+                Err(json!({ "error": "not_on_this_host", "detail": detail }))
+            }
+        }
+    }
+
+    /// Refuses a Mother worker's write; see [`caller::require_write`].
+    pub fn require_write(&self, caller: &OfferCaller) -> Result<(), Value> {
+        caller::require_write(&self.processes, caller)
+    }
+
+    /// The adapter over every job Mother holds, with `live` (the freshest
+    /// feed) winning by id.
+    pub fn sources(&self, live: &[MotherJob]) -> NostromoSources<'_> {
+        NostromoSources::build(
+            &self.jobs.all(),
+            live,
+            self.ledger.as_deref(),
+            &self.fingerprints,
+            &self.prs,
+        )
+    }
+
+    /// One full read of the tree, so the first tool call does not fingerprint
+    /// every plan copy. A failure is logged: the next real call will meet it.
+    pub fn warm(&self, live: &[MotherJob]) {
+        if let Err(e) = self.engine.read_view(&self.sources(live)) {
+            tracing::warn!(error = %e, "could not warm the plan tree");
+        }
+    }
+}

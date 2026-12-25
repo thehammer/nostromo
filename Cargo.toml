@@ -102,7 +102,7 @@ jonesy-github = { git = "https://github.com/thehammer/jonesy", rev = "8725770685
 
 # Lambert: the plan tree. Its engine and tool operations run the `lambert.*` tools
 # (src/lambert_host, src/mcp/tools/lambert_*).
-lambert-core = { git = "https://github.com/thehammer/lambert", rev = "3562016dcb1d99397bdcdcd17c19c6389f3283c1" }
+lambert-core = { git = "https://github.com/thehammer/lambert", rev = "3ebf9bd3d81d297d0b70e8606b1bcc22d813a2d3" }
 chrono-tz = "0.10"
 notify = "6"
 clap = { version = "4", features = ["derive"] }
