@@ -7,8 +7,8 @@
 //! `mother-run-job` process anywhere above it is a worker.
 //!
 //! The guard fails closed: an unknown pid, an unreadable process table, a pid
-//! the table does not list and an ancestry too deep to walk all refuse the
-//! write. Reads are never gated here; only write calls (and `lambert.frame`,
+//! the table does not list and an ancestry that cannot be walked to the
+//! top all refuse the write. Reads are never gated here; only write calls (and `lambert.frame`,
 //! which counts as one) go through [`require_write`].
 
 use std::path::Path;
@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 
 use crate::approvals::guard::ProcessTable;
 use crate::env_access::broker::ProcessSource;
-use crate::env_access::launcher::{ancestry, MAX_ANCESTORS};
+use crate::env_access::launcher::ancestry;
 use crate::terminal::offers::OfferCaller;
 
 /// The launcher every Mother worker runs under.
@@ -54,24 +54,21 @@ pub fn require_write(processes: &ProcessSource, caller: &OfferCaller) -> Result<
             "a Mother job's own session may read the plan tree but not write to it",
         ));
     }
-    if ancestry_is_truncated(&table, pid) {
+    if ancestry_is_incomplete(&table, pid) {
         return Err(not_permitted(
-            "caller unknown: its process ancestry is too deep to check",
+            "caller unknown: its process ancestry is too deep or incomplete to check",
         ));
     }
     Ok(())
 }
 
-/// Did [`ancestry`] stop at its depth limit with parents still above?
-/// Then a launcher further up could not have been seen.
-fn ancestry_is_truncated(table: &ProcessTable, pid: u32) -> bool {
-    let chain = ancestry(table, pid);
-    chain.len() > MAX_ANCESTORS
-        && chain.last().is_some_and(|(last, _)| {
-            table
-                .iter()
-                .any(|(p, ppid, _)| p == last && *ppid > 1 && !chain.iter().any(|(c, _)| c == ppid))
-        })
+/// Did the walk end anywhere but at pid 1 (or 0)? Then a launcher further up
+/// could not have been seen: the depth limit, a parent the table lacks, or a
+/// loop. All of them refuse.
+fn ancestry_is_incomplete(table: &ProcessTable, pid: u32) -> bool {
+    ancestry(table, pid)
+        .last()
+        .is_some_and(|(last, _)| table.iter().any(|(p, ppid, _)| p == last && *ppid > 1))
 }
 
 fn not_permitted(detail: &str) -> Value {

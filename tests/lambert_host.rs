@@ -400,6 +400,21 @@ fn an_ancestry_too_deep_to_walk_fails_closed() {
 }
 
 #[test]
+fn an_ancestry_with_a_missing_parent_fails_closed() {
+    // pid 300's parent (250) is not in the table: whatever sits above it
+    // cannot be seen, so the caller may not write.
+    let rows = table(&[
+        (1, 0, "/sbin/launchd"),
+        (100, 1, "-zsh"),
+        (300, 250, "bash"),
+    ]);
+
+    let err = require_write(&source_of(rows), &caller(300)).unwrap_err();
+
+    assert!(not_permitted(&err).contains("incomplete"), "{err}");
+}
+
+#[test]
 fn the_process_table_is_read_fresh_for_every_call() {
     let current: Arc<Mutex<Option<ProcessTable>>> = Arc::new(Mutex::new(Some(interactive())));
     let reads = Arc::new(AtomicUsize::new(0));
