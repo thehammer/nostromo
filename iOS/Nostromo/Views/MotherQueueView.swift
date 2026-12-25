@@ -105,11 +105,7 @@ struct MotherQueueView: View {
     private func relativeTimestamp(for job: MotherJob) -> String? {
         let ts = job.finishedAt ?? job.startedAt ?? job.createdAt
         guard let ts else { return nil }
-        let fmtFrac  = ISO8601DateFormatter()
-        fmtFrac.formatOptions  = [.withInternetDateTime, .withFractionalSeconds]
-        let fmtBasic = ISO8601DateFormatter()
-        fmtBasic.formatOptions = [.withInternetDateTime]
-        guard let date = fmtFrac.date(from: ts) ?? fmtBasic.date(from: ts) else { return nil }
+        guard let date = ISO8601Timestamp.parse(ts) else { return nil }
         let formatter = RelativeDateTimeFormatter()
         formatter.unitsStyle = .abbreviated
         return formatter.localizedString(for: date, relativeTo: Date())
