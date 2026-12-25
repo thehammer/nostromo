@@ -500,13 +500,26 @@ fn a_satellite_over_a_secure_uplink_names_the_host_without_scheme_or_port() {
 }
 
 #[test]
-fn a_satellite_never_serves_the_tree_even_when_one_is_on_disk() {
+fn a_satellite_with_a_local_tree_is_available() {
     assert_eq!(
         Availability::resolve(
             DaemonMode::Satellite,
             "ws://mac-studio.local:47101",
             Path::new("/repos/plans"),
             true,
+        ),
+        Availability::Available
+    );
+}
+
+#[test]
+fn a_satellite_without_a_local_tree_names_the_uplink_host() {
+    assert_eq!(
+        Availability::resolve(
+            DaemonMode::Satellite,
+            "ws://mac-studio.local:47101",
+            Path::new("/repos/plans"),
+            false,
         ),
         not_on_this_host("the plan tree lives on mac-studio.local")
     );
@@ -516,7 +529,7 @@ fn a_satellite_never_serves_the_tree_even_when_one_is_on_disk() {
 fn a_satellite_with_no_usable_uplink_says_the_tree_lives_on_the_primary() {
     for url in ["", "not a url"] {
         assert_eq!(
-            Availability::resolve(DaemonMode::Satellite, url, Path::new("/repos/plans"), true),
+            Availability::resolve(DaemonMode::Satellite, url, Path::new("/repos/plans"), false),
             not_on_this_host("the plan tree lives on the primary"),
             "uplink url {url:?}"
         );
