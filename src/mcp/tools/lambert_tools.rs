@@ -182,7 +182,7 @@ async fn refresh_backfill_prs(host: &Arc<LambertHost>, live: &[crate::mother::Mo
 }
 
 /// Who is calling: the agent's name, else the session tag, else "unknown".
-async fn caller_name(state: &McpSharedState, pty_id: Option<&str>) -> String {
+pub(super) async fn caller_name(state: &McpSharedState, pty_id: Option<&str>) -> String {
     match crate::mcp::tool_policy::resolve_agent_name(state, pty_id).await {
         Some(agent) => agent,
         None => pty_id
