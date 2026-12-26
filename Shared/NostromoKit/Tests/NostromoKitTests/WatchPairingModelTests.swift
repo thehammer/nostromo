@@ -1,0 +1,353 @@
+// NostromoKit — WatchPairingModelTests.swift
+//
+// The watch's side of pairing through the iPhone. What these guard:
+//   * a good answer stores exactly {device id, token, primary name} and the watch is paired; the
+//     primary's addresses and port are not kept (the watch never connects);
+//   * the request is exactly `pairRequest` (the allowed headers, `{code, name}`, no Authorization);
+//   * every refusal is said in words, and nothing is stored;
+//   * an unreachable iPhone is said so and nothing is sent;
+//   * the typed path shows the primary's key first and sends NO code until the person confirms;
+//   * a code the phone sent that has already expired is dropped unsent;
+//   * "removed" deletes the credential;
+//   * the credential lives only in a this-device-only Keychain item and never prints its token.
+
+import XCTest
+import Security
+@testable import NostromoKit
+
+private final class FakeWatchRelay: WatchRelaying {
+    var isReachable = true
+    var sendResult: Result<WatchRelayResponse, WatchRelayFailure> = .failure(.unreachable)
+    var probeResult: Result<String, WatchRelayFailure> = .success("4F2A 91C3 7B10 E5D2")
+    private(set) var sent: [WatchRelayRequest] = []
+    private(set) var probes = 0
+
+    func send(_ request: WatchRelayRequest) async -> Result<WatchRelayResponse, WatchRelayFailure> {
+        sent.append(request)
+        return sendResult
+    }
+
+    func probeServerKey() async -> Result<String, WatchRelayFailure> {
+        probes += 1
+        return probeResult
+    }
+}
+
+private final class MemoryWatchStore: WatchCredentialStoring {
+    var credential: WatchCredential?
+    private(set) var saves: [WatchCredential] = []
+    private(set) var clears = 0
+
+    init(_ credential: WatchCredential? = nil) { self.credential = credential }
+
+    func load() -> WatchCredential? { credential }
+    func save(_ credential: WatchCredential) throws { saves.append(credential); self.credential = credential }
+    func clear() { clears += 1; credential = nil }
+}
+
+@MainActor
+final class WatchPairingModelTests: XCTestCase {
+
+    private let nowMs: UInt64 = 1_733_400_000_000
+
+    private struct Rig {
+        let relay: FakeWatchRelay
+        let store: MemoryWatchStore
+        let model: WatchPairingModel
+    }
+
+    private func makeRig(stored: WatchCredential? = nil) -> Rig {
+        let relay = FakeWatchRelay()
+        let store = MemoryWatchStore(stored)
+        let now = nowMs
+        let model = WatchPairingModel(relay: relay, store: store, nowMs: { now })
+        return Rig(relay: relay, store: store, model: model)
+    }
+
+    private func goldenPairBody(from filePath: String = #filePath) throws -> Data {
+        var url = URL(fileURLWithPath: filePath)
+        for _ in 0..<5 { url.deleteLastPathComponent() }
+        url = url.appendingPathComponent("tests/fixtures/watch/http-pair-response.json")
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            XCTFail("fixture not found at \(url.path)")
+            throw ActFixtureError.missing
+        }
+        return try Data(contentsOf: url)
+    }
+
+    private func answer(_ rig: Rig, status: Int, body: Data = Data()) {
+        rig.relay.sendResult = .success(WatchRelayResponse(status: status, body: body))
+    }
+
+    private func assertNothingStored(_ rig: Rig, file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertTrue(rig.store.saves.isEmpty, "nothing is stored", file: file, line: line)
+        XCTAssertNil(rig.store.load(), file: file, line: line)
+    }
+
+    // MARK: - The request
+
+    func testThePairRequestIsThePhonesOneAllowedRequestWithTheCodeAndTheWatchsName() throws {
+        let request = WatchPairingModel.pairRequest(code: "483920")
+
+        XCTAssertEqual(request.method, "POST")
+        XCTAssertEqual(request.path, "/v1/watch/pair")
+        XCTAssertEqual(request.headers, ["Content-Type": "application/json", "Accept": "application/json"])
+        let body = try XCTUnwrap(JSONSerialization.jsonObject(with: request.body) as? [String: Any])
+        XCTAssertEqual(Set(body.keys), ["code", "name"])
+        XCTAssertEqual(body["code"] as? String, "483920")
+        XCTAssertEqual(body["name"] as? String, "Apple Watch")
+        XCTAssertNoThrow(try WatchRelay.validate(request), "the phone would relay it")
+    }
+
+    // MARK: - A good answer
+
+    func testAGoodAnswerStoresTheDeviceIdTheTokenAndThePrimarysNameAndPairsTheWatch() async throws {
+        let rig = makeRig()
+        answer(rig, status: 200, body: try goldenPairBody())
+
+        await rig.model.receivedPhonePairing(code: "483920", expiresAtMs: nowMs + 60_000)
+
+        XCTAssertEqual(rig.model.state, .paired(primaryName: "Tokyo"))
+        XCTAssertNil(rig.model.message)
+        XCTAssertEqual(rig.store.saves, [WatchCredential(deviceId: "dev_0123456789ab",
+                                                         token: "TOKEN-PLACEHOLDER-NOT-A-CREDENTIAL",
+                                                         primaryName: "Tokyo")])
+        XCTAssertEqual(rig.relay.sent, [WatchPairingModel.pairRequest(code: "483920")])
+        XCTAssertNil(rig.relay.sent.first?.headers["Authorization"])
+    }
+
+    func testThePrimarysAddressesAreNotKeptBecauseTheWatchNeverConnects() async throws {
+        let rig = makeRig()
+        answer(rig, status: 200, body: try goldenPairBody())
+
+        await rig.model.receivedPhonePairing(code: "483920", expiresAtMs: nowMs + 60_000)
+
+        let stored = try XCTUnwrap(rig.store.saves.first)
+        let text = String(decoding: try JSONEncoder().encode(stored), as: UTF8.self)
+        XCTAssertFalse(text.contains("tokyo.example"))
+        XCTAssertFalse(text.contains("192.168.1.20"))
+        XCTAssertFalse(text.contains("47101"))
+    }
+
+    func testAWatchWithAStoredCredentialStartsPaired() {
+        let rig = makeRig(stored: WatchCredential(deviceId: "d", token: "t", primaryName: "Tokyo"))
+
+        XCTAssertEqual(rig.model.state, .paired(primaryName: "Tokyo"))
+    }
+
+    func testAWatchWithNoCredentialStartsNotPaired() {
+        XCTAssertEqual(makeRig().model.state, .notPaired)
+    }
+
+    // MARK: - Refusals
+
+    func testEachRefusalIsSaidInWordsAndNothingIsStored() async throws {
+        let cases: [(Int, String)] = [
+            (410, WatchPairingCopy.expired), (400, WatchPairingCopy.wrongCode),
+            (429, WatchPairingCopy.tooManyTries), (500, WatchPairingCopy.cantReachNostromo),
+            (404, WatchPairingCopy.cantReachNostromo),
+        ]
+        for (status, line) in cases {
+            let rig = makeRig()
+            answer(rig, status: status)
+
+            await rig.model.receivedPhonePairing(code: "483920", expiresAtMs: nowMs + 60_000)
+
+            XCTAssertEqual(rig.model.message, line, "status \(status)")
+            XCTAssertEqual(rig.model.state, .notPaired, "status \(status)")
+            assertNothingStored(rig)
+        }
+    }
+
+    func testAnOkAnswerThatIsNotAPairingIsTreatedAsCantReach() async {
+        let rig = makeRig()
+        answer(rig, status: 200, body: Data(#"{"hello":"world"}"#.utf8))
+
+        await rig.model.receivedPhonePairing(code: "483920", expiresAtMs: nowMs + 60_000)
+
+        XCTAssertEqual(rig.model.message, WatchPairingCopy.cantReachNostromo)
+        XCTAssertEqual(rig.model.state, .notPaired)
+        assertNothingStored(rig)
+    }
+
+    func testAPhoneThatCouldNotReachThePrimaryIsSaidAsCantReachNostromo() async {
+        for failure in [WatchRelayFailure.unreachable, .keyChanged, .notPaired, .refused] {
+            let rig = makeRig()
+            rig.relay.sendResult = .failure(failure)
+
+            await rig.model.receivedPhonePairing(code: "483920", expiresAtMs: nowMs + 60_000)
+
+            XCTAssertEqual(rig.model.message, WatchPairingCopy.cantReachNostromo, "\(failure)")
+            XCTAssertEqual(rig.model.state, .notPaired)
+            assertNothingStored(rig)
+        }
+    }
+
+    func testAPhoneTheWatchCannotReachIsSaidSoAndNothingIsStored() async {
+        let rig = makeRig()
+        rig.relay.sendResult = .failure(.phoneUnreachable)
+
+        await rig.model.receivedPhonePairing(code: "483920", expiresAtMs: nowMs + 60_000)
+
+        XCTAssertEqual(rig.model.message, WatchPairingCopy.phoneNotReachable)
+        XCTAssertEqual(rig.model.state, .notPaired)
+        assertNothingStored(rig)
+    }
+
+    func testWhenTheIPhoneIsNotReachableNothingIsSentOrStored() async {
+        let rig = makeRig()
+        rig.relay.isReachable = false
+
+        await rig.model.receivedPhonePairing(code: "483920", expiresAtMs: nowMs + 60_000)
+
+        XCTAssertEqual(rig.model.message?.hasPrefix("iPhone not reachable"), true)
+        XCTAssertTrue(rig.relay.sent.isEmpty)
+        XCTAssertEqual(rig.model.state, .notPaired)
+        assertNothingStored(rig)
+    }
+
+    func testACodeThePhoneSentThatHasExpiredIsDroppedUnsent() async {
+        let rig = makeRig()
+
+        await rig.model.receivedPhonePairing(code: "483920", expiresAtMs: nowMs)
+
+        XCTAssertEqual(rig.model.message, WatchPairingCopy.expired)
+        XCTAssertTrue(rig.relay.sent.isEmpty, "an expired code is never sent")
+        XCTAssertEqual(rig.model.state, .notPaired)
+        assertNothingStored(rig)
+    }
+
+    // MARK: - The typed path
+
+    func testTypingACodeShowsThePrimarysKeyAndSendsNoCodeUntilConfirmed() async throws {
+        let rig = makeRig()
+
+        await rig.model.checkServerKey()
+
+        XCTAssertEqual(rig.model.state, .compareKey(fingerprint: "4F2A 91C3 7B10 E5D2"))
+        XCTAssertEqual(rig.relay.probes, 1)
+        XCTAssertTrue(rig.relay.sent.isEmpty, "no request, so no code, before the person has compared the key")
+
+        answer(rig, status: 200, body: try goldenPairBody())
+        await rig.model.confirmKeyAndPair(code: "483920")
+
+        XCTAssertEqual(rig.relay.sent, [WatchPairingModel.pairRequest(code: "483920")])
+        XCTAssertEqual(rig.model.state, .paired(primaryName: "Tokyo"))
+        XCTAssertEqual(rig.store.saves.count, 1)
+    }
+
+    func testConfirmingWithoutHavingSeenTheKeyDoesNothing() async {
+        let rig = makeRig()
+
+        await rig.model.confirmKeyAndPair(code: "483920")
+
+        XCTAssertTrue(rig.relay.sent.isEmpty)
+        XCTAssertEqual(rig.model.state, .notPaired)
+        assertNothingStored(rig)
+    }
+
+    func testCancellingTheKeyCheckSendsNothingAndGoesBack() async {
+        let rig = makeRig()
+        await rig.model.checkServerKey()
+
+        rig.model.cancel()
+
+        XCTAssertEqual(rig.model.state, .notPaired)
+        XCTAssertTrue(rig.relay.sent.isEmpty)
+        await rig.model.confirmKeyAndPair(code: "483920")
+        XCTAssertTrue(rig.relay.sent.isEmpty, "a cancelled key check cannot be confirmed afterwards")
+    }
+
+    func testTheKeyCheckWithAnUnreachableIPhoneSaysSoAndSendsNothing() async {
+        let rig = makeRig()
+        rig.relay.isReachable = false
+
+        await rig.model.checkServerKey()
+
+        XCTAssertEqual(rig.model.state, .notPaired)
+        XCTAssertEqual(rig.model.message?.hasPrefix("iPhone not reachable"), true)
+        XCTAssertTrue(rig.relay.sent.isEmpty)
+    }
+
+    func testTheKeyCheckFailingSaysWhyAndNeverSendsACode() async {
+        let rig = makeRig()
+        rig.relay.probeResult = .failure(.phoneUnreachable)
+        await rig.model.checkServerKey()
+        XCTAssertEqual(rig.model.state, .notPaired)
+        XCTAssertEqual(rig.model.message?.hasPrefix("iPhone not reachable"), true)
+
+        rig.relay.probeResult = .failure(.notPaired)
+        await rig.model.checkServerKey()
+        XCTAssertEqual(rig.model.state, .notPaired)
+        XCTAssertEqual(rig.model.message, WatchPairingCopy.cantReachNostromo)
+
+        XCTAssertTrue(rig.relay.sent.isEmpty)
+    }
+
+    func testTheTypedPathSaysThePhoneIsUnreachableWhenItWentAwayAfterTheKeyWasShown() async {
+        let rig = makeRig()
+        await rig.model.checkServerKey()
+        rig.relay.isReachable = false
+
+        await rig.model.confirmKeyAndPair(code: "483920")
+
+        XCTAssertEqual(rig.model.message?.hasPrefix("iPhone not reachable"), true)
+        XCTAssertTrue(rig.relay.sent.isEmpty)
+        assertNothingStored(rig)
+    }
+
+    // MARK: - Removed
+
+    func testBeingRemovedDeletesTheCredentialAndSaysSo() {
+        let rig = makeRig(stored: WatchCredential(deviceId: "d", token: "t", primaryName: "Tokyo"))
+
+        rig.model.removed()
+
+        XCTAssertEqual(rig.model.state, .removed)
+        XCTAssertNil(rig.store.load())
+        XCTAssertGreaterThanOrEqual(rig.store.clears, 1)
+    }
+
+    func testAcknowledgingBeingRemovedGoesBackToNotPaired() {
+        let rig = makeRig(stored: WatchCredential(deviceId: "d", token: "t", primaryName: "Tokyo"))
+        rig.model.removed()
+
+        rig.model.acknowledgeRemoved()
+
+        XCTAssertEqual(rig.model.state, .notPaired)
+    }
+
+    // MARK: - The credential
+
+    func testTheCredentialDescriptionNeverContainsTheToken() {
+        let credential = WatchCredential(deviceId: "dev_1", token: "SECRET-TOKEN-VALUE", primaryName: "Tokyo")
+
+        XCTAssertFalse(credential.description.contains("SECRET-TOKEN-VALUE"))
+        XCTAssertFalse("\(credential)".contains("SECRET-TOKEN-VALUE"))
+        XCTAssertFalse(String(describing: credential).contains("SECRET-TOKEN-VALUE"))
+    }
+
+    func testTheKeychainItemIsThisDeviceOnlyAndNotSynchronizable() throws {
+        let query = KeychainWatchCredentialStore().addQuery(for: Data("x".utf8))
+
+        XCTAssertEqual(query[kSecClass as String] as? String, kSecClassGenericPassword as String)
+        XCTAssertEqual(query[kSecAttrAccessible as String] as? String,
+                       kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly as String)
+        let sync = query[kSecAttrSynchronizable as String]
+        XCTAssertTrue(sync == nil || (sync as? Bool) == false, "never synced to iCloud")
+        XCTAssertEqual(query[kSecValueData as String] as? Data, Data("x".utf8))
+    }
+
+    // MARK: - Words
+
+    func testTheWordsOnTheWatchAreWordsNotWireCodes() {
+        let lines = [WatchPairingCopy.expired, WatchPairingCopy.wrongCode, WatchPairingCopy.tooManyTries,
+                     WatchPairingCopy.cantReachNostromo, WatchPairingCopy.phoneNotReachable,
+                     WatchPairingCopy.phoneNotReachableToPair, WatchPairingCopy.removed]
+        XCTAssertEqual(WatchPairingCopy.expired, "That code has expired")
+        XCTAssertEqual(WatchPairingCopy.wrongCode, "That code is not right")
+        XCTAssertEqual(WatchPairingCopy.tooManyTries, "Too many tries: get a new code")
+        XCTAssertEqual(WatchPairingCopy.cantReachNostromo, "Can't reach Nostromo")
+        XCTAssertEqual(Set(lines).count, lines.count, "every refusal reads differently")
+    }
+}

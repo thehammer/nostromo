@@ -3,7 +3,7 @@
 // Device Settings: the server address (editable without re-pairing), Connection (secure with the
 // server key's fingerprint, or Not secure with Secure this iPhone), this device's name, the one
 // Q2 sentence where a sharing scope would be (no control: nothing can be turned on), Sending (the Act
-// tier, this device's key fingerprint, the hosts that accepted it), Un-pair, and
+// tier, this device's key fingerprint, the hosts that accepted it), Devices (Add Apple Watch), Un-pair, and
 // Advanced -> Local network (legacy), which is the only way to the old TCP transport.
 
 import SwiftUI
@@ -37,6 +37,9 @@ struct DeviceSettingsView: View {
                     Text(BuildIdentity.reported.displayLine).foregroundStyle(.secondary).textSelection(.enabled)
                     Text(PairingCopy.notShared).foregroundStyle(.secondary)
                     NavigationLink("Performance") { PerformanceSettingsView() }
+                }
+                if let store = session.store, let link = session.watchLink {
+                    AddWatchSection(store: store, link: link)
                 }
                 if let actStore = session.store?.deviceActStore {
                     SendingSettingsSection(actStore: actStore)
@@ -132,6 +135,45 @@ private struct ConnectionSection: View {
             if session.serverOffersTLS, credential?.isSecure != true {
                 Text(SecurityCopy.serverOffersTLS)
             }
+        }
+    }
+}
+
+/// Settings ▸ Devices ▸ Add Apple Watch: shown when a watch is paired with this phone and has the app.
+/// Needs Act and a fresh Face ID; the watch then finishes pairing through this phone.
+private struct AddWatchSection: View {
+    @ObservedObject var link: WatchLink
+    @StateObject private var model: CompanionPairingModel
+
+    init(store: DaemonStore, link: WatchLink) {
+        self.link = link
+        _model = StateObject(wrappedValue: store.makeCompanionPairing(link: link))
+    }
+
+    var body: some View {
+        if model.isOffered {
+            Section {
+                Button(CompanionPairingCopy.addRow) { Task { await model.addWatch() } }
+                    .disabled(model.isBusy)
+                if let line = resultLine {
+                    Text(line).foregroundStyle(.secondary)
+                }
+            } header: {
+                Text("Devices")
+            } footer: {
+                if !model.holdsAct { Text(CompanionPairingCopy.needsAct) }
+            }
+        }
+    }
+
+    private var resultLine: String? {
+        switch model.state {
+        case .idle, .authenticating: return nil
+        case .requesting: return CompanionPairingCopy.requesting
+        case .sentToWatch: return CompanionPairingCopy.finishOnWatch
+        case .paired(let name): return CompanionPairingCopy.paired(name: name)
+        case .expired: return CompanionPairingCopy.expired
+        case .failed(let line): return line == CompanionPairingCopy.needsAct && !model.holdsAct ? nil : line
         }
     }
 }

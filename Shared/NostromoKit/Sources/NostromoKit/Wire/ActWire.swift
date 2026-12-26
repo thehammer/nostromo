@@ -144,6 +144,40 @@ public struct DeviceActResultWire: Equatable {
     }
 }
 
+// MARK: - Pairing a watch through the phone
+
+/// `device_watch_pairing`: a single-use code, locked to a watch, for the phone that asked. `requestId` is
+/// the proof's action id. The phone passes the watch only `code` and `expiresAtMs`.
+public struct DeviceWatchPairingWire: Equatable {
+    public let requestId: String
+    public let code: String
+    public let expiresAtMs: UInt64
+    public let addresses: [String]
+    public let port: UInt16
+    public let pin: String?
+}
+
+/// `PairOutcomeKind`. Unknown words are `.unknown`.
+public enum PairOutcome: String, Equatable {
+    case paired
+    case expired
+    case cancelled
+    case lockedOut = "locked_out"
+    case connectionLost = "connection_lost"
+    case failed
+    case secured
+    case unknown
+}
+
+/// `device_pair_outcome`: how a pairing this device issued ended.
+public struct DevicePairOutcomeWire: Equatable {
+    public let pairingId: String
+    public let outcome: PairOutcome
+    public let name: String?
+    /// The device kind word (`watch`, ...), when the primary names it.
+    public let kind: String?
+}
+
 // MARK: - Routed attach: questions, stalls, the gate
 
 /// Names one question of a turn: the `AskUserQuestion` call's id (nil for a card without one), the
@@ -370,6 +404,20 @@ extension ServerMsg {
         let by: String?
         let choice: String?
     }
+    private struct WatchPairingWrapper: Decodable {
+        let request_id: String
+        let code: String
+        let expires_at_ms: UInt64
+        let addresses: [String]?
+        let port: UInt16
+        let pin: String?
+    }
+    private struct PairOutcomeWrapper: Decodable {
+        let pairing_id: String
+        let outcome: String
+        let name: String?
+        let kind: String?
+    }
     private struct QuestionStateWrapper: Decodable {
         let tag: String
         let host: String?
@@ -523,6 +571,16 @@ extension ServerMsg {
                 actionId: m.action_id, host: m.host, state: ActResultState(wire: m.state),
                 reason: m.reason.map(ActRefusalReason.init(wire:)), atMs: m.at_ms ?? 0,
                 serverTimeMs: m.server_time_ms ?? 0, by: m.by, choice: m.choice))
+        case "device_watch_pairing":
+            guard let m = try? dec.decode(WatchPairingWrapper.self, from: data) else { return .unknown }
+            return .deviceWatchPairing(DeviceWatchPairingWire(
+                requestId: m.request_id, code: m.code, expiresAtMs: m.expires_at_ms,
+                addresses: m.addresses ?? [], port: m.port, pin: m.pin))
+        case "device_pair_outcome":
+            guard let m = try? dec.decode(PairOutcomeWrapper.self, from: data) else { return .unknown }
+            return .devicePairOutcome(DevicePairOutcomeWire(
+                pairingId: m.pairing_id, outcome: PairOutcome(rawValue: m.outcome) ?? .unknown,
+                name: m.name, kind: m.kind))
         case "session_question_state":
             guard let m = try? dec.decode(QuestionStateWrapper.self, from: data) else { return .unknown }
             let state: QuestionState

@@ -32,6 +32,9 @@ public enum ActKind: String, Equatable {
     case sendImages = "send_images"
     /// A defer, ignore, hold or unhide of a PR in the Perri queue (`tag` is `"perri"`).
     case perriQueue = "perri_queue"
+    /// A phone asks the primary for a code to pair its Apple Watch (`host` and `tag` empty, body = the
+    /// nonce). Not a session action: the primary answers it itself.
+    case pairWatch = "pair_watch"
 }
 
 public enum ActProof {
@@ -73,6 +76,9 @@ public enum ActProof {
         body += text
         return Data(body.utf8)
     }
+
+    /// `pair_watch`: the nonce as sent (its base64url text), UTF-8: `src/ipc/device_hub.rs` hashes `nonce.as_bytes()`.
+    public static func pairWatchBody(nonce: String) -> Data { Data(nonce.utf8) }
 
     /// `stop`: the turn id, or nothing.
     public static func stopBody(turnId: String?) -> Data { Data((turnId ?? "").utf8) }

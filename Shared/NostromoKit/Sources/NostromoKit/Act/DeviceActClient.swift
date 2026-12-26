@@ -11,7 +11,8 @@
 // It builds, signs and sends:
 //   * the grant's confirmation (once, with the key just made);
 //   * send, stop and answer (signed with the Act session's signer);
-//   * a status read for actions that may be in doubt (not signed, not an action).
+//   * a status read for actions that may be in doubt (not signed, not an action);
+//   * a request for a code to pair this phone's Apple Watch (signed, `pair_watch`; its own fresh Face ID).
 //
 // And only when: the app is in the foreground (`scenePhase == .active`), the transport is
 // connected, and the primary's Welcome lists `"act"`. Send, stop and answer also need the Act
@@ -165,6 +166,14 @@ public final class DeviceActClient {
                            createdAtMs: at, message: .perriQueue(message))
     }
 
+    /// A request for a code to pair this phone's Apple Watch: kind `pair_watch`, empty host and tag, body =
+    /// `nonce` (16 or more random bytes, base64url). The only builder of `device_act_pair_watch`.
+    func signPairWatch(nonce: String, signer: any ActSigner) throws -> ClientDeviceActPairWatch {
+        let (id, at, sig) = try sign(.pairWatch, host: "", tag: "", body: ActProof.pairWatchBody(nonce: nonce),
+                                     signer: signer)
+        return ClientDeviceActPairWatch(nonce: nonce, proof: ActProofWire(actionId: id, createdAtMs: at, sig: sig))
+    }
+
     /// Whether the primary takes a change to its Perri queue (`Welcome.features` lists `act_perri_queue_v1`).
     public var primaryServesPerriQueue: Bool { transport.features.contains(ActClient.perriQueueFeature) }
 
@@ -191,6 +200,15 @@ public final class DeviceActClient {
         case .decide(let message):   transport.send(message)
         case .perriQueue(let message): transport.send(message)
         }
+        return nil
+    }
+
+    /// Sends a signed watch-pairing request. Like an Allow it is proven by its own fresh Face ID, not by the
+    /// Act session, so it needs only the guards of a read.
+    @discardableResult
+    func transmitPairWatch(_ message: ClientDeviceActPairWatch) -> ActTransmitRefusal? {
+        if let refusal = readRefusal { return refusal }
+        transport.send(message)
         return nil
     }
 

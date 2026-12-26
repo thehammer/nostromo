@@ -24,7 +24,7 @@
 //   write is retried on the next successful connect); an `Unauthorized` for the new token before it ever worked is retried
 //   once, pinned, with the old one, which is then restored (`securingDidNotFinish`).
 //
-// The phone answers and changes nothing over this transport except through five signed Act verbs
+// The phone answers and changes nothing over this transport except through the signed Act verbs
 // (`OutboundPolicy.actDeviceTypes`, only for a device the Mac's human granted Act); `OutboundPolicy`
 // drops every other such verb before it is encoded onto the socket (B10, Q4, Q7).
 
@@ -40,7 +40,7 @@ private let log = Logger(subsystem: "com.hammer.nostromo.ios", category: "WebSoc
 /// (approve, answer, Mother actions, the message queue, Perri actions, session send/interrupt,
 /// close pane, model set, ...) is dropped before it is encoded onto the socket (B10, Q4, Q7); the
 /// daemon would refuse it anyway, so the views hide the controls that would send it (`canMutate`).
-/// The one exception is the five signed Act verbs below, which are not network verbs.
+/// The one exception is the signed Act verbs below, which are not network verbs.
 public enum OutboundPolicy {
     /// Wire `type` values the WebSocket transport may send (snake_case of the Rust variant names).
     public static let allowedTypes: Set<String> = [
@@ -77,9 +77,11 @@ public enum OutboundPolicy {
     /// The Act verbs (phase 2): a paired device's, handled by the daemon's act pre-dispatch hook
     /// for a paired device only (like `pairedDeviceTypes`), never for a network peer in general. They
     /// are not network verbs, so they stay out of `allowedTypes` (which must equal `NETWORK_ALLOWED`).
-    /// Seven are signed with the device's Secure Enclave key and refused by the daemon unless the
-    /// Mac's human granted Act; `device_act_status` is a read. Exactly these eight;
-    /// `tests/ios_policy` pins the set against the daemon's `ACT_DEVICE_VERBS`.
+    /// Eight are signed with the device's Secure Enclave key and refused by the daemon unless the
+    /// Mac's human granted Act; `device_act_status` is a read. `device_act_pair_watch` asks for a code
+    /// to pair this phone's Apple Watch (`CompanionPairingModel`). Exactly these nine;
+    /// `tests/ios_policy` pins the set against the daemon's `ACT_DEVICE_VERBS` (and, until the daemon's
+    /// table moves it, `ACT_DEVICE_VERBS_AHEAD_OF_THE_PHONE`).
     public static let actDeviceTypes: Set<String> = [
         "device_act_confirm",
         "device_act_send",
@@ -87,6 +89,7 @@ public enum OutboundPolicy {
         "device_act_approve",
         "device_act_decide",
         "device_act_perri_queue",
+        "device_act_pair_watch",
         "device_act_stop",
         "device_act_status",
     ]

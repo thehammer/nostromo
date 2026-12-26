@@ -216,6 +216,10 @@ public enum ServerMsg {
     case deviceActState(DeviceActStateWire)
     /// Where one of this device's actions stands on a host.
     case deviceActResult(DeviceActResultWire)
+    /// The code the primary minted for this phone's Apple Watch (the answer to this phone's signed pair-watch request).
+    case deviceWatchPairing(DeviceWatchPairingWire)
+    /// How a pairing this device issued ended (for a phone: its watch redeemed the code, or it lapsed).
+    case devicePairOutcome(DevicePairOutcomeWire)
     // ── routed-attach frames (host-carrying, like `session_state`) ────────────────────────────
     /// Where one of the attached focus's questions stands.
     case sessionQuestionState(SessionQuestionStateWire)

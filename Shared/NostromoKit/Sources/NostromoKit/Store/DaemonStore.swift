@@ -932,6 +932,12 @@ public final class DaemonStore: ObservableObject {
     /// The client forgets its sequence numbers too: a client restarted after a failed pairing would
     /// otherwise resume, be told its topics are "covered", and never be sent the snapshots the wiped
     /// lists need.
+    /// "Add Apple Watch" for this phone's watch, over this store's link and Act client.
+    public func makeCompanionPairing(link: any WatchCompanionLink) -> CompanionPairingModel {
+        CompanionPairingModel(transport: client, client: deviceActClient, store: deviceActStore,
+                              session: actSession, link: link)
+    }
+
     public func wipeAll() {
         client.resetResume()
         isWiped = true
