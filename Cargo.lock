@@ -1344,7 +1344,7 @@ dependencies = [
 [[package]]
 name = "lambert-core"
 version = "0.1.0"
-source = "git+https://github.com/thehammer/lambert?rev=0f158ba2501b4aa551f64b06d8da0b2d58e6872a#0f158ba2501b4aa551f64b06d8da0b2d58e6872a"
+source = "git+https://github.com/thehammer/lambert?tag=gate-v2#02032ce43b9c87c9efc3ae13a4337da748a38940"
 dependencies = [
  "async-trait",
  "chrono",
