@@ -371,6 +371,10 @@ pub struct Setup {
     pub config: PerriRunConfig,
     /// Written to `perri-run.json` before the runner opens.
     pub seed_file: Option<RunFile>,
+    /// Run with the world's temp dir (it holds `state`, `scratch` and
+    /// `projects`, all created) just before the runner opens: what an earlier
+    /// daemon left on disk.
+    pub before_open: Option<Box<dyn FnOnce(&Path)>>,
 }
 
 impl Default for Setup {
@@ -379,6 +383,7 @@ impl Default for Setup {
             queue: queue_1_to(3),
             config: PerriRunConfig::default(),
             seed_file: None,
+            before_open: None,
         }
     }
 }
@@ -413,7 +418,7 @@ impl World {
         Self::with_engine(setup, engine())
     }
 
-    pub fn with_engine(setup: Setup, engine: Arc<Engine>) -> World {
+    pub fn with_engine(mut setup: Setup, engine: Arc<Engine>) -> World {
         let dir = TempDir::new().unwrap();
         for d in ["state", "scratch", "projects"] {
             std::fs::create_dir_all(dir.path().join(d)).unwrap();
@@ -421,6 +426,9 @@ impl World {
         if let Some(file) = &setup.seed_file {
             file.save(&dir.path().join("state").join("perri-run.json"))
                 .unwrap();
+        }
+        if let Some(before_open) = setup.before_open.take() {
+            before_open(dir.path());
         }
         let (queue, queue_rx) = watch::channel(Some(setup.queue));
         let host = FakeHost::new(Some(dir.path().join("projects")));

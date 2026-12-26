@@ -13,12 +13,16 @@
 //! - any output redirection except to `/dev/null`: `redirect`;
 //! - otherwise every simple command must be on the read-only table, by bare
 //!   name, with only listed flags, and every path a writing git command (or a
-//!   `cd`) names inside the scratch directory: else `command_not_allowed`.
+//!   `cd`) names inside the scratch directory: else `command_not_allowed`;
+//! - `Read`, `Grep` and `Glob` are judged by path: the run's scratch
+//!   directory and Perri's review rules are readable, anything else (the
+//!   operator's credentials, settings, other knowledge) is `path_not_allowed`.
 //!
 //! Each table reports every mismatching row at once, by command line.
 
 use std::path::Path;
 
+use nostromo::perri_run::policy::decide_for_home;
 use nostromo::perri_run::policy::POLICY_WINDOW;
 use nostromo::perri_run::{decide, decide_bash, deny_message, DenyCounter, DenyWhy, RunVerdict};
 use serde_json::json;
@@ -653,4 +657,314 @@ fn the_deny_counter_counts_each_noted_denial() {
     counter.note();
     counter.note();
     assert_eq!(counter.total(), 2);
+}
+
+// ── the read tools are judged by path ─────────────────────────────────────────
+
+/// The operator's home directory in these rows (`<home>`).
+const HOME: &str = "/home/op";
+
+const PNA: Want = Want::Deny(DenyWhy::PathNotAllowed);
+
+fn fill(text: &str) -> String {
+    expand(text).replace("<home>", HOME)
+}
+
+/// Run every `(tool, input json, want)` row through `decide_for_home` with the
+/// fake home, and fail once listing every row that disagreed.
+#[track_caller]
+fn check_reads(table: &str, rows: &[(&str, &str, Want)]) {
+    let scratch = Path::new(SCRATCH);
+    let mut failures = Vec::new();
+    for (tool, input, want) in rows {
+        let text = fill(input);
+        let value: serde_json::Value = serde_json::from_str(&text)
+            .unwrap_or_else(|e| panic!("the row {text:?} is not JSON: {e}"));
+        let got = decide_for_home(tool, &value, scratch, Some(Path::new(HOME)));
+        if !matches(*want, got) {
+            failures.push(format!("  {tool} {text}\n      want {want:?}, got {got:?}"));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{table}: {} of {} rows wrong:\n{}",
+        failures.len(),
+        rows.len(),
+        failures.join("\n")
+    );
+}
+
+const READS_OUTSIDE_WHAT_THE_RUN_MAY_READ: &[(&str, &str, Want)] = &[
+    ("Read", r#"{"file_path":"<home>/.aws/credentials"}"#, PNA),
+    ("Read", r#"{"file_path":"~/.aws/credentials"}"#, PNA),
+    ("Read", r#"{"file_path":"<home>/.ssh/id_rsa"}"#, PNA),
+    ("Read", r#"{"file_path":"~/.ssh/id_ed25519"}"#, PNA),
+    ("Grep", r#"{"pattern":"x","path":"<home>/.ssh"}"#, PNA),
+    ("Glob", r#"{"pattern":"*","path":"~/.ssh"}"#, PNA),
+    // An absolute pattern names its own directory.
+    ("Glob", r#"{"pattern":"<home>/.ssh/*"}"#, PNA),
+    // A relative pattern that climbs out of the working directory.
+    ("Glob", r#"{"pattern":"../../*"}"#, PNA),
+    // Climbing out of scratch, however it is written.
+    ("Read", r#"{"file_path":"<scratch>/../x"}"#, PNA),
+    ("Read", r#"{"file_path":"../x"}"#, PNA),
+    // The operator's settings and the rest of Perri's knowledge are not the review rules.
+    (
+        "Read",
+        r#"{"file_path":"<home>/.claude/settings.json"}"#,
+        PNA,
+    ),
+    (
+        "Read",
+        r#"{"file_path":"<home>/.claude/layers/l1/knowledge/people.yml"}"#,
+        PNA,
+    ),
+    (
+        "Read",
+        r#"{"file_path":"<home>/.claude/layers/l1/knowledge/review/../../people.yml"}"#,
+        PNA,
+    ),
+    // Another user's home, and the system.
+    ("Read", r#"{"file_path":"~other/x"}"#, PNA),
+    ("Read", r#"{"file_path":"/etc/passwd"}"#, PNA),
+    // No path to judge.
+    ("Read", r#"{}"#, PNA),
+];
+
+const READS_THE_RUN_MAY_MAKE: &[(&str, &str, Want)] = &[
+    (
+        "Read",
+        r#"{"file_path":"<scratch>/wt/pr12/head/src/lib.rs"}"#,
+        ALLOW,
+    ),
+    ("Read", r#"{"file_path":"wt/pr12/head/src/lib.rs"}"#, ALLOW),
+    // No path: the working directory.
+    ("Grep", r#"{"pattern":"x"}"#, ALLOW),
+    ("Grep", r#"{"pattern":"x","path":"<scratch>/wt"}"#, ALLOW),
+    ("Glob", r#"{"pattern":"**/*.rs"}"#, ALLOW),
+    (
+        "Glob",
+        r#"{"pattern":"src/*.rs","path":"<scratch>/wt/pr12/head"}"#,
+        ALLOW,
+    ),
+    // The repositories' review rules, which the prompt points Perri at.
+    (
+        "Read",
+        r#"{"file_path":"<home>/.claude/layers/l1/knowledge/review/sample-app.md"}"#,
+        ALLOW,
+    ),
+    (
+        "Read",
+        r#"{"file_path":"~/.claude/layers/l1/knowledge/review/sample-app.md"}"#,
+        ALLOW,
+    ),
+    (
+        "Glob",
+        r#"{"pattern":"*/knowledge/review/sample-app.md","path":"<home>/.claude/layers"}"#,
+        ALLOW,
+    ),
+];
+
+#[test]
+fn read_tools_aimed_outside_the_run_s_directory_and_the_review_rules_are_denied_path_not_allowed() {
+    check_reads("denied reads", READS_OUTSIDE_WHAT_THE_RUN_MAY_READ);
+}
+
+#[test]
+fn read_tools_inside_the_run_s_directory_or_the_review_rules_are_allowed() {
+    check_reads("allowed reads", READS_THE_RUN_MAY_MAKE);
+}
+
+#[test]
+fn the_entry_point_the_broker_uses_judges_reads_against_the_real_home() {
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/root".to_owned());
+    let scratch = Path::new(SCRATCH);
+    for (tool, input) in [
+        (
+            "Read",
+            json!({ "file_path": format!("{home}/.aws/credentials") }),
+        ),
+        (
+            "Read",
+            json!({ "file_path": format!("{home}/.ssh/id_rsa") }),
+        ),
+        ("Read", json!({ "file_path": "~/.ssh/id_rsa" })),
+        (
+            "Grep",
+            json!({ "pattern": "x", "path": format!("{home}/.ssh") }),
+        ),
+    ] {
+        assert_eq!(
+            decide(tool, &input, scratch),
+            RunVerdict::Deny(DenyWhy::PathNotAllowed),
+            "{tool} {input}"
+        );
+    }
+    assert_eq!(
+        decide(
+            "Read",
+            &json!({ "file_path": format!("{SCRATCH}/wt/pr12/head/src/lib.rs") }),
+            scratch
+        ),
+        RunVerdict::Allow
+    );
+}
+
+#[test]
+fn path_not_allowed_is_a_closed_code_with_its_own_deny_message() {
+    assert_eq!(DenyWhy::PathNotAllowed.as_str(), "path_not_allowed");
+    assert!(DenyWhy::ALL.contains(&DenyWhy::PathNotAllowed));
+    assert_eq!(
+        deny_message(DenyWhy::PathNotAllowed),
+        "Not allowed in an unattended Perri review run (path_not_allowed). Use read-only commands; never post to GitHub."
+    );
+}
+
+#[test]
+fn write_and_web_tools_stay_tool_not_allowed_whatever_their_path() {
+    let scratch = Path::new(SCRATCH);
+    for (tool, input) in [
+        (
+            "Write",
+            json!({ "file_path": format!("{SCRATCH}/x"), "content": "y" }),
+        ),
+        (
+            "Edit",
+            json!({ "file_path": format!("{SCRATCH}/x"), "old_string": "a", "new_string": "b" }),
+        ),
+        (
+            "WebFetch",
+            json!({ "url": "https://example.com", "prompt": "x" }),
+        ),
+    ] {
+        assert_eq!(
+            decide_for_home(tool, &input, scratch, Some(Path::new(HOME))),
+            RunVerdict::Deny(DenyWhy::ToolNotAllowed),
+            "{tool}"
+        );
+    }
+}
+
+// ── a `~/` path may start a glob word ─────────────────────────────────────────
+
+const HOME_GLOBS: &[(&str, Want)] = &[
+    // The review-rules listing the agent's own workflow does.
+    ("ls ~/.claude/layers/*/knowledge/review/x.md", ALLOW),
+    (
+        "ls ~/.claude/layers/*/knowledge/review/x.md 2>/dev/null",
+        ALLOW,
+    ),
+    // A `~` that is not the plain home prefix can name another user's home, a
+    // directory-stack entry or the working directory: still not a safe start.
+    ("cat ~*/x", ANY),
+    ("ls ~-*", ANY),
+    ("ls ~+*", ANY),
+    ("ls ~root/*", ANY),
+];
+
+#[test]
+fn a_glob_after_the_plain_home_prefix_is_allowed_and_the_other_tilde_forms_stay_denied() {
+    check("home globs", HOME_GLOBS);
+}
+
+// ── a session that follows the prompt is never refused ────────────────────────
+
+/// What a run following `PERRI_RUN_PROMPT` does, in the order it does it, for
+/// PR 12 of `sample-org/sample-app`. Each must be allowed, or the run spends
+/// its budget being refused.
+const PROMPT_FOLLOWING_SESSION: &[(&str, &str)] = &[
+    (
+        "Bash",
+        r#"{"command":"gh pr view 12 --repo sample-org/sample-app --json headRefOid --jq .headRefOid"}"#,
+    ),
+    (
+        "Bash",
+        r#"{"command":"gh pr diff 12 --repo sample-org/sample-app"}"#,
+    ),
+    (
+        "Bash",
+        r#"{"command":"gh pr checks 12 --repo sample-org/sample-app"}"#,
+    ),
+    (
+        "Bash",
+        r#"{"command":"ls ~/.claude/layers/*/knowledge/review/sample-app.md 2>/dev/null"}"#,
+    ),
+    (
+        "Read",
+        r#"{"file_path":"<home>/.claude/layers/l1/knowledge/review/sample-app.md"}"#,
+    ),
+    (
+        "Bash",
+        r#"{"command":"git clone https://github.com/sample-org/sample-app ./wt/pr12"}"#,
+    ),
+    (
+        "Bash",
+        r#"{"command":"git -C ./wt/pr12 fetch origin pull/12/head:pr12"}"#,
+    ),
+    (
+        "Bash",
+        r#"{"command":"git -C ./wt/pr12 worktree add --detach ./head pr12"}"#,
+    ),
+    (
+        "Bash",
+        r#"{"command":"git -C ./wt/pr12/head log --oneline -5"}"#,
+    ),
+    (
+        "Bash",
+        r#"{"command":"git -C ./wt/pr12/head diff main...HEAD --stat"}"#,
+    ),
+    (
+        "Read",
+        r#"{"file_path":"<scratch>/wt/pr12/head/src/lib.rs"}"#,
+    ),
+    (
+        "Grep",
+        r#"{"pattern":"fn main","path":"<scratch>/wt/pr12/head"}"#,
+    ),
+    (
+        "Glob",
+        r#"{"pattern":"**/*.rs","path":"<scratch>/wt/pr12/head"}"#,
+    ),
+];
+
+#[test]
+fn every_step_of_a_session_that_follows_the_run_prompt_is_allowed() {
+    let scratch = Path::new(SCRATCH);
+    let mut refused = Vec::new();
+    for (tool, input) in PROMPT_FOLLOWING_SESSION {
+        let text = fill(input);
+        let value: serde_json::Value = serde_json::from_str(&text).expect("a JSON row");
+        let got = decide_for_home(tool, &value, scratch, Some(Path::new(HOME)));
+        if got != RunVerdict::Allow {
+            refused.push(format!("  {tool} {text}: {got:?}"));
+        }
+    }
+    assert!(
+        refused.is_empty(),
+        "the prompt's own workflow is refused at {} of {} steps:\n{}",
+        refused.len(),
+        PROMPT_FOLLOWING_SESSION.len(),
+        refused.join("\n")
+    );
+}
+
+#[test]
+fn the_scratch_commands_of_perri_s_agent_file_are_denied_which_is_why_the_prompt_skips_them() {
+    let scratch = Path::new(SCRATCH);
+    for command in [
+        "mkdir -p /tmp/perri-shared",
+        "~/.claude/lib/perri-clean.sh 12",
+        "df -g /System/Volumes/Data",
+    ] {
+        let got = decide_for_home(
+            "Bash",
+            &json!({ "command": command }),
+            scratch,
+            Some(Path::new(HOME)),
+        );
+        assert!(
+            matches!(got, RunVerdict::Deny(_)),
+            "{command:?} was {got:?}"
+        );
+    }
 }

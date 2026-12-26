@@ -18,13 +18,16 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use nostromo::ipc::protocol::ClientMsg;
-use nostromo::perri_run::{perri_run_restrictions, PerriRunConfig, PERRI_RUN_PROMPT};
+use nostromo::perri_run::{
+    default_perri_run_restrictions, perri_run_restrictions, PerriRunConfig, PERRI_RUN_PROMPT,
+    PERRI_RUN_REVIEW_RULES_READ,
+};
 
 // ── the session's restrictions ────────────────────────────────────────────────
 
 #[test]
 fn the_run_session_keeps_read_tools_and_bash_and_loses_every_write_and_web_tool() {
-    let r = perri_run_restrictions(&PerriRunConfig::default());
+    let r = perri_run_restrictions(&PerriRunConfig::default(), &[]);
     for tool in ["Bash", "Read", "Grep", "Glob", "ToolSearch", "Agent"] {
         assert!(
             r.builtin_tools.iter().any(|t| t == tool),
@@ -49,13 +52,13 @@ fn the_run_session_keeps_read_tools_and_bash_and_loses_every_write_and_web_tool(
 }
 
 #[test]
-fn only_read_tools_and_the_three_run_tools_are_pre_approved() {
-    let r = perri_run_restrictions(&PerriRunConfig::default());
+fn only_the_run_s_own_directory_the_review_rules_and_the_three_run_tools_are_pre_approved() {
+    let readable = [PathBuf::from("/tmp/x/nostromo-perri-run-r1")];
+    let r = perri_run_restrictions(&PerriRunConfig::default(), &readable);
     let got: BTreeSet<&str> = r.allowed_tools.iter().map(String::as_str).collect();
     let want: BTreeSet<&str> = [
-        "Read",
-        "Grep",
-        "Glob",
+        "Read(//tmp/x/nostromo-perri-run-r1/**)",
+        PERRI_RUN_REVIEW_RULES_READ,
         "ToolSearch",
         "Agent",
         "mcp__nostromo__perri_propose_decision",
@@ -80,6 +83,90 @@ fn only_read_tools_and_the_three_run_tools_are_pre_approved() {
 }
 
 #[test]
+fn a_bare_read_grep_or_glob_is_never_pre_approved() {
+    for readable in [
+        vec![],
+        vec![PathBuf::from("/tmp/x/nostromo-perri-run-r1")],
+        vec![
+            PathBuf::from("/tmp/x/nostromo-perri-run-r1"),
+            PathBuf::from("/home/op/.claude/projects/-tmp-x-nostromo-perri-run-r1"),
+        ],
+    ] {
+        let r = perri_run_restrictions(&PerriRunConfig::default(), &readable);
+        for t in &r.allowed_tools {
+            assert!(
+                !matches!(t.as_str(), "Read" | "Grep" | "Glob"),
+                "{t:?} pre-approved with readable {readable:?}: {:?}",
+                r.allowed_tools
+            );
+            assert!(
+                !t.starts_with("Grep(") && !t.starts_with("Glob("),
+                "{t:?} pre-approved with readable {readable:?}: {:?}",
+                r.allowed_tools
+            );
+        }
+    }
+}
+
+#[test]
+fn each_readable_directory_of_the_run_is_pre_approved_as_a_path_scoped_read() {
+    let readable = [
+        PathBuf::from("/tmp/x/nostromo-perri-run-r1"),
+        PathBuf::from("/home/op/.claude/projects/-tmp-x-nostromo-perri-run-r1"),
+    ];
+    let r = perri_run_restrictions(&PerriRunConfig::default(), &readable);
+    for rule in [
+        "Read(//tmp/x/nostromo-perri-run-r1/**)",
+        "Read(//home/op/.claude/projects/-tmp-x-nostromo-perri-run-r1/**)",
+    ] {
+        assert!(
+            r.allowed_tools.iter().any(|t| t == rule),
+            "{rule} is pre-approved: {:?}",
+            r.allowed_tools
+        );
+    }
+}
+
+#[test]
+fn a_run_session_started_before_any_run_pre_approves_the_review_rules_read_and_no_other_read() {
+    let r = default_perri_run_restrictions();
+    assert_eq!(
+        r,
+        perri_run_restrictions(&PerriRunConfig::default(), &[]),
+        "the default is the default config and no readable directory"
+    );
+    assert_eq!(
+        PERRI_RUN_REVIEW_RULES_READ,
+        "Read(~/.claude/layers/*/knowledge/review/**)"
+    );
+    let reads: Vec<&String> = r
+        .allowed_tools
+        .iter()
+        .filter(|t| t.starts_with("Read("))
+        .collect();
+    assert_eq!(
+        reads,
+        [&PERRI_RUN_REVIEW_RULES_READ.to_string()],
+        "{:?}",
+        r.allowed_tools
+    );
+}
+
+#[test]
+fn the_run_session_is_still_offered_the_read_grep_and_glob_tools() {
+    for readable in [vec![], vec![PathBuf::from("/tmp/x/nostromo-perri-run-r1")]] {
+        let r = perri_run_restrictions(&PerriRunConfig::default(), &readable);
+        for tool in ["Read", "Grep", "Glob"] {
+            assert!(
+                r.builtin_tools.iter().any(|t| t == tool),
+                "{tool} is offered (the broker judges each call by path): {:?}",
+                r.builtin_tools
+            );
+        }
+    }
+}
+
+#[test]
 fn no_bash_pattern_is_ever_pre_approved() {
     for cfg in [
         PerriRunConfig::default(),
@@ -88,7 +175,7 @@ fn no_bash_pattern_is_ever_pre_approved() {
             ..PerriRunConfig::default()
         },
     ] {
-        let r = perri_run_restrictions(&cfg);
+        let r = perri_run_restrictions(&cfg, &[]);
         for t in &r.allowed_tools {
             assert!(
                 t != "Bash" && !t.starts_with("Bash("),
@@ -101,7 +188,7 @@ fn no_bash_pattern_is_ever_pre_approved() {
 
 #[test]
 fn the_run_session_sends_its_permission_prompts_to_the_daemon_broker() {
-    let r = perri_run_restrictions(&PerriRunConfig::default());
+    let r = perri_run_restrictions(&PerriRunConfig::default(), &[]);
     assert!(
         r.prompts_to_broker,
         "the run session's prompts go to the broker (not `--permission-mode dontAsk`)"
@@ -110,7 +197,7 @@ fn the_run_session_sends_its_permission_prompts_to_the_daemon_broker() {
 
 #[test]
 fn git_in_the_run_session_ignores_repo_hooks_fsmonitor_symlinks_and_non_https_transports() {
-    let r = perri_run_restrictions(&PerriRunConfig::default());
+    let r = perri_run_restrictions(&PerriRunConfig::default(), &[]);
     let env: std::collections::BTreeMap<&str, &str> = r
         .env
         .iter()
@@ -144,19 +231,22 @@ fn git_in_the_run_session_ignores_repo_hooks_fsmonitor_symlinks_and_non_https_tr
 
 #[test]
 fn the_spend_cap_is_twenty_five_dollars_by_default() {
-    let r = perri_run_restrictions(&PerriRunConfig::default());
+    let r = perri_run_restrictions(&PerriRunConfig::default(), &[]);
     assert_eq!(r.max_budget_usd, Some(25.0));
 }
 
 #[test]
 fn the_model_is_the_agent_s_own_unless_one_is_configured() {
-    let default = perri_run_restrictions(&PerriRunConfig::default());
+    let default = perri_run_restrictions(&PerriRunConfig::default(), &[]);
     assert_eq!(default.model, None, "an empty model is the agent's own");
 
-    let opus = perri_run_restrictions(&PerriRunConfig {
-        model: "opus".into(),
-        ..PerriRunConfig::default()
-    });
+    let opus = perri_run_restrictions(
+        &PerriRunConfig {
+            model: "opus".into(),
+            ..PerriRunConfig::default()
+        },
+        &[],
+    );
     assert_eq!(opus.model.as_deref(), Some("opus"));
 }
 
@@ -256,7 +346,7 @@ fn a_configured_model_is_kept() {
     assert_eq!(cfg.model, "opus");
     assert!(warnings.is_empty(), "{warnings:?}");
     assert_eq!(
-        perri_run_restrictions(&cfg).model.as_deref(),
+        perri_run_restrictions(&cfg, &[]).model.as_deref(),
         Some("opus"),
         "the configured model reaches the session"
     );
@@ -274,7 +364,7 @@ fn all_three_keys_together_are_read() {
         }
     );
     assert!(warnings.is_empty(), "{warnings:?}");
-    assert_eq!(perri_run_restrictions(&cfg).max_budget_usd, Some(40.0));
+    assert_eq!(perri_run_restrictions(&cfg, &[]).max_budget_usd, Some(40.0));
 }
 
 // ── the prompt ────────────────────────────────────────────────────────────────
@@ -312,6 +402,22 @@ fn the_prompt_asks_for_confidence_and_checks_incomplete_and_names_the_standing_p
         "checks_incomplete",
         "standing permission",
         "Post nothing",
+    ] {
+        assert!(
+            PERRI_RUN_PROMPT.contains(needle),
+            "the prompt says {needle:?}"
+        );
+    }
+}
+
+#[test]
+fn the_prompt_steers_perri_away_from_her_own_scratch_setup_and_to_the_run_s_directory() {
+    for needle in [
+        "Skip your Scratch section",
+        "already exists",
+        "./wt/pr<N>",
+        "perri-clean.sh",
+        "git -C ./wt/pr<N> worktree add --detach ./head pr<N>",
     ] {
         assert!(
             PERRI_RUN_PROMPT.contains(needle),
