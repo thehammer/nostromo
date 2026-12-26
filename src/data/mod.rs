@@ -9,6 +9,7 @@ pub mod calendar_monitor;
 pub mod dirty_file;
 pub mod file_source;
 pub mod fred_accounts;
+pub mod fred_archive_audit;
 pub mod fred_calendar;
 pub mod fred_calendar_native;
 pub mod fred_detail;
