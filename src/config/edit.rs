@@ -443,6 +443,46 @@ mod tests {
     }
 
     #[test]
+    fn perri_switch_keeps_comments_and_the_other_switch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "# my config\n[devices]\napprovals_from_devices = true # kept\n",
+        )
+        .unwrap();
+        set_perri_from_devices(&path, true).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("# my config") && text.contains("# kept"),
+            "{text}"
+        );
+        let cfg = crate::config::Config::load(Some(&path)).unwrap();
+        assert!(cfg.devices.perri_from_devices);
+        assert!(cfg.devices.approvals_from_devices);
+        set_perri_from_devices(&path, false).unwrap();
+        let cfg = crate::config::Config::load(Some(&path)).unwrap();
+        assert!(!cfg.devices.perri_from_devices);
+        assert!(cfg.devices.approvals_from_devices);
+    }
+
+    #[test]
+    fn perri_switch_refuses_a_file_that_does_not_parse_and_creates_a_missing_one_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "this is [not toml").unwrap();
+        assert!(set_perri_from_devices(&path, true).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "this is [not toml");
+        let fresh = dir.path().join("nested").join("config.toml");
+        set_perri_from_devices(&fresh, true).unwrap();
+        assert_eq!(
+            std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    #[test]
     fn approvals_switch_refuses_a_file_that_does_not_parse() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");

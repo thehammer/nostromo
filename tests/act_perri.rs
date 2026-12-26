@@ -1461,6 +1461,158 @@ async fn with_the_switch_off_both_verbs_are_perri_off_the_read_is_withheld_and_t
     w.gh.verify();
 }
 
+// ── the switch's own verbs (the Mac's "Perri from devices") ──────────────────
+
+type PerriSwitchState = (
+    Option<bool>,
+    Option<nostromo::ipc::protocol::DevicePerriError>,
+);
+
+fn perri_state_of(m: &ServerMsg) -> PerriSwitchState {
+    match m {
+        ServerMsg::DevicePerriState { enabled, error, .. } => (*enabled, *error),
+        other => panic!("not a state: {other:?}"),
+    }
+}
+
+/// `DevicePerriSet`, answered with the state frame for its request id.
+async fn set_perri(app: &mut App, enabled: bool, nonce: Option<String>) -> PerriSwitchState {
+    let rid = request_id();
+    app.send(&ClientMsg::DevicePerriSet {
+        request_id: rid.clone(),
+        enabled,
+        operator_nonce: nonce,
+    })
+    .await;
+    let m = app
+        .next_matching("the switch's state", move |m| {
+            matches!(m, ServerMsg::DevicePerriState { request_id: Some(r), .. } if *r == rid)
+        })
+        .await;
+    perri_state_of(&m)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_the_verified_app_with_its_nonce_changes_the_perri_switch_and_it_is_audited() {
+    use nostromo::ipc::protocol::DevicePerriError as E;
+    let mut w = PW::with(Cfg {
+        switch_on: false,
+        ..Cfg::default()
+    })
+    .await;
+    let switch = Arc::clone(w.sat.server.device_perri());
+    let refused = (None, Some(E::NotOperatorApp));
+
+    // Without the connection's nonce, or with another's: nothing changes, and
+    // the refusal does not say where the switch stands.
+    assert_eq!(set_perri(&mut w.app, true, None).await, refused);
+    let guess = Some("a-nonce-that-is-not-its-own".to_string());
+    assert_eq!(set_perri(&mut w.app, true, guess).await, refused);
+
+    // A plain local process, even with the app's nonce.
+    let mut plain = Rig::unix_at(&w.sat.socket, vec![]).await;
+    for msg in [
+        ClientMsg::DevicePerriSet {
+            request_id: "plain-set".into(),
+            enabled: true,
+            operator_nonce: Some(w.app.nonce.clone()),
+        },
+        ClientMsg::DevicePerriGet {
+            request_id: "plain-get".into(),
+        },
+    ] {
+        plain.send(&msg).await;
+        let m = plain
+            .next_matching("the refusal", |m| {
+                matches!(m, ServerMsg::DevicePerriState { .. })
+            })
+            .await;
+        assert_eq!(perri_state_of(&m), refused);
+    }
+    assert!(!switch.enabled());
+
+    // The app with its nonce: applied, answered, audited, and announced to
+    // another operator-app connection that asked.
+    let mut follower = App::connect(&w.sat.socket).await;
+    follower
+        .send(&ClientMsg::DevicePerriGet {
+            request_id: "follow".into(),
+        })
+        .await;
+    let got = follower
+        .next_matching("the state", |m| {
+            matches!(m, ServerMsg::DevicePerriState { .. })
+        })
+        .await;
+    assert_eq!(perri_state_of(&got), (Some(false), None));
+    let nonce = Some(w.app.nonce.clone());
+    assert_eq!(
+        set_perri(&mut w.app, true, nonce.clone()).await,
+        (Some(true), None)
+    );
+    assert!(switch.enabled());
+    let announced = follower
+        .next_matching("the announced state", |m| {
+            matches!(
+                m,
+                ServerMsg::DevicePerriState {
+                    request_id: None,
+                    ..
+                }
+            )
+        })
+        .await;
+    assert_eq!(perri_state_of(&announced), (Some(true), None));
+    let day = chrono::Duration::days(1);
+    let audit = w
+        .sat
+        .broker
+        .audit()
+        .read(
+            Utc::now() - day..Utc::now() + day,
+            &nostromo::approvals::audit::AuditFilter::default(),
+        )
+        .unwrap();
+    let switched = audit
+        .iter()
+        .filter(|e| {
+            matches!(
+                &e.event,
+                nostromo::approvals::audit::Event::DevicePerriSwitched { enabled: true, by }
+                    if by == "operator_app"
+            )
+        })
+        .count();
+    assert_eq!(switched, 1, "one line for the one change");
+
+    assert_eq!(
+        set_perri(&mut w.app, false, nonce).await,
+        (Some(false), None)
+    );
+    assert!(!switch.enabled());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_perri_switch_that_cannot_be_saved_applies_nothing() {
+    use nostromo::ipc::protocol::DevicePerriError as E;
+    let mut w = PW::with(Cfg {
+        switch_on: false,
+        ..Cfg::default()
+    })
+    .await;
+    let switch = Arc::clone(w.sat.server.device_perri());
+    // A directory sits where the file goes.
+    let bad = w.sat.tmp.path().join("config-is-a-dir").join("config.toml");
+    std::fs::create_dir_all(&bad).unwrap();
+    switch.configure(false, Some(bad));
+    let nonce = Some(w.app.nonce.clone());
+    assert_eq!(
+        set_perri(&mut w.app, true, nonce).await,
+        (Some(false), Some(E::SaveFailed))
+    );
+    assert!(!switch.enabled());
+}
+
 // ═════════════════════════════════════════════════════════════════════════════
 // 7. Perri off on that Mac
 // ═════════════════════════════════════════════════════════════════════════════
