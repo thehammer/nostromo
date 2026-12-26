@@ -37,7 +37,7 @@ const REFRESH_EVERY: Duration = Duration::from_secs(300);
 const RUN_FOLLOWER: &str = "perri-device-projection";
 
 /// The part of [`device_perri_gate`] that does not depend on the device:
-/// personal → the switch → Perri enabled here.
+/// personal → the switch → Perri enabled here → Perri's focus not sensitive.
 fn host_perri_gate(relay: &UplinkRelay) -> PerriGate {
     if !relay
         .uplink_facts()
@@ -51,12 +51,21 @@ fn host_perri_gate(relay: &UplinkRelay) -> PerriGate {
     if !relay.perri_runner().is_some_and(|r| r.perri_enabled()) {
         return PerriGate::Unavailable;
     }
+    // The raw registry decides: nothing of a sensitive Perri leaves the Mac,
+    // by any path (and with no registry to ask, nothing does).
+    if relay
+        .perri_tags()
+        .is_none_or(|t| t.tag_is_sensitive(BUILTIN_PERRI_TAG))
+    {
+        return PerriGate::FocusClosed;
+    }
     PerriGate::Open
 }
 
 /// Where `device_id` stands with this Mac's Perri, in this order: a personal
 /// host → the "Perri from devices" switch on (`perri_off`) → Perri enabled
-/// here (`perri_unavailable`) → the device accepted here now, under the key the
+/// here (`perri_unavailable`) → Perri's focus not sensitive in the raw
+/// registry (`focus_closed`) → the device accepted here now, under the key the
 /// latest roster lists (`not_accepted`). The one gate the projection's `gate`,
 /// the review read and both signed verbs use (and job 7a's auto-mode verb).
 pub(crate) fn device_perri_gate(relay: &UplinkRelay, device_id: &str) -> PerriGate {
@@ -79,18 +88,16 @@ fn with_projection<T>(engine: &Engine, f: impl FnOnce(&Projection<'_>) -> T) -> 
     })
 }
 
-/// The `perri_device_state` this Mac would publish now, or `None` when it
-/// publishes none (a work host, or Perri's focus is sensitive in the raw
-/// registry). While the gate is not `open` the frame says only that: no
-/// run, no cards and no queue count leave the Mac.
-fn projection(relay: &UplinkRelay, raw: &SensitiveTags, now: DateTime<Utc>) -> Option<ServerMsg> {
-    if raw.tag_is_sensitive(BUILTIN_PERRI_TAG) {
-        return None;
-    }
+/// The `perri_device_state` this Mac would publish now, or `None` on a work
+/// host (which publishes none). While the gate is not `open` the frame says
+/// only that: no run, no cards and no queue count leave the Mac. A sensitive
+/// Perri focus is `perri_off` and empty, so the frame the primary keeps is
+/// replaced by one that holds nothing.
+fn projection(relay: &UplinkRelay, now: DateTime<Utc>) -> Option<ServerMsg> {
     let gate = match host_perri_gate(relay) {
         PerriGate::NotPersonal => return None,
         PerriGate::SwitchedOff => PerriDeviceGate::SwitchedOff,
-        PerriGate::Unavailable => PerriDeviceGate::PerriOff,
+        PerriGate::Unavailable | PerriGate::FocusClosed => PerriDeviceGate::PerriOff,
         PerriGate::Open | PerriGate::NotAccepted => PerriDeviceGate::Open,
     };
     let runner = relay
@@ -136,13 +143,9 @@ fn without_time(msg: &ServerMsg) -> Vec<u8> {
 /// switch or the sensitive tags change (at most once per second), and every
 /// [`REFRESH_EVERY`]. Only what changed is broadcast; the uplink's filter
 /// retains the last one and sends it again on (re)connect.
-pub(super) async fn publisher_task(
-    relay: Arc<UplinkRelay>,
-    tx: broadcast::Sender<ServerMsg>,
-    raw: SensitiveTags,
-) {
+pub(super) async fn publisher_task(relay: Arc<UplinkRelay>, tx: broadcast::Sender<ServerMsg>) {
     let mut switch = relay.perri_switch().subscribe();
-    let mut tags = raw.subscribe_changes();
+    let mut tags = relay.perri_tags().map(SensitiveTags::subscribe_changes);
     let runner = relay.perri_runner();
     let mut store = runner
         .as_ref()
@@ -154,7 +157,7 @@ pub(super) async fn publisher_task(
     }
     let mut last: Option<Vec<u8>> = None;
     loop {
-        if let Some(frame) = projection(&relay, &raw, Utc::now()) {
+        if let Some(frame) = projection(&relay, Utc::now()) {
             let bare = without_time(&frame);
             if last.as_ref() != Some(&bare) {
                 last = Some(bare);
@@ -163,7 +166,7 @@ pub(super) async fn publisher_task(
         }
         tokio::select! {
             r = switch.changed() => if r.is_err() { return },
-            r = tags.changed() => if r.is_err() { return },
+            Some(r) = async { Some(tags.as_mut()?.changed().await) } => if r.is_err() { tags = None },
             Some(r) = async { Some(store.as_mut()?.changed().await) } => if r.is_err() { store = None },
             Some(r) = async { Some(queue.as_mut()?.changed().await) } => if r.is_err() { queue = None },
             Some(_) = run_rx.recv() => {}
@@ -202,9 +205,7 @@ pub(super) fn answer_review_read(
             reply(None, Some(ReviewWithheld::PerriOff))
         }
         PerriGate::NotAccepted => reply(None, Some(ReviewWithheld::NotAccepted)),
-        PerriGate::Open if env.sensitive.tag_is_sensitive(BUILTIN_PERRI_TAG) => {
-            reply(None, Some(ReviewWithheld::Protected))
-        }
+        PerriGate::FocusClosed => reply(None, Some(ReviewWithheld::Protected)),
         PerriGate::Open => {
             let found = env.relay.perri_runner().and_then(|r| {
                 let engine = r.engine();

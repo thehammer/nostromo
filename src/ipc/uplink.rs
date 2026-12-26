@@ -1265,6 +1265,9 @@ pub struct UplinkRelay {
     /// Perri's headless run (and through it her decisions), when this Mac has
     /// Perri wired.
     perri_runner: std::sync::OnceLock<Arc<crate::perri_run::PerriRunner>>,
+    /// This Mac's raw sensitive-tag registry, for Perri's focus (unset: Perri
+    /// from devices stays closed).
+    perri_tags: std::sync::OnceLock<SensitiveTags>,
     /// What the uplink publishes under, for the operator's sharing state.
     facts: std::sync::OnceLock<UplinkFacts>,
     /// Which approval cards each device's attach holds, and since when (see
@@ -1489,6 +1492,7 @@ impl UplinkRelay {
             decisions: Mutex::new(Arc::default()),
             perri: Mutex::new(Arc::default()),
             perri_runner: std::sync::OnceLock::new(),
+            perri_tags: std::sync::OnceLock::new(),
             offers: Mutex::new(HashMap::new()),
             attach_seq: std::sync::atomic::AtomicU64::new(0),
             cards_withheld: std::sync::atomic::AtomicU64::new(0),
@@ -1715,6 +1719,17 @@ impl UplinkRelay {
     /// Use this Mac's Perri run (once, at start-up).
     pub fn use_perri_runner(&self, runner: Arc<crate::perri_run::PerriRunner>) {
         let _ = self.perri_runner.set(runner);
+    }
+
+    /// This Mac's raw sensitive-tag registry (once, at start-up), which
+    /// decides whether Perri's focus is closed to devices.
+    pub fn use_perri_tags(&self, raw: SensitiveTags) {
+        let _ = self.perri_tags.set(raw);
+    }
+
+    /// The raw registry [`Self::use_perri_tags`] gave, if any.
+    pub fn perri_tags(&self) -> Option<&SensitiveTags> {
+        self.perri_tags.get()
     }
 
     /// This Mac's Perri run, when Perri is wired here.
@@ -2933,7 +2948,6 @@ fn spawn_with_clock(env: Env, clock: Clock) {
     tokio::spawn(perri_device::publisher_task(
         Arc::clone(&env.relay),
         env.tx.clone(),
-        env.sensitive.clone(),
     ));
     tokio::spawn(approval_recheck_task(
         Arc::clone(&shared),

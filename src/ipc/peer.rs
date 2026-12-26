@@ -1623,12 +1623,9 @@ pub fn may_receive(trust: PeerTrust, msg: &ServerMsg, tags: &SensitiveTags) -> b
         // Local peers always pass (above); a satellite was handled above; any other network peer: no.
         ServerClass::Admin | ServerClass::SatelliteControl | ServerClass::ActCard(_) => false,
         // A paired iPhone or iPad only: never an unauthenticated TCP peer.
-        // Withheld while Perri's focus is sensitive (the raw registry decides
-        // a built-in tab's data, on the devices view too).
-        ServerClass::PerriDevice => {
-            trust == PeerTrust::Paired
-                && !tags.tag_is_sensitive(crate::data::perri_current_pr::BUILTIN_PERRI_TAG)
-        }
+        // The satellite that built it judged its own Perri focus
+        // (`uplink::device_perri_gate`); this Mac's registry says nothing of it.
+        ServerClass::PerriDevice => trust == PeerTrust::Paired,
         ServerClass::ActText => false,
     }
 }

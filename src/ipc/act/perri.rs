@@ -67,6 +67,9 @@ pub enum PerriGate {
     SwitchedOff,
     /// Perri is not set up here (`perri_unavailable`).
     Unavailable,
+    /// Perri's focus is sensitive on this Mac (the raw registry): nothing of
+    /// her work leaves it (`focus_closed`).
+    FocusClosed,
     /// The device is not accepted here now under its current key.
     NotAccepted,
 }
@@ -80,6 +83,7 @@ impl PerriGate {
             PerriGate::NotPersonal => Some(ActRefusal::EgressMetadata),
             PerriGate::SwitchedOff => Some(ActRefusal::PerriOff),
             PerriGate::Unavailable => Some(ActRefusal::PerriUnavailable),
+            PerriGate::FocusClosed => Some(ActRefusal::FocusClosed),
             PerriGate::NotAccepted => Some(ActRefusal::NotAccepted),
         }
     }

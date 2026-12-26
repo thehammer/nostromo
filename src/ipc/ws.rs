@@ -1423,7 +1423,8 @@ async fn run_paired(
     // may have been kept; with no uplink for the host now, drop it too.
     if let Some(sat) = &satellite {
         if !hub.router().is_connected(&sat.name) {
-            purge_host_retained(&shared.retained, &sat.name);
+            let keep = super::server::keeps_perri_device(hub.registry(), &sat.name);
+            purge_host_retained(&shared.retained, &sat.name, keep);
         }
     }
     Ok(())

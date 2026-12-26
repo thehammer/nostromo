@@ -696,6 +696,7 @@ impl Server {
         relay.use_approvals_switch(Arc::clone(self.hub.approvals()));
         relay.use_decisions_switch(Arc::clone(self.hub.decisions()));
         relay.use_perri_switch(Arc::clone(self.hub.perri()));
+        relay.use_perri_tags(session_mgr.lock().unwrap().sensitive_tags());
         if let Some(runner) = session_mgr.lock().unwrap().perri_run() {
             relay.use_perri_runner(runner);
         }
@@ -3089,7 +3090,7 @@ where
                 admitted.release();
             }
             if h.router().unregister(name, *conn_id) {
-                purge_host_retained(&retained, name);
+                purge_host_retained(&retained, name, keeps_perri_device(h.registry(), name));
                 h.host_disconnected(name);
             }
         }
@@ -8621,17 +8622,28 @@ fn approval_zero(host: &str, tag: String) -> ServerMsg {
 /// The retained kind of a host's `perri_device_state`.
 const PERRI_DEVICE_RETAIN_KIND: &str = "perri_device";
 
-/// Forget what `host` published, when it goes away. Its last
-/// `perri_device_state` is kept: a device still shows its last cards, marked
-/// not current by the `hosts` frame (the host is away), and a review that was
-/// running when the Mac went to sleep reads as such.
-pub(super) fn purge_host_retained(retained: &RetainedCache, host: &str) {
+/// Forget what `host` published, when its link goes away. Its last
+/// `perri_device_state` is kept while `host` is still an active personal
+/// satellite ([`keeps_perri_device`]): a device still shows its last cards,
+/// marked not current by the `hosts` frame (the host is away), and a review
+/// that was running when the Mac went to sleep reads as such. A revoked or
+/// removed host (or one that is no longer personal) keeps nothing.
+pub(super) fn purge_host_retained(retained: &RetainedCache, host: &str, keep_perri_device: bool) {
     let prefix = format!("host:{host}:");
     let keep = format!("host:{host}:{PERRI_DEVICE_RETAIN_KIND}:");
     retained
         .lock()
         .unwrap()
-        .retain(|key, _| !key.starts_with(&prefix) || key == &keep);
+        .retain(|key, _| !key.starts_with(&prefix) || (keep_perri_device && key == &keep));
+}
+
+/// Is `host` still an active `personal` satellite in `registry` (so its last
+/// Perri projection outlives a dropped link)?
+pub(super) fn keeps_perri_device(registry: &super::devices::DeviceRegistry, host: &str) -> bool {
+    registry
+        .satellite_last_seen()
+        .iter()
+        .any(|s| s.host == host && !s.work)
 }
 
 /// Retained frames kept for one satellite.
@@ -10442,7 +10454,7 @@ mod satellite_retention_tests {
         assert_eq!(keys_of(&cache, "kobe"), 3);
         let retained: RetainedCache = Arc::new(Mutex::new(cache));
 
-        purge_host_retained(&retained, "kobe");
+        purge_host_retained(&retained, "kobe", false);
 
         let cache = retained.lock().unwrap();
         assert_eq!(keys_of(&cache, "kobe"), 0, "{:?}", cache.keys());
@@ -10454,7 +10466,7 @@ mod satellite_retention_tests {
         assert!(cache.contains_key("hosts"), "the daemon's own frames stay");
         drop(cache);
 
-        purge_host_retained(&retained, "never-connected");
+        purge_host_retained(&retained, "never-connected", false);
         assert_eq!(retained.lock().unwrap().len(), 2, "nothing else went");
     }
 
@@ -10621,7 +10633,7 @@ mod approval_zero_tests {
         apply_retention(&mut cache, approvals("other", "cody-3", 2));
         let retained: RetainedCache = Arc::new(Mutex::new(cache));
 
-        purge_host_retained(&retained, "kobe");
+        purge_host_retained(&retained, "kobe", false);
 
         let cache = retained.lock().unwrap();
         assert_eq!(
@@ -10733,7 +10745,7 @@ mod approval_zero_tests {
         let mut cache = BTreeMap::new();
         apply_retention(&mut cache, ask.clone());
         let retained: RetainedCache = Arc::new(Mutex::new(cache));
-        purge_host_retained(&retained, "sendai");
+        purge_host_retained(&retained, "sendai", false);
         assert!(retained.lock().unwrap().is_empty());
         drop(tx);
         while let Ok(msg) = rx.try_recv() {
