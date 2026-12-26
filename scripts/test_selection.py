@@ -95,7 +95,7 @@ _SOURCE_SCANNING_CLASSES = frozenset((
     "MotherLimiterStoreTests", "MotherLimiterStripTests", "MotherLimiterWaitTests",
     "MotherQuotaGateControlTests", "MotherQuotaGateDefaultPermitTests", "MotherQuotaGateFitnessTests",
     "MotherQuotaGateRealGestureTests", "MotherQuotaStoreTests", "MotherQuotaStripTests",
-    "MotherQuotaStripWiringTests", "PaneContentViewForEachIdentityTests", "PerriQueueDataTests", "PerriQueuePaneTests",
+    "MotherQuotaStripWiringTests", "PaneContentViewForEachIdentityTests", "PerriDecisionsWireTests", "PerriQueueDataTests", "PerriQueuePaneTests",
     "PersonGateTests", "Probe",
     "QGHarness", "QGKeyProbe", "QGSchedule", "QGWindow", "QSRig", "Recorder", "RecordingPreviewer", "Rig",
     "RunCommandMenuTests", "RunCommandWireTests", "RunMarkerTests", "SRBody", "SRDrawerPane",
