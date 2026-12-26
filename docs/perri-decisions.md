@@ -222,7 +222,7 @@ run's `denied_commands`.
 | Does not parse whole (line continuations are joined as the shell joins them), has a here-doc, or an unquoted `#` | `unparsed` |
 | An output redirection to anything but `/dev/null` (`>&word` counts as one unless the word is a descriptor number or `-`) | `redirect` |
 | Unquoted `(` or `)` (a subshell, or a zsh glob qualifier or `=( )`, both of which run commands) | `command_not_allowed` |
-| Any simple command (in every pipeline, list, group, subshell) not on the table, not by bare name, with a flag not listed, an unquoted brace, or an unquoted glob in a word whose first character is not a plain letter, digit, `.`, `/` or `_` (`""*` or `-*` could expand to a checked-out file named `--pre=…`) | `command_not_allowed` |
+| Any simple command (in every pipeline, list, group, subshell) not on the table, not by bare name, with a flag not listed, an unquoted brace, or an unquoted glob in a word whose first character is not a plain letter, digit, `.`, `/` or `_` (`""*` or `-*` could expand to a checked-out file named `--pre=…`). Globs at all only for `ls`, `cat`, `rg`, `grep`, `wc`, `head`, `tail` (every operand is read), and a `?` in a `gh api` endpoint: elsewhere one word could become several and defeat an operand count, a host or a path check | `command_not_allowed` |
 
 The table (flags not listed are refused; long flags match exactly):
 

@@ -180,6 +180,7 @@ fn command_allowed(raw: &str, cmd: &SimpleCommand, scratch: &Path) -> bool {
     // A brace, comment or glob character outside quotes can build a flag or a
     // path the table never saw (`--pre=…` from a file name).
     let mut args: Vec<&str> = Vec::with_capacity(words.len());
+    let mut globbed: Vec<&str> = Vec::new();
     for w in &words[1..] {
         if w.dynamic || not_plain(raw, w) {
             return false;
@@ -187,12 +188,40 @@ fn command_allowed(raw: &str, cmd: &SimpleCommand, scratch: &Path) -> bool {
         if w.text == "}" {
             continue;
         }
+        if has_glob(raw, w) {
+            globbed.push(w.text.as_str());
+        }
         args.push(w.text.as_str());
     }
-    if not_plain(raw, first) {
+    if not_plain(raw, first) || has_glob(raw, first) {
         return false;
     }
-    program_allowed(first.text.as_str(), &args, scratch)
+    let name = first.text.as_str();
+    globs_allowed(name, &args, &globbed) && program_allowed(name, &args, scratch)
+}
+
+/// A word with an unquoted `*`, `?` or `[`: the shell may turn it into any
+/// number of words, so a check on the text the table sees (a count of
+/// operands, a host, a path) would not hold for what the program gets.
+fn has_glob(raw: &str, word: &shell::Word) -> bool {
+    raw.get(word.span.clone())
+        .is_none_or(|written| unquoted(written).contains(['*', '?', '[']))
+}
+
+/// Globs only where every operand is an input that is read: `ls`, `cat`,
+/// `rg`, `grep`, `wc`, `head`, `tail` (a name `not_plain` lets through cannot
+/// start with `-`). Elsewhere only a `?` in a `gh api` endpoint
+/// (`contents/a.php?ref=<sha>`), which can only expand to names under that
+/// same path.
+fn globs_allowed(name: &str, args: &[&str], globbed: &[&str]) -> bool {
+    if globbed.is_empty() || matches!(name, "ls" | "cat" | "rg" | "grep" | "wc" | "head" | "tail") {
+        return true;
+    }
+    name == "gh"
+        && args.first() == Some(&"api")
+        && globbed
+            .iter()
+            .all(|w| !w.starts_with('-') && !w.contains(['*', '[']))
 }
 
 /// A word with an unquoted brace (brace expansion can build a flag), or one
@@ -375,6 +404,8 @@ fn gh_allowed(args: &[&str]) -> bool {
 /// another host: `--repo evil.example/o/r` would send the request (and
 /// whatever the model put in it) to another host.
 fn gh_targets_github(rest: &[&str], spec: &Flags) -> bool {
+    // The same walk as `values_removed`: a value is consumed with its flag,
+    // so a `--` that is a value (`--search --`) does not end the flags.
     let mut i = 0;
     while i < rest.len() {
         let a = rest[i];
@@ -382,18 +413,26 @@ fn gh_targets_github(rest: &[&str], spec: &Flags) -> bool {
         if a == "--" {
             break;
         }
-        let repo = if a == "--repo" {
-            Some(rest.get(i).copied().unwrap_or(""))
-        } else if let Some(v) = a.strip_prefix("--repo=") {
-            Some(v)
-        } else if let Some(cluster) = a.strip_prefix('-').filter(|c| !c.starts_with('-')) {
+        let repo = if let Some(long) = a.strip_prefix("--") {
+            match long.split_once('=') {
+                Some((name, value)) => (name == "repo").then_some(value),
+                None if spec.long_value.contains(&long) => {
+                    let value = rest.get(i).copied().unwrap_or("");
+                    i += 1;
+                    (long == "repo").then_some(value)
+                }
+                None => None,
+            }
+        } else if let Some(cluster) = a.strip_prefix('-').filter(|c| !c.is_empty()) {
             // The first value-taking short flag ends the cluster.
             match cluster
                 .char_indices()
                 .find(|(_, c)| spec.short_value.contains(*c))
             {
-                Some((at, 'R')) if at + 1 == cluster.len() => {
-                    Some(rest.get(i).copied().unwrap_or(""))
+                Some((at, c)) if at + c.len_utf8() == cluster.len() => {
+                    let value = rest.get(i).copied().unwrap_or("");
+                    i += 1;
+                    (c == 'R').then_some(value)
                 }
                 Some((at, 'R')) => Some(&cluster[at + 1..]),
                 _ => None,

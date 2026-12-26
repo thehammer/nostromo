@@ -229,6 +229,12 @@ const BYPASSES: &[(&str, Want)] = &[
     ("rg -e -*", CNA),
     (r#"find ""*"#, CNA),
     (r"rg x \\*", CNA),
+    // A glob that becomes several words defeats an operand count.
+    ("uniq a*", CNA),
+    ("uniq a?", CNA),
+    ("sort a* -o x", CNA),
+    ("cd ./w*", CNA),
+    ("sed -n 1p a*", CNA),
     // Parser differentials: a line continuation after an escaped backslash,
     // and a `#` the shell would read as a comment start.
     ("gh pr view 1 \\\\\ngh pr review 1", ANY),
@@ -374,6 +380,14 @@ const GIT_DENIED: &[(&str, Want)] = &[
     ("gh run view 9 --repo evil.example/o/r", CNA),
     ("gh repo view evil.example/o/r", CNA),
     ("gh repo view https://evil.example/o/r", CNA),
+    // A `--` that is a flag's value does not end the flags.
+    ("gh pr list --search -- --repo evil.example/o/r", CNA),
+    ("gh pr list -S -- -R evil.example/o/r", CNA),
+    // A glob in a gh or git argument could become another host or path.
+    ("gh pr view 1 --repo o/r*", CNA),
+    ("gh pr view https://github.com/o/r/pull/1?", CNA),
+    ("git clone https://github.com/o/r wt/x*", CNA),
+    ("git -C wt/p* worktree add wt/x abc", CNA),
     // `cd` that leaves the scratch directory: options, a directory-stack
     // entry, and a bare name CDPATH or a zsh named directory could resolve.
     ("cd -P", CNA),
