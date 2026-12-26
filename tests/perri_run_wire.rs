@@ -131,7 +131,10 @@ fn state_frames() -> Vec<(String, ServerMsg)> {
         ("idle".to_string(), state_frame(Some("req-1"), None)),
         (
             "queued".into(),
-            state_frame(Some("req-2"), Some(run("queued", RunState::Queued, None, None))),
+            state_frame(
+                Some("req-2"),
+                Some(run("queued", RunState::Queued, None, None)),
+            ),
         ),
         (
             "running".into(),
@@ -150,7 +153,10 @@ fn state_frames() -> Vec<(String, ServerMsg)> {
         let stem = format!("f-{}", reason.as_str());
         out.push((
             name,
-            state_frame(None, Some(run(&stem, RunState::Failed, Some(*reason), None))),
+            state_frame(
+                None,
+                Some(run(&stem, RunState::Failed, Some(*reason), None)),
+            ),
         ));
     }
     for detail in StopDetail::ALL {
@@ -174,7 +180,10 @@ fn state_frames() -> Vec<(String, ServerMsg)> {
         kind: StarterKind::Device,
         name: "Sample iPhone".into(),
     };
-    out.push(("started_by_a_device".into(), state_frame(None, Some(device))));
+    out.push((
+        "started_by_a_device".into(),
+        state_frame(None, Some(device)),
+    ));
     out
 }
 
@@ -260,7 +269,10 @@ fn the_run_state_frame_is_committed() {
         assert!(runs.iter().any(|r| r.state == *s), "no run is {s:?}");
     }
     for f in RunFailure::ALL {
-        assert!(runs.iter().any(|r| r.failure == Some(*f)), "no run failed {f:?}");
+        assert!(
+            runs.iter().any(|r| r.failure == Some(*f)),
+            "no run failed {f:?}"
+        );
     }
     for d in StopDetail::ALL {
         assert!(
@@ -305,8 +317,14 @@ fn the_run_state_frame_is_committed() {
     assert_eq!(gh["state"], "failed");
     assert_eq!(gh["failure"], "github_unreachable");
     assert!(gh.get("stop_detail").is_none(), "{gh}");
-    assert_eq!(frames["failed_claude_unavailable"]["run"]["failure"], "claude_unavailable");
-    assert_eq!(frames["failed_perri_disabled"]["run"]["failure"], "perri_disabled");
+    assert_eq!(
+        frames["failed_claude_unavailable"]["run"]["failure"],
+        "claude_unavailable"
+    );
+    assert_eq!(
+        frames["failed_perri_disabled"]["run"]["failure"],
+        "perri_disabled"
+    );
     for detail in [
         "session_died",
         "daemon_restarted",
@@ -354,7 +372,10 @@ fn every_start_result_is_committed() {
             result(StartResult::Failed { reason: *reason }),
         ));
     }
-    frames.push(("not_operator_app".into(), result(StartResult::NotOperatorApp)));
+    frames.push((
+        "not_operator_app".into(),
+        result(StartResult::NotOperatorApp),
+    ));
     frames.push(("save_failed".into(), result(StartResult::SaveFailed)));
     let frames = as_object(&frames);
     check("server-perri-run-start-result.json", &frames);
@@ -511,7 +532,10 @@ fn no_fixture_holds_a_credential() {
 
 fn server_frames() -> Vec<ServerMsg> {
     vec![
-        state_frame(Some("req-1"), Some(run("running", RunState::Running, None, None))),
+        state_frame(
+            Some("req-1"),
+            Some(run("running", RunState::Running, None, None)),
+        ),
         state_frame(None, Some(run("running", RunState::Running, None, None))),
         state_frame(Some("req-2"), None),
         ServerMsg::PerriRunStartResult {
@@ -641,7 +665,10 @@ fn the_push_engine_maps_neither_frame_and_handles_no_verb() {
             "{verb:?}"
         );
     }
-    assert!(rx.try_recv().is_err(), "the push engine answered a run verb");
+    assert!(
+        rx.try_recv().is_err(),
+        "the push engine answered a run verb"
+    );
 }
 
 // ═══ the verbs over a real daemon socket ══════════════════════════════════════
@@ -672,7 +699,10 @@ impl Daemon {
 
     async fn plain(&self) -> Conn {
         let plain = self.rig.unix(vec![], false).await;
-        assert!(plain.operator_nonce().is_none(), "precondition: not the app");
+        assert!(
+            plain.operator_nonce().is_none(),
+            "precondition: not the app"
+        );
         plain
     }
 
@@ -703,9 +733,10 @@ async fn start(conn: &mut Conn, nonce: Option<String>) -> StartResult {
     })
     .await;
     let reply = conn
-        .next_matching("the start result", move |m| {
-            matches!(m, ServerMsg::PerriRunStartResult { request_id: r, .. } if *r == rid)
-        })
+        .next_matching(
+            "the start result",
+            move |m| matches!(m, ServerMsg::PerriRunStartResult { request_id: r, .. } if *r == rid),
+        )
         .await;
     match reply {
         ServerMsg::PerriRunStartResult { result, .. } => result,
@@ -720,9 +751,10 @@ async fn get(conn: &mut Conn) -> Option<PerriRunWire> {
     })
     .await;
     let reply = conn
-        .next_matching("the run state", move |m| {
-            matches!(m, ServerMsg::PerriRunState { request_id: Some(r), .. } if *r == rid)
-        })
+        .next_matching(
+            "the run state",
+            move |m| matches!(m, ServerMsg::PerriRunState { request_id: Some(r), .. } if *r == rid),
+        )
         .await;
     match reply {
         ServerMsg::PerriRunState { run, .. } => run,
@@ -756,9 +788,17 @@ async fn the_welcome_names_perri_run_to_local_peers_when_the_runner_is_wired_and
 
     let d = daemon().await;
     let app = d.app().await;
-    assert!(app.features().iter().any(|f| f == FEATURE_PERRI_RUN), "{:?}", app.features());
+    assert!(
+        app.features().iter().any(|f| f == FEATURE_PERRI_RUN),
+        "{:?}",
+        app.features()
+    );
     let tcp = d.tcp().await;
-    assert!(!tcp.features().iter().any(|f| f == FEATURE_PERRI_RUN), "{:?}", tcp.features());
+    assert!(
+        !tcp.features().iter().any(|f| f == FEATURE_PERRI_RUN),
+        "{:?}",
+        tcp.features()
+    );
     let device = d.device().await;
     assert!(
         !device.features().iter().any(|f| f == FEATURE_PERRI_RUN),
@@ -785,10 +825,17 @@ async fn a_start_is_taken_only_from_the_operator_app_with_its_own_nonce() {
     // The app without a nonce, with a made-up one, with another connection's.
     for (what, n) in [
         ("no nonce", None),
-        ("a made-up nonce", Some("a-nonce-that-is-not-its-own".to_string())),
+        (
+            "a made-up nonce",
+            Some("a-nonce-that-is-not-its-own".to_string()),
+        ),
         ("another connection's nonce", Some(others_nonce)),
     ] {
-        assert_eq!(start(&mut app, n).await, StartResult::NotOperatorApp, "{what}");
+        assert_eq!(
+            start(&mut app, n).await,
+            StartResult::NotOperatorApp,
+            "{what}"
+        );
     }
     assert_eq!(d.status(), None, "nothing started");
     assert!(d.world.host.spawns().is_empty());
@@ -832,7 +879,10 @@ async fn the_app_may_stop_a_run_without_its_nonce() {
     let d = daemon().await;
     let mut app = d.app().await;
     let nonce = app.operator_nonce();
-    assert!(matches!(start(&mut app, nonce).await, StartResult::Started { .. }));
+    assert!(matches!(
+        start(&mut app, nonce).await,
+        StartResult::Started { .. }
+    ));
 
     app.send(&ClientMsg::PerriRunStop {
         request_id: request_id(),
@@ -866,7 +916,11 @@ async fn the_run_state_is_sent_to_the_app_and_to_nobody_else() {
     assert_eq!(run.total, 3);
 
     let mut plain = d.plain().await;
-    assert_eq!(get(&mut plain).await, None, "a plain local process sees no run");
+    assert_eq!(
+        get(&mut plain).await,
+        None,
+        "a plain local process sees no run"
+    );
 }
 
 #[tokio::test]

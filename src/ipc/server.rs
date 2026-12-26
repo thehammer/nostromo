@@ -6852,17 +6852,15 @@ fn perri_run_reply(
     use crate::perri_run::{RunFailure, StartResult, StartedBy};
     if !matches!(
         msg,
-        ClientMsg::PerriRunStart { .. } | ClientMsg::PerriRunStop { .. } | ClientMsg::PerriRunGet { .. }
+        ClientMsg::PerriRunStart { .. }
+            | ClientMsg::PerriRunStop { .. }
+            | ClientMsg::PerriRunGet { .. }
     ) || trust.is_network()
     {
         return None;
     }
     let operator = trust == PeerTrust::OperatorApp;
-    let runner = session_mgr
-        .lock()
-        .unwrap()
-        .perri_run()
-        .filter(|_| operator);
+    let runner = session_mgr.lock().unwrap().perri_run().filter(|_| operator);
     let empty = |request_id: &str| ServerMsg::PerriRunState {
         request_id: Some(request_id.to_owned()),
         run: None,
@@ -6891,7 +6889,10 @@ fn perri_run_reply(
             tokio::spawn(async move {
                 let by = StartedBy::mac(runner.host_name());
                 let result: StartResult = runner.start(by).await.into();
-                info!(result = result.code(), "perri run start asked by the operator app");
+                info!(
+                    result = result.code(),
+                    "perri run start asked by the operator app"
+                );
                 let _ = tx.send(ServerMsg::PerriRunStartResult { request_id, result });
             });
             Some(None)
@@ -6899,7 +6900,10 @@ fn perri_run_reply(
         ClientMsg::PerriRunStop { request_id } => {
             let Some(runner) = runner else {
                 if !operator {
-                    warn!(?trust, "a perri run stop was refused: not the verified operator app");
+                    warn!(
+                        ?trust,
+                        "a perri run stop was refused: not the verified operator app"
+                    );
                 }
                 return Some(Some(empty(request_id)));
             };

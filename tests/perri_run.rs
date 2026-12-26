@@ -92,10 +92,15 @@ async fn a_start_is_queued_during_the_preflight_then_running_with_one_session_se
     let runner = Arc::clone(&w.runner);
     let start = tokio::spawn(async move { runner.start(by_mac()).await });
     eventually("the run to be queued", || {
-        w.runner.current().is_some_and(|r| r.state == RunState::Queued)
+        w.runner
+            .current()
+            .is_some_and(|r| r.state == RunState::Queued)
     })
     .await;
-    assert!(w.host.spawns().is_empty(), "spawned before the preflight passed");
+    assert!(
+        w.host.spawns().is_empty(),
+        "spawned before the preflight passed"
+    );
     assert_eq!(file_status(&w).0, RunState::Queued, "queued is saved");
 
     gate.notify_one();
@@ -173,7 +178,11 @@ async fn a_new_start_after_a_run_ended_is_a_new_run() {
     assert_ne!(first, second);
     assert_eq!(status(&w), RUNNING);
     assert_eq!(w.host.spawns().len(), 2);
-    assert_eq!(w.file().history[0].run_id, first, "the ended run is history");
+    assert_eq!(
+        w.file().history[0].run_id,
+        first,
+        "the ended run is history"
+    );
 }
 
 // ── preflight ────────────────────────────────────────────────────────────────
@@ -205,7 +214,10 @@ async fn each_preflight_failure_has_its_reason_spawns_nothing_and_is_saved() {
         assert_eq!(status(&w), failed(reason));
         assert!(w.runner.current().unwrap().ended_at_ms.is_some());
         assert_eq!(file_status(&w), failed(reason), "the file says so");
-        assert!(w.scratch_entries().is_empty(), "{reason:?}: scratch left behind");
+        assert!(
+            w.scratch_entries().is_empty(),
+            "{reason:?}: scratch left behind"
+        );
     }
 }
 
@@ -317,7 +329,10 @@ async fn a_finished_turn_is_done_and_the_session_scratch_and_transcripts_are_gon
 
     w.host.turn_ended();
     ended(&w, DONE).await;
-    assert!(w.host.stops().iter().any(|t| t == PERRI_RUN_TAG), "session left running");
+    assert!(
+        w.host.stops().iter().any(|t| t == PERRI_RUN_TAG),
+        "session left running"
+    );
     eventually("the transcript directory to be removed", || {
         !transcripts.exists()
     })
@@ -338,7 +353,11 @@ async fn a_turn_that_ends_with_a_background_task_running_is_not_the_end() {
         background: true,
     });
     tokio::time::sleep(Duration::from_millis(200)).await;
-    assert_eq!(status(&w), RUNNING, "ended while a subagent was still working");
+    assert_eq!(
+        status(&w),
+        RUNNING,
+        "ended while a subagent was still working"
+    );
     assert!(w.host.stops().is_empty());
     assert!(w.host.last_cwd().is_dir());
 
@@ -423,7 +442,10 @@ async fn a_run_past_max_minutes_is_ended_perri_stopped_timed_out() {
 
     tokio::time::advance(Duration::from_secs(61)).await;
     ended(&w, stopped(StopDetail::TimedOut)).await;
-    assert!(w.host.stops().iter().any(|t| t == PERRI_RUN_TAG), "session left running");
+    assert!(
+        w.host.stops().iter().any(|t| t == PERRI_RUN_TAG),
+        "session left running"
+    );
     assert!(w.projects_entries().is_empty(), "transcripts left behind");
 }
 
@@ -453,7 +475,9 @@ async fn a_run_stopped_while_queued_never_spawns_a_session() {
     let runner = Arc::clone(&w.runner);
     let start = tokio::spawn(async move { runner.start(by_mac()).await });
     eventually("the run to be queued", || {
-        w.runner.current().is_some_and(|r| r.state == RunState::Queued)
+        w.runner
+            .current()
+            .is_some_and(|r| r.state == RunState::Queued)
     })
     .await;
 
@@ -466,7 +490,10 @@ async fn a_run_stopped_while_queued_never_spawns_a_session() {
             reason: RunFailure::PerriStopped
         }
     );
-    assert!(w.host.spawns().is_empty(), "spawned after the Mac stopped it");
+    assert!(
+        w.host.spawns().is_empty(),
+        "spawned after the Mac stopped it"
+    );
     assert_eq!(status(&w), stopped(StopDetail::StoppedOnMac));
     assert!(w.scratch_entries().is_empty());
 }
@@ -490,7 +517,8 @@ async fn stop_with_no_active_run_is_false_and_changes_nothing() {
 
 #[tokio::test]
 async fn a_run_left_running_by_an_earlier_daemon_is_failed_daemon_restarted_and_not_restarted() {
-    let mut record = RunRecord::queued("earlier-run-0000000000".into(), by_mac(), 1_700_000_000_000);
+    let mut record =
+        RunRecord::queued("earlier-run-0000000000".into(), by_mac(), 1_700_000_000_000);
     record.run(1_700_000_001_000);
     assert_eq!(record.state, RunState::Running, "precondition");
     let w = World::new(Setup {
@@ -502,7 +530,11 @@ async fn a_run_left_running_by_an_earlier_daemon_is_failed_daemon_restarted_and_
     });
     assert_eq!(status(&w), stopped(StopDetail::DaemonRestarted));
     assert_eq!(w.runner.current().unwrap().run_id, "earlier-run-0000000000");
-    assert_eq!(file_status(&w), stopped(StopDetail::DaemonRestarted), "saved");
+    assert_eq!(
+        file_status(&w),
+        stopped(StopDetail::DaemonRestarted),
+        "saved"
+    );
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(w.host.spawns().is_empty(), "the run was restarted");
     assert!(w.host.sends().is_empty());
@@ -559,7 +591,10 @@ async fn the_run_file_is_private() {
     use std::os::unix::fs::PermissionsExt as _;
     let w = World::new(Setup::default());
     start_ok(&w).await;
-    let mode = std::fs::metadata(w.file_path()).unwrap().permissions().mode();
+    let mode = std::fs::metadata(w.file_path())
+        .unwrap()
+        .permissions()
+        .mode();
     assert_eq!(mode & 0o777, 0o600, "{mode:o}");
 }
 
@@ -624,7 +659,10 @@ async fn a_pr_the_queue_keeps_hidden_is_not_in_the_run() {
         !q["prs"].as_array().unwrap().iter().any(|p| p["pr"] == 3),
         "{q}"
     );
-    assert_eq!(w.runner.ticket(&[(REPO, 3)]).unwrap_err(), ProposeGate::NotInRun);
+    assert_eq!(
+        w.runner.ticket(&[(REPO, 3)]).unwrap_err(),
+        ProposeGate::NotInRun
+    );
     // A batch with one member outside the run is not in the run either.
     assert_eq!(
         w.runner.ticket(&[(REPO, 1), (REPO, 3)]).unwrap_err(),
@@ -681,7 +719,12 @@ async fn a_decision_waiting_from_an_earlier_run_for_the_same_head_is_carried_ove
     });
     // PR 1: open, same head. PR 2: left (a skip), same head. PR 3: open but for
     // an older head. PR 4: nothing.
-    let open = propose(&w.engine, Some("earlier-run-2222222222"), Recommendation::Approve, 1);
+    let open = propose(
+        &w.engine,
+        Some("earlier-run-2222222222"),
+        Recommendation::Approve,
+        1,
+    );
     let left = propose(&w.engine, None, Recommendation::Skip, 2);
     propose_at(&w.engine, None, Recommendation::Approve, REPO, 3, &sha('b'));
 
@@ -695,7 +738,10 @@ async fn a_decision_waiting_from_an_earlier_run_for_the_same_head_is_carried_ove
     assert_eq!(rows[0]["decision_id"], open.as_str(), "{q}");
     assert_eq!(rows[1]["done"], true, "{q}");
     assert_eq!(rows[1]["decision_id"], left.as_str(), "{q}");
-    assert_eq!(rows[2]["done"], false, "a decision for another head is not carried over");
+    assert_eq!(
+        rows[2]["done"], false,
+        "a decision for another head is not carried over"
+    );
     assert_eq!(rows[3]["done"], false);
 }
 
@@ -785,7 +831,14 @@ async fn an_approval_on_a_protected_repo_is_left_for_the_host_not_decided() {
         ..Setup::default()
     });
     let run_id = start_ok(&w).await;
-    propose_at(&w.engine, Some(&run_id), Recommendation::Approve, PHI_REPO, 1, &sha('a'));
+    propose_at(
+        &w.engine,
+        Some(&run_id),
+        Recommendation::Approve,
+        PHI_REPO,
+        1,
+        &sha('a'),
+    );
     propose(&w.engine, Some(&run_id), Recommendation::Approve, 2);
     let run = w.runner.current().unwrap();
     assert_eq!(
@@ -803,7 +856,12 @@ async fn waiting_counts_open_decisions_that_offer_a_posting_answer_across_runs()
     });
     // Not in the snapshot, from no run and from another run.
     propose(&w.engine, None, Recommendation::Approve, 101);
-    propose(&w.engine, Some("other-run-333333333333"), Recommendation::RequestChanges, 102);
+    propose(
+        &w.engine,
+        Some("other-run-333333333333"),
+        Recommendation::RequestChanges,
+        102,
+    );
     propose_batch(&w.engine, Some("other-run-333333333333"), &[103, 104]);
     // Not waiting: a discuss offers only leave, a skip is left, and a left
     // approval is answerable at the Mac but not waiting.
@@ -842,7 +900,10 @@ async fn each_proposal_carries_the_denials_since_the_previous_successful_one() {
     w.runner.proposed(&t);
 
     let t = w.runner.ticket(&[(REPO, 2)]).unwrap();
-    assert_eq!(t.denied_commands, 0, "the window starts at the last proposal");
+    assert_eq!(
+        t.denied_commands, 0,
+        "the window starts at the last proposal"
+    );
     w.runner.proposed(&t);
 
     w.denials.note();
@@ -870,11 +931,17 @@ async fn a_new_run_starts_its_window_at_zero() {
 #[tokio::test]
 async fn no_ticket_without_an_active_run() {
     let w = World::new(Setup::default());
-    assert_eq!(w.runner.ticket(&[(REPO, 1)]).unwrap_err(), ProposeGate::NoRun);
+    assert_eq!(
+        w.runner.ticket(&[(REPO, 1)]).unwrap_err(),
+        ProposeGate::NoRun
+    );
     start_ok(&w).await;
     w.host.turn_ended();
     ended(&w, DONE).await;
-    assert_eq!(w.runner.ticket(&[(REPO, 1)]).unwrap_err(), ProposeGate::NoRun);
+    assert_eq!(
+        w.runner.ticket(&[(REPO, 1)]).unwrap_err(),
+        ProposeGate::NoRun
+    );
 }
 
 // ── the prompt ───────────────────────────────────────────────────────────────

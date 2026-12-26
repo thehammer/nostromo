@@ -142,7 +142,12 @@ pub fn propose_at(
 }
 
 /// A single-PR decision on `REPO#n` at the queue's head.
-pub fn propose(engine: &Engine, run_id: Option<&str>, recommendation: Recommendation, n: u64) -> String {
+pub fn propose(
+    engine: &Engine,
+    run_id: Option<&str>,
+    recommendation: Recommendation,
+    n: u64,
+) -> String {
     propose_at(engine, run_id, recommendation, REPO, n, &sha('a'))
 }
 
@@ -153,7 +158,10 @@ pub fn propose_batch(engine: &Engine, run_id: Option<&str>, members: &[u64]) -> 
         .propose(NewDecision {
             run_id: run_id.map(str::to_owned),
             kind: DecisionKind::Batch,
-            prs: members.iter().map(|n| decision_pr(REPO, *n, &sha('a'))).collect(),
+            prs: members
+                .iter()
+                .map(|n| decision_pr(REPO, *n, &sha('a')))
+                .collect(),
             recommendation: Recommendation::Approve,
             confidence: Confidence::High,
             checks_incomplete: false,
@@ -227,7 +235,11 @@ impl FakeHost {
 
     /// The working directory of the last spawn.
     pub fn last_cwd(&self) -> PathBuf {
-        self.spawns().last().expect("a session was spawned").cwd.clone()
+        self.spawns()
+            .last()
+            .expect("a session was spawned")
+            .cwd
+            .clone()
     }
 
     /// The session reports `s` (ignored if nobody listens any more).
@@ -267,7 +279,8 @@ impl PerriRunHost for FakeHost {
         }
         // What a working session leaves behind.
         std::fs::create_dir_all(cwd.join("wt")).map_err(|e| e.to_string())?;
-        std::fs::write(cwd.join("wt").join("notes.txt"), "third-party text").map_err(|e| e.to_string())?;
+        std::fs::write(cwd.join("wt").join("notes.txt"), "third-party text")
+            .map_err(|e| e.to_string())?;
         if let Some(projects) = &self.projects_dir {
             let t = transcript_dir_for(projects, cwd);
             std::fs::create_dir_all(&t).map_err(|e| e.to_string())?;
@@ -386,7 +399,11 @@ pub struct World {
 
 pub fn engine() -> Arc<Engine> {
     let store = Arc::new(DecisionStore::in_memory(HOST));
-    let mut cfg = EngineConfig::new("http://127.0.0.1:9".into(), Arc::new(|| None::<String>), None);
+    let mut cfg = EngineConfig::new(
+        "http://127.0.0.1:9".into(),
+        Arc::new(|| None::<String>),
+        None,
+    );
     cfg.phi_repos = vec!["admin-portal".into()];
     Engine::new(store, cfg)
 }

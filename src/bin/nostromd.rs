@@ -534,7 +534,11 @@ async fn main() -> Result<()> {
         info!(
             max_budget_usd = run_config.max_budget_usd,
             max_minutes = run_config.max_minutes,
-            model = if run_config.model.is_empty() { "(the agent's own)" } else { run_config.model.as_str() },
+            model = if run_config.model.is_empty() {
+                "(the agent's own)"
+            } else {
+                run_config.model.as_str()
+            },
             "[perri_run] in effect"
         );
         let denials = Arc::new(nostromo::perri_run::DenyCounter::default());

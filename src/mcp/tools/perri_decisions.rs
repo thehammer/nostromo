@@ -325,7 +325,9 @@ fn engine_of(state: &McpSharedState) -> Option<std::sync::Arc<Engine>> {
 }
 
 /// Perri's headless run, when the daemon holds it.
-pub(crate) fn runner_of(state: &McpSharedState) -> Option<std::sync::Arc<crate::perri_run::PerriRunner>> {
+pub(crate) fn runner_of(
+    state: &McpSharedState,
+) -> Option<std::sync::Arc<crate::perri_run::PerriRunner>> {
     state
         .daemon
         .as_ref()?
@@ -339,7 +341,10 @@ pub(crate) fn runner_of(state: &McpSharedState) -> Option<std::sync::Arc<crate::
 /// the run session; checked again here).
 pub fn run_queue(state: &McpSharedState, pty_id: Option<&str>) -> Value {
     if pty_id != Some(PERRI_RUN_TAG) {
-        return err("not_allowed", "only Perri's run session may read the run's queue");
+        return err(
+            "not_allowed",
+            "only Perri's run session may read the run's queue",
+        );
     }
     let Some(runner) = runner_of(state) else {
         return err("not_supported", "Perri's runs are not on in this daemon");
@@ -400,7 +405,10 @@ pub async fn propose_decision(state: &McpSharedState, args: &Value, pty_id: Opti
                     return err("no_run", "no run is active, so nothing was recorded")
                 }
                 Err(crate::perri_run::ProposeGate::NotInRun) => {
-                    return err("not_in_run", "a PR is not in this run's list (perri.run_queue)")
+                    return err(
+                        "not_in_run",
+                        "a PR is not in this run's list (perri.run_queue)",
+                    )
                 }
             }
         }

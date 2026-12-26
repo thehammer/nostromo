@@ -22,8 +22,8 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use nostromo::approvals::audit::{AuditFilter, AuditLog, Entry, Event};
 use nostromo::approvals::broker::{
-    ApprovalBroker, BrokerParts, Incoming, Presenter, SessionInfo, SessionSink,
-    APPROVAL_TIMEOUT, APPROVAL_UNAVAILABLE_MESSAGE,
+    ApprovalBroker, BrokerParts, Incoming, Presenter, SessionInfo, SessionSink, APPROVAL_TIMEOUT,
+    APPROVAL_UNAVAILABLE_MESSAGE,
 };
 use nostromo::approvals::guard::{PaneInfo, PaneProbe, ProbeError, TmuxSocket, GUARD_MESSAGE};
 use nostromo::approvals::request::{AskRule, SettingsSource};
@@ -359,9 +359,8 @@ fn held_broadcasts(events: &[ServerMsg], tag: &str) -> usize {
     events
         .iter()
         .filter(|m| match m {
-            ServerMsg::ApprovalRequest { tag: t, .. } | ServerMsg::ApprovalPending { tag: t, .. } => {
-                t == tag
-            }
+            ServerMsg::ApprovalRequest { tag: t, .. }
+            | ServerMsg::ApprovalPending { tag: t, .. } => t == tag,
             _ => false,
         })
         .count()
@@ -374,7 +373,11 @@ fn assert_policy_deny(writes: &[(String, Value)], cli_request_id: &str, why: Den
         .filter(|(id, _)| id == cli_request_id)
         .map(|(_, v)| v)
         .collect();
-    assert_eq!(answers.len(), 1, "one answer to {cli_request_id}: {writes:?}");
+    assert_eq!(
+        answers.len(),
+        1,
+        "one answer to {cli_request_id}: {writes:?}"
+    );
     let response = answers[0];
     assert_eq!(response["behavior"], "deny", "{response}");
     assert_eq!(
@@ -429,8 +432,16 @@ async fn the_policy_answers_even_when_no_app_is_there_to_present() {
     // The run is unattended: the operator's app may be closed.
     let rig = Rig::new(false, &[]);
 
-    rig.submit(RUN, "cli-a", bash_request("toolu_a", "gh pr checks 1 --repo o/r"));
-    rig.submit(RUN, "cli-d", bash_request("toolu_d", "gh pr comment 1 -b x"));
+    rig.submit(
+        RUN,
+        "cli-a",
+        bash_request("toolu_a", "gh pr checks 1 --repo o/r"),
+    );
+    rig.submit(
+        RUN,
+        "cli-d",
+        bash_request("toolu_d", "gh pr comment 1 -b x"),
+    );
     let allowed = rig.wait_outcome("toolu_a").await;
     let denied = rig.wait_outcome("toolu_d").await;
 
@@ -438,7 +449,10 @@ async fn the_policy_answers_even_when_no_app_is_there_to_present() {
     assert_eq!(outcome_window(&allowed), Some(POLICY_WINDOW));
     assert_eq!(outcome_window(&denied), Some(POLICY_WINDOW));
     let writes = rig.writes(RUN);
-    let (_, a) = writes.iter().find(|(id, _)| id == "cli-a").expect("answered");
+    let (_, a) = writes
+        .iter()
+        .find(|(id, _)| id == "cli-a")
+        .expect("answered");
     assert_eq!(a["behavior"], "allow", "{a}");
     assert_policy_deny(&writes, "cli-d", DenyWhy::CommandNotAllowed);
     assert_eq!(rig.denials.total(), 1);
@@ -474,7 +488,11 @@ async fn the_policy_judges_paths_against_the_run_session_s_working_directory() {
 async fn a_github_write_from_the_run_is_denied_by_the_policy_and_counted() {
     let rig = Rig::new(true, &[]);
 
-    rig.submit(RUN, "cli-1", bash_request("toolu_approve", "gh pr review 1 --approve"));
+    rig.submit(
+        RUN,
+        "cli-1",
+        bash_request("toolu_approve", "gh pr review 1 --approve"),
+    );
     let outcome = rig.wait_outcome("toolu_approve").await;
 
     assert_policy_deny(&rig.writes(RUN), "cli-1", DenyWhy::CommandNotAllowed);
@@ -513,10 +531,22 @@ async fn a_tool_other_than_bash_from_the_run_is_denied_tool_not_allowed_and_coun
 async fn only_denials_are_counted_each_with_its_own_reason() {
     let rig = Rig::new(true, &[]);
 
-    rig.submit(RUN, "cli-1", bash_request("toolu_1", "gh pr diff 1 --repo o/r"));
+    rig.submit(
+        RUN,
+        "cli-1",
+        bash_request("toolu_1", "gh pr diff 1 --repo o/r"),
+    );
     rig.submit(RUN, "cli-2", bash_request("toolu_2", "gh pr merge 1"));
-    rig.submit(RUN, "cli-3", bash_request("toolu_3", "rg -n foo | head -20"));
-    rig.submit(RUN, "cli-4", bash_request("toolu_4", "$(echo gh) pr review 1"));
+    rig.submit(
+        RUN,
+        "cli-3",
+        bash_request("toolu_3", "rg -n foo | head -20"),
+    );
+    rig.submit(
+        RUN,
+        "cli-4",
+        bash_request("toolu_4", "$(echo gh) pr review 1"),
+    );
     rig.submit(RUN, "cli-5", bash_request("toolu_5", "echo x > f"));
     for id in ["toolu_1", "toolu_2", "toolu_3", "toolu_4", "toolu_5"] {
         let outcome = rig.wait_outcome(id).await;
@@ -532,7 +562,11 @@ async fn only_denials_are_counted_each_with_its_own_reason() {
     assert_policy_deny(&writes, "cli-2", DenyWhy::CommandNotAllowed);
     assert_policy_deny(&writes, "cli-4", DenyWhy::Expansion);
     assert_policy_deny(&writes, "cli-5", DenyWhy::Redirect);
-    assert_eq!(rig.denials.total(), 3, "three denials, the allowed calls not counted");
+    assert_eq!(
+        rig.denials.total(),
+        3,
+        "three denials, the allowed calls not counted"
+    );
     assert_eq!(rig.presenter.asked(RUN), 0);
     assert_eq!(held_broadcasts(&rig.events(), RUN), 0);
 }
@@ -546,7 +580,11 @@ async fn the_same_request_from_another_tag_is_not_judged_by_the_run_policy() {
 
     for tag in ["perri", "t1"] {
         let id = format!("toolu_{tag}");
-        rig.submit(tag, &format!("cli-{tag}"), bash_request(&id, "gh pr review 1 --approve"));
+        rig.submit(
+            tag,
+            &format!("cli-{tag}"),
+            bash_request(&id, "gh pr review 1 --approve"),
+        );
         let outcome = rig.wait_outcome(&id).await;
 
         assert_eq!(outcome_name(&outcome), "approval_unavailable", "{tag}");
@@ -561,12 +599,19 @@ async fn the_same_request_from_another_tag_is_not_judged_by_the_run_policy() {
         );
         for why in DenyWhy::ALL {
             assert!(
-                !rig.writes(tag)[0].1.to_string().contains(&deny_message(*why)),
+                !rig.writes(tag)[0]
+                    .1
+                    .to_string()
+                    .contains(&deny_message(*why)),
                 "{tag} is not told the run policy's words"
             );
         }
     }
-    assert_eq!(rig.denials.total(), 0, "another tag's denials are not the run's");
+    assert_eq!(
+        rig.denials.total(),
+        0,
+        "another tag's denials are not the run's"
+    );
     assert!(rig.writes(RUN).is_empty());
 }
 
@@ -574,7 +619,11 @@ async fn the_same_request_from_another_tag_is_not_judged_by_the_run_policy() {
 async fn an_allowed_looking_request_from_another_tag_is_not_auto_allowed() {
     let rig = Rig::new(false, &["perri"]);
 
-    rig.submit("perri", "cli-p", bash_request("toolu_p", "gh pr view 1 --repo o/r"));
+    rig.submit(
+        "perri",
+        "cli-p",
+        bash_request("toolu_p", "gh pr view 1 --repo o/r"),
+    );
     let outcome = rig.wait_outcome("toolu_p").await;
 
     assert_eq!(outcome_name(&outcome), "approval_unavailable");
@@ -588,10 +637,18 @@ async fn an_allowed_looking_request_from_another_tag_is_not_auto_allowed() {
 async fn the_same_request_from_perri_s_own_session_is_held_for_the_presenter_as_today() {
     let rig = Rig::new(true, &["perri"]);
 
-    rig.submit("perri", "cli-p", bash_request("toolu_p", "gh pr review 1 --approve"));
+    rig.submit(
+        "perri",
+        "cli-p",
+        bash_request("toolu_p", "gh pr review 1 --approve"),
+    );
     rig.barrier().await;
 
-    assert_eq!(rig.presenter.asked("perri"), 1, "the presenter was consulted");
+    assert_eq!(
+        rig.presenter.asked("perri"),
+        1,
+        "the presenter was consulted"
+    );
     assert!(
         rig.writes("perri").is_empty(),
         "held for a human, not answered: {:?}",
@@ -600,7 +657,9 @@ async fn the_same_request_from_perri_s_own_session_is_held_for_the_presenter_as_
     assert!(rig.outcomes("toolu_p").is_empty(), "still pending");
     let events = rig.events();
     assert!(
-        events.iter().any(|m| matches!(m, ServerMsg::ApprovalRequest { tag, .. } if tag == "perri")),
+        events
+            .iter()
+            .any(|m| matches!(m, ServerMsg::ApprovalRequest { tag, .. } if tag == "perri")),
         "a card was broadcast for the held request"
     );
     assert_eq!(rig.denials.total(), 0);
@@ -642,5 +701,8 @@ fn the_run_session_is_a_builtin_focus_never_listed_or_attachable_on_a_device() {
         is_builtin_focus("perri-run", "cody"),
         "the tag alone makes it built in"
     );
-    assert!(is_builtin_focus("Perri-Run", ""), "case-insensitive like the others");
+    assert!(
+        is_builtin_focus("Perri-Run", ""),
+        "case-insensitive like the others"
+    );
 }

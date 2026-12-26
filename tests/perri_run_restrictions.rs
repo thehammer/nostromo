@@ -111,8 +111,11 @@ fn the_run_session_sends_its_permission_prompts_to_the_daemon_broker() {
 #[test]
 fn git_in_the_run_session_ignores_repo_hooks_fsmonitor_symlinks_and_non_https_transports() {
     let r = perri_run_restrictions(&PerriRunConfig::default());
-    let env: std::collections::BTreeMap<&str, &str> =
-        r.env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let env: std::collections::BTreeMap<&str, &str> = r
+        .env
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
     let count: usize = env["GIT_CONFIG_COUNT"].parse().expect("a count");
     let pairs: BTreeSet<(String, String)> = (0..count)
         .map(|i| {
@@ -194,7 +197,10 @@ fn a_bad_budget_keeps_twenty_five_and_warns_naming_the_key() {
             warnings.iter().any(|w| w.contains("max_budget_usd")),
             "{body}: a warning names the key: {warnings:?}"
         );
-        assert_eq!(cfg.max_minutes, 180, "{body}: other keys keep their defaults");
+        assert_eq!(
+            cfg.max_minutes, 180,
+            "{body}: other keys keep their defaults"
+        );
     }
 }
 
@@ -273,7 +279,8 @@ fn all_three_keys_together_are_read() {
 // ── the prompt ────────────────────────────────────────────────────────────────
 
 fn fixture_prompt() -> String {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/perri_run/prompt.txt");
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/perri_run/prompt.txt");
     std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
 }
 
@@ -305,7 +312,10 @@ fn the_prompt_asks_for_confidence_and_checks_incomplete_and_names_the_standing_p
         "standing permission",
         "Post nothing",
     ] {
-        assert!(PERRI_RUN_PROMPT.contains(needle), "the prompt says {needle:?}");
+        assert!(
+            PERRI_RUN_PROMPT.contains(needle),
+            "the prompt says {needle:?}"
+        );
     }
 }
 

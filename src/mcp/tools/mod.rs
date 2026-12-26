@@ -50,9 +50,9 @@ use serde_json::{json, Value};
 use crate::data::work::picks::PICKS_TOOLS;
 use crate::data::work::untrusted;
 use crate::huey::curate::HUEY_RUN_TOOLS;
-use crate::perri_run::PERRI_RUN_TOOLS;
 use crate::ipc::peer::SensitiveTags;
 use crate::mcp::state::McpSharedState;
+use crate::perri_run::PERRI_RUN_TOOLS;
 
 // ── tool descriptors ─────────────────────────────────────────────────────────
 

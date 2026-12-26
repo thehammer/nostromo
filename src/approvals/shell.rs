@@ -575,7 +575,10 @@ impl<'a> Parser<'a> {
                 .count();
             // `>&2` / `>&-` copy or close a descriptor only when the word is
             // just that: `>&1foo` writes to a file named `1foo`.
-            let whole = self.b.get(self.pos + digits).is_none_or(|c| Self::is_meta(*c));
+            let whole = self
+                .b
+                .get(self.pos + digits)
+                .is_none_or(|c| Self::is_meta(*c));
             if digits > 0 && whole {
                 self.pos += digits;
                 cmd.touch(&(start..self.pos));

@@ -358,7 +358,10 @@ async fn the_run_session_is_refused_every_other_tool() {
     h.start_run().await;
     let mut run = h.connect(Some(PERRI_RUN_TAG)).await;
     for (tool, args) in [
-        ("nostromo.ask_decision", json!({"question": "Post it?", "options": ["yes", "no"]})),
+        (
+            "nostromo.ask_decision",
+            json!({"question": "Post it?", "options": ["yes", "no"]}),
+        ),
         ("perri.load_pr", json!({"repo": REPO, "number": 1})),
         (
             "perri.record_verdict",
@@ -381,7 +384,13 @@ async fn the_run_session_is_refused_every_other_tool() {
 async fn the_run_queue_is_refused_to_anyone_but_the_run_session() {
     let h = harness(true).await;
     h.start_run().await;
-    for caller in [Some("perri"), Some("t1"), Some(PERRI_FOCUS), Some(CODY), None] {
+    for caller in [
+        Some("perri"),
+        Some("t1"),
+        Some(PERRI_FOCUS),
+        Some(CODY),
+        None,
+    ] {
         let mut s = h.connect(caller).await;
         let resp = s.call_raw(RUN_QUEUE, json!({})).await;
         let refused = is_forbidden(&resp)
@@ -458,7 +467,10 @@ async fn a_tool_call_by_the_run_session_shows_it_was_working() {
     let r = h.world.runner.current().unwrap();
     assert_eq!(
         (r.failure, r.stop_detail),
-        (Some(RunFailure::PerriStopped), Some(StopDetail::SessionDied))
+        (
+            Some(RunFailure::PerriStopped),
+            Some(StopDetail::SessionDied)
+        )
     );
 }
 
@@ -554,10 +566,7 @@ async fn a_proposal_after_two_denials_from_a_fresh_window() {
     let b = run.propose_ok(approve(2)).await;
     h.world.denials.note();
     let c = run.propose_ok(batch(&[3, 4])).await;
-    assert_eq!(
-        [a, b, c].map(|id| h.get(&id).denied_commands),
-        [2, 0, 1]
-    );
+    assert_eq!([a, b, c].map(|id| h.get(&id).denied_commands), [2, 0, 1]);
 }
 
 #[tokio::test]

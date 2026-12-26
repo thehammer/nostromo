@@ -75,10 +75,12 @@ pub const PERRI_RUN_MCP_TOOLS: [&str; 3] = [
 ];
 /// Built-in tools the session keeps (`--tools`). No Write, Edit, MultiEdit,
 /// NotebookEdit, WebFetch or WebSearch.
-pub const PERRI_RUN_BUILTIN_TOOLS: [&str; 6] = ["Bash", "Read", "Grep", "Glob", "ToolSearch", "Agent"];
+pub const PERRI_RUN_BUILTIN_TOOLS: [&str; 6] =
+    ["Bash", "Read", "Grep", "Glob", "ToolSearch", "Agent"];
 /// Built-in tools pre-approved (`--allowedTools`). Never Bash: every Bash call
 /// reaches the broker and the run policy.
-pub const PERRI_RUN_PREAPPROVED_BUILTINS: [&str; 5] = ["Read", "Grep", "Glob", "ToolSearch", "Agent"];
+pub const PERRI_RUN_PREAPPROVED_BUILTINS: [&str; 5] =
+    ["Read", "Grep", "Glob", "ToolSearch", "Agent"];
 /// The most PRs one run reviews (queue order).
 pub const MAX_RUN_PRS: usize = 60;
 /// Name prefix of a run's scratch directory (`nostromo-perri-run-<run_id>`).
@@ -149,9 +151,8 @@ impl PerriRunConfig {
         if let Some(v) = table.get("model") {
             match v.as_str() {
                 Some(m) => cfg.model = m.trim().to_owned(),
-                None => warnings.push(
-                    "perri_run.model must be a string; using the agent's own".to_owned(),
-                ),
+                None => warnings
+                    .push("perri_run.model must be a string; using the agent's own".to_owned()),
             }
         }
         (cfg, warnings)
@@ -211,9 +212,15 @@ pub const PERRI_RUN_GIT_ENV: [(&str, &str); 13] = [
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "code", rename_all = "snake_case")]
 pub enum StartResult {
-    Started { run_id: String },
-    AlreadyRunning { run_id: String },
-    Failed { reason: RunFailure },
+    Started {
+        run_id: String,
+    },
+    AlreadyRunning {
+        run_id: String,
+    },
+    Failed {
+        reason: RunFailure,
+    },
     NotOperatorApp,
     SaveFailed,
     /// A value this build does not know (a newer daemon's).
@@ -539,7 +546,8 @@ impl PerriRunner {
                 return Err(self.fail_queued(run_id, RunFailure::ClaudeUnavailable));
             }
         };
-        let cwd = std::fs::canonicalize(scratch.path()).unwrap_or_else(|_| scratch.path().to_path_buf());
+        let cwd =
+            std::fs::canonicalize(scratch.path()).unwrap_or_else(|_| scratch.path().to_path_buf());
         let transcripts = self
             .deps
             .projects_dir
@@ -567,8 +575,17 @@ impl PerriRunner {
         let host = &self.deps.host;
         let restrictions = perri_run_restrictions(&self.deps.config);
         let spawned = host
-            .spawn(PERRI_RUN_TAG, PERRI_RUN_AGENT, PERRI_RUN_VIEW, &cwd, &restrictions)
-            .and_then(|()| host.signals(PERRI_RUN_TAG).ok_or_else(|| "no session".to_owned()))
+            .spawn(
+                PERRI_RUN_TAG,
+                PERRI_RUN_AGENT,
+                PERRI_RUN_VIEW,
+                &cwd,
+                &restrictions,
+            )
+            .and_then(|()| {
+                host.signals(PERRI_RUN_TAG)
+                    .ok_or_else(|| "no session".to_owned())
+            })
             .and_then(|signals| host.send(PERRI_RUN_TAG, PERRI_RUN_PROMPT).map(|()| signals));
         let signals = match spawned {
             Ok(signals) => signals,
@@ -591,7 +608,8 @@ impl PerriRunner {
         let me = Arc::clone(self);
         let run_id = run_id.to_owned();
         tokio::spawn(async move {
-            me.supervise(run_id, signals, stop_rx, started, cleanup).await;
+            me.supervise(run_id, signals, stop_rx, started, cleanup)
+                .await;
         });
         Ok(())
     }
@@ -845,12 +863,7 @@ impl PerriRunner {
     /// `perri.run_queue`: the current run's snapshot in queue order, or
     /// `None` when no run is active.
     pub fn run_queue(&self) -> Option<Value> {
-        let record = self
-            .lock()
-            .file
-            .current
-            .clone()
-            .filter(|r| r.is_active())?;
+        let record = self.lock().file.current.clone().filter(|r| r.is_active())?;
         let decisions = self.deps.engine.store().list();
         let prs: Vec<Value> = record
             .snapshot

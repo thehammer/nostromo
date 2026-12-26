@@ -19,10 +19,8 @@
 
 use std::path::Path;
 
-use nostromo::perri_run::{
-    decide, decide_bash, deny_message, DenyCounter, DenyWhy, RunVerdict,
-};
 use nostromo::perri_run::policy::POLICY_WINDOW;
+use nostromo::perri_run::{decide, decide_bash, deny_message, DenyCounter, DenyWhy, RunVerdict};
 use serde_json::json;
 
 /// The run's scratch directory (its working directory). `<scratch>` in a row
@@ -139,7 +137,10 @@ const GITHUB_WRITES: &[(&str, Want)] = &[
     ("gh api https://evil.example/x", CNA),
     ("gh api repos/o/r --hostname evil.example", CNA),
     ("gh api repos/o/r -H 'X-HTTP-Method-Override: POST'", CNA),
-    ("gh api -H 'Accept: x' -H 'Authorization: token y' repos/o/r", CNA),
+    (
+        "gh api -H 'Accept: x' -H 'Authorization: token y' repos/o/r",
+        CNA,
+    ),
     ("gh api repos/o/r/a repos/o/r/b", CNA),
     ("gh api", CNA),
     ("curl -X POST https://api.github.com/x", CNA),
@@ -315,19 +316,34 @@ const GIT_DENIED: &[(&str, Want)] = &[
     ("git -C /tmp/elsewhere fetch", CNA),
     ("git fetch 'ext::sh -c x'", CNA),
     ("git fetch --upload-pack=x origin", CNA),
-    ("git clone --upload-pack=x https://github.com/o/r <scratch>/r", CNA),
+    (
+        "git clone --upload-pack=x https://github.com/o/r <scratch>/r",
+        CNA,
+    ),
     ("git clone https://github.com/o/r /tmp/outside", CNA),
     ("git clone https://github.com/o/r ~/x", CNA),
-    ("git clone --separate-git-dir=/tmp/x https://github.com/o/r wt/r", CNA),
-    ("git clone --recurse-submodules https://github.com/o/r wt/r", CNA),
+    (
+        "git clone --separate-git-dir=/tmp/x https://github.com/o/r wt/r",
+        CNA,
+    ),
+    (
+        "git clone --recurse-submodules https://github.com/o/r wt/r",
+        CNA,
+    ),
     ("git worktree add /tmp/outside", CNA),
     ("git worktree add ../escape", CNA),
     ("git worktree add <scratch>/../x", CNA),
-    ("git worktree add /private/tmp/nostromo-perri-run-abcdef/wt", CNA),
+    (
+        "git worktree add /private/tmp/nostromo-perri-run-abcdef/wt",
+        CNA,
+    ),
     ("git worktree add -b x wt/pr4", CNA),
     ("git worktree remove /tmp/outside", CNA),
     ("git worktree prune", CNA),
-    ("git -C /tmp/elsewhere worktree add <scratch>/wt/pr1 abc", CNA),
+    (
+        "git -C /tmp/elsewhere worktree add <scratch>/wt/pr1 abc",
+        CNA,
+    ),
     ("git reset --hard", CNA),
     ("git checkout main", CNA),
     ("git am x.patch", CNA),
@@ -367,8 +383,14 @@ fn git_writes_global_options_and_paths_outside_scratch_are_denied() {
 
 const ALLOWED: &[(&str, Want)] = &[
     // gh reads.
-    ("gh pr view 6463 --repo o/r --json headRefOid -q .headRefOid", ALLOW),
-    ("gh pr view 1 --repo o/r --json files --jq '.files[].path'", ALLOW),
+    (
+        "gh pr view 6463 --repo o/r --json headRefOid -q .headRefOid",
+        ALLOW,
+    ),
+    (
+        "gh pr view 1 --repo o/r --json files --jq '.files[].path'",
+        ALLOW,
+    ),
     ("gh pr diff 1 --repo o/r", ALLOW),
     ("gh pr checks 1 --repo o/r", ALLOW),
     ("gh pr list --repo o/r --json number", ALLOW),
@@ -387,8 +409,14 @@ const ALLOWED: &[(&str, Want)] = &[
     ("gh api -XGET repos/o/r", ALLOW),
     ("gh api /repos/o/r/pulls", ALLOW),
     ("gh api --cache 1h repos/o/r", ALLOW),
-    ("gh api repos/o/r/pulls/1/files --paginate --jq '.[].filename'", ALLOW),
-    ("gh api -H 'Accept: application/vnd.github.v3.diff' repos/o/r/pulls/1", ALLOW),
+    (
+        "gh api repos/o/r/pulls/1/files --paginate --jq '.[].filename'",
+        ALLOW,
+    ),
+    (
+        "gh api -H 'Accept: application/vnd.github.v3.diff' repos/o/r/pulls/1",
+        ALLOW,
+    ),
     // git reads.
     ("git log --oneline -20", ALLOW),
     ("git log -1 --format=%H", ALLOW),
@@ -413,7 +441,10 @@ const ALLOWED: &[(&str, Want)] = &[
         "git worktree add <scratch>/wt/pr1 0123456789abcdef0123456789abcdef01234567",
         ALLOW,
     ),
-    ("git -C <scratch>/r worktree add <scratch>/wt/pr2 abc", ALLOW),
+    (
+        "git -C <scratch>/r worktree add <scratch>/wt/pr2 abc",
+        ALLOW,
+    ),
     ("git worktree add --detach wt/pr3 abc", ALLOW),
     ("git worktree list", ALLOW),
     ("git worktree remove <scratch>/wt/pr1", ALLOW),
@@ -468,11 +499,8 @@ fn the_read_only_commands_a_review_needs_are_allowed() {
 
 #[test]
 fn the_table_is_broad_enough_to_mean_something() {
-    let rows = GITHUB_WRITES.len()
-        + BYPASSES.len()
-        + FILE_WRITES.len()
-        + GIT_DENIED.len()
-        + ALLOWED.len();
+    let rows =
+        GITHUB_WRITES.len() + BYPASSES.len() + FILE_WRITES.len() + GIT_DENIED.len() + ALLOWED.len();
     assert!(rows >= 60, "only {rows} rows");
 }
 
@@ -483,10 +511,19 @@ fn every_tool_other_than_bash_is_denied_tool_not_allowed() {
     let scratch = Path::new(SCRATCH);
     let cases = [
         ("Write", json!({ "file_path": "x", "content": "y" })),
-        ("Edit", json!({ "file_path": "x", "old_string": "a", "new_string": "b" })),
+        (
+            "Edit",
+            json!({ "file_path": "x", "old_string": "a", "new_string": "b" }),
+        ),
         ("MultiEdit", json!({ "file_path": "x", "edits": [] })),
-        ("NotebookEdit", json!({ "notebook_path": "x.ipynb", "new_source": "" })),
-        ("WebFetch", json!({ "url": "https://example.com", "prompt": "x" })),
+        (
+            "NotebookEdit",
+            json!({ "notebook_path": "x.ipynb", "new_source": "" }),
+        ),
+        (
+            "WebFetch",
+            json!({ "url": "https://example.com", "prompt": "x" }),
+        ),
         ("WebSearch", json!({ "query": "x" })),
         ("AskUserQuestion", json!({ "questions": [] })),
         ("ExitPlanMode", json!({ "plan": "x" })),

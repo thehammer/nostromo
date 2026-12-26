@@ -491,7 +491,14 @@ const GIT_BRANCH_LIST: Flags = Flags {
     short: "arvl",
     short_value: "",
     long: &["list", "all", "remotes", "verbose", "no-color"],
-    long_value: &["contains", "merged", "no-merged", "points-at", "sort", "format"],
+    long_value: &[
+        "contains",
+        "merged",
+        "no-merged",
+        "points-at",
+        "sort",
+        "format",
+    ],
     digits: false,
 };
 
@@ -638,7 +645,10 @@ fn worktree_allowed(rest: &[&str], scratch: &Path) -> bool {
         return false;
     };
     match *verb {
-        "list" => inert::flags_allowed(args, &GIT_WORKTREE_LIST) && positionals(args, &GIT_WORKTREE_LIST) == 0,
+        "list" => {
+            inert::flags_allowed(args, &GIT_WORKTREE_LIST)
+                && positionals(args, &GIT_WORKTREE_LIST) == 0
+        }
         "add" => {
             if !inert::flags_allowed(args, &GIT_WORKTREE_ADD) {
                 return false;
@@ -759,7 +769,10 @@ fn print_only_script(s: &str) -> bool {
     };
     let addr_ok = |a: &str| {
         (!a.is_empty() && a.bytes().all(|b| b.is_ascii_digit()))
-            || (a.len() >= 2 && a.starts_with('/') && a.ends_with('/') && !a[1..a.len() - 1].contains(['/', '\\']))
+            || (a.len() >= 2
+                && a.starts_with('/')
+                && a.ends_with('/')
+                && !a[1..a.len() - 1].contains(['/', '\\']))
     };
     match addr.split_once(',') {
         Some((a, b)) => addr_ok(a) && addr_ok(b),
@@ -772,7 +785,9 @@ fn find_allowed(args: &[&str]) -> bool {
     const NEVER: &[&str] = &[
         "-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf", "-fls",
     ];
-    !args.iter().any(|a| NEVER.contains(a) || a.starts_with("-fprint"))
+    !args
+        .iter()
+        .any(|a| NEVER.contains(a) || a.starts_with("-fprint"))
 }
 
 // ── the text tools ────────────────────────────────────────────────────────────
@@ -825,7 +840,13 @@ const CUT: Flags = Flags {
     short: "sz",
     short_value: "dfbc",
     long: &["only-delimited"],
-    long_value: &["delimiter", "fields", "bytes", "characters", "output-delimiter"],
+    long_value: &[
+        "delimiter",
+        "fields",
+        "bytes",
+        "characters",
+        "output-delimiter",
+    ],
     digits: false,
 };
 
