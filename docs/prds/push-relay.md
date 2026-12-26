@@ -1,3 +1,14 @@
+---
+node_id: push-relay
+title: "Tell the operator what needs them, without telling anyone else"
+grain: goal
+status: abandoned
+parent_id: null
+superseded_by: daemon-pairing-flow
+plan_docs: [".claude/plans/device-approvals-2-push-b-daemon-fixup.md", ".claude/plans/device-approvals-2-push-followups.md", ".claude/plans/device-approvals-2-push-index.md", ".claude/plans/ios-test-target.md", ".claude/plans/push-direct-apns-index.md", ".claude/plans/push-direct-apns-p1a-fixup.md", ".claude/plans/push-direct-apns-p1b-fixup.md", ".claude/plans/wire-focus-label-summary.md", docs/plans/backplane-sequencing.md]
+created: 2026-11-23
+updated: 2026-12-12
+---
 # PRD: Tell the operator what needs them, without telling anyone else
 
 **Author:** Ada

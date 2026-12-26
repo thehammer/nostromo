@@ -1,3 +1,12 @@
+---
+node_id: one-focus-screen
+title: One focus screen on iPhone and iPad
+grain: goal
+status: framing
+parent_id: null
+created: 2026-12-07
+updated: 2026-12-18
+---
 # PRD: One focus screen on iPhone and iPad
 
 **Author:** Ada
