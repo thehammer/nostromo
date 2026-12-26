@@ -651,6 +651,7 @@ final class PerriDecisionCardModelTests: XCTestCase {
             (.outcomeUnknown, "Check it on GitHub: it may have been posted"),
             (.turnedOff, "Auto mode was turned off"),
             (.ciNotGreen, "Checks are not green"),
+            (.identityChanged, "The GitHub account changed"),
             (.unknown, "Not posted"),
             (nil, "Not posted"),
         ]

@@ -70,7 +70,8 @@ enum PerriActorKind: String, PerriWireWord, Equatable {
 enum PerriNotPostedReason: String, PerriWireWord, Equatable {
     case headMoved = "head_moved", prClosed = "pr_closed", ownPr = "own_pr", anchorGone = "anchor_gone"
     case githubUnreachable = "github_unreachable", githubRefused = "github_refused", rateLimited = "rate_limited"
-    case outcomeUnknown = "outcome_unknown", turnedOff = "turned_off", ciNotGreen = "ci_not_green", unknown
+    case outcomeUnknown = "outcome_unknown", turnedOff = "turned_off", ciNotGreen = "ci_not_green"
+    case identityChanged = "identity_changed", unknown
     static var fallback: PerriNotPostedReason { .unknown }
 }
 

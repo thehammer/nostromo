@@ -345,6 +345,7 @@ struct PerriDecisionCardModel: Equatable {
         case .outcomeUnknown?: reason = "Check it on GitHub: it may have been posted"
         case .turnedOff?: reason = "Auto mode was turned off"
         case .ciNotGreen?: reason = "Checks are not green"
+        case .identityChanged?: reason = "The GitHub account changed"
         case .unknown?, nil: reason = "Not posted"
         }
         let posted = d.outcome?.reviewIds.count ?? 0
