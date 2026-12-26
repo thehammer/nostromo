@@ -1530,6 +1530,7 @@ mod slice2 {
                 by,
                 choice,
                 revision: None,
+                run_id: None,
             } => {
                 assert!(at_ms > 1_700_000_000_000 && server_time_ms > 1_700_000_000_000);
                 ServerMsg::DeviceActResult {
@@ -1542,6 +1543,7 @@ mod slice2 {
                     by,
                     choice,
                     revision: None,
+                    run_id: None,
                 }
             }
             other => panic!("not a result: {other:?}"),
@@ -2825,6 +2827,7 @@ mod images_golden {
             by: None,
             choice: None,
             revision: None,
+            run_id: None,
         };
         json!({
             "too_many_images": result(ActRefusal::TooManyImages),
@@ -3116,6 +3119,7 @@ mod perri_queue_golden {
                 by: None,
                 choice: None,
                 revision,
+                run_id: None,
             }
         };
         let refused = |r| result(ActState::Refused, Some(r), None);

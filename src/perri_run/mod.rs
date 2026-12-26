@@ -474,19 +474,78 @@ impl PerriRunner {
     /// delivered) or has failed its preflight. A run already `queued` or
     /// `running` is never joined by a second: `already_running`.
     pub async fn start(self: &Arc<Self>, by: StartedBy) -> StartOutcome {
+        let run_id = match self.queue_run(by) {
+            Ok(run_id) => run_id,
+            Err(outcome) => return outcome,
+        };
+        match self.preflight_and_spawn(&run_id).await {
+            Ok(()) => StartOutcome::Started { run_id },
+            Err(reason) => StartOutcome::Failed { reason },
+        }
+    }
+
+    /// Start a run without waiting for its preflight (a device's start, from
+    /// the executor's thread): `Started` once the run is `queued` and saved;
+    /// the preflight and the session follow on the runtime, and a preflight
+    /// failure reaches the device as the run's `failed`. `AlreadyRunning`
+    /// and `SaveFailed` as [`Self::start`].
+    pub fn start_detached(self: &Arc<Self>, by: StartedBy) -> StartOutcome {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return StartOutcome::SaveFailed;
+        };
+        let run_id = match self.queue_run(by) {
+            Ok(run_id) => run_id,
+            Err(outcome) => return outcome,
+        };
+        let me = Arc::clone(self);
+        let id = run_id.clone();
+        handle.spawn(async move {
+            let _ = me.preflight_and_spawn(&id).await;
+        });
+        StartOutcome::Started { run_id }
+    }
+
+    /// Is Perri enabled on this Mac (`[agents.perri]`)?
+    pub fn perri_enabled(&self) -> bool {
+        self.deps.preflight.perri_enabled()
+    }
+
+    /// How many PRs the queue's last published snapshot holds (what a run
+    /// would review), for a device's card.
+    pub fn queue_count(&self) -> u32 {
+        self.deps
+            .queue
+            .borrow()
+            .as_ref()
+            .map_or(0, |s| s.items.len() as u32)
+    }
+
+    /// A receiver that moves whenever the queue publishes a snapshot.
+    pub fn subscribe_queue(&self) -> watch::Receiver<Option<PrQueueSnapshot>> {
+        self.deps.queue.clone()
+    }
+
+    /// The decision engine the run proposes into.
+    pub fn engine(&self) -> &Arc<Engine> {
+        &self.deps.engine
+    }
+
+    /// Record a new run `queued` (saved before it is announced); `Err` is the
+    /// outcome when one is already active or the save failed.
+    fn queue_run(self: &Arc<Self>, by: StartedBy) -> Result<String, StartOutcome> {
         let run_id = {
             let mut inner = self.lock();
             if let Some(cur) = inner.file.current.as_ref().filter(|r| r.is_active()) {
-                return StartOutcome::AlreadyRunning {
+                return Err(StartOutcome::AlreadyRunning {
                     run_id: cur.run_id.clone(),
-                };
+                });
             }
             let run_id = crate::data::perri_decisions::random_id();
             let mut next = inner.file.clone();
             next.begin(RunRecord::queued(run_id.clone(), by.clone(), now_ms()));
             if let Err(e) = next.save(&self.path()) {
                 warn!("could not save the perri run state: {e}");
-                return StartOutcome::SaveFailed;
+                return Err(StartOutcome::SaveFailed);
             }
             inner.file = next;
             inner.window_base = self.deps.denials.total();
@@ -496,11 +555,7 @@ impl PerriRunner {
         };
         info!(run = %run_id, by = by.kind.as_str(), "perri run queued");
         self.announce();
-
-        match self.preflight_and_spawn(&run_id).await {
-            Ok(()) => StartOutcome::Started { run_id },
-            Err(reason) => StartOutcome::Failed { reason },
-        }
+        Ok(run_id)
     }
 
     /// Preflight, snapshot, spawn, send; `Err` is the reason the run failed

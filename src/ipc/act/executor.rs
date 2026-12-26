@@ -59,7 +59,9 @@ use super::activity_log::{is_outcome_reason, ActivityLog, GateClass, RefusalGate
 use super::clock::ActClock;
 use super::decide::{DecisionsGate, DeviceDecide, DeviceDecideResult};
 use super::images::{self, CheckedImage};
+use super::perri::{PerriGate, PerriStartResult};
 use super::perri_queue::{actor_label, closed_op, queue_op, refusal_of, validate_content};
+use crate::data::perri_decisions::{Answer, DeviceAnswer, DeviceAnswerResult};
 use super::proof::{self, PublicKey};
 use super::rules::{check_fresh_for, check_text, Action, DeviceLimits};
 use super::{
@@ -196,6 +198,29 @@ pub trait ActTarget: Send + Sync {
         let _ = (op, actor);
         Err(QueueOpError::NotOnThisMac)
     }
+    /// Where `device_id` stands with this Mac's Perri (the one
+    /// `device_perri_gate`, shared with the projection and the review read).
+    fn perri_gate(&self, device_id: &str) -> PerriGate {
+        let _ = device_id;
+        PerriGate::Unavailable
+    }
+    /// Start Perri's review as `device_name`'s (`PerriRunner::start_detached`).
+    fn perri_start(&self, device_name: &str) -> PerriStartResult {
+        let _ = device_name;
+        PerriStartResult::Unavailable
+    }
+    /// The decision store's verdict on a device's signed answer
+    /// (`Engine::answer_from_device`), and the post when it won.
+    fn perri_decide(&self, req: &DeviceAnswer<'_>) -> DeviceAnswerResult {
+        let _ = req;
+        DeviceAnswerResult::NotOpen
+    }
+    /// A Device activity label for decision `decision_id` (`"<repo> #<n>"` or
+    /// `"<k> <batch words>"`), if it is known here.
+    fn perri_focus_label(&self, decision_id: &str) -> Option<String> {
+        let _ = decision_id;
+        None
+    }
     /// Queue or write `text` to `tag`'s session as `sender`'s.
     ///
     /// `images` are the checked pictures of a send (empty for a text-only
@@ -245,6 +270,17 @@ struct Seen {
     /// revision after it.
     op: Option<&'static str>,
     revision: Option<u64>,
+    /// For a Perri verb: the line kind of its non-refused lines (which answer
+    /// a decide gave), the decision's label, and the run a start named.
+    perri: Option<PerriFacts>,
+}
+
+/// What a Perri verb's lines and answers carry beyond the common fields.
+#[derive(Debug, Clone, Default)]
+struct PerriFacts {
+    line: Option<ActivityKind>,
+    focus: Option<String>,
+    run_id: Option<String>,
 }
 
 #[derive(Default)]
@@ -388,6 +424,7 @@ impl ActExecutor {
                     images: (e.image_count, e.image_bytes),
                     op: e.op.as_deref().and_then(closed_op),
                     revision: None,
+                    perri: perri_facts_of(e.kind, e.focus_label.as_deref()),
                 });
             } else if state == ActState::Refused
                 && matches!(
@@ -396,6 +433,10 @@ impl ActExecutor {
                         | ActivityKind::DeniedRequest
                         | ActivityKind::AnsweredDecision
                         | ActivityKind::ChangedReviewQueue
+                        | ActivityKind::StartedReview
+                        | ActivityKind::ApprovedPr
+                        | ActivityKind::RequestedChanges
+                        | ActivityKind::LeftReview
                 )
                 && !st.seen.contains_key(&key)
             {
@@ -417,6 +458,7 @@ impl ActExecutor {
                         images: (0, 0),
                         op: e.op.as_deref().and_then(closed_op),
                         revision: None,
+                        perri: perri_facts_of(e.kind, e.focus_label.as_deref()),
                     },
                 );
             } else if let Some(seen) = st.seen.get_mut(&key) {
@@ -448,14 +490,16 @@ impl ActExecutor {
                 &device_id,
                 &seen.device_name,
                 &seen.tag,
-                match seen.own {
-                    Some(own) => approve_activity_kind(own, ActState::Lost),
-                    None => activity_kind(seen.kind, ActState::Lost),
+                match (seen.own, seen.perri.as_ref().and_then(|p| p.line)) {
+                    (Some(own), _) => approve_activity_kind(own, ActState::Lost),
+                    (None, Some(line)) => line,
+                    (None, None) => activity_kind(seen.kind, ActState::Lost),
                 },
                 &action_id,
                 ActState::Lost,
                 Some(ActRefusal::MayHaveReached),
                 (seen.images, seen.op),
+                seen.perri.as_ref().and_then(|p| p.focus.clone()),
             );
         }
     }
@@ -540,7 +584,11 @@ impl ActExecutor {
         // signature is looked at).
         if matches!(
             action.kind,
-            ActKind::Approve | ActKind::Decide | ActKind::PerriQueue
+            ActKind::Approve
+                | ActKind::Decide
+                | ActKind::PerriQueue
+                | ActKind::PerriStart
+                | ActKind::PerriDecide
         ) {
             if let Err(reason) = action.check_shape() {
                 return refuse(reason);
@@ -588,8 +636,12 @@ impl ActExecutor {
                 false,
             );
         }
-        // A watch has no screen to change the queue from.
-        if action.kind == ActKind::PerriQueue && kind.rules().wrist_limits {
+        // A watch has no screen to change the queue from, nor to read a review on.
+        if matches!(
+            action.kind,
+            ActKind::PerriQueue | ActKind::PerriStart | ActKind::PerriDecide
+        ) && kind.rules().wrist_limits
+        {
             return self.refuse_approve(device_id, &name, &action, ActRefusal::NotAct, false);
         }
         // 4. Signed by the pinned key, for this host.
@@ -621,6 +673,7 @@ impl ActExecutor {
             if let Some(seen) = st.seen.get(&key_seen) {
                 let (state, reason, at_ms) = (seen.state, seen.reason, seen.at_ms);
                 let revision = seen.revision.filter(|_| state == ActState::Answered);
+                let run_id = seen.perri.as_ref().and_then(|p| p.run_id.clone());
                 // Who answered and what only with an answer's own states.
                 let (by, choice) = match seen.state {
                     ActState::Answered | ActState::AnsweredElsewhere => {
@@ -630,7 +683,18 @@ impl ActExecutor {
                 };
                 drop(st);
                 info!(%action_id, ?state, "a device action seen before: answered, not run");
-                return self.answer_with(action_id, state, reason, at_ms, by, choice, revision);
+                return self.answer_with(
+                    action_id,
+                    state,
+                    reason,
+                    at_ms,
+                    Extra {
+                        by,
+                        choice,
+                        revision,
+                        run_id,
+                    },
+                );
             }
         }
         // 6. Fresh by this machine's clock.
@@ -705,6 +769,13 @@ impl ActExecutor {
             if let Some(reason) = gate_refusal {
                 return self.refuse_approve(device_id, &name, &action, reason, true);
             }
+        } else if matches!(action.kind, ActKind::PerriStart | ActKind::PerriDecide) {
+            // The one Perri gate: personal, the switch, Perri set up here, the
+            // device accepted now (the projection's `gate` and the review read
+            // ask the same function).
+            if let Some(reason) = self.target.perri_gate(device_id).refusal() {
+                return self.refuse_approve(device_id, &name, &action, reason, true);
+            }
         } else if action.kind == ActKind::PerriQueue {
             // The bounds on what is written, by the daemon's own validator,
             // before anything is recorded.
@@ -721,18 +792,23 @@ impl ActExecutor {
         }
         // 9. Recorded, durably, before anything is done.
         let at_ms = self.clock.wall_ms();
+        let perri = self.perri_facts(&action);
         let mut entry = self.entry(
             device_id,
             &name,
             action.tag,
-            match action.approve {
-                Some(a) => approve_activity_kind(a.answer, ActState::Received),
-                None => activity_kind(action.kind, ActState::Received),
+            match (action.approve, perri.as_ref().and_then(|p| p.line)) {
+                (Some(a), _) => approve_activity_kind(a.answer, ActState::Received),
+                (None, Some(line)) => line,
+                (None, None) => activity_kind(action.kind, ActState::Received),
             },
             action_id,
             Some(ActState::Received),
             None,
         );
+        if let Some(p) = &perri {
+            entry.focus_label = p.focus.clone();
+        }
         entry.image_count = image_count;
         entry.image_bytes = image_bytes;
         let op = action.perri_queue.and_then(|q| q.op_word());
@@ -757,6 +833,7 @@ impl ActExecutor {
                 images: (image_count, image_bytes),
                 op,
                 revision: None,
+                perri,
             },
         );
         self.answer(action_id, ActState::Received, None, at_ms);
@@ -808,6 +885,104 @@ impl ActExecutor {
             ActKind::Approve => self.do_approve(device_id, &name, kind, &action, not_before_ms),
             ActKind::Decide => self.do_decide(device_id, &name, &action),
             ActKind::PerriQueue => self.do_perri_queue(device_id, &name, &action),
+            ActKind::PerriStart => self.do_perri_start(device_id, &name, &action),
+            ActKind::PerriDecide => self.do_perri_decide(device_id, &name, &action),
+        }
+    }
+
+    /// The line kind and label of a Perri verb's lines (`None` for any other).
+    fn perri_facts(&self, action: &Action<'_>) -> Option<PerriFacts> {
+        match action.kind {
+            ActKind::PerriStart => Some(PerriFacts {
+                line: Some(ActivityKind::StartedReview),
+                ..PerriFacts::default()
+            }),
+            ActKind::PerriDecide => {
+                let d = action.perri_decide?;
+                Some(PerriFacts {
+                    line: Some(perri_answer_kind(d.answer)),
+                    focus: self.target.perri_focus_label(d.decision_id),
+                    run_id: None,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// A start: the runner decides; this only maps its answer. A run that is
+    /// accepted is `queued`: its preflight failures reach the device as the
+    /// run card's `failed`, never in this result.
+    fn do_perri_start(&self, device_id: &str, name: &str, action: &Action<'_>) {
+        let action_id = action.proof.action_id.as_str();
+        let (state, run_id) = match self.target.perri_start(name) {
+            PerriStartResult::Started { run_id } => (ActState::RunStarted, run_id),
+            PerriStartResult::InProgress { run_id } => (ActState::RunInProgress, run_id),
+            PerriStartResult::Unavailable => {
+                return self.settle(
+                    device_id,
+                    action_id,
+                    ActState::Refused,
+                    Some(ActRefusal::PerriUnavailable),
+                )
+            }
+        };
+        if let Some(seen) = self
+            .state
+            .lock()
+            .unwrap()
+            .seen
+            .get_mut(&(device_id.to_string(), action_id.to_string()))
+        {
+            seen.perri.get_or_insert_with(PerriFacts::default).run_id = Some(run_id);
+        }
+        self.settle(device_id, action_id, state, None);
+    }
+
+    /// A decide: the store decides, atomically, from the held record; this only
+    /// maps its answer. The executor never builds a review.
+    fn do_perri_decide(&self, device_id: &str, name: &str, action: &Action<'_>) {
+        let action_id = action.proof.action_id.as_str();
+        let Some(d) = action.perri_decide else {
+            return self.settle(
+                device_id,
+                action_id,
+                ActState::Refused,
+                Some(ActRefusal::Malformed),
+            );
+        };
+        let result = self.target.perri_decide(&DeviceAnswer {
+            id: d.decision_id,
+            nonce: d.nonce,
+            card_digest: d.card_digest,
+            review_digest: d.review_digest,
+            answer: d.answer,
+            signed_at_ms: action.proof.created_at_ms,
+            device_name: name,
+        });
+        let refused = |reason| self.settle(device_id, action_id, ActState::Refused, Some(reason));
+        match result {
+            DeviceAnswerResult::Accepted => self.settle_with(
+                device_id,
+                action_id,
+                ActState::Answered,
+                None,
+                Some(name.to_string()),
+                Some(d.answer.as_str().to_string()),
+            ),
+            DeviceAnswerResult::AnsweredElsewhere { by, answer } => self.settle_with(
+                device_id,
+                action_id,
+                ActState::AnsweredElsewhere,
+                None,
+                Some(by.name),
+                Some(answer.as_str().to_string()),
+            ),
+            DeviceAnswerResult::NotOpen => refused(ActRefusal::NotOpen),
+            DeviceAnswerResult::Stale => refused(ActRefusal::DecisionStale),
+            DeviceAnswerResult::ClockSkew => refused(ActRefusal::ClockSkew),
+            DeviceAnswerResult::Changed => refused(ActRefusal::DecisionChanged),
+            DeviceAnswerResult::NotAnswerable => refused(ActRefusal::NotAnswerable),
+            DeviceAnswerResult::SaveFailed => refused(ActRefusal::PerriUnavailable),
         }
     }
 
@@ -1257,7 +1432,7 @@ impl ActExecutor {
         choice: Option<String>,
     ) {
         let at_ms = self.clock.wall_ms();
-        let (kind, tag, name, by, choice, own, images, op, revision) = {
+        let (kind, tag, name, by, choice, own, images, op, revision, perri) = {
             let mut st = self.state.lock().unwrap();
             let Some(seen) = st
                 .seen
@@ -1288,26 +1463,37 @@ impl ActExecutor {
                 seen.images,
                 seen.op,
                 seen.revision,
+                seen.perri.clone(),
             )
         };
-        let line_kind = match (kind, own) {
-            (ActKind::Approve, Some(own)) => approve_activity_kind(own, state),
+        let line_kind = match (kind, own, perri.as_ref().and_then(|p| p.line)) {
+            _ if state == ActState::Refused => ActivityKind::RefusedAction,
+            (ActKind::Approve, Some(own), _) => approve_activity_kind(own, state),
+            // A Perri decide's lines say what it answered.
+            (_, _, Some(line)) => line,
             _ => activity_kind(kind, state),
         };
         let result = (state != ActState::Unknown).then_some(state);
         let mut line = self.entry(device_id, &name, &tag, line_kind, action_id, result, reason);
         (line.image_count, line.image_bytes) = images;
         line.op = op.map(str::to_owned);
+        if let Some(p) = &perri {
+            line.focus_label = p.focus.clone();
+        }
         self.log.append(&line);
         let answered = matches!(state, ActState::Answered | ActState::AnsweredElsewhere);
+        let started = matches!(state, ActState::RunStarted | ActState::RunInProgress);
         self.answer_with(
             action_id,
             state,
             reason,
             at_ms,
-            by.filter(|_| answered),
-            choice.filter(|_| answered),
-            revision.filter(|_| state == ActState::Answered),
+            Extra {
+                by: by.filter(|_| answered),
+                choice: choice.filter(|_| answered),
+                revision: revision.filter(|_| state == ActState::Answered),
+                run_id: perri.and_then(|p| p.run_id).filter(|_| started),
+            },
         );
     }
 
@@ -1365,7 +1551,8 @@ impl ActExecutor {
         let approve = action.approve.filter(|_| action.kind == ActKind::Approve);
         let decided = action.decide.is_some() && action.kind == ActKind::Decide;
         let queued = action.perri_queue.is_some() && action.kind == ActKind::PerriQueue;
-        if approve.is_none() && !decided && !queued {
+        let perri = self.perri_facts(action);
+        if approve.is_none() && !decided && !queued && perri.is_none() {
             return self.refuse(device_id, name, action, reason);
         }
         let action_id = action.proof.action_id.as_str();
@@ -1380,12 +1567,14 @@ impl ActExecutor {
         }
         // The kind of the line says what the action was: that is what tells a
         // restart this line is its last word (see `reload`).
-        let kept_kind = match approve.map(|a| a.answer) {
-            Some(DeviceApproveAnswer::Deny) => ActivityKind::DeniedRequest,
-            Some(_) => ActivityKind::ApprovedRequest,
-            None if queued => ActivityKind::ChangedReviewQueue,
-            None => ActivityKind::AnsweredDecision,
+        let kept_kind = match (approve.map(|a| a.answer), perri.as_ref().and_then(|p| p.line)) {
+            (Some(DeviceApproveAnswer::Deny), _) => ActivityKind::DeniedRequest,
+            (Some(_), _) => ActivityKind::ApprovedRequest,
+            (None, Some(line)) => line,
+            (None, None) if queued => ActivityKind::ChangedReviewQueue,
+            (None, None) => ActivityKind::AnsweredDecision,
         };
+        let focus = perri.as_ref().and_then(|p| p.focus.clone());
         let op = action.perri_queue.and_then(|q| q.op_word());
         let at_ms = self.clock.wall_ms();
         let keep = verified;
@@ -1410,6 +1599,7 @@ impl ActExecutor {
                     images: (0, 0),
                     op,
                     revision: None,
+                    perri,
                 });
         }
         let line = |kind| {
@@ -1425,6 +1615,9 @@ impl ActExecutor {
             line.op = op
                 .filter(|_| kind == ActivityKind::ChangedReviewQueue)
                 .map(str::to_owned);
+            if kind == kept_kind && focus.is_some() {
+                line.focus_label = focus.clone();
+            }
             line
         };
         if keep && verified && reason != ActRefusal::RateLimited {
@@ -1514,19 +1707,21 @@ impl ActExecutor {
     }
 
     fn answer(&self, action_id: &str, state: ActState, reason: Option<ActRefusal>, at_ms: u64) {
-        self.answer_with(action_id, state, reason, at_ms, None, None, None);
+        self.answer_with(action_id, state, reason, at_ms, Extra::default());
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn answer_with(
         &self,
         action_id: &str,
         state: ActState,
         reason: Option<ActRefusal>,
         at_ms: u64,
-        by: Option<String>,
-        choice: Option<String>,
-        revision: Option<u64>,
+        Extra {
+            by,
+            choice,
+            revision,
+            run_id,
+        }: Extra,
     ) {
         // An id too long to be one is not echoed back.
         let action_id = if action_id.len() > LOG_ACTION_ID_MAX {
@@ -1544,6 +1739,7 @@ impl ActExecutor {
             by: by.map(|b| chat_safe::redacted_name(b, QUESTION_TEXT_CAP, &self.host)),
             choice: choice.map(|c| chat_safe::redacted_name(c, QUESTION_TEXT_CAP, &self.host)),
             revision,
+            run_id,
         };
         let reply = self.reply.lock().unwrap().clone();
         match reply {
@@ -1646,11 +1842,15 @@ impl ActExecutor {
         state: ActState,
         reason: Option<ActRefusal>,
         (images, op): ((u32, u64), Option<&'static str>),
+        focus: Option<String>,
     ) {
         let result = (state != ActState::Unknown).then_some(state);
         let mut entry = self.entry(device_id, device_name, tag, kind, action_id, result, reason);
         (entry.image_count, entry.image_bytes) = images;
         entry.op = op.map(str::to_owned);
+        if focus.is_some() {
+            entry.focus_label = focus;
+        }
         self.log.append(&entry);
     }
 }
@@ -1665,7 +1865,43 @@ fn activity_kind(kind: ActKind, state: ActState) -> ActivityKind {
         (ActKind::Approve, _) => ActivityKind::ApprovedRequest,
         (ActKind::Decide, _) => ActivityKind::AnsweredDecision,
         (ActKind::PerriQueue, _) => ActivityKind::ChangedReviewQueue,
+        (ActKind::PerriStart, _) => ActivityKind::StartedReview,
+        (ActKind::PerriDecide, _) => ActivityKind::ApprovedPr,
     }
+}
+
+/// The log kind of a Perri decide's lines: what the device answered.
+fn perri_answer_kind(answer: Answer) -> ActivityKind {
+    match answer {
+        Answer::RequestChanges => ActivityKind::RequestedChanges,
+        Answer::Leave => ActivityKind::LeftReview,
+        _ => ActivityKind::ApprovedPr,
+    }
+}
+
+/// A Perri verb's facts as its log line holds them (a restart's view).
+fn perri_facts_of(kind: ActivityKind, focus: Option<&str>) -> Option<PerriFacts> {
+    matches!(
+        kind,
+        ActivityKind::StartedReview
+            | ActivityKind::ApprovedPr
+            | ActivityKind::RequestedChanges
+            | ActivityKind::LeftReview
+    )
+    .then(|| PerriFacts {
+        line: Some(kind),
+        focus: focus.map(str::to_owned),
+        run_id: None,
+    })
+}
+
+/// What an answer to the device carries beyond its state.
+#[derive(Debug, Clone, Default)]
+struct Extra {
+    by: Option<String>,
+    choice: Option<String>,
+    revision: Option<u64>,
+    run_id: Option<String>,
 }
 
 /// The log kind of an approve's line: what this device itself answered.
@@ -1695,6 +1931,10 @@ fn kind_of(kind: ActivityKind) -> Option<ActKind> {
         ActivityKind::ApprovedRequest | ActivityKind::DeniedRequest => Some(ActKind::Approve),
         ActivityKind::AnsweredDecision => Some(ActKind::Decide),
         ActivityKind::ChangedReviewQueue => Some(ActKind::PerriQueue),
+        ActivityKind::StartedReview => Some(ActKind::PerriStart),
+        ActivityKind::ApprovedPr | ActivityKind::RequestedChanges | ActivityKind::LeftReview => {
+            Some(ActKind::PerriDecide)
+        }
         ActivityKind::RefusedAction | ActivityKind::Status | ActivityKind::AddedWatch => None,
     }
 }

@@ -1963,6 +1963,67 @@ impl DeviceHub {
     /// and (slice 2) send, stop and status. The device acts only as its own
     /// record: the id comes from the connection, never from the frame. Every
     /// other peer is left for the normal refusal path.
+    /// A paired device's read of one Perri decision's review text on a personal
+    /// satellite: the device holds Act now (an iPhone or iPad), the host is
+    /// connected and personal and its last report accepts the device, the
+    /// decision id is in shape, and the status-read rate holds; then routed,
+    /// and the one answer re-checked when it comes back. A refusal is a typed
+    /// `perri_review_text` (or `host_unavailable`) to this connection only.
+    fn perri_review_read(
+        &self,
+        device_id: &str,
+        conn_key: &str,
+        host: &str,
+        decision_id: &str,
+        reply: &mpsc::UnboundedSender<ServerMsg>,
+    ) {
+        use crate::data::perri_decisions::device::ReviewWithheld;
+        use crate::ipc::router::perri_review_withheld as withheld;
+        let now = Instant::now();
+        let refuse = |why| {
+            let _ = reply.send(withheld(host, decision_id, why));
+        };
+        let phone = ActHub::device_kind(self, device_id)
+            .is_some_and(|k| !k.rules().wrist_limits && !k.rules().read_only);
+        if ActHub::act_key(self, device_id).is_none() || !phone {
+            return refuse(ReviewWithheld::NotAccepted);
+        }
+        let router = self.router();
+        let unavailable = match router.host_egress(host) {
+            None => Some(HostUnavailableReason::NotConnected),
+            Some(Egress::Work) => Some(HostUnavailableReason::EgressMetadata),
+            Some(Egress::Personal) => None,
+        };
+        if let Some(reason) = unavailable {
+            let _ = reply.send(ServerMsg::HostUnavailable {
+                host: host.chars().filter(|c| !c.is_control()).take(128).collect(),
+                reason,
+            });
+            return;
+        }
+        if !ActHub::host_accepts(self, host, device_id) {
+            return refuse(ReviewWithheld::NotAccepted);
+        }
+        if !crate::data::perri_decisions::valid_id(decision_id) {
+            return refuse(ReviewWithheld::NotOpen);
+        }
+        if !router.take_perri_read(device_id, now) {
+            return;
+        }
+        let ask = crate::ipc::router::PerriReadAsk {
+            host,
+            decision_id,
+            device_id,
+            conn_key,
+        };
+        if let Err(reason) = router.route_perri_review_read(&ask, reply, now) {
+            let _ = reply.send(ServerMsg::HostUnavailable {
+                host: host.to_string(),
+                reason,
+            });
+        }
+    }
+
     pub fn act_dispatch(
         self: &Arc<Self>,
         msg: &ClientMsg,
@@ -1986,9 +2047,15 @@ impl DeviceHub {
                 | ClientMsg::DeviceActApprove { .. }
                 | ClientMsg::DeviceActDecide { .. }
                 | ClientMsg::DeviceActPerriQueue { .. }
+                | ClientMsg::DeviceActPerriStart { .. }
+                | ClientMsg::DeviceActPerriDecide { .. }
                 | ClientMsg::DeviceActStatus { .. }
         ) {
             self.act.handle(&**self, device_id, msg);
+            return Dispatched::Handled;
+        }
+        if let ClientMsg::PerriReviewRead { host, decision_id } = msg {
+            self.perri_review_read(device_id, conn_key, host, decision_id, reply);
             return Dispatched::Handled;
         }
         let ClientMsg::DeviceActConfirm {
@@ -2071,6 +2138,7 @@ impl DeviceHub {
                 by: None,
                 choice: None,
                 revision: None,
+                run_id: None,
             });
         };
         if !matches!(

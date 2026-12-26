@@ -298,6 +298,7 @@ fn result_msg(host: &str, action_id: &str, state: ActState) -> ServerMsg {
         by: None,
         choice: None,
         revision: None,
+        run_id: None,
     }
 }
 
@@ -1696,6 +1697,7 @@ fn answer_result(
         by: Some(by.into()),
         choice: Some(choice.into()),
         revision: None,
+        run_id: None,
     }
 }
 
@@ -2798,6 +2800,7 @@ mod primary_decide_tests {
             registry: Arc::clone(&registry),
             gate: Arc::new(move |_tag: &str| *g.lock().unwrap()),
             perri_queue: None,
+            perri_decide: None,
         });
         Local {
             r,

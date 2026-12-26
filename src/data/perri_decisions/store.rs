@@ -101,6 +101,47 @@ pub enum AutoAnswerResult {
     SaveFailed,
 }
 
+/// A device's signed answer, as the satellite's executor hands it to
+/// [`DecisionStore::answer_from_device`] after every check it could make
+/// without the record.
+#[derive(Debug, Clone, Copy)]
+pub struct DeviceAnswer<'a> {
+    pub id: &'a str,
+    pub nonce: &'a str,
+    pub card_digest: &'a str,
+    pub review_digest: &'a str,
+    pub answer: Answer,
+    /// `proof.created_at_ms`: when the device signed it.
+    pub signed_at_ms: u64,
+    /// The device's name on this Mac.
+    pub device_name: &'a str,
+}
+
+/// What [`DecisionStore::answer_from_device`] decided, from the record itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeviceAnswerResult {
+    /// The answer won: `leave` is done, a posting answer is `posting`.
+    Accepted,
+    /// Someone answered first.
+    AnsweredElsewhere { by: AnsweredBy, answer: Answer },
+    /// No such decision, or it is not open (left, ended without an answer).
+    NotOpen,
+    /// The PR moved or left the queue.
+    Stale,
+    /// Signed more than 10 s before the decision was (last) offered.
+    ClockSkew,
+    /// The nonce, the card digest or the review digest is not the current
+    /// offer's.
+    Changed,
+    /// Not an answer a device may give this decision now.
+    NotAnswerable,
+    SaveFailed,
+}
+
+/// How far before a decision's `offered_at_ms` a device's signature may be
+/// dated (the phone's clock may be behind this Mac's).
+pub const DEVICE_SIGNED_BEFORE_OFFER_MS: u64 = 10_000;
+
 /// A refused transition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransitionError {
@@ -466,6 +507,78 @@ impl DecisionStore {
                 Ok(AnswerResult::Accepted)
             },
             || AnswerResult::SaveFailed,
+        )
+    }
+
+    /// A device's signed answer: the same lock and first-answer-wins point as
+    /// [`Self::answer`], deciding everything that depends on the record from the
+    /// record as it is held now, in this order: not open (answered by someone
+    /// else, stale, or not open), signed before the offer (`clock_skew`), the
+    /// nonce and both digests against the card this Mac would send now and the
+    /// review `answer` would post (`changed`), an answer a device may not give
+    /// (`not_answerable`); then the transition, with `by = device`.
+    pub fn answer_from_device(
+        &self,
+        req: &DeviceAnswer<'_>,
+        proj: &super::device::Projection<'_>,
+    ) -> DeviceAnswerResult {
+        use super::device::{device_answers, device_card, review_digest_for};
+        self.apply(
+            |records| {
+                let Some(d) = records.iter_mut().find(|d| d.id == req.id) else {
+                    return Err(DeviceAnswerResult::NotOpen);
+                };
+                match d.state {
+                    DecisionState::Open => {}
+                    DecisionState::Stale => return Err(DeviceAnswerResult::Stale),
+                    _ => {
+                        return Err(match &d.answered {
+                            Some(a) if d.state != DecisionState::Left => {
+                                DeviceAnswerResult::AnsweredElsewhere {
+                                    by: a.by.clone(),
+                                    answer: a.answer,
+                                }
+                            }
+                            _ => DeviceAnswerResult::NotOpen,
+                        })
+                    }
+                }
+                let offered = u64::try_from(d.offered_at_ms).unwrap_or(0);
+                if req.signed_at_ms.saturating_add(DEVICE_SIGNED_BEFORE_OFFER_MS) < offered {
+                    return Err(DeviceAnswerResult::ClockSkew);
+                }
+                let card = device_card(d, proj);
+                if req.nonce != d.nonce || req.card_digest != card.card_digest {
+                    return Err(DeviceAnswerResult::Changed);
+                }
+                // An answer the table does not offer posts nothing a digest could
+                // name: it is judged by the answer rule below.
+                if let Some(expected) = review_digest_for(d, req.answer) {
+                    if req.review_digest != expected {
+                        return Err(DeviceAnswerResult::Changed);
+                    }
+                }
+                if !device_answers(d, proj).contains(&req.answer) {
+                    return Err(DeviceAnswerResult::NotAnswerable);
+                }
+                if req.answer == Answer::Leave {
+                    d.state = DecisionState::Left;
+                    return Ok(DeviceAnswerResult::Accepted);
+                }
+                d.state = DecisionState::Posting;
+                d.answered = Some(Answered {
+                    by: AnsweredBy {
+                        kind: AnsweredByKind::Device,
+                        name: req.device_name.to_string(),
+                    },
+                    answer: req.answer,
+                    at: Utc::now(),
+                    grant_id: None,
+                });
+                d.outcome = None;
+                Ok(DeviceAnswerResult::Accepted)
+            },
+            || DeviceAnswerResult::SaveFailed,
         )
     }
 

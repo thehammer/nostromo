@@ -696,6 +696,24 @@ impl Engine {
         result
     }
 
+    /// A device's signed answer: the store's `answer_from_device`, then, when it
+    /// moved the decision to `posting`, the post. The executor never builds a
+    /// review: `review_for` does, inside the engine.
+    pub fn answer_from_device(
+        self: &Arc<Self>,
+        req: &super::store::DeviceAnswer<'_>,
+    ) -> super::store::DeviceAnswerResult {
+        let is_protected = |repo: &str| self.is_protected(repo);
+        let proj = super::device::Projection {
+            is_protected: &is_protected,
+        };
+        let result = self.store.answer_from_device(req, &proj);
+        if result == super::store::DeviceAnswerResult::Accepted && req.answer != Answer::Leave {
+            self.start_posting(req.id, PostTrigger::Answer);
+        }
+        result
+    }
+
     /// Auto mode's answer (job 7a): the store's `answer_auto`, then the post
     /// with [`PostTrigger::Auto`].
     pub fn answer_auto(self: &Arc<Self>, id: &str, grant_id: &str) -> AutoAnswerResult {

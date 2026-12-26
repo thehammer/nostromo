@@ -1392,6 +1392,11 @@ pub const FEATURE_DEVICE_APPROVALS: &str = "device_approvals_v1";
 /// Mac app only; `docs/device-decisions.md`). Advertised to local peers only.
 pub const FEATURE_DEVICE_DECISIONS: &str = "device_decisions_v1";
 
+/// The daemon takes `device_perri_get` / `device_perri_set` and sends
+/// `device_perri_state`: the Mac's "Perri from devices" switch (verified Mac
+/// app only; `docs/perri-from-devices.md`). Advertised to local peers only.
+pub const FEATURE_DEVICE_PERRI: &str = "device_perri_v1";
+
 /// The daemon takes `perri_decisions_get` / `perri_decision_answer` and sends
 /// `perri_decisions` / `perri_decision_answer_result`: Perri's review decisions
 /// (verified Mac app only; `docs/perri-decisions.md`). Advertised to local
@@ -2228,6 +2233,16 @@ pub enum DecisionStay {
     TooManyChoices,
     TooLong,
     HiddenCharacters,
+    #[serde(other)]
+    Unknown,
+}
+
+/// Why `device_perri_state` carries no new state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DevicePerriError {
+    NotOperatorApp,
+    SaveFailed,
     #[serde(other)]
     Unknown,
 }
@@ -3767,6 +3782,37 @@ pub enum ClientMsg {
         until_head_changes: Option<bool>,
         proof: crate::ipc::act::ActProof,
     },
+    /// An Act device starts Perri's standard review of her queue on a personal
+    /// satellite (kind `perri_start`, tag `"perri"`, body `"perri_start"`;
+    /// `docs/perri-from-devices.md`). It names nothing else: no PR, agent or
+    /// prompt. Answered `device_act_result` (`run_started` / `run_in_progress`
+    /// with the run id, or `refused`).
+    DeviceActPerriStart {
+        host: String,
+        proof: crate::ipc::act::ActProof,
+    },
+    /// An Act device answers one of Perri's open decisions on a personal
+    /// satellite (kind `perri_decide`, tag `"perri"`, body
+    /// `"{decision_id}\n{card_digest}\n{review_digest}\n{answer}\n{nonce}"`).
+    /// `answer` is `approve`, `request_changes` or `leave`; anything else
+    /// decodes `unknown` and is `malformed`. The posting outcome arrives as the
+    /// card's state in `perri_device_state`, never in the result.
+    DeviceActPerriDecide {
+        host: String,
+        decision_id: String,
+        card_digest: String,
+        review_digest: String,
+        nonce: String,
+        answer: crate::data::perri_decisions::Answer,
+        proof: crate::ipc::act::ActProof,
+    },
+    /// An accepted Act device asks to read one open decision's full drafted
+    /// review on a personal satellite. Answered `perri_review_text` to that
+    /// connection only; never broadcast, never retained.
+    PerriReviewRead {
+        host: String,
+        decision_id: String,
+    },
     /// An Act phone asks for a code to pair its Apple Watch (kind `pair_watch`;
     /// body = `nonce`, 16 or more random bytes, base64url). Signed with the
     /// phone's Act key. Handled by the act pre-dispatch hook for a `Paired`
@@ -3798,6 +3844,18 @@ pub enum ClientMsg {
     },
     /// Ask for the decisions switch's state (operator app only). Answered `DeviceDecisionsState`.
     DeviceDecisionsGet {
+        request_id: String,
+    },
+    /// The Mac's "Perri from devices" switch (operator app only, with the
+    /// connection's nonce). Answered `DevicePerriState`.
+    DevicePerriSet {
+        request_id: String,
+        enabled: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operator_nonce: Option<String>,
+    },
+    /// Ask for the Perri switch's state (operator app only). Answered `DevicePerriState`.
+    DevicePerriGet {
         request_id: String,
     },
     /// Ask for Perri's review decisions (operator app only; `docs/perri-decisions.md`).
@@ -5957,6 +6015,9 @@ pub enum ServerMsg {
         /// change.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         revision: Option<u64>,
+        /// With `run_started` / `run_in_progress`: the run's id.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<String>,
     },
     /// To the phone that sent `DeviceActPairWatch` (that connection only): a
     /// single-use code, locked to a watch, that the watch redeems over HTTP
@@ -6084,6 +6145,45 @@ pub enum ServerMsg {
         enabled: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<DeviceDecisionsError>,
+    },
+    /// The Mac's "Perri from devices" switch, to the operator app: in reply to
+    /// `device_perri_get` / `_set` and broadcast on a change. `LocalOnly`.
+    DevicePerriState {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        /// The switch. Omitted on a refusal (`not_operator_app`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        enabled: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<DevicePerriError>,
+    },
+    /// A personal satellite's Perri, as its paired devices see it (THE DEVICE
+    /// WIRE, `docs/perri-from-devices.md`): the gate, the queue's size, the run
+    /// and the decision cards. Published on the satellite's uplink (never by a
+    /// work host), retained per host on the primary and replayed to a device
+    /// that (re)connects. Never a draft, a comment, a path, a transcript or a
+    /// protected PR's reasoning.
+    PerriDeviceState {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
+        gate: crate::data::perri_decisions::device::PerriDeviceGate,
+        queue_count: u32,
+        run: Option<crate::data::perri_decisions::device::PerriDeviceRun>,
+        decisions: Vec<crate::data::perri_decisions::device::PerriDecisionCard>,
+        updated_at_ms: i64,
+    },
+    /// One open decision's drafted review, byte for byte, to the one accepted
+    /// Act device that asked (`perri_review_read`), or why not. Moves only
+    /// along the router's targeted reply: no broadcast, subscription, replay,
+    /// snapshot or uplink publish can carry it, and the primary keeps none.
+    PerriReviewText {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
+        decision_id: String,
+        #[serde(default)]
+        review: Option<crate::data::perri_decisions::ReviewDraft>,
+        #[serde(default)]
+        withheld: Option<crate::data::perri_decisions::device::ReviewWithheld>,
     },
     /// Perri's review decisions, to the operator app: the whole local list
     /// (open, posting, left, and the last 24 h of ended ones), each draft's
@@ -13854,6 +13954,7 @@ mod act_send_wire_tests {
             by: None,
             choice: None,
             revision: None,
+            run_id: None,
         });
         assert_eq!(r["type"], "device_act_result");
         assert_eq!(r["state"], "refused");
