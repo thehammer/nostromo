@@ -244,3 +244,152 @@ final class PerriQueueHealthTests: XCTestCase {
         XCTAssertFalse(String(describing: badge).contains("7"), "a stale queue must not show its old count: \(badge)")
     }
 }
+
+// MARK: - Mailbox models: which mail can be archived, and putting a message back after a disconnect
+
+final class MailboxArchiveModelTests: XCTestCase {
+
+    private let outlook = "https://outlook.office365.com/owa/?ItemID=AAMk1"
+    private let gmail = "https://mail.google.com/mail/u/0/#inbox/18f0"
+
+    private func decode<T: Decodable>(_ type: T.Type, _ json: String) throws -> T {
+        let d = JSONDecoder()
+        d.dateDecodingStrategy = .iso8601
+        return try d.decode(T.self, from: Data(json.utf8))
+    }
+
+    /// `id: nil` omits the key altogether.
+    private func itemJSON(id: String?, read: Bool = false, link: String? = nil, extra: String = "") -> String {
+        let i = id.map { "\"id\": \"\($0)\"," } ?? ""
+        let l = link.map { "\"web_link\": \"\($0)\"," } ?? ""
+        return "{\(i) \(l) \(extra) \"from\": \"Ripley\", \"subject\": \"Report\", "
+            + "\"received_at\": \"2026-10-10T14:00:00Z\", \"is_read\": \(read)}"
+    }
+
+    private func item(id: String?, read: Bool = false, link: String? = nil) throws -> MailboxItem {
+        try decode(MailboxItem.self, itemJSON(id: id, read: read, link: link))
+    }
+
+    private func snapshot(state: String, unread: Int = 0, items: [String] = [], extra: String = "") throws -> MailboxSnapshot {
+        try decode(MailboxSnapshot.self,
+                   "{\(extra) \"state\": \"\(state)\", \"unread_count\": \(unread), \"items\": [\(items.joined(separator: ","))]}")
+    }
+
+    // MARK: canArchive
+
+    func testMicrosoftMailCanBeArchivedWithAnOutlookLinkOrNoLink() throws {
+        XCTAssertTrue(try item(id: "work:AAMk1", link: outlook).canArchive)
+        XCTAssertTrue(try item(id: "AAMk1").canArchive)
+    }
+
+    func testGoogleMailCannotBeArchived() throws {
+        XCTAssertFalse(try item(id: "home:18f0", link: gmail).canArchive)
+    }
+
+    func testOnlyTheLinksHostMarksMailAsGoogle() throws {
+        let link = "https://outlook.office365.com/owa/?ref=mail.google.com"
+        XCTAssertTrue(try item(id: "AAMk1", link: link).canArchive)
+    }
+
+    func testMailWithoutAProviderIdCannotBeArchivedEvenWithAnOutlookLink() throws {
+        for wireId in [nil, ""] as [String?] {
+            for link in [outlook, gmail, nil] as [String?] {
+                let mail = try item(id: wireId, link: link)
+                XCTAssertFalse(mail.canArchive, "id: \(String(describing: wireId)), link: \(String(describing: link))")
+            }
+        }
+    }
+
+    // MARK: wire compatibility
+
+    func testAnOldDaemonsSnapshotStillDecodes() throws {
+        let snap = try decode(MailboxSnapshot.self,
+                              "{\"unread_count\": 1, \"items\": [\(itemJSON(id: "AAMk1", link: outlook))]}")
+        XCTAssertEqual(snap.items.map(\.id), ["AAMk1"])
+        XCTAssertEqual(snap.items.first?.canArchive, true)
+        XCTAssertEqual(snap.state, .fresh)
+    }
+
+    func testANewerDaemonsUnknownKeysAreIgnored() throws {
+        let archive = "\"archive\": {\"supported\": true, \"folder\": \"Archive\"},"
+        let snap = try snapshot(state: "fresh", unread: 1,
+                                items: [itemJSON(id: "AAMk1", link: outlook, extra: archive)],
+                                extra: "\(archive) \"some_future_key\": [1, 2],")
+        XCTAssertEqual(snap.items.map(\.id), ["AAMk1"])
+        XCTAssertEqual(snap.items.first?.canArchive, true)
+        XCTAssertEqual(snap.unreadCount, 1)
+    }
+
+    // MARK: restoring
+
+    func testRestoringUnreadMailPutsItBackAndCountsIt() throws {
+        let before = try snapshot(state: "fresh", unread: 3, items: [itemJSON(id: "a")])
+        let after = before.restoring(try item(id: "b", link: outlook))
+        XCTAssertEqual(after.items.map(\.id).sorted(), ["a", "b"])
+        XCTAssertEqual(after.items.first { $0.id == "b" }?.webLink, outlook)
+        XCTAssertEqual(after.items.first { $0.id == "b" }?.isRead, false)
+        XCTAssertEqual(after.unreadCount, 4)
+        XCTAssertEqual(before.items.map(\.id), ["a"], "the original snapshot is untouched")
+        XCTAssertEqual(before.unreadCount, 3)
+    }
+
+    func testRestoringReadMailPutsItBackWithoutChangingTheUnreadCount() throws {
+        let before = try snapshot(state: "fresh", unread: 3, items: [itemJSON(id: "a")])
+        let after = before.restoring(try item(id: "b", read: true))
+        XCTAssertEqual(after.items.map(\.id).sorted(), ["a", "b"])
+        XCTAssertEqual(after.unreadCount, 3)
+    }
+
+    func testRestoringMailThatIsAlreadyListedChangesNothing() throws {
+        for state in ["fresh", "stale"] {
+            let before = try snapshot(state: state, unread: 3, items: [itemJSON(id: "a", read: true)])
+            let after = before.restoring(try item(id: "a"))
+            XCTAssertEqual(after.items.map(\.id), ["a"], state)
+            XCTAssertEqual(after.items.first?.isRead, true, "the listed copy wins")
+            XCTAssertEqual(after.unreadCount, 3, state)
+            XCTAssertEqual(after.state, before.state, state)
+        }
+    }
+
+    func testRestoringIntoAnEmptyMailboxMakesItFresh() throws {
+        for read in [false, true] {
+            let after = try snapshot(state: "empty").restoring(try item(id: "a", read: read))
+            XCTAssertEqual(after.state, .fresh, "read: \(read)")
+            XCTAssertEqual(after.items.map(\.id), ["a"])
+            XCTAssertEqual(after.unreadCount, read ? 0 : 1)
+        }
+    }
+
+    func testRestoringLeavesEveryOtherStateAsItWas() throws {
+        let states = ["loading", "fresh", "stale", "not_configured", "unauthenticated", "rate_limited", "error"]
+        for state in states {
+            let before = try snapshot(state: state)
+            XCTAssertEqual(before.restoring(try item(id: "a")).state, before.state, state)
+        }
+    }
+
+    func testRestoringPreservesTheRestOfTheSnapshot() throws {
+        let extra = """
+        "generated_at": "2026-10-10T15:00:00Z", "stale": true, "error": "disconnected",
+        "updated_at": "2026-10-10T14:55:00Z", "retry_at": "2026-10-10T15:05:00Z",
+        "auth_prompt": {"verification_uri": "https://microsoft.com/devicelogin", "user_code": "ABCD-1234",
+                        "expires_at": "2026-10-10T15:15:00Z", "kind": "device_code", "account": "work"},
+        """
+        let before = try snapshot(state: "rate_limited", extra: extra)
+        let after = before.restoring(try item(id: "a"))
+
+        XCTAssertNotNil(after.generatedAt)
+        XCTAssertEqual(after.generatedAt, before.generatedAt)
+        XCTAssertTrue(after.stale)
+        XCTAssertEqual(after.error, "disconnected")
+        XCTAssertNotNil(after.updatedAt)
+        XCTAssertEqual(after.updatedAt, before.updatedAt)
+        XCTAssertNotNil(after.retryAt)
+        XCTAssertEqual(after.retryAt, before.retryAt)
+        XCTAssertEqual(after.authPrompt?.userCode, "ABCD-1234")
+        XCTAssertEqual(after.authPrompt?.verificationUri, "https://microsoft.com/devicelogin")
+        XCTAssertEqual(after.authPrompt?.expiresAt, before.authPrompt?.expiresAt)
+        XCTAssertEqual(after.authPrompt?.account, "work")
+        XCTAssertEqual(after.state, .rateLimited)
+    }
+}
