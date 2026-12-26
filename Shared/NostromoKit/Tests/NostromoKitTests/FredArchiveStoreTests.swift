@@ -94,12 +94,16 @@ private final class Rig {
         store.commit(FredArchiveMessage(id: id, subject: subject), origin: origin, windowId: window)
     }
 
-    /// Answers the most recent archive request for `messageId`.
-    func answer(_ messageId: String = "m1", _ outcome: FredArchiveOutcome) {
+    /// Answers the most recent archive request for the message (`m1` unless named).
+    func answer(_ outcome: FredArchiveOutcome) { answer("m1", outcome) }
+
+    func answer(_ messageId: String, _ outcome: FredArchiveOutcome) {
         store.archiveOutcome(requestId: requestId(messageId), outcome)
     }
 
-    func answerUndo(_ messageId: String = "m1", _ outcome: FredUndoOutcome) {
+    func answerUndo(_ outcome: FredUndoOutcome) { answerUndo("m1", outcome) }
+
+    func answerUndo(_ messageId: String, _ outcome: FredUndoOutcome) {
         store.undoOutcome(requestId: requestId(messageId), outcome)
     }
 
