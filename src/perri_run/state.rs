@@ -338,6 +338,13 @@ impl RunFile {
         self.current = Some(run);
     }
 
+    /// The current run, if it is `run_id` and still `queued` or `running`.
+    pub fn active_mut(&mut self, run_id: &str) -> Option<&mut RunRecord> {
+        self.current
+            .as_mut()
+            .filter(|r| r.run_id == run_id && r.is_active())
+    }
+
     /// Fail a run an earlier daemon left `queued` or `running`. Returns whether
     /// anything changed.
     pub fn fail_interrupted(&mut self, now_ms: i64) -> bool {

@@ -522,12 +522,7 @@ impl PerriRunner {
         let all_done = snapshot.iter().all(|p| p.carried_over.is_some());
         {
             let mut inner = self.lock();
-            let Some(cur) = inner
-                .file
-                .current
-                .as_mut()
-                .filter(|r| r.run_id == run_id && r.is_active())
-            else {
+            let Some(cur) = inner.file.active_mut(run_id) else {
                 return Err(stopped_reason(&inner.file, run_id));
             };
             cur.snapshot = snapshot;
@@ -561,12 +556,7 @@ impl PerriRunner {
         let (stop_tx, stop_rx) = oneshot::channel();
         {
             let mut inner = self.lock();
-            if !inner
-                .file
-                .current
-                .as_ref()
-                .is_some_and(|r| r.run_id == run_id && r.is_active())
-            {
+            if inner.file.active_mut(run_id).is_none() {
                 return Err(stopped_reason(&inner.file, run_id));
             }
             inner.stop_tx = Some(stop_tx);
@@ -682,11 +672,7 @@ impl PerriRunner {
         {
             let mut inner = self.lock();
             let mut next = inner.file.clone();
-            let Some(cur) = next
-                .current
-                .as_mut()
-                .filter(|r| r.run_id == run_id && r.is_active())
-            else {
+            let Some(cur) = next.active_mut(run_id) else {
                 return false;
             };
             change(cur);
