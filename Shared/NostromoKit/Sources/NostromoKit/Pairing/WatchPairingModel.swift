@@ -238,8 +238,10 @@ public final class WatchPairingModel: ObservableObject {
     }
 
     private func redeem(code: String, entry: Entry) async {
+        let phoneNotReachable = entry == .typed ? WatchPairingCopy.phoneNotReachableToPair
+                                                : WatchPairingCopy.phoneNotReachable
         guard relay.isReachable else {
-            refuse(entry == .typed ? WatchPairingCopy.phoneNotReachableToPair : WatchPairingCopy.phoneNotReachable)
+            refuse(phoneNotReachable)
             return
         }
         message = nil
@@ -248,7 +250,7 @@ public final class WatchPairingModel: ObservableObject {
         case .success(let response):
             handle(response)
         case .failure(.phoneUnreachable):
-            refuse(entry == .typed ? WatchPairingCopy.phoneNotReachableToPair : WatchPairingCopy.phoneNotReachable)
+            refuse(phoneNotReachable)
         case .failure:
             refuse(WatchPairingCopy.cantReachNostromo)
         }
