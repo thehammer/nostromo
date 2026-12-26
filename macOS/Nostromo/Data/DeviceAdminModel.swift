@@ -24,6 +24,12 @@ protocol DeviceAdminTransport: AnyObject {
     @discardableResult func deviceDecisionsGet(requestId: String) -> Bool
     /// Whether the connected daemon advertised `device_decisions_v1`.
     var supportsDeviceDecisions: Bool { get }
+    /// "Perri from devices" (`device_perri_v1`): the same rule, for starting Perri's review and answering her
+    /// decisions from an accepted device.
+    @discardableResult func devicePerriSet(requestId: String, enabled: Bool) -> Bool
+    @discardableResult func devicePerriGet(requestId: String) -> Bool
+    /// Whether the connected daemon advertised `device_perri_v1`.
+    var supportsDevicePerri: Bool { get }
 }
 
 /// Defaults so a transport that predates the Act verbs (a test double) still conforms: it sends nothing.
@@ -38,6 +44,9 @@ extension DeviceAdminTransport {
     func deviceDecisionsSet(requestId: String, enabled: Bool) -> Bool { false }
     func deviceDecisionsGet(requestId: String) -> Bool { false }
     var supportsDeviceDecisions: Bool { false }
+    func devicePerriSet(requestId: String, enabled: Bool) -> Bool { false }
+    func devicePerriGet(requestId: String) -> Bool { false }
+    var supportsDevicePerri: Bool { false }
 }
 
 extension NostromodClient: DeviceAdminTransport {}
@@ -61,6 +70,8 @@ enum DeviceAdminCopy {
     /// A refused read: nothing was being saved, so this never says "Not saved".
     static let approvalsCantRead = "Couldn't check this setting. Try again in a moment."
     static let decisionsExplanation = "An accepted iPhone or iPad may answer this Mac's decisions, with Face ID."
+    static let perriExplanation =
+        "Lets your accepted iPhone or iPad start Perri's review here and post her reviews to GitHub as you."
     static let approvalsExplanation = "Applies to this Mac only. A device can Allow once or Deny a request waiting in a "
         + "session it can send to; Allow asks for Face ID each time. A device can only Deny remote and production "
         + "commands, changes to Claude or Nostromo settings, text with hidden characters, text too long to show in "
@@ -152,6 +163,10 @@ enum DeviceAdminCopy {
         case "status": return "Checked status"
         case "added_watch": return "Added an Apple Watch"
         case "changed_review_queue": return "Changed the review queue"
+        case "started_review": return "Started Perri's review"
+        case "approved_pr": return "Approved a PR"
+        case "requested_changes": return "Requested changes on a PR"
+        case "left_review": return "Left a review for this Mac"
         default: return kind
         }
     }
@@ -169,6 +184,8 @@ enum DeviceAdminCopy {
         "answered": "Answered",
         "answered_elsewhere": "Answered elsewhere",
         "lost": "Lost: the text may have gone in. Check the session before sending it again",
+        "run_started": "Review started",
+        "run_in_progress": "A review was already running",
         "unknown": "Not known",
     ]
 
@@ -206,15 +223,30 @@ enum DeviceAdminCopy {
         "perri_off": "The review queue is not running on this Mac",
         "not_found": "That pull request is not in the review queue",
         "no_effect_on_checks": "The pull request is waiting on its checks, so there was nothing to change",
+        "perri_unavailable": "Perri is not set up here",
+        "decision_changed": "The decision changed",
+        "decision_stale": "The PR changed since Perri read it",
+        "not_open": "The decision is no longer open",
         "unknown": "a reason this version does not know",
     ]
+
+    /// The Device activity kinds of Perri from devices: their `perri_off` is the "Perri from devices" switch,
+    /// not the review queue.
+    static let perriFromDevicesKinds: Set<String> = ["started_review", "approved_pr", "requested_changes", "left_review"]
+    static let perriFromDevicesOff = "Perri from devices is off"
+
+    /// `reason` in words, for an entry of `kind`.
+    static func reasonWord(_ reason: String, kind: String) -> String {
+        if reason == "perri_off", perriFromDevicesKinds.contains(kind) { return perriFromDevicesOff }
+        return reasonWords[reason] ?? reason.replacingOccurrences(of: "_", with: " ")
+    }
 
     /// The result or refusal reason, in words. The RESULT decides the verb ("Refused", "Dropped", "Lost");
     /// the reason follows. A `suppressed` count is more refusals on a refusal line, and more reads on a
     /// status line.
     static func activityResult(_ entry: DeviceActivityEntryWire) -> String {
         var text = ""
-        let reason = entry.reason.map { reasonWords[$0] ?? $0.replacingOccurrences(of: "_", with: " ") }
+        let reason = entry.reason.map { reasonWord($0, kind: entry.kind) }
         let result = entry.result.map { resultWords[$0] ?? $0.replacingOccurrences(of: "_", with: " ").capitalized }
         switch (entry.result, entry.reason) {
         case ("lost"?, _), (_, "may_have_reached"?):
@@ -442,6 +474,12 @@ final class DeviceAdminModel: ObservableObject {
     @Published private(set) var decisionsFromDevices: Bool?
     @Published private(set) var decisionsNotice: String?
     private var decisionsReadId: String?
+    /// Whether the daemon advertised `device_perri_v1`.
+    @Published private(set) var perriSupported = false
+    /// "Perri from devices", as the daemon last said. Nil: unknown. Only a `device_perri_state` frame changes it.
+    @Published private(set) var perriFromDevices: Bool?
+    @Published private(set) var perriNotice: String?
+    private var perriReadId: String?
     @Published private(set) var lastError: String?
     /// Why the last Pair or Revoke press sent nothing (it was not a person's own input); nil otherwise.
     @Published private(set) var gestureNotice: String?
@@ -575,7 +613,7 @@ final class DeviceAdminModel: ObservableObject {
     // MARK: Connection
 
     func connectionChanged(connected: Bool, devicesSupported: Bool, approvalsSupported: Bool = false,
-                           decisionsSupported: Bool? = nil) {
+                           decisionsSupported: Bool? = nil, perriSupported: Bool? = nil) {
         self.connected = connected
         self.devicesSupported = connected && devicesSupported
         self.approvalsSupported = connected && approvalsSupported
@@ -587,6 +625,10 @@ final class DeviceAdminModel: ObservableObject {
         decisionsFromDevices = nil
         decisionsNotice = nil
         decisionsReadId = nil
+        self.perriSupported = connected && (perriSupported ?? transport?.supportsDevicePerri ?? false)
+        perriFromDevices = nil
+        perriNotice = nil
+        perriReadId = nil
         lastError = nil
         pendingRevokes.removeAll()
         if !connected {
@@ -607,6 +649,11 @@ final class DeviceAdminModel: ObservableObject {
                 let readId = makeId()
                 decisionsReadId = readId
                 transport?.deviceDecisionsGet(requestId: readId)
+            }
+            if self.perriSupported {
+                let readId = makeId()
+                perriReadId = readId
+                transport?.devicePerriGet(requestId: readId)
             }
             // The daemon sends the per-focus gates and who can send here only to a connection that asked.
             // (A connection is up only after its `welcome` set the operator nonce.)
@@ -982,6 +1029,44 @@ final class DeviceAdminModel: ObservableObject {
         }
     }
 
+    // MARK: Perri from devices
+
+    var canSwitchPerri: Bool { connected && perriSupported }
+
+    /// Why the switch is disabled, nil when it is not.
+    var perriSwitchNote: String? {
+        if !connected { return DeviceAdminCopy.approvalsNotConnected }
+        return perriSupported ? nil : DeviceAdminCopy.approvalsNeedsDaemon
+    }
+
+    /// Let accepted devices start Perri's review and answer her decisions, or stop. **On** needs a person's
+    /// gesture, off never does, and the switch follows the daemon's next state frame.
+    func setPerriFromDevices(_ on: Bool, gesture: HumanGestureVerdict) {
+        if on, case .refused = gesture {
+            perriNotice = DeviceAdminCopy.approvalsNeedsClick
+            return
+        }
+        guard canSwitchPerri else { return }
+        perriNotice = nil
+        if transport?.devicePerriSet(requestId: makeId(), enabled: on) != true {
+            perriNotice = DeviceAdminCopy.approvalsCantSend
+        }
+    }
+
+    private func handlePerriState(_ w: DeviceApprovalsStateWire) {
+        if let enabled = w.enabled { perriFromDevices = enabled }
+        if w.enabled == nil, w.error != nil, let id = w.requestId, id == perriReadId {
+            perriNotice = DeviceAdminCopy.approvalsCantRead
+            return
+        }
+        switch w.error {
+        case nil: perriNotice = nil
+        case "save_failed"?: perriNotice = "Not saved: the config file could not be written"
+        case "not_operator_app"?: perriNotice = "Not saved: Nostromo isn't verified as the operator"
+        case .some: perriNotice = "Not saved"
+        }
+    }
+
     // MARK: Frames
 
     func handle(_ msg: ServerMsg) {
@@ -1015,7 +1100,14 @@ final class DeviceAdminModel: ObservableObject {
         case .focusDeviceGates(let w):
             closedFocuses = Set(w.closed)
             gatesReceived = true
-        case .deviceApprovalsState(let w): if w.forDecisions { handleDecisionsState(w) } else { handleApprovalsState(w) }
+        case .deviceApprovalsState(let w):
+            if w.forPerri {
+                handlePerriState(w)
+            } else if w.forDecisions {
+                handleDecisionsState(w)
+            } else {
+                handleApprovalsState(w)
+            }
         case .uplinkSecurityState(let w):
             uplinkSecurity = w
         case .deviceAdminLevel(let w):

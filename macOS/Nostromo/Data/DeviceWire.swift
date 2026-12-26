@@ -377,6 +377,8 @@ struct DeviceApprovalsStateWire: Decodable, Equatable {
     let error: String?
     /// Set by the client for a `device_decisions_state` frame, which has the same shape: it is never decoded.
     var forDecisions = false
+    /// Set by the client for a `device_perri_state` frame (the same shape): never decoded.
+    var forPerri = false
     enum CodingKeys: String, CodingKey { case requestId = "request_id", enabled, error }
 }
 
@@ -487,6 +489,22 @@ struct ClientDeviceDecisionsSet: Encodable {
 
 struct ClientDeviceDecisionsGet: Encodable {
     let type_ = "device_decisions_get"
+    let requestId: String
+    enum CodingKeys: String, CodingKey { case type_ = "type", requestId = "request_id" }
+}
+
+struct ClientDevicePerriSet: Encodable {
+    let type_ = "device_perri_set"
+    let requestId: String
+    let enabled: Bool
+    let operatorNonce: String
+    enum CodingKeys: String, CodingKey {
+        case type_ = "type", requestId = "request_id", enabled, operatorNonce = "operator_nonce"
+    }
+}
+
+struct ClientDevicePerriGet: Encodable {
+    let type_ = "device_perri_get"
     let requestId: String
     enum CodingKeys: String, CodingKey { case type_ = "type", requestId = "request_id" }
 }
