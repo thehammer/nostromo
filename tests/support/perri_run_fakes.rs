@@ -374,8 +374,11 @@ pub struct Setup {
     /// Run with the world's temp dir (it holds `state`, `scratch` and
     /// `projects`, all created) just before the runner opens: what an earlier
     /// daemon left on disk.
-    pub before_open: Option<Box<dyn FnOnce(&Path)>>,
+    pub before_open: Option<BeforeOpen>,
 }
+
+/// What [`Setup::before_open`] runs on the world's temp dir.
+pub type BeforeOpen = Box<dyn FnOnce(&Path)>;
 
 impl Default for Setup {
     fn default() -> Self {
