@@ -695,6 +695,12 @@ fn check_reads(table: &str, rows: &[(&str, &str, Want)]) {
 }
 
 const READS_OUTSIDE_WHAT_THE_RUN_MAY_READ: &[(&str, &str, Want)] = &[
+    // What is checked must be what the CLI opens, trimmed or not.
+    ("Read", r#"{"file_path":" /etc/passwd"}"#, PNA),
+    ("Read", r#"{"file_path":" ~/.ssh/id_rsa"}"#, PNA),
+    ("Read", r#"{"file_path":"wt/pr12/x\n"}"#, PNA),
+    ("Glob", r#"{"pattern":" /etc/*"}"#, PNA),
+    ("Grep", r#"{"pattern":"x","glob":" /etc/*"}"#, PNA),
     ("Read", r#"{"file_path":"<home>/.aws/credentials"}"#, PNA),
     ("Read", r#"{"file_path":"~/.aws/credentials"}"#, PNA),
     ("Read", r#"{"file_path":"<home>/.ssh/id_rsa"}"#, PNA),
@@ -860,6 +866,13 @@ const HOME_GLOBS: &[(&str, Want)] = &[
     ("ls ~-*", ANY),
     ("ls ~+*", ANY),
     ("ls ~root/*", ANY),
+    // A glob under home anywhere but the review rules would list what the
+    // read tools may not read.
+    ("cat ~/.ssh/*", ANY),
+    ("ls ~/.aws/*", ANY),
+    ("ls ~/.claude/layers/*", ANY),
+    ("ls ~/.claude/layers/*/knowledge/*", ANY),
+    ("ls ~/.claude/layers/*/knowledge/review/../*", ANY),
 ];
 
 #[test]

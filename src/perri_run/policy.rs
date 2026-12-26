@@ -200,7 +200,14 @@ fn read_tool_allowed(tool: &str, input: &Value, scratch: &Path, home: Option<&Pa
 /// A pattern or path that names nothing above where it is read: not
 /// absolute, not `~`, no `..`, nothing a glob could turn into `..`.
 fn relative_pattern(pattern: &str) -> bool {
-    !pattern.starts_with(['/', '~']) && plain_path(Path::new(pattern))
+    untrimmed_free(pattern) && !pattern.starts_with(['/', '~']) && plain_path(Path::new(pattern))
+}
+
+/// No surrounding whitespace and no control character: what is checked is
+/// what the CLI opens, whether or not it trims (` /etc/passwd` is relative
+/// here, absolute once trimmed).
+fn untrimmed_free(path: &str) -> bool {
+    path == path.trim() && !path.chars().any(char::is_control)
 }
 
 /// No `..`, no brace or bracket (`{a,..}` and `[.][.]` can become `..`), and
@@ -219,6 +226,9 @@ fn plain_path(path: &Path) -> bool {
 
 /// May a read tool read `path` (a file, a directory to search, a pattern)?
 fn readable(path: &str, scratch: &Path, home: Option<&Path>) -> bool {
+    if !untrimmed_free(path) {
+        return false;
+    }
     let expanded = if path == "~" || path.starts_with("~/") {
         match home {
             Some(home) => home.join(path[1..].trim_start_matches('/')),
@@ -374,9 +384,13 @@ fn not_plain(raw: &str, word: &shell::Word) -> bool {
     let bare = unquoted(written);
     // A glob can only expand to names that start with the word's first
     // written character, so that character must be a plain literal: not a
-    // quote (`""*`), a backslash, a dash (`-*`) or a glob itself. `~/` is
-    // the home directory, an absolute path (not `~user`, `~+` or `~-`).
-    let safe_start = written.starts_with("~/")
+    // quote (`""*`), a backslash, a dash (`-*`) or a glob itself. `~/` (the
+    // home directory, not `~user`, `~+` or `~-`) only for the review rules
+    // (`ls ~/.claude/layers/*/knowledge/review/<repo>.md`): a glob elsewhere
+    // under home would list what the read tools may not read.
+    let safe_start = (written.starts_with("~/")
+        && plain_path(Path::new(&bare))
+        && in_review_rules(Path::new(&bare), Path::new("~")))
         || written
             .chars()
             .next()

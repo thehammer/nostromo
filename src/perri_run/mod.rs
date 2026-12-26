@@ -206,6 +206,7 @@ pub fn perri_run_restrictions(cfg: &PerriRunConfig, readable: &[PathBuf]) -> Ses
         agent_definition: None,
         env: PERRI_RUN_GIT_ENV
             .iter()
+            .chain(PERRI_RUN_CLI_ENV.iter())
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect(),
     }
@@ -234,6 +235,11 @@ pub const PERRI_RUN_GIT_ENV: [(&str, &str); 14] = [
     ("GIT_TERMINAL_PROMPT", "0"),
     ("GH_HOST", "github.com"),
 ];
+
+/// The CLI loads no `CLAUDE.md` in the run session: a PR checked out under
+/// the session's working directory could otherwise bring one (or a nested
+/// one) that the CLI reads as instructions rather than as the PR's data.
+pub const PERRI_RUN_CLI_ENV: [(&str, &str); 1] = [("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1")];
 
 // ── the operator verbs' results ──────────────────────────────────────────────
 
