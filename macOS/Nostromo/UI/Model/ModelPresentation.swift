@@ -62,9 +62,10 @@ enum ModelPresentation {
 
     /// What the chip shows for one focus; `nil` hides it (no state: a restricted or hidden
     /// session, or the daemon has said nothing yet).
-    static func chip(state: SessionModelStateWire?, isConnected: Bool) -> Chip? {
+    static func chip(state: SessionModelStateWire?, isConnected: Bool,
+                     catalog: ModelCatalogState? = nil) -> Chip? {
         guard let state else { return nil }
-        var chip = connectedChip(for: state)
+        var chip = connectedChip(for: state, catalog: catalog)
         if !isConnected {
             chip.isEnabled = false
             chip.tooltip = disconnectedTooltip
@@ -95,22 +96,21 @@ enum ModelPresentation {
         return version.isEmpty ? family : "\(family) \(version.joined(separator: "."))"
     }
 
-    /// Is `pending` another version of the family the focus is on (a full name on one side),
-    /// rather than the same model with a new effort?
-    private static func changesVersion(_ state: SessionModelStateWire, to pending: PendingModelWire) -> Bool {
-        let recorded = state.recorded?.model
-        guard pending.model != recorded, pending.model != state.reported?.model else { return false }
-        return [pending.model, recorded ?? ""].contains { $0.hasPrefix("claude-") }
+    /// Is this a switch to or from a newer version, rather than the same model with a new effort?
+    private static func changesVersion(from current: String, to pending: String,
+                                       in catalog: ModelCatalogState?) -> Bool {
+        guard current != pending, let catalog else { return false }
+        return catalog.newer.contains { $0.alias == current || $0.alias == pending }
     }
 
-    private static func connectedChip(for state: SessionModelStateWire) -> Chip {
+    private static func connectedChip(for state: SessionModelStateWire, catalog: ModelCatalogState?) -> Chip {
         let current = currentDisplay(of: state)
 
         if let pending = state.pending, state.phase != .steady {
             var from = current?.family ?? "Default"
             var to = familyName(forModel: pending.model)
             if let current, to == current.family {
-                guard changesVersion(state, to: pending) else {
+                guard changesVersion(from: current.model, to: pending.model, in: catalog) else {
                     return effortOnlyPendingChip(current: current, state: state, pending: pending)
                 }
                 // Two versions of one family: the family name alone would read "Sonnet → Sonnet".

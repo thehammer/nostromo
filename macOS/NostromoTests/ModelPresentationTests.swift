@@ -27,8 +27,9 @@ final class ModelPresentationTests: XCTestCase {
         RecordedModelWire(model: model, effort: effort, source: source)
     }
 
-    private func chip(_ s: SessionModelStateWire?, connected: Bool = true) -> ModelPresentation.Chip? {
-        ModelPresentation.chip(state: s, isConnected: connected)
+    private func chip(_ s: SessionModelStateWire?, connected: Bool = true,
+                      catalog: ModelCatalogState? = nil) -> ModelPresentation.Chip? {
+        ModelPresentation.chip(state: s, isConnected: connected, catalog: catalog)
     }
 
     private func family(_ alias: String, rank: Int, efforts: [String], resolved: String? = nil) -> ModelFamilyWire {
@@ -883,12 +884,12 @@ final class ModelPresentationTests: XCTestCase {
         let toNewer = state(recorded: recorded("sonnet"),
                             reported: ReportedModelWire(model: "claude-sonnet-5-5", family: "sonnet"),
                             pending: PendingModelWire(model: "claude-sonnet-5-6"), phase: .waiting, running: true)
-        XCTAssertEqual(chip(toNewer)?.title, "Sonnet 5.5 \u{2192} Sonnet 5.6")
+        XCTAssertEqual(chip(toNewer, catalog: newerCatalog())?.title, "Sonnet 5.5 \u{2192} Sonnet 5.6")
 
         let back = state(recorded: recorded("claude-sonnet-5-6"),
                          reported: ReportedModelWire(model: "claude-sonnet-5-6", family: "sonnet"),
                          pending: PendingModelWire(model: "sonnet"), phase: .waiting, running: true)
-        XCTAssertEqual(chip(back)?.title, "Sonnet 5.6 \u{2192} Sonnet")
+        XCTAssertEqual(chip(back, catalog: newerCatalog())?.title, "Sonnet 5.6 \u{2192} Sonnet")
     }
 
     func testAPendingEffortAloneOnANewerVersionIsNotAModelChange() {
@@ -896,7 +897,7 @@ final class ModelPresentationTests: XCTestCase {
                       reported: ReportedModelWire(model: "claude-sonnet-5-6", family: "sonnet"),
                       pending: PendingModelWire(model: "claude-sonnet-5-6", effort: "high"),
                       phase: .waiting, running: true)
-        XCTAssertEqual(chip(s)?.title, "Sonnet \u{2192} high")
+        XCTAssertEqual(chip(s, catalog: newerCatalog())?.title, "Sonnet \u{2192} high")
     }
 
     // MARK: - failureMessage(status:code:message:)
