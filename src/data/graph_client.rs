@@ -933,34 +933,356 @@ impl GraphClient {
 
 #[cfg(test)]
 mod tests {
-    /// Contract §9 (least privilege): the daemon only ever reads from Graph.
-    /// The only non-GET requests in this file are the OAuth token / device-code
-    /// POSTs; nothing here may PUT, PATCH or DELETE, and every `.post(` must be
-    /// aimed at an `oauth2/v2.0` endpoint.
-    #[test]
-    fn graph_client_only_issues_get_requests_to_graph_and_posts_only_to_oauth() {
-        let src = include_str!("graph_client.rs");
-        let code = src
-            .split("#[cfg(test)]")
-            .next()
-            .expect("source before tests");
-        for verb in [".put(", ".patch(", ".delete(", ".request("] {
-            assert!(!code.contains(verb), "graph_client.rs must not use {verb}");
-        }
-        let lines: Vec<&str> = code.lines().collect();
-        let mut posts = 0;
-        for (i, line) in lines.iter().enumerate() {
-            if line.contains(".post(") {
-                posts += 1;
-                let context = lines[i.saturating_sub(20)..i].join("\n");
-                assert!(
-                    context.contains("oauth2/v2.0"),
-                    "POST at line {} is not aimed at an OAuth endpoint",
-                    i + 1
-                );
+    /// Test names of the two folders a message may be moved to.
+    const DESTINATIONS: [&str; 2] = ["archive", "inbox"];
+
+    /// Every way the non-test part of `source` breaks the Graph write rule
+    /// (PRD W9, AC37): Graph is read with GET, the OAuth endpoints are POSTed
+    /// to, and the one Graph write allowed is a message move to Archive or
+    /// Inbox. A textual scan of rustfmt-formatted source, so it errs towards
+    /// reporting.
+    ///
+    /// The move has one accepted shape: one function binds `let move_url =
+    /// ...;` with a single string literal (the path) and calls
+    /// `.post(&move_url)` itself, once. A retry loops around that call.
+    fn graph_write_violations(source: &str) -> Vec<String> {
+        let code = match production_source(source) {
+            Ok(code) => code,
+            Err(violation) => return vec![violation],
+        };
+        let mut found = Vec::new();
+
+        for verb in ["put", "patch", "delete", "request", "execute"] {
+            if code.contains(&format!(".{verb}(")) {
+                found.push(format!("must not use .{verb}("));
             }
         }
-        assert!(posts >= 1, "expected the OAuth POSTs to be found");
-        assert!(code.contains(".get(url)"), "Graph reads must use GET");
+        // Path-call forms (`reqwest::post(..)`, `Client::post(..)`).
+        for verb in ["post", "put", "patch", "delete", "request", "execute"] {
+            if code.contains(&format!("::{verb}(")) {
+                found.push(format!("must not use ::{verb}("));
+            }
+        }
+        if code.contains("reqwest::Method") {
+            found.push("must not use reqwest::Method".into());
+        }
+
+        let (mut oauth_posts, mut move_posts) = (0, 0);
+        for (at, _) in code.match_indices(".post(") {
+            let (before, call) = code.split_at(at);
+            let line = before.lines().count();
+            if call.starts_with(".post(&url)")
+                && binding(before, "url").is_some_and(|s| s.contains("oauth2/v2.0"))
+            {
+                oauth_posts += 1;
+            } else if call.starts_with(".post(&move_url)")
+                && binding(before, "move_url").is_some_and(is_move_path)
+            {
+                move_posts += 1;
+            } else {
+                found.push(format!(
+                    "POST at line {line} is neither OAuth nor a message move"
+                ));
+            }
+        }
+        if oauth_posts == 0 {
+            found.push("expected the OAuth POSTs to be found".into());
+        }
+        if !code.contains(".get(url)") {
+            found.push("Graph reads must use GET".into());
+        }
+
+        match move_posts {
+            0 if code.contains("destinationId") => {
+                found.push("destinationId without a message move".into());
+            }
+            0 => {}
+            1 => found.extend(destination_violations(code)),
+            n => found.push(format!("{n} message moves; only one is allowed")),
+        }
+        found
+    }
+
+    /// The part of `source` before its test module, which must be the only
+    /// one and the last item, so that no code can sit outside the scan.
+    fn production_source(source: &str) -> Result<&str, String> {
+        let lines: Vec<&str> = source.split_inclusive('\n').collect();
+        let blocks: Vec<usize> = (0..lines.len())
+            .filter(|&i| {
+                lines[i].trim() == "#[cfg(test)]"
+                    && lines
+                        .get(i + 1)
+                        .is_some_and(|l| l.trim().starts_with("mod tests"))
+            })
+            .collect();
+        let [start] = blocks[..] else {
+            return Err(format!(
+                "expected exactly one test module, found {}",
+                blocks.len()
+            ));
+        };
+        let module = &lines[start..];
+        let close = module.iter().position(|l| l.trim_end() == "}");
+        let is_last = close.is_some_and(|c| module[c + 1..].iter().all(|l| l.trim().is_empty()));
+        if module[0].trim_end() != "#[cfg(test)]"
+            || module[1].trim_end() != "mod tests {"
+            || !is_last
+        {
+            return Err("the test module must be top-level and end the file".into());
+        }
+        let end = lines[..start].iter().map(|l| l.len()).sum();
+        Ok(&source[..end])
+    }
+
+    /// The nearest `let <name> = ...;` statement before a call, in the same
+    /// function. `None` if the nearest binding of `name` has any other shape.
+    fn binding<'a>(before: &'a str, name: &str) -> Option<&'a str> {
+        let start = [
+            format!("let {name} "),
+            format!("let {name}:"),
+            format!("let {name}="),
+            format!("let mut {name}"),
+        ]
+        .iter()
+        .filter_map(|pattern| before.rfind(pattern.as_str()))
+        .max()?;
+        let rest = &before[start..];
+        if !rest.starts_with(&format!("let {name} =")) || rest.contains("fn ") {
+            return None;
+        }
+        rest.find(';').map(|end| &rest[..end])
+    }
+
+    fn string_literals(code: &str) -> Vec<&str> {
+        code.split('"').skip(1).step_by(2).collect()
+    }
+
+    fn is_move_path(statement: &str) -> bool {
+        matches!(
+            string_literals(statement)[..],
+            [path] if path.contains("/me/messages/") && path.ends_with("/move")
+        )
+    }
+
+    /// With a move present, its destination must come from a closed set.
+    fn destination_violations(code: &str) -> Vec<String> {
+        let mut found = Vec::new();
+        let code: String = code
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+
+        let values: Vec<&str> = code.split("\"destinationId\"").skip(1).collect();
+        let closed_value = match values[..] {
+            [after] => after
+                .trim_start()
+                .strip_prefix(':')
+                .and_then(|v| v.trim_start().strip_prefix("destination.well_known_name()"))
+                .is_some_and(|v| v.trim_start().starts_with(['}', ','])),
+            _ => false,
+        };
+        if !closed_value {
+            found.push("need exactly one \"destinationId\": destination.well_known_name()".into());
+        }
+
+        let mut variants: Vec<&str> = code
+            .split_once("pub enum MoveDestination {")
+            .and_then(|(_, rest)| rest.split_once('}'))
+            .map(|(body, _)| body)
+            .unwrap_or_default()
+            .lines()
+            .map(|l| l.split("//").next().unwrap_or_default().trim())
+            .filter(|l| !l.starts_with("#["))
+            .flat_map(|l| l.split(','))
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .collect();
+        variants.sort_unstable();
+        if variants != ["Archive", "Inbox"] {
+            found.push("MoveDestination must be exactly Archive and Inbox".into());
+        }
+
+        let bodies: Vec<&str> = code.split("fn well_known_name").skip(1).collect();
+        let mut names = match bodies[..] {
+            [rest] => string_literals(braced_block(rest)),
+            _ => Vec::new(),
+        };
+        names.sort_unstable();
+        if names != DESTINATIONS {
+            found.push("well_known_name must name exactly archive and inbox".into());
+        }
+        found
+    }
+
+    /// `code` up to the brace that closes its first `{`.
+    fn braced_block(code: &str) -> &str {
+        let mut depth = 0usize;
+        for (at, c) in code.char_indices() {
+            match c {
+                '{' => depth += 1,
+                '}' if depth <= 1 => return &code[..at],
+                '}' => depth -= 1,
+                _ => {}
+            }
+        }
+        code
+    }
+
+    #[test]
+    fn graph_client_writes_to_graph_only_through_one_message_move() {
+        let found = graph_write_violations(include_str!("graph_client.rs"));
+        assert!(found.is_empty(), "graph_client.rs: {found:#?}");
+    }
+
+    // ── The guard itself, over fake sources ──────────────────────────────────
+
+    const READ_AND_SIGN_IN: &str = r#"
+        async fn read(&self, url: &str) {
+            self.http.get(url).send().await;
+        }
+        async fn refresh(&self) {
+            let url = format!(
+                "{}/{}/oauth2/v2.0/token",
+                self.login_base, self.tenant
+            );
+            self.http.post(&url).send().await;
+        }
+    "#;
+
+    const DESTINATION_TYPE: &str = r#"
+        pub enum MoveDestination {
+            /// Out of the inbox.
+            Archive,
+            Inbox,
+        }
+        impl MoveDestination {
+            fn well_known_name(self) -> &'static str {
+                match self {
+                    Self::Archive => "archive",
+                    Self::Inbox => "inbox",
+                }
+            }
+        }
+    "#;
+
+    const MOVE: &str = r#"
+        async fn move_message(&self, id: &str, destination: MoveDestination) {
+            let move_url = format!("{}/me/messages/{id}/move", self.graph_base);
+            let body = json!({ "destinationId": destination.well_known_name() });
+            self.http.post(&move_url).json(&body).send().await;
+        }
+    "#;
+
+    /// A fake source file: reads and sign-in, then `extra`, then a test module.
+    fn scan(extra: &[&str]) -> Vec<String> {
+        let code = [READ_AND_SIGN_IN, &extra.concat()].concat();
+        graph_write_violations(&format!("{code}\n#[cfg(test)]\nmod tests {{\n}}\n"))
+    }
+
+    #[track_caller]
+    fn assert_rejected(found: Vec<String>, why: &str) {
+        assert!(
+            found.iter().any(|v| v.contains(why)),
+            "expected {why:?} in {found:#?}"
+        );
+    }
+
+    #[test]
+    fn guard_accepts_reads_sign_in_and_one_message_move() {
+        assert_eq!(scan(&[]), Vec::<String>::new());
+        assert_eq!(scan(&[DESTINATION_TYPE, MOVE]), Vec::<String>::new());
+    }
+
+    #[test]
+    fn guard_rejects_a_second_move() {
+        assert_rejected(scan(&[DESTINATION_TYPE, MOVE, MOVE]), "only one is allowed");
+    }
+
+    #[test]
+    fn guard_rejects_a_third_destination() {
+        let variant = DESTINATION_TYPE.replace("Inbox,", "Inbox,\n DeletedItems,");
+        assert_rejected(scan(&[&variant, MOVE]), "MoveDestination must be");
+
+        let name = DESTINATION_TYPE.replace(
+            "Self::Inbox => \"inbox\",",
+            "Self::Inbox => \"inbox\",\n _ => \"deleteditems\",",
+        );
+        assert_rejected(scan(&[&name, MOVE]), "well_known_name must name");
+    }
+
+    #[test]
+    fn guard_rejects_a_free_form_destination() {
+        let free = MOVE.replace("destination.well_known_name()", "folder_id");
+        assert_rejected(scan(&[DESTINATION_TYPE, &free]), "destinationId");
+
+        let extended = MOVE.replace("well_known_name()", "well_known_name().to_owned() + x");
+        assert_rejected(scan(&[DESTINATION_TYPE, &extended]), "destinationId");
+    }
+
+    #[test]
+    fn guard_rejects_a_destination_without_a_move() {
+        let body = r#"let body = json!({ "destinationId": folder });"#;
+        assert_rejected(scan(&[body]), "without a message move");
+    }
+
+    #[test]
+    fn guard_rejects_a_post_to_any_other_graph_path() {
+        // Right after the OAuth POST, under its own name and reusing `url`.
+        for name in ["send_url", "url"] {
+            let send = format!(
+                r#"async fn send(&self) {{
+                    let {name} = format!("{{}}/me/sendMail", self.graph_base);
+                    self.http.post(&{name}).send().await;
+                }}"#
+            );
+            assert_rejected(scan(&[&send]), "neither OAuth nor a message move");
+        }
+        // A parameter must not borrow an earlier function's OAuth binding.
+        let param = "async fn send(&self, url: String) { self.http.post(&url); }";
+        assert_rejected(scan(&[param]), "neither OAuth nor a message move");
+
+        let batch = r#"async fn batch(&self) {
+            let batch_url = format!("{}/$batch", self.graph_base);
+            self.http.post(&batch_url).send().await;
+        }"#;
+        assert_rejected(scan(&[batch]), "neither OAuth nor a message move");
+
+        let copy = MOVE.replace("{id}/move", "{id}/copy");
+        assert_rejected(
+            scan(&[DESTINATION_TYPE, &copy]),
+            "neither OAuth nor a message move",
+        );
+    }
+
+    #[test]
+    fn guard_rejects_other_verbs() {
+        for (call, why) in [
+            ("self.http.delete(url);", ".delete("),
+            ("self.http.patch(url);", ".patch("),
+            ("self.http.put(url);", ".put("),
+            ("self.http.request(verb, url);", ".request("),
+            ("self.http.execute(req);", ".execute("),
+            ("let verb = reqwest::Method::DELETE;", "reqwest::Method"),
+            ("reqwest::Client::post(&self.http, url);", "::post("),
+        ] {
+            assert_rejected(scan(&[call]), why);
+        }
+    }
+
+    #[test]
+    fn guard_rejects_code_outside_the_scan() {
+        let block = "#[cfg(test)]\nmod tests {\n}\n";
+        let hidden = "fn f(&self) { self.http.delete(url); }\n";
+        for (source, why) in [
+            (READ_AND_SIGN_IN.to_owned(), "found 0"),
+            (format!("{READ_AND_SIGN_IN}\n{block}{block}"), "found 2"),
+            (
+                format!("{READ_AND_SIGN_IN}\n{block}{hidden}"),
+                "end the file",
+            ),
+        ] {
+            assert_rejected(graph_write_violations(&source), why);
+        }
     }
 }
