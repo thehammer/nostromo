@@ -8491,6 +8491,31 @@ fn apply_retention(cache: &mut BTreeMap<String, ServerMsg>, msg: ServerMsg) -> R
             let prefix = format!("work:{}:", status.source.as_str());
             cache.retain(|key, _| !key.starts_with(&prefix));
         }
+        // The device list after any change: a satellite's kept Perri projection
+        // goes once it is revoked or removed (or is no longer personal), even
+        // while it is away (its link drop kept it).
+        ServerMsg::Devices { devices, hosts } => {
+            let personal: std::collections::HashSet<&str> = devices
+                .iter()
+                .chain(hosts)
+                .filter(|d| {
+                    d.kind.is_satellite()
+                        && d.revoked_at.is_none()
+                        && d.egress.unwrap_or_default() == super::devices::Egress::Personal
+                })
+                .map(|d| d.name.as_str())
+                .collect();
+            let suffix = format!(":{PERRI_DEVICE_RETAIN_KIND}:");
+            cache.retain(|key, _| {
+                let Some(host) = key
+                    .strip_prefix("host:")
+                    .and_then(|rest| rest.strip_suffix(&suffix))
+                else {
+                    return true;
+                };
+                personal.contains(host)
+            });
+        }
         // A satellite's focus list is also its retraction: a focus it no longer
         // lists under that tag (kept on its Mac, or re-held, and now published
         // under an opaque id) takes its retained per-focus frames with it, so

@@ -141,8 +141,8 @@ fn without_time(msg: &ServerMsg) -> Vec<u8> {
 
 /// Publish the projection whenever the run, the decisions, the queue, the
 /// switch or the sensitive tags change (at most once per second), and every
-/// [`REFRESH_EVERY`]. Only what changed is broadcast; the uplink's filter
-/// retains the last one and sends it again on (re)connect.
+/// [`REFRESH_EVERY`] whether or not it changed. The uplink's filter retains
+/// the last one and sends it again on (re)connect.
 pub(super) async fn publisher_task(relay: Arc<UplinkRelay>, tx: broadcast::Sender<ServerMsg>) {
     let mut switch = relay.perri_switch().subscribe();
     let mut tags = relay.perri_tags().map(SensitiveTags::subscribe_changes);
@@ -156,21 +156,25 @@ pub(super) async fn publisher_task(relay: Arc<UplinkRelay>, tx: broadcast::Sende
         r.follow(RUN_FOLLOWER, &run_tx);
     }
     let mut last: Option<Vec<u8>> = None;
+    let mut resend = false;
     loop {
         if let Some(frame) = projection(&relay, Utc::now()) {
             let bare = without_time(&frame);
-            if last.as_ref() != Some(&bare) {
+            if resend || last.as_ref() != Some(&bare) {
                 last = Some(bare);
                 let _ = tx.send(frame);
             }
         }
+        // The periodic tick sends even an unchanged frame: a filter that lagged
+        // past a change (a closing one included) is made current again.
+        resend = false;
         tokio::select! {
             r = switch.changed() => if r.is_err() { return },
             Some(r) = async { Some(tags.as_mut()?.changed().await) } => if r.is_err() { tags = None },
             Some(r) = async { Some(store.as_mut()?.changed().await) } => if r.is_err() { store = None },
             Some(r) = async { Some(queue.as_mut()?.changed().await) } => if r.is_err() { queue = None },
             Some(_) = run_rx.recv() => {}
-            () = tokio::time::sleep(REFRESH_EVERY) => {}
+            () = tokio::time::sleep(REFRESH_EVERY) => resend = true,
         }
         tokio::time::sleep(PUBLISH_EVERY).await;
         while run_rx.try_recv().is_ok() {}

@@ -5232,8 +5232,10 @@ mod tests {
         // 165 with the two client diagnostics verbs (a paired iPhone or iPad's report, a local read).
         // 167 with Perri's two review-decision verbs (the verified operator app's alone).
         // 170 with Perri's three run verbs (start, stop, get: the verified operator app's alone).
-        assert_eq!(CLIENT_MSG_VARIANTS, 170);
-        assert_eq!(every_client_msg().len(), 170);
+        // 175 with Perri from devices: the two signed verbs, the review read (the Act hook's
+        // alone) and the switch's two verbs (the verified operator app's alone).
+        assert_eq!(CLIENT_MSG_VARIANTS, 175);
+        assert_eq!(every_client_msg().len(), 175);
     }
 
     #[test]
@@ -5491,7 +5493,15 @@ mod tests {
 
     /// Device Act verbs the daemon takes that no phone sends yet: the phone job
     /// moves each into [`ACT_DEVICE_VERBS`] (precedent: device approvals slice 1).
-    const ACT_DEVICE_VERBS_AHEAD_OF_THE_PHONE: &[&str] = &["DeviceActPairWatch"];
+    /// Perri from devices (job 4): the two signed verbs and the review read;
+    /// job 5's phone moves them (`OutboundPolicy.actDeviceTypes` must equal
+    /// [`ACT_DEVICE_VERBS`]).
+    const ACT_DEVICE_VERBS_AHEAD_OF_THE_PHONE: &[&str] = &[
+        "DeviceActPairWatch",
+        "DeviceActPerriDecide",
+        "DeviceActPerriStart",
+        "PerriReviewRead",
+    ];
 
     #[test]
     fn the_act_hook_takes_exactly_the_device_act_verbs_for_a_paired_device_only() {
