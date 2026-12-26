@@ -5,22 +5,28 @@
 //! answer, or auto mode (job 7a is the only production caller of `Auto`). Both
 //! run the same steps, in the same code, for each PR of the decision in order:
 //!
+//! 0. `GET /user`, once per attempt: the login must be the one this engine
+//!    first saw (else `identity_changed`, nothing posted).
 //! 1. `GET /repos/{repo}/pulls/{n}`: open, the head is the decision's, the
 //!    author is not the token's own login.
-//!    1a. (auto, approvals only) the head's checks are all passing.
+//!    1a. (auto, approvals only) every check on the head passed, strictly
+//!    ([`Api::ci_green`]).
 //! 2. `GET …/reviews` (at most 3 pages): an own review on that head, submitted
 //!    since the decision was created, ends it `answered_on_github`.
-//!    2a. (auto only) [`AutoGate::still_armed`], immediately before the POST.
+//!    2a. The pull again: the head must still be the decision's.
+//!    2b. (auto only) [`AutoGate::still_armed`], immediately before the POST.
 //! 3. `POST …/reviews` with exactly `review_for(decision, answer)`, pinned to
 //!    the head with `commit_id`. Only the status decides; a 422 on a draft with
 //!    comments is `anchor_gone`, never retried with the comments in the body.
+//!    A transport error or 5xx is followed by one read of the reviews.
 //! 4. After an APPROVE, the queue's approval signal.
 //!
 //! The decision was written `posting` before any of this (the store's
 //! transition is the only starter, and a set of running ids refuses a second
-//! task). A lost outcome is **reconciled** from GitHub's reviews, never
-//! re-posted. Nothing GitHub says is logged or forwarded; the engine's only
-//! write is a review POST: no merge endpoint, no GraphQL.
+//! task). A lost outcome is **reconciled** from GitHub's reviews (an own review
+//! whose state is the posted event's), never re-posted. Nothing GitHub says is
+//! logged or forwarded; the engine's only write is a review POST: no merge
+//! endpoint, no GraphQL.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -41,12 +47,13 @@ use super::{
     DecisionState, NotPosted, PerriDecision, PostedReview, PrResult, ReviewEvent, Side,
 };
 use crate::data::authored_prs::snapshot::valid_repo;
-use crate::data::perri_queue::CiState;
 
 /// Every request carries it, so the engine's traffic can be told apart.
 pub const USER_AGENT: &str = "nostromd perri-decisions";
 /// Review pages read (100 each) before giving up on finding an own review.
 const MAX_REVIEW_PAGES: u32 = 3;
+/// Check-run pages read (100 each); more check runs than that is not green.
+const MAX_CHECK_PAGES: u64 = 5;
 /// How long a stated `Retry-After` is obeyed at most.
 const MAX_LIMIT_WAIT: Duration = Duration::from_secs(15 * 60);
 /// A limit with no `Retry-After`: wait a minute (GitHub's own advice).
@@ -223,6 +230,8 @@ struct RawCheckRun {
 #[derive(Deserialize)]
 struct RawCheckRuns {
     #[serde(default)]
+    total_count: Option<u64>,
+    #[serde(default)]
     check_runs: Vec<RawCheckRun>,
 }
 
@@ -235,12 +244,25 @@ struct RawStatus {
 #[derive(Deserialize)]
 struct RawCombined {
     #[serde(default)]
+    total_count: Option<u64>,
+    #[serde(default)]
     statuses: Vec<RawStatus>,
+}
+
+/// Why a review POST did not give a review id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PostError {
+    /// GitHub answered, and nothing was created.
+    NotPosted(NotPosted),
+    /// A transport error or a 5xx: GitHub may have created the review.
+    Uncertain,
 }
 
 /// The engine's own small GitHub client.
 struct Api {
     http: reqwest::Client,
+    /// The POST's client: follows no redirect.
+    post_http: reqwest::Client,
     base: String,
     token: TokenSource,
     /// Until when GitHub said to wait: no request goes out before then.
@@ -249,15 +271,21 @@ struct Api {
 
 impl Api {
     fn new(base: String, token: TokenSource) -> Self {
-        let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(
-                crate::config::GITHUB_CONNECT_TIMEOUT_SECS,
-            ))
-            .timeout(Duration::from_secs(crate::config::GITHUB_HTTP_TIMEOUT_SECS))
+        let builder = || {
+            reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(
+                    crate::config::GITHUB_CONNECT_TIMEOUT_SECS,
+                ))
+                .timeout(Duration::from_secs(crate::config::GITHUB_HTTP_TIMEOUT_SECS))
+        };
+        let http = builder().build().unwrap_or_default();
+        let post_http = builder()
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap_or_default();
         Api {
             http,
+            post_http,
             base: base.trim_end_matches('/').to_string(),
             token,
             limited_until: Mutex::new(None),
@@ -398,65 +426,92 @@ impl Api {
         Err(ApiError::Truncated)
     }
 
-    /// The head's checks rolled up: check runs and commit statuses.
-    async fn ci(&self, repo: &str, head: &str) -> Result<CiState, ApiError> {
+    /// Did every check on the head pass? Strict: every check run `completed`
+    /// with `success`, every commit status `success`, and at least one of
+    /// either. Cancelled, skipped, neutral, stale, pending and anything this
+    /// build does not recognise are not green. Every page of check runs is
+    /// read; more than [`MAX_CHECK_PAGES`] pages is `Truncated`.
+    async fn ci_green(&self, repo: &str, head: &str) -> Result<bool, ApiError> {
         if !valid_repo(repo) {
             return Err(ApiError::NotFound);
         }
-        let runs: RawCheckRuns = serde_json::from_value(
-            self.get(&format!(
-                "/repos/{repo}/commits/{head}/check-runs?per_page=100"
-            ))
-            .await?,
-        )
-        .map_err(|_| ApiError::Malformed)?;
-        let statuses: RawCombined = serde_json::from_value(
-            self.get(&format!("/repos/{repo}/commits/{head}/status"))
+        let cap = MAX_CHECK_PAGES * 100;
+        let mut runs: Vec<RawCheckRun> = Vec::new();
+        for page in 1.. {
+            if page > MAX_CHECK_PAGES {
+                return Err(ApiError::Truncated);
+            }
+            let batch: RawCheckRuns = serde_json::from_value(
+                self.get(&format!(
+                    "/repos/{repo}/commits/{head}/check-runs?per_page=100&page={page}"
+                ))
+                .await?,
+            )
+            .map_err(|_| ApiError::Malformed)?;
+            if batch.total_count.is_some_and(|t| t > cap) {
+                return Err(ApiError::Truncated);
+            }
+            let full = batch.check_runs.len() >= 100;
+            runs.extend(batch.check_runs);
+            let more = match batch.total_count {
+                Some(t) => (runs.len() as u64) < t,
+                None => full,
+            };
+            if !more {
+                break;
+            }
+            if !full {
+                // GitHub counts more runs than it gave: some went unread.
+                return Err(ApiError::Truncated);
+            }
+        }
+        let combined: RawCombined = serde_json::from_value(
+            self.get(&format!("/repos/{repo}/commits/{head}/status?per_page=100"))
                 .await?,
         )
         .map_err(|_| ApiError::Malformed)?;
-        let states = runs
-            .check_runs
-            .iter()
-            .map(|r| CiState::from_check(r.status.as_deref(), r.conclusion.as_deref()))
-            .chain(statuses.statuses.iter().map(|s| match s.state.as_str() {
-                "success" => CiState::Success,
-                "failure" | "error" => CiState::Failure,
-                "pending" => CiState::Pending,
-                _ => CiState::Unknown,
-            }));
-        Ok(CiState::rollup(states))
+        if combined
+            .total_count
+            .is_some_and(|t| t > combined.statuses.len() as u64)
+        {
+            return Err(ApiError::Truncated);
+        }
+        let runs_green = runs.iter().all(|r| {
+            r.status.as_deref() == Some("completed") && r.conclusion.as_deref() == Some("success")
+        });
+        let statuses_green = combined.statuses.iter().all(|s| s.state == "success");
+        Ok((!runs.is_empty() || !combined.statuses.is_empty()) && runs_green && statuses_green)
     }
 
     /// `POST /repos/{repo}/pulls/{n}/reviews`: the review id, or why not. Only
-    /// the status decides.
+    /// the status decides; no redirect is followed (a 3xx is refused).
     ///
-    /// A transport error or a 5xx may come after GitHub created the review.
-    /// Re-offering the decision then is still safe: any later attempt reads
-    /// the operator's own reviews on the head (step 2) before it POSTs, and
-    /// finds this one.
+    /// A transport error (a timeout included) or a 5xx may come after GitHub
+    /// created the review: `Uncertain`, and the caller reads the reviews before
+    /// deciding anything.
     async fn post_review(
         &self,
         repo: &str,
         number: u64,
         body: &Value,
         has_comments: bool,
-    ) -> Result<u64, NotPosted> {
+    ) -> Result<u64, PostError> {
+        use PostError::NotPosted as No;
         if !valid_repo(repo) {
-            return Err(NotPosted::GithubRefused);
+            return Err(No(NotPosted::GithubRefused));
         }
         if self.limited() {
-            return Err(NotPosted::RateLimited);
+            return Err(No(NotPosted::RateLimited));
         }
-        let headers = self.headers().map_err(|_| NotPosted::GithubRefused)?;
+        let headers = self.headers().map_err(|_| No(NotPosted::GithubRefused))?;
         let resp = self
-            .http
+            .post_http
             .post(format!("{}/repos/{repo}/pulls/{number}/reviews", self.base))
             .headers(headers)
             .json(body)
             .send()
             .await
-            .map_err(|_| NotPosted::GithubUnreachable)?;
+            .map_err(|_| PostError::Uncertain)?;
         let status = resp.status().as_u16();
         match status {
             200..=299 => {
@@ -467,15 +522,15 @@ impl Api {
                 // Posted, whatever the body says; an unreadable id is 0.
                 Ok(resp.json::<Posted>().await.map(|p| p.id).unwrap_or(0))
             }
-            422 if has_comments => Err(NotPosted::AnchorGone),
-            422 => Err(NotPosted::GithubRefused),
-            401 => Err(NotPosted::GithubRefused),
-            403 | 429 => Err(if self.is_limit(resp, status).await {
+            422 if has_comments => Err(No(NotPosted::AnchorGone)),
+            300..=399 | 401 | 404 | 422 => Err(No(NotPosted::GithubRefused)),
+            403 | 429 => Err(No(if self.is_limit(resp, status).await {
                 NotPosted::RateLimited
             } else {
                 NotPosted::GithubRefused
-            }),
-            _ => Err(NotPosted::GithubUnreachable),
+            })),
+            500..=599 => Err(PostError::Uncertain),
+            _ => Err(No(NotPosted::GithubUnreachable)),
         }
     }
 }
@@ -523,6 +578,9 @@ enum Member {
     AutoRefused(AutoSkip),
     /// A test's crash point: the POST went out and nothing is recorded.
     Crashed,
+    /// The POST may have reached GitHub and the reviews could not be read:
+    /// the decision stays `posting` until a reconcile read.
+    Unresolved,
 }
 
 impl Member {
@@ -530,10 +588,8 @@ impl Member {
         match self {
             Member::Posted { .. } => PrResult::Posted,
             Member::OnGithub(_) => PrResult::AnsweredOnGithub,
-            Member::NotPosted(r) => PrResult::from(*r),
-            Member::AutoRefused(AutoSkip::CiNotGreen) => PrResult::CiNotGreen,
-            Member::AutoRefused(_) => PrResult::TurnedOff,
-            Member::Crashed => PrResult::OutcomeUnknown,
+            Member::Crashed | Member::Unresolved => PrResult::OutcomeUnknown,
+            _ => PrResult::from(self.failure().unwrap_or(NotPosted::Unknown)),
         }
     }
 
@@ -541,6 +597,7 @@ impl Member {
         match self {
             Member::NotPosted(r) => Some(*r),
             Member::AutoRefused(AutoSkip::CiNotGreen) => Some(NotPosted::CiNotGreen),
+            Member::AutoRefused(AutoSkip::IdentityChanged) => Some(NotPosted::IdentityChanged),
             Member::AutoRefused(_) => Some(NotPosted::TurnedOff),
             _ => None,
         }
@@ -559,27 +616,29 @@ fn batch_per_pr(
     d.prs.iter().map(|p| p.number).zip(results).collect()
 }
 
-fn answer_of_review_state(state: &str) -> Answer {
-    match state {
-        "APPROVED" => Answer::Approve,
-        "CHANGES_REQUESTED" => Answer::RequestChanges,
-        _ => Answer::Unknown,
+/// The review state GitHub gives a review posted with `event`.
+fn review_state_of(event: ReviewEvent) -> Option<&'static str> {
+    match event {
+        ReviewEvent::Approve => Some("APPROVED"),
+        ReviewEvent::RequestChanges => Some("CHANGES_REQUESTED"),
+        ReviewEvent::Unknown => None,
     }
 }
 
-/// The own review on `head` submitted since `since`, if any. GitHub stamps
-/// `submitted_at` in whole seconds, so `since` is taken to the start of its
-/// second: a review posted within a second of the decision counts (erring
-/// toward "already on GitHub", the side that never posts twice).
-fn own_review_on_head<'a>(
+/// The operator's own reviews on `head` submitted since `since`, in GitHub's
+/// (chronological) order. GitHub stamps `submitted_at` in whole seconds, so
+/// `since` is taken to the start of its second: a review posted within a
+/// second of the decision counts (erring toward "already on GitHub", the side
+/// that never posts twice).
+fn own_reviews_on_head<'a>(
     reviews: &'a [RawReview],
-    me: &str,
-    head: &str,
+    me: &'a str,
+    head: &'a str,
     since: DateTime<Utc>,
-) -> Option<&'a RawReview> {
+) -> impl Iterator<Item = &'a RawReview> {
     use chrono::Timelike;
     let since = since.with_nanosecond(0).unwrap_or(since);
-    reviews.iter().find(|r| {
+    reviews.iter().filter(move |r| {
         r.user
             .as_ref()
             .is_some_and(|u| u.login.eq_ignore_ascii_case(me))
@@ -590,6 +649,52 @@ fn own_review_on_head<'a>(
     })
 }
 
+/// Step 2: is any own review on the head since the decision (a thread reply's
+/// COMMENTED review included)? `Some(answer)` when there is: the latest
+/// approval or change request's answer, or `Unknown` when there is neither.
+fn answer_on_github(
+    reviews: &[RawReview],
+    me: &str,
+    head: &str,
+    since: DateTime<Utc>,
+) -> Option<Answer> {
+    let mut any = false;
+    let mut answer = Answer::Unknown;
+    for r in own_reviews_on_head(reviews, me, head, since) {
+        any = true;
+        match r.state.as_str() {
+            "APPROVED" => answer = Answer::Approve,
+            "CHANGES_REQUESTED" => answer = Answer::RequestChanges,
+            _ => {}
+        }
+    }
+    any.then_some(answer)
+}
+
+/// Reconcile: the id of the latest own review on the head since the decision
+/// whose state is the one `event` gives. Only that proves the post.
+fn posted_review(
+    reviews: &[RawReview],
+    me: &str,
+    head: &str,
+    since: DateTime<Utc>,
+    event: ReviewEvent,
+) -> Option<u64> {
+    let want = review_state_of(event)?;
+    own_reviews_on_head(reviews, me, head, since)
+        .filter(|r| r.state == want)
+        .last()
+        .map(|r| r.id)
+}
+
+/// Why the operator's login could not be used for an attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoginError {
+    Api(ApiError),
+    /// The token's login is not the one this engine first saw.
+    Changed,
+}
+
 /// The posting engine and the store it drives.
 pub struct Engine {
     store: Arc<DecisionStore>,
@@ -598,7 +703,8 @@ pub struct Engine {
     gate: Arc<dyn AutoGate>,
     running: Mutex<HashSet<String>>,
     running_count: watch::Sender<usize>,
-    own_login: tokio::sync::Mutex<Option<String>>,
+    /// The first login this engine saw; every later attempt must match it.
+    own_login: Mutex<Option<String>>,
     crash_after_post: AtomicBool,
     reconcile_retry: Duration,
     reconcile_attempts: u32,
@@ -644,7 +750,7 @@ impl Engine {
             gate: config.gate,
             running: Mutex::new(HashSet::new()),
             running_count,
-            own_login: tokio::sync::Mutex::new(None),
+            own_login: Mutex::new(None),
             crash_after_post: AtomicBool::new(false),
             reconcile_retry: config.reconcile_retry,
             reconcile_attempts: config.reconcile_attempts,
@@ -670,15 +776,39 @@ impl Engine {
         self.crash_after_post.store(true, Ordering::SeqCst);
     }
 
-    /// The token's own login, read once and kept.
+    /// The token's own login: the one this engine first saw (read on first
+    /// use). Proposals use it; every post attempt and reconcile re-reads it.
     pub async fn own_login(&self) -> Result<String, ApiError> {
-        let mut g = self.own_login.lock().await;
-        if let Some(login) = g.as_ref() {
-            return Ok(login.clone());
+        if let Some(login) = self.pinned_login() {
+            return Ok(login);
         }
-        let login = self.api.user().await?;
-        *g = Some(login.clone());
-        Ok(login)
+        match self.resolve_login().await {
+            Ok(login) => Ok(login),
+            Err(LoginError::Api(e)) => Err(e),
+            Err(LoginError::Changed) => Err(ApiError::Refused),
+        }
+    }
+
+    fn pinned_login(&self) -> Option<String> {
+        self.own_login
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// `GET /user` now: the login, pinned on first sight; `Changed` when it is
+    /// not the pinned one (that attempt is refused, the pin stays).
+    async fn resolve_login(&self) -> Result<String, LoginError> {
+        let login = self.api.user().await.map_err(LoginError::Api)?;
+        let mut pinned = self.own_login.lock().unwrap_or_else(|e| e.into_inner());
+        match pinned.as_ref() {
+            None => {
+                *pinned = Some(login.clone());
+                Ok(login)
+            }
+            Some(p) if p.eq_ignore_ascii_case(&login) => Ok(p.clone()),
+            Some(_) => Err(LoginError::Changed),
+        }
     }
 
     /// The PR as GitHub says it is now (one read).
@@ -775,14 +905,17 @@ impl Engine {
         };
         let digest = review_digest(&review);
         let body_has_comments = !review.comments.is_empty();
-        let me = match self.own_login().await {
+        let me = match self.resolve_login().await {
             Ok(me) => me,
             Err(e) => {
-                let members: Vec<Member> = d
-                    .prs
-                    .iter()
-                    .map(|_| Member::NotPosted(e.not_posted()))
-                    .collect();
+                let refused = match e {
+                    LoginError::Changed if trigger.is_auto() => {
+                        Member::AutoRefused(AutoSkip::IdentityChanged)
+                    }
+                    LoginError::Changed => Member::NotPosted(NotPosted::IdentityChanged),
+                    LoginError::Api(e) => Member::NotPosted(e.not_posted()),
+                };
+                let members = d.prs.iter().map(|_| refused.clone()).collect();
                 self.conclude(d, trigger, &review, members);
                 return;
             }
@@ -798,6 +931,10 @@ impl Engine {
                 .post_one(d, pr, &review, &digest, body_has_comments, trigger, &me)
                 .await;
             if m == Member::Crashed {
+                return;
+            }
+            if m == Member::Unresolved {
+                self.hold_until_read(&d.id).await;
                 return;
             }
             turned_off = m == Member::AutoRefused(AutoSkip::TurnedOff);
@@ -818,23 +955,13 @@ impl Engine {
         me: &str,
     ) -> Member {
         // 1. The PR now.
-        let live = match self.api.pull(&pr.repo, pr.number).await {
-            Ok(live) => live,
-            Err(e) => return Member::NotPosted(e.not_posted()),
-        };
-        if !live.open {
-            return Member::NotPosted(NotPosted::PrClosed);
-        }
-        if live.head_sha != pr.head_sha {
-            return Member::NotPosted(NotPosted::HeadMoved);
-        }
-        if live.author.eq_ignore_ascii_case(me) {
-            return Member::NotPosted(NotPosted::OwnPr);
+        if let Some(refused) = self.check_live(pr, me).await {
+            return refused;
         }
         // 1a. Auto approvals need every check passing, live.
         if trigger.is_auto()
             && review.event == ReviewEvent::Approve
-            && self.api.ci(&pr.repo, &pr.head_sha).await != Ok(CiState::Success)
+            && self.api.ci_green(&pr.repo, &pr.head_sha).await != Ok(true)
         {
             return Member::AutoRefused(AutoSkip::CiNotGreen);
         }
@@ -843,10 +970,14 @@ impl Engine {
             Ok(r) => r,
             Err(e) => return Member::NotPosted(e.not_posted()),
         };
-        if let Some(own) = own_review_on_head(&reviews, me, &pr.head_sha, d.created_at) {
-            return Member::OnGithub(answer_of_review_state(&own.state));
+        if let Some(answer) = answer_on_github(&reviews, me, &pr.head_sha, d.created_at) {
+            return Member::OnGithub(answer);
         }
-        // 2a. The kill switch, immediately before the POST.
+        // 2a. The head again: it must not have moved since step 1.
+        if let Some(refused) = self.check_live(pr, me).await {
+            return refused;
+        }
+        // 2b. The kill switch, immediately before the POST.
         if let PostTrigger::Auto { grant_id } = trigger {
             if !self.gate.still_armed(grant_id) {
                 return Member::AutoRefused(AutoSkip::TurnedOff);
@@ -854,45 +985,83 @@ impl Engine {
         }
         // 3. The POST.
         let body = post_body(review, &pr.head_sha);
-        match self
+        let review_id = match self
             .api
             .post_review(&pr.repo, pr.number, &body, has_comments)
             .await
         {
-            Ok(review_id) => {
-                if self.crash_after_post.load(Ordering::SeqCst) {
-                    return Member::Crashed;
-                }
-                tracing::info!(
-                    pr = %format!("{}#{}", pr.repo, pr.number),
-                    head = short(&pr.head_sha),
-                    event = review.event.as_str(),
-                    review_id,
-                    auto = trigger.is_auto(),
-                    "perri decision: review posted"
-                );
-                // 4. The queue drops an approved PR at once.
-                if review.event == ReviewEvent::Approve {
-                    if let Some(dir) = &self.perri_state_dir {
-                        if crate::perri_cli::write_approval_signal(
-                            dir,
-                            &pr.repo,
-                            pr.number,
-                            &pr.head_sha,
-                        )
-                        .is_err()
-                        {
-                            tracing::warn!("perri decision: approval signal not written");
-                        }
+            Ok(review_id) => review_id,
+            Err(PostError::NotPosted(reason)) => return Member::NotPosted(reason),
+            // It may be on GitHub: one read decides, never a blind re-offer.
+            Err(PostError::Uncertain) => match self.api.reviews(&pr.repo, pr.number).await {
+                Ok(reviews) => {
+                    match posted_review(&reviews, me, &pr.head_sha, d.created_at, review.event) {
+                        Some(id) => id,
+                        None => return Member::NotPosted(NotPosted::GithubUnreachable),
                     }
                 }
-                Member::Posted {
-                    review_id,
-                    digest: digest.to_string(),
+                Err(_) => return Member::Unresolved,
+            },
+        };
+        if self.crash_after_post.load(Ordering::SeqCst) {
+            return Member::Crashed;
+        }
+        tracing::info!(
+            pr = %format!("{}#{}", pr.repo, pr.number),
+            head = short(&pr.head_sha),
+            event = review.event.as_str(),
+            review_id,
+            auto = trigger.is_auto(),
+            "perri decision: review posted"
+        );
+        // 4. The queue drops an approved PR at once.
+        if review.event == ReviewEvent::Approve {
+            if let Some(dir) = &self.perri_state_dir {
+                if crate::perri_cli::write_approval_signal(dir, &pr.repo, pr.number, &pr.head_sha)
+                    .is_err()
+                {
+                    tracing::warn!("perri decision: approval signal not written");
                 }
             }
-            Err(reason) => Member::NotPosted(reason),
         }
+        Member::Posted {
+            review_id,
+            digest: digest.to_string(),
+        }
+    }
+
+    /// Steps 1 and 2a: the PR is open, at the decision's head, and not the
+    /// operator's own. `Some(refusal)` when not.
+    async fn check_live(&self, pr: &DecisionPr, me: &str) -> Option<Member> {
+        let live = match self.api.pull(&pr.repo, pr.number).await {
+            Ok(live) => live,
+            Err(e) => return Some(Member::NotPosted(e.not_posted())),
+        };
+        if !live.open {
+            return Some(Member::NotPosted(NotPosted::PrClosed));
+        }
+        if live.head_sha != pr.head_sha {
+            return Some(Member::NotPosted(NotPosted::HeadMoved));
+        }
+        if live.author.eq_ignore_ascii_case(me) {
+            return Some(Member::NotPosted(NotPosted::OwnPr));
+        }
+        None
+    }
+
+    /// A POST whose outcome GitHub would not show: keep the decision `posting`
+    /// with the reason, and reconcile it (the read just made counts as the
+    /// first, so the next waits `reconcile_retry`).
+    async fn hold_until_read(&self, id: &str) {
+        tracing::info!(decision = %id, code = "github_unreachable", "perri decision: outcome unknown, still posting");
+        if self
+            .store
+            .hold_posting(id, NotPosted::GithubUnreachable)
+            .is_err()
+        {
+            tracing::warn!(decision = %id, "perri decision: outcome not recorded");
+        }
+        self.retry_reconcile(id, 1).await;
     }
 
     /// Turn the members' results into the decision's outcome.
@@ -911,9 +1080,17 @@ impl Engine {
                 _ => None,
             })
             .unzip();
-        let on_github = members.iter().find_map(|m| match m {
+        // The answer GitHub shows: the members' common one, else unknown.
+        let mut answers = members.iter().filter_map(|m| match m {
             Member::OnGithub(a) => Some(*a),
             _ => None,
+        });
+        let on_github = answers.next().map(|first| {
+            if answers.all(|a| a == first) {
+                first
+            } else {
+                Answer::Unknown
+            }
         });
         let first_failure = members.iter().find(|m| m.failure().is_some());
         let how = match first_failure {
@@ -1004,12 +1181,21 @@ impl Engine {
     /// `reconcile_retry`, at most `reconcile_attempts` times) and then ends
     /// `outcome_unknown`. Nothing is ever posted here.
     pub async fn reconcile_on_start(self: &Arc<Self>, budget: Duration) {
+        let quarantined = self.store.quarantined_count();
+        if quarantined > 0 {
+            tracing::warn!(
+                quarantined,
+                "perri decisions: posting records that do not validate are quarantined, not reconciled"
+            );
+        }
+        // The budget is for the whole pass, not each decision.
+        let deadline = tokio::time::Instant::now() + budget;
         for id in self.store.posting_ids() {
             if !self.claim(&id) {
                 continue;
             }
             let known = matches!(
-                tokio::time::timeout(budget, self.reconcile_once(&id)).await,
+                tokio::time::timeout_at(deadline, self.reconcile_once(&id)).await,
                 Ok(Reconciled::Known)
             );
             if known {
@@ -1071,8 +1257,10 @@ impl Engine {
     }
 
     /// One reconcile read: an own review on each head, submitted since the
-    /// decision was created, means it was posted. None found while GitHub was
-    /// readable: `outcome_unknown` (terminal, never re-posted).
+    /// decision was created, **in the state the posted event gives** (a
+    /// COMMENTED thread reply proves nothing), means it was posted. None found
+    /// while GitHub was readable: `outcome_unknown` (terminal, never
+    /// re-posted). A login that changed reads as unreadable.
     async fn reconcile_once(&self, id: &str) -> Reconciled {
         let Some(d) = self.store.get(id) else {
             return Reconciled::Known;
@@ -1080,23 +1268,30 @@ impl Engine {
         if d.state != DecisionState::Posting {
             return Reconciled::Known;
         }
-        let Ok(me) = self.own_login().await else {
-            return Reconciled::Unreadable;
+        let me = match self.resolve_login().await {
+            Ok(me) => me,
+            Err(LoginError::Changed) => {
+                tracing::info!(decision = %d.id, code = "identity_changed", "perri decision: not reconciled");
+                return Reconciled::Unreadable;
+            }
+            Err(LoginError::Api(_)) => return Reconciled::Unreadable,
         };
+        let review = d.answered.as_ref().and_then(|a| review_for(&d, a.answer));
+        let event = review.as_ref().map_or(ReviewEvent::Unknown, |r| r.event);
         let mut found: Vec<Option<u64>> = Vec::with_capacity(d.prs.len());
         for pr in &d.prs {
             match self.api.reviews(&pr.repo, pr.number).await {
-                Ok(reviews) => found.push(
-                    own_review_on_head(&reviews, &me, &pr.head_sha, d.created_at).map(|r| r.id),
-                ),
+                Ok(reviews) => found.push(posted_review(
+                    &reviews,
+                    &me,
+                    &pr.head_sha,
+                    d.created_at,
+                    event,
+                )),
                 Err(_) => return Reconciled::Unreadable,
             }
         }
-        let digest = d
-            .answered
-            .as_ref()
-            .and_then(|a| review_for(&d, a.answer))
-            .map(|r| review_digest(&r));
+        let digest = review.as_ref().map(review_digest);
         let review_ids: Vec<u64> = found.iter().flatten().copied().collect();
         let digests: Vec<String> = match &digest {
             Some(dg) => review_ids.iter().map(|_| dg.clone()).collect(),

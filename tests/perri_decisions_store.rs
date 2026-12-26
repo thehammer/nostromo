@@ -14,6 +14,7 @@
 use std::collections::HashSet;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
@@ -634,15 +635,16 @@ fn every_event_in_every_state_is_allowed_or_refused_as_the_table_says() {
 }
 
 #[test]
-fn only_unreachable_and_rate_limited_with_nothing_posted_reoffer_every_other_reason_is_terminal() {
+fn only_transient_reasons_with_nothing_posted_reoffer_every_other_reason_is_terminal() {
     for &reason in NotPosted::ALL {
         let (store, id) = reach(DecisionState::Posting);
         let before = store.get(&id).unwrap();
         store.finish(&id, not_posted(reason)).expect("finish");
         let after = store.get(&id).unwrap();
+        // identity_changed refuses that attempt only: the decision is answerable again.
         let transient = matches!(
             reason,
-            NotPosted::GithubUnreachable | NotPosted::RateLimited
+            NotPosted::GithubUnreachable | NotPosted::RateLimited | NotPosted::IdentityChanged
         );
         if transient {
             assert_eq!(after.state, DecisionState::Open, "{reason:?} re-offers");
@@ -1670,4 +1672,343 @@ fn every_field_of_a_review_changes_its_digest() {
         leave_digest(),
         "a bare approval is not leave"
     );
+}
+
+// ── hardening: the cap and the prune never drop a live decision ──────────────
+//
+// A live decision (`open`, `posting`, `left`) is never pruned by age or by the
+// 200-record cap. A full store of live records refuses the next proposal.
+
+fn propose_open(store: &DecisionStore, number: u64) -> Result<PerriDecision, ProposeError> {
+    store.propose(single(
+        Recommendation::Approve,
+        pr(REPO, number, &head('a')),
+    ))
+}
+
+/// Propose and end one decision (posted), a stand-in for any ended record.
+fn propose_ended(store: &DecisionStore, number: u64) -> String {
+    let id = propose_open(store, number).expect("propose").id;
+    assert_eq!(
+        store.answer(&id, Answer::Approve, mac("desk-mac")),
+        AnswerResult::Accepted
+    );
+    store.finish(&id, posted()).expect("finish");
+    id
+}
+
+// Merged: at 200 records the 201st proposal dropped the oldest decision, open
+// or not, to make room.
+#[test]
+fn a_store_full_of_open_decisions_refuses_the_next_proposal_and_drops_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = DecisionStore::open(dir.path(), HOST);
+    let ids: Vec<String> = (1..=MAX_RECORDS as u64)
+        .map(|n| propose_open(&store, n).expect("room for 200").id)
+        .collect();
+
+    assert_eq!(
+        propose_open(&store, 1000),
+        Err(ProposeError::Full),
+        "the 201st proposal is refused"
+    );
+    let kept: Vec<String> = store.list().into_iter().map(|d| d.id).collect();
+    assert_eq!(kept, ids, "all 200 are still there, oldest first");
+
+    // Nothing was dropped on disk either.
+    let again = DecisionStore::open(dir.path(), HOST);
+    let on_disk: Vec<String> = again.list().into_iter().map(|d| d.id).collect();
+    assert_eq!(on_disk, ids);
+}
+
+// Merged: the oldest record went first whatever its state, so a `posting` or
+// `left` decision at the front was dropped (a posting one loses its outcome).
+#[test]
+fn an_oldest_posting_or_left_decision_is_never_dropped_to_make_room() {
+    for oldest in [DecisionState::Posting, DecisionState::Left] {
+        let store = DecisionStore::in_memory(HOST);
+        let first = propose_open(&store, 1).expect("propose").id;
+        let moved = match oldest {
+            DecisionState::Posting => store.answer(&first, Answer::Approve, mac("desk-mac")),
+            _ => store.answer(&first, Answer::Leave, mac("desk-mac")),
+        };
+        assert_eq!(moved, AnswerResult::Accepted);
+        for n in 2..=MAX_RECORDS as u64 {
+            propose_open(&store, n).expect("room for 200");
+        }
+        assert_eq!(store.list().len(), MAX_RECORDS);
+
+        assert_eq!(
+            propose_open(&store, 1000),
+            Err(ProposeError::Full),
+            "{oldest:?}"
+        );
+        let kept = store.get(&first).expect("the oldest decision is kept");
+        assert_eq!(kept.state, oldest);
+        assert_eq!(store.list().len(), MAX_RECORDS, "{oldest:?}");
+        if oldest == DecisionState::Posting {
+            assert_eq!(store.posting_ids(), vec![first.clone()]);
+        }
+    }
+}
+
+// Guard (the merged store passed it): with an ended record present, the OLDEST
+// ended one makes room, nothing else.
+#[test]
+fn with_an_ended_record_present_the_oldest_ended_one_makes_room_for_the_next_proposal() {
+    let store = DecisionStore::in_memory(HOST);
+    let oldest_open = propose_open(&store, 1).expect("propose").id;
+    let ended_first = propose_ended(&store, 2);
+    let ended_second = propose_ended(&store, 3);
+    let mut open_ids = vec![oldest_open];
+    for n in 4..=MAX_RECORDS as u64 {
+        open_ids.push(propose_open(&store, n).expect("room for 200").id);
+    }
+    assert_eq!(store.list().len(), MAX_RECORDS);
+
+    let new = propose_open(&store, 1000).expect("an ended record makes room");
+
+    assert!(
+        store.get(&ended_first).is_none(),
+        "the oldest ended one is gone"
+    );
+    assert!(
+        store.get(&ended_second).is_some(),
+        "the newer ended one stays"
+    );
+    for id in &open_ids {
+        assert!(store.get(id).is_some(), "a live decision was dropped: {id}");
+    }
+    assert!(store.get(&new.id).is_some());
+    assert_eq!(store.list().len(), MAX_RECORDS);
+}
+
+// Merged: loading a file with more than 200 records dropped the oldest live
+// ones to get under the cap.
+#[test]
+fn a_file_with_more_than_200_live_records_loads_every_one_of_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let (open_t, _) = seeded_records(dir.path());
+    let now = Utc::now();
+    let mut ids = Vec::new();
+    let mut records = Vec::new();
+    for i in 0..(MAX_RECORDS as u64 + 5) {
+        let mut r = open_t.clone();
+        let id = random_id();
+        r["id"] = json!(id.clone());
+        r["prs"][0]["number"] = json!(1 + i);
+        r["created_at"] =
+            json!((now - Duration::days(30) + Duration::minutes(i as i64)).to_rfc3339());
+        ids.push(id);
+        records.push(r);
+    }
+    write_file(dir.path(), &json!({ "records": records }));
+
+    let store = DecisionStore::open(dir.path(), HOST);
+    let kept: HashSet<String> = store.list().into_iter().map(|d| d.id).collect();
+    assert_eq!(kept.len(), MAX_RECORDS + 5, "no live record is dropped");
+    for id in &ids {
+        assert!(kept.contains(id), "{id} was dropped");
+    }
+    assert_eq!(
+        propose_open(&store, 9000),
+        Err(ProposeError::Full),
+        "and a store over the cap takes no more"
+    );
+}
+
+// ── hardening: records that do not load, and `posting` ones kept aside ───────
+
+/// What `file_with_invalid_records` wrote.
+struct Invalid {
+    posting_id: String,
+    open_id: String,
+    bad_posting: Value,
+}
+
+/// A decisions file holding one valid `posting` record, one valid `open`
+/// record, and an invalid copy of each (a malformed id), the invalid ones
+/// carrying marker text that must never be logged.
+fn file_with_invalid_records(dir: &Path) -> Invalid {
+    let store = DecisionStore::open(dir, HOST);
+    let posting = propose_open(&store, 1).expect("propose");
+    assert_eq!(
+        store.answer(&posting.id, Answer::Approve, mac("desk-mac")),
+        AnswerResult::Accepted
+    );
+    let open = propose_open(&store, 2).expect("propose");
+    drop(store);
+
+    let mut file = read_file(dir);
+    let recs = file["records"].as_array().unwrap().clone();
+    let find = |id: &str| recs.iter().find(|r| r["id"] == json!(id)).unwrap().clone();
+    let mut bad_posting = find(&posting.id);
+    bad_posting["id"] = json!("ZqBadPostingId");
+    bad_posting["prs"][0]["number"] = json!(21);
+    bad_posting["prs"][0]["title"] = json!("ZqQuarantinedTitle");
+    bad_posting["reasoning"] = json!("ZqQuarantinedReasoning");
+    let mut bad_open = find(&open.id);
+    bad_open["id"] = json!("ZqBadOpenId");
+    bad_open["prs"][0]["number"] = json!(22);
+    bad_open["prs"][0]["title"] = json!("ZqDroppedTitle");
+    bad_open["reasoning"] = json!("ZqDroppedReasoning");
+    file["records"] = json!([
+        bad_open,
+        find(&posting.id),
+        bad_posting.clone(),
+        find(&open.id)
+    ]);
+    write_file(dir, &file);
+    Invalid {
+        posting_id: posting.id,
+        open_id: open.id,
+        bad_posting,
+    }
+}
+
+// Merged: every invalid record was dropped, a `posting` one included, and the
+// file lost it on the next write (a review that may be on GitHub, forgotten).
+#[test]
+fn an_invalid_posting_record_is_quarantined_not_dropped_and_survives_later_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let bad = file_with_invalid_records(dir.path());
+
+    let store = DecisionStore::open(dir.path(), HOST);
+    assert_eq!(store.quarantined_count(), 1, "only the posting one");
+    assert_eq!(
+        store.posting_ids(),
+        vec![bad.posting_id.clone()],
+        "the valid posting record still reconciles; the quarantined one never does"
+    );
+    let ids: HashSet<String> = store.list().into_iter().map(|d| d.id).collect();
+    assert_eq!(
+        ids,
+        HashSet::from([bad.posting_id.clone(), bad.open_id.clone()]),
+        "neither invalid record is listed"
+    );
+
+    // A later write keeps it, byte for byte as a JSON value.
+    propose_open(&store, 3).expect("propose");
+    let file = read_file(dir.path());
+    assert_eq!(
+        file["quarantined"],
+        json!([bad.bad_posting.clone()]),
+        "the raw record is kept aside"
+    );
+    let in_records: Vec<&str> = file["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["id"].as_str())
+        .collect();
+    assert!(!in_records.contains(&"ZqBadPostingId"));
+    assert!(!in_records.contains(&"ZqBadOpenId"));
+
+    // And across a restart and another write.
+    drop(store);
+    let again = DecisionStore::open(dir.path(), HOST);
+    propose_open(&again, 4).expect("propose");
+    assert_eq!(
+        read_file(dir.path())["quarantined"],
+        json!([bad.bad_posting]),
+        "still kept after a restart and a write"
+    );
+}
+
+// Merged: a record that does not even deserialize was dropped whatever its state.
+#[test]
+fn a_posting_record_that_does_not_parse_is_quarantined_too_and_other_junk_is_dropped() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = DecisionStore::open(dir.path(), HOST);
+    let valid = propose_open(&store, 1).expect("propose");
+    drop(store);
+
+    let unparseable_posting = json!({"state": "posting", "id": 42, "note": "ZqRawPosting"});
+    let mut file = read_file(dir.path());
+    let good = file["records"][0].clone();
+    file["records"] = json!([
+        json!(42),
+        unparseable_posting.clone(),
+        json!({"state": "open", "id": 42}),
+        json!({"nonsense": true}),
+        good
+    ]);
+    write_file(dir.path(), &file);
+
+    let store = DecisionStore::open(dir.path(), HOST);
+    assert_eq!(store.quarantined_count(), 1);
+    assert_eq!(
+        store.list().into_iter().map(|d| d.id).collect::<Vec<_>>(),
+        vec![valid.id.clone()]
+    );
+    assert!(store.posting_ids().is_empty(), "never reconciled or posted");
+    propose_open(&store, 2).expect("propose");
+    assert_eq!(
+        read_file(dir.path())["quarantined"],
+        json!([unparseable_posting])
+    );
+}
+
+#[derive(Clone, Default)]
+struct Captured(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
+    type Writer = Captured;
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+/// The log lines `f` produced (this thread only), at every level.
+fn logs_of(f: impl FnOnce()) -> String {
+    let cap = Captured::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(cap.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::TRACE)
+        .finish();
+    tracing::subscriber::with_default(subscriber, f);
+    let bytes = cap.0.lock().unwrap().clone();
+    String::from_utf8(bytes).unwrap()
+}
+
+// Merged: no warning at all when records were dropped on load.
+#[test]
+fn dropping_records_on_load_logs_one_warning_with_counts_and_no_ids_or_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let _bad = file_with_invalid_records(dir.path());
+
+    let logs = logs_of(|| {
+        let store = DecisionStore::open(dir.path(), HOST);
+        assert_eq!(store.quarantined_count(), 1);
+    });
+
+    let lines: Vec<&str> = logs.lines().filter(|l| l.contains("dropped=")).collect();
+    assert_eq!(lines.len(), 1, "exactly one counts line:\n{logs}");
+    assert!(lines[0].contains("WARN"), "a warning: {}", lines[0]);
+    assert!(lines[0].contains("dropped=2"), "{}", lines[0]);
+    assert!(lines[0].contains("quarantined=1"), "{}", lines[0]);
+    for private in [
+        "ZqBadPostingId",
+        "ZqBadOpenId",
+        "ZqQuarantinedTitle",
+        "ZqQuarantinedReasoning",
+        "ZqDroppedTitle",
+        "ZqDroppedReasoning",
+    ] {
+        assert!(
+            !logs.contains(private),
+            "{private} reached the logs:\n{logs}"
+        );
+    }
 }

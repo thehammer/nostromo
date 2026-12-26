@@ -62,6 +62,9 @@ enum PostReply {
     Created,
     /// 200, but no review appears in the list afterwards.
     CreatedSilently,
+    /// The review is created (as with `Created`), then GitHub answers this
+    /// 5xx: the POST failed from the caller's side but the review exists.
+    StatusAfterCreating(u16),
     /// This status (and headers), nothing created.
     Status(u16, Vec<(&'static str, &'static str)>),
 }
@@ -77,12 +80,26 @@ struct FakePr {
     statuses: Vec<Value>,
     /// Answer the reviews list with this status instead.
     reviews_status: Option<u16>,
+    /// Answer the reviews list with this status, but only once a review POST
+    /// for this PR has been seen (a list that goes dark after the POST).
+    reviews_status_after_post: Option<u16>,
+    /// A review POST for this PR has been seen (whatever it answered).
+    posted: bool,
+    /// Move the head to this sha once the head's check runs have been read.
+    move_head_on_check_runs: Option<String>,
+    /// Move the head to this sha once the reviews list has been read.
+    move_head_on_reviews: Option<String>,
+    /// The `total_count` the check runs claim (default: how many there are).
+    check_runs_total: Option<usize>,
+    /// The `total_count` the combined status claims (default: how many).
+    statuses_total: Option<usize>,
 }
 
 #[derive(Clone, Debug)]
 struct Rec {
     method: String,
     path: String,
+    query: String,
     host: String,
     ua: Option<String>,
     auth: Option<String>,
@@ -105,6 +122,8 @@ struct State {
     next_id: u64,
     /// Text the fake puts in every free-text field it returns.
     canary: Option<String>,
+    /// The login `GET /user` answers (default: `ME`).
+    login: Option<String>,
     /// Read this file when the first request arrives.
     snapshot_file: Option<PathBuf>,
     snapshot: Option<Option<Vec<u8>>>,
@@ -148,6 +167,7 @@ impl Respond for GithubResponder {
         st.requests.push(Rec {
             method: method.clone(),
             path: path.clone(),
+            query: req.url.query().unwrap_or("").to_string(),
             host: req.url.host_str().unwrap_or("").to_string(),
             ua: header("user-agent"),
             auth: header("authorization"),
@@ -172,7 +192,10 @@ impl Respond for GithubResponder {
             ResponseTemplate::new(418)
         };
         match (method.as_str(), segs.as_slice()) {
-            ("GET", ["user"]) => ok(json!({"login": ME, "id": 1, "name": canary})),
+            ("GET", ["user"]) => {
+                let login = st.login.clone().unwrap_or_else(|| ME.to_string());
+                ok(json!({"login": login, "id": 1, "name": canary}))
+            }
             ("GET", ["repos", o, n, "pulls", num]) => {
                 let Some(k) = pr_key(o, n, num) else {
                     return unexpected(&mut st);
@@ -197,21 +220,31 @@ impl Respond for GithubResponder {
                 };
                 let page = query("page").unwrap_or(1).max(1);
                 let per = query("per_page").unwrap_or(30);
-                match st.prs.get(&k) {
+                match st.prs.get_mut(&k) {
                     None => not_found(),
-                    Some(p) => match p.reviews_status {
-                        Some(s) => {
-                            ResponseTemplate::new(s).set_body_json(json!({"message": canary}))
+                    Some(p) => {
+                        let status = p
+                            .reviews_status
+                            .or(p.reviews_status_after_post.filter(|_| p.posted));
+                        match status {
+                            Some(s) => {
+                                ResponseTemplate::new(s).set_body_json(json!({"message": canary}))
+                            }
+                            None => {
+                                let list: Vec<Value> = p
+                                    .reviews
+                                    .iter()
+                                    .skip((page - 1) * per)
+                                    .take(per)
+                                    .cloned()
+                                    .collect();
+                                if let Some(to) = p.move_head_on_reviews.take() {
+                                    p.head = to;
+                                }
+                                ok(Value::Array(list))
+                            }
                         }
-                        None => ok(Value::Array(
-                            p.reviews
-                                .iter()
-                                .skip((page - 1) * per)
-                                .take(per)
-                                .cloned()
-                                .collect(),
-                        )),
-                    },
+                    }
                 }
             }
             ("POST", ["repos", o, n, "pulls", num, "reviews"]) => {
@@ -223,8 +256,11 @@ impl Respond for GithubResponder {
                 }
                 let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
                 let reply = st.post_replies.pop_front().unwrap_or(PostReply::Created);
+                st.prs.get_mut(&k).unwrap().posted = true;
                 match reply {
-                    PostReply::Created | PostReply::CreatedSilently => {
+                    PostReply::Created
+                    | PostReply::CreatedSilently
+                    | PostReply::StatusAfterCreating(_) => {
                         st.next_id += 1;
                         let id = 9000 + st.next_id;
                         st.created.push(id);
@@ -232,7 +268,7 @@ impl Respond for GithubResponder {
                             Some("REQUEST_CHANGES") => "CHANGES_REQUESTED",
                             _ => "APPROVED",
                         };
-                        if matches!(reply, PostReply::Created) {
+                        if !matches!(reply, PostReply::CreatedSilently) {
                             let p = st.prs.get_mut(&k).unwrap();
                             p.reviews.push(json!({
                                 "id": id,
@@ -242,6 +278,10 @@ impl Respond for GithubResponder {
                                 "state": state,
                                 "body": body["body"],
                             }));
+                        }
+                        if let PostReply::StatusAfterCreating(code) = reply {
+                            return ResponseTemplate::new(code)
+                                .set_body_json(json!({"message": canary}));
                         }
                         ok(json!({"id": id, "state": state, "body": canary}))
                     }
@@ -259,23 +299,49 @@ impl Respond for GithubResponder {
             }
             ("GET", ["repos", o, n, "commits", sha, "check-runs"]) => {
                 let repo = format!("{o}/{n}");
-                let runs: Vec<Value> = st
+                let page = query("page").unwrap_or(1).max(1);
+                let per = query("per_page").unwrap_or(30).max(1);
+                match st
                     .prs
-                    .iter()
+                    .iter_mut()
                     .find(|((r, _), p)| *r == repo && p.head == *sha)
-                    .map(|(_, p)| p.check_runs.clone())
-                    .unwrap_or_default();
-                ok(json!({"total_count": runs.len(), "check_runs": runs}))
+                {
+                    None => ok(json!({"total_count": 0, "check_runs": []})),
+                    Some((_, p)) => {
+                        let total = p.check_runs_total.unwrap_or(p.check_runs.len());
+                        let runs: Vec<Value> = p
+                            .check_runs
+                            .iter()
+                            .skip((page - 1) * per)
+                            .take(per)
+                            .cloned()
+                            .collect();
+                        if let Some(to) = p.move_head_on_check_runs.take() {
+                            p.head = to;
+                        }
+                        ok(json!({"total_count": total, "check_runs": runs}))
+                    }
+                }
             }
             ("GET", ["repos", o, n, "commits", sha, "status"]) => {
                 let repo = format!("{o}/{n}");
-                let statuses: Vec<Value> = st
+                let (statuses, total): (Vec<Value>, usize) = st
                     .prs
                     .iter()
                     .find(|((r, _), p)| *r == repo && p.head == *sha)
-                    .map(|(_, p)| p.statuses.clone())
+                    .map(|(_, p)| {
+                        (
+                            p.statuses.clone(),
+                            p.statuses_total.unwrap_or(p.statuses.len()),
+                        )
+                    })
                     .unwrap_or_default();
-                ok(json!({"state": "pending", "sha": sha, "statuses": statuses}))
+                ok(json!({
+                    "state": "pending",
+                    "sha": sha,
+                    "total_count": total,
+                    "statuses": statuses,
+                }))
             }
             _ => unexpected(&mut st),
         }
@@ -304,6 +370,12 @@ impl Fake {
                 check_runs: green_runs(),
                 statuses: green_statuses(),
                 reviews_status: None,
+                reviews_status_after_post: None,
+                posted: false,
+                move_head_on_check_runs: None,
+                move_head_on_reviews: None,
+                check_runs_total: None,
+                statuses_total: None,
             },
         );
     }
@@ -324,9 +396,10 @@ impl Fake {
         commit: &str,
         at: DateTime<Utc>,
         state: &str,
-    ) {
+    ) -> u64 {
+        let mut id = 0;
         self.edit(repo, number, |p| {
-            let id = 100 + p.reviews.len() as u64;
+            id = 100 + p.reviews.len() as u64;
             p.reviews.push(json!({
                 "id": id,
                 "user": {"login": login},
@@ -336,6 +409,29 @@ impl Fake {
                 "body": "",
             }));
         });
+        id
+    }
+
+    /// What `GET /user` answers from now on.
+    fn set_login(&self, login: &str) {
+        self.lock().login = Some(login.to_string());
+    }
+
+    /// How many requests this method and path (any query) have seen.
+    fn count_of(&self, method: &str, path: &str) -> usize {
+        self.requests()
+            .iter()
+            .filter(|r| r.method == method && r.path == path)
+            .count()
+    }
+
+    /// `METHOD path` of every request, in order, without `GET /user`.
+    fn sequence(&self) -> Vec<String> {
+        self.requests()
+            .iter()
+            .filter(|r| !(r.method == "GET" && r.path == "/user"))
+            .map(|r| format!("{} {}", r.method, r.path))
+            .collect()
     }
 
     fn script_posts(&self, replies: Vec<PostReply>) {
@@ -1271,6 +1367,17 @@ async fn lost_outcome(
     reply: PostReply,
     reviews_status: Option<u16>,
 ) -> (Rig, PerriDecision) {
+    lost_outcome_with(auto, reply, reviews_status, |_, _| {}).await
+}
+
+/// `lost_outcome`, with `after_crash` run on the fake once the POST went out
+/// and before the daemon restarts (reviews that appear in between).
+async fn lost_outcome_with(
+    auto: bool,
+    reply: PostReply,
+    reviews_status: Option<u16>,
+    after_crash: impl FnOnce(&Fake, &PerriDecision),
+) -> (Rig, PerriDecision) {
     let mut rig = if auto {
         Rig::armed().await
     } else {
@@ -1299,6 +1406,7 @@ async fn lost_outcome(
         DecisionState::Posting,
         "the outcome was lost"
     );
+    after_crash(&rig.fake, &d);
 
     if let Some(s) = reviews_status {
         rig.fake.edit(REPO, 7, |p| p.reviews_status = Some(s));
@@ -2193,5 +2301,985 @@ async fn auto_on_a_left_decision_is_refused_and_sends_nothing() {
     rig.settle().await;
     assert_eq!(rig.fake.count(), 0);
     assert!(rig.gate.calls().is_empty());
+    rig.fake.verify();
+}
+
+// ── hardening ─────────────────────────────────────────────────────────────────
+//
+// Each test below says what the first merged engine did wrong. A few are
+// guards (marked) that the merged engine already passed: they keep the fix from
+// over-refusing.
+
+/// Poll `f` every 10 ms for at most 10 s.
+async fn wait_until(what: &str, mut f: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !f() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for: {what}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+fn reviews_path(number: u64) -> String {
+    format!("/repos/acme/web/pulls/{number}/reviews")
+}
+
+/// Reads of the PR's reviews list after the first POST to it.
+fn review_reads_after_the_post(fake: &Fake, number: u64) -> usize {
+    let reqs = fake.requests();
+    let path = reviews_path(number);
+    let Some(post) = reqs
+        .iter()
+        .position(|r| r.method == "POST" && r.path == path)
+    else {
+        return 0;
+    };
+    reqs[post + 1..]
+        .iter()
+        .filter(|r| r.method == "GET" && r.path == path)
+        .count()
+}
+
+/// The rig's engine with its own reconcile pacing.
+fn engine_with_retry(rig: &Rig, retry: Duration, attempts: u32) -> Arc<Engine> {
+    let token: TokenSource = Arc::new(|| Some(CRED.to_string()));
+    let gate: Arc<dyn AutoGate> = rig.gate.clone();
+    let mut cfg = EngineConfig::new(rig.uri.clone(), token, Some(rig.perri_dir()));
+    cfg.gate = gate;
+    cfg.reconcile_retry = retry;
+    cfg.reconcile_attempts = attempts;
+    Engine::new(Arc::clone(&rig.store), cfg)
+}
+
+fn secs_after(d: &PerriDecision, s: i64) -> DateTime<Utc> {
+    d.created_at + chrono::Duration::seconds(s)
+}
+
+// ── the fake itself ──────────────────────────────────────────────────────────
+
+// Guard: the merged fake already flagged these. Kept because every other test
+// leans on `verify()` to prove the engine never merges or calls GraphQL.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_fakes_catch_all_flags_a_merge_and_a_graphql_call() {
+    let rig = Rig::new().await;
+    let http = reqwest::Client::new();
+    let merge = http
+        .put(format!("{}/repos/acme/web/pulls/7/merge", rig.uri))
+        .json(&json!({"merge_method": "squash"}))
+        .send()
+        .await
+        .unwrap();
+    let graphql = http
+        .post(format!("{}/graphql", rig.uri))
+        .json(&json!({"query": "{ viewer { login } }"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(merge.status().as_u16(), 418);
+    assert_eq!(graphql.status().as_u16(), 418);
+
+    let flagged = rig.fake.lock().unexpected.clone();
+    assert!(
+        flagged.contains(&"PUT /repos/acme/web/pulls/7/merge".to_string()),
+        "{flagged:?}"
+    );
+    assert!(
+        flagged.contains(&"POST /graphql".to_string()),
+        "{flagged:?}"
+    );
+    let verdict = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rig.fake.verify()));
+    assert!(
+        verdict.is_err(),
+        "verify() must fail after a merge or GraphQL call"
+    );
+}
+
+// ── 1: reconcile matches the review's state to the decision's event ──────────
+
+async fn assert_a_thread_reply_alone_is_not_a_posted_review(auto: bool) {
+    let (rig, d) = lost_outcome_with(auto, PostReply::CreatedSilently, None, |fake, d| {
+        fake.add_review(REPO, 7, ME, &head('a'), secs_after(d, 2), "COMMENTED");
+    })
+    .await;
+    rig.settle().await;
+    let after = rig.get(&d.id);
+    assert_eq!(
+        after.state,
+        DecisionState::NotPosted,
+        "a COMMENTED review is not an approval"
+    );
+    assert_eq!(reason(&after), Some(NotPosted::OutcomeUnknown));
+    let o = after.outcome.unwrap();
+    assert!(o.review_ids.is_empty(), "no review id is claimed");
+    assert!(o.posted_digests.is_empty(), "no digest is claimed");
+    assert_eq!(
+        rig.fake.posts().len(),
+        1,
+        "one POST in total, never a second"
+    );
+    rig.fake.verify();
+}
+
+// Merged: any own review since the decision, a COMMENTED thread reply included,
+// reconciled the decision as `posted` with its id and digest.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_outcome_with_only_a_thread_reply_on_github_is_not_reconciled_as_posted() {
+    assert_a_thread_reply_alone_is_not_a_posted_review(false).await;
+}
+
+// Merged: as above, for an auto answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_auto_outcome_with_only_a_thread_reply_on_github_is_not_reconciled_as_posted() {
+    assert_a_thread_reply_alone_is_not_a_posted_review(true).await;
+}
+
+// Merged: an own APPROVED review counted for a request-changes decision too.
+// (The CHANGES_REQUESTED case is a guard the merged engine passed.)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_request_changes_outcome_counts_only_a_changes_requested_review() {
+    for (state, posted) in [("APPROVED", false), ("CHANGES_REQUESTED", true)] {
+        let mut rig = Rig::new().await;
+        let h = head('a');
+        rig.fake.add_pr(REPO, 7, &h, "alice");
+        rig.fake.script_posts(vec![PostReply::CreatedSilently]);
+        let d = rig.propose(request_changes(pr(7, &h)));
+        rig.engine.inject_crash_after_post();
+        assert_eq!(
+            rig.engine
+                .answer(&d.id, Answer::RequestChanges, mac(MAC_NAME)),
+            AnswerResult::Accepted
+        );
+        rig.settle().await;
+        assert_eq!(rig.get(&d.id).state, DecisionState::Posting);
+        let id = rig
+            .fake
+            .add_review(REPO, 7, ME, &h, secs_after(&d, 2), state);
+
+        rig.restart();
+        rig.engine.reconcile_on_start(Duration::from_secs(5)).await;
+        rig.settle().await;
+
+        let after = rig.get(&d.id);
+        let o = after.outcome.clone().unwrap();
+        if posted {
+            assert_eq!(after.state, DecisionState::Posted, "{state}");
+            assert_eq!(o.review_ids, vec![id]);
+            assert_eq!(
+                o.posted_digests,
+                vec![review_digest(
+                    &review_for(&d, Answer::RequestChanges).unwrap()
+                )]
+            );
+        } else {
+            assert_eq!(after.state, DecisionState::NotPosted, "{state}");
+            assert_eq!(reason(&after), Some(NotPosted::OutcomeUnknown), "{state}");
+            assert!(o.review_ids.is_empty(), "{state}");
+            assert!(o.posted_digests.is_empty(), "{state}");
+        }
+        assert_eq!(rig.fake.posts().len(), 1, "{state}");
+        rig.fake.verify();
+    }
+}
+
+// Merged: member 2's thread reply counted as its approval, so the whole batch
+// was reconciled as posted with two ids and two digests.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_batch_outcome_records_only_the_members_with_a_matching_own_review() {
+    let mut rig = Rig::new().await;
+    rig.fake.add_pr(REPO, 1, &head('a'), "dependabot[bot]");
+    rig.fake.add_pr(REPO, 2, &head('b'), "dependabot[bot]");
+    rig.fake.script_posts(vec![PostReply::CreatedSilently]);
+    let d = rig.propose(batch(vec![pr(1, &head('a')), pr(2, &head('b'))]));
+    rig.engine.inject_crash_after_post();
+    assert_eq!(
+        rig.engine.answer(&d.id, Answer::Approve, mac(MAC_NAME)),
+        AnswerResult::Accepted
+    );
+    rig.settle().await;
+    assert_eq!(rig.fake.posts().len(), 1);
+    assert_eq!(rig.get(&d.id).state, DecisionState::Posting);
+    // Member 1's approval is on GitHub; member 2 only has a thread reply.
+    let approved = rig
+        .fake
+        .add_review(REPO, 1, ME, &head('a'), secs_after(&d, 2), "APPROVED");
+    rig.fake
+        .add_review(REPO, 2, ME, &head('b'), secs_after(&d, 2), "COMMENTED");
+
+    rig.restart();
+    rig.engine.reconcile_on_start(Duration::from_secs(5)).await;
+    rig.settle().await;
+
+    let after = rig.get(&d.id);
+    assert_eq!(after.state, DecisionState::NotPosted);
+    assert_eq!(reason(&after), Some(NotPosted::OutcomeUnknown));
+    let o = after.outcome.unwrap();
+    assert_eq!(o.review_ids, vec![approved], "only member 1's review");
+    assert_eq!(
+        o.posted_digests,
+        vec![review_digest(&PostedReview::bare_approval())],
+        "exactly one digest"
+    );
+    assert_eq!(rig.fake.posts().len(), 1);
+    rig.fake.verify();
+}
+
+// Merged: the answer was the FIRST own review's (a thread reply is Unknown; an
+// approval after it was ignored; an approval before a later change request won).
+// The only-a-reply case is a guard the merged engine passed.
+#[tokio::test(flavor = "multi_thread")]
+async fn answered_on_github_reports_the_latest_own_approval_or_changes_request_else_unknown() {
+    let cases: Vec<(&str, Vec<(&str, i64)>, Answer)> = vec![
+        (
+            "a thread reply, then an approval",
+            vec![("COMMENTED", 1), ("APPROVED", 2)],
+            Answer::Approve,
+        ),
+        (
+            "an approval, then changes requested, then a thread reply",
+            vec![("APPROVED", 1), ("CHANGES_REQUESTED", 3), ("COMMENTED", 4)],
+            Answer::RequestChanges,
+        ),
+        (
+            "only a thread reply",
+            vec![("COMMENTED", 2)],
+            Answer::Unknown,
+        ),
+    ];
+    for (what, reviews, want) in cases {
+        let rig = Rig::new().await;
+        let h = head('a');
+        rig.fake.add_pr(REPO, 7, &h, "alice");
+        let d = rig.propose(approve(pr(7, &h)));
+        for (state, at) in &reviews {
+            rig.fake
+                .add_review(REPO, 7, ME, &h, secs_after(&d, *at), state);
+        }
+
+        rig.engine.answer(&d.id, Answer::Approve, mac(MAC_NAME));
+        rig.settle().await;
+
+        assert!(
+            rig.fake.posts().is_empty(),
+            "{what}: no POST over an own review"
+        );
+        let after = rig.get(&d.id);
+        assert_eq!(after.state, DecisionState::AnsweredOnGithub, "{what}");
+        let by = after.answered.as_ref().unwrap();
+        assert_eq!(by.by.kind, AnsweredByKind::Github, "{what}");
+        assert_eq!(by.answer, want, "{what}");
+        rig.fake.verify();
+    }
+}
+
+// Merged: a batch claimed its FIRST member's answer, so one approved and one
+// change-requested member read as `approve`. (The agreeing cases are guards.)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_answered_on_github_reports_the_common_answer_or_unknown_when_members_differ() {
+    let cases = [
+        ("both approved", "APPROVED", "APPROVED", Answer::Approve),
+        (
+            "both changes requested",
+            "CHANGES_REQUESTED",
+            "CHANGES_REQUESTED",
+            Answer::RequestChanges,
+        ),
+        (
+            "approved, then changes requested",
+            "APPROVED",
+            "CHANGES_REQUESTED",
+            Answer::Unknown,
+        ),
+        (
+            "changes requested, then approved",
+            "CHANGES_REQUESTED",
+            "APPROVED",
+            Answer::Unknown,
+        ),
+    ];
+    for (what, first, second, want) in cases {
+        let rig = Rig::new().await;
+        rig.fake.add_pr(REPO, 1, &head('a'), "dependabot[bot]");
+        rig.fake.add_pr(REPO, 2, &head('b'), "dependabot[bot]");
+        let d = rig.propose(batch(vec![pr(1, &head('a')), pr(2, &head('b'))]));
+        rig.fake
+            .add_review(REPO, 1, ME, &head('a'), secs_after(&d, 2), first);
+        rig.fake
+            .add_review(REPO, 2, ME, &head('b'), secs_after(&d, 2), second);
+
+        rig.engine.answer(&d.id, Answer::Approve, mac(MAC_NAME));
+        rig.settle().await;
+
+        assert!(rig.fake.posts().is_empty(), "{what}");
+        let after = rig.get(&d.id);
+        assert_eq!(after.state, DecisionState::AnsweredOnGithub, "{what}");
+        assert_eq!(after.answered.as_ref().unwrap().answer, want, "{what}");
+        rig.fake.verify();
+    }
+}
+
+// ── 2: a 5xx or a lost response is reconciled before it is decided ───────────
+
+// Merged: a 5xx re-offered the decision at once even though the review was
+// created, so the review GitHub holds was never recorded as this decision's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_5xx_after_github_created_the_review_is_reconciled_as_posted_with_one_post() {
+    for (request_changes_answer, code) in [(false, 500), (false, 502), (true, 503)] {
+        let rig = Rig::new().await;
+        let h = head('a');
+        rig.fake.add_pr(REPO, 7, &h, "alice");
+        rig.fake
+            .script_posts(vec![PostReply::StatusAfterCreating(code)]);
+        let (d, answer) = if request_changes_answer {
+            (
+                rig.propose(request_changes(pr(7, &h))),
+                Answer::RequestChanges,
+            )
+        } else {
+            (rig.propose(approve(pr(7, &h))), Answer::Approve)
+        };
+
+        assert_eq!(
+            rig.engine.answer(&d.id, answer, mac(MAC_NAME)),
+            AnswerResult::Accepted
+        );
+        rig.settle().await;
+
+        let after = rig.get(&d.id);
+        assert_eq!(after.state, DecisionState::Posted, "{code}");
+        let o = after.outcome.unwrap();
+        assert_eq!(o.review_ids, rig.fake.created(), "{code}: the review's id");
+        assert_eq!(
+            o.posted_digests,
+            vec![review_digest(&review_for(&d, answer).unwrap())],
+            "{code}: the decision's digest"
+        );
+        assert_eq!(rig.fake.posts().len(), 1, "{code}: one POST in total");
+        assert_eq!(
+            rig.approvals().len(),
+            if request_changes_answer { 0 } else { 1 },
+            "{code}: the approval signal follows an approve only"
+        );
+        assert_eq!(
+            review_reads_after_the_post(&rig.fake, 7),
+            1,
+            "{code}: one reconcile read"
+        );
+        rig.fake.verify();
+    }
+}
+
+// Merged: a 5xx never read the reviews again before re-offering.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_5xx_with_no_review_on_github_is_reoffered_after_one_reconcile_read() {
+    for code in [500, 502, 503] {
+        let rig = Rig::new().await;
+        let h = head('a');
+        rig.fake.add_pr(REPO, 7, &h, "alice");
+        rig.fake.script_posts(vec![PostReply::Status(code, vec![])]);
+        let d = rig.propose(approve(pr(7, &h)));
+
+        rig.engine.answer(&d.id, Answer::Approve, mac(MAC_NAME));
+        rig.settle().await;
+
+        let after = rig.get(&d.id);
+        assert_reoffered(&d, &after);
+        assert_eq!(reason(&after), Some(NotPosted::GithubUnreachable), "{code}");
+        assert_eq!(rig.fake.posts().len(), 1, "{code}");
+        assert_eq!(
+            review_reads_after_the_post(&rig.fake, 7),
+            1,
+            "{code}: the reviews are read once, after the POST, before re-offering"
+        );
+        assert!(rig.approvals().is_empty(), "{code}");
+        rig.fake.verify();
+    }
+}
+
+// Merged: re-offered the decision (`open`) while GitHub may hold the review,
+// inviting a second approval.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_5xx_when_the_reviews_cannot_be_read_keeps_the_decision_posting_and_is_not_reoffered() {
+    let mut rig = Rig::new().await;
+    // Background reconcile sleeps for an hour: this test never waits on it.
+    rig.engine = engine_with_retry(&rig, Duration::from_secs(3600), 12);
+    let h = head('a');
+    rig.fake.add_pr(REPO, 7, &h, "alice");
+    rig.fake.script_posts(vec![PostReply::Status(502, vec![])]);
+    rig.fake
+        .edit(REPO, 7, |p| p.reviews_status_after_post = Some(500));
+    let d = rig.propose(approve(pr(7, &h)));
+
+    assert_eq!(
+        rig.engine.answer(&d.id, Answer::Approve, mac(MAC_NAME)),
+        AnswerResult::Accepted
+    );
+    wait_until("the unreadable outcome is recorded", || {
+        let now = rig.get(&d.id);
+        now.state != DecisionState::Posting || reason(&now).is_some()
+    })
+    .await;
+
+    let now = rig.get(&d.id);
+    assert_eq!(
+        now.state,
+        DecisionState::Posting,
+        "unreadable: the decision stays posting"
+    );
+    assert_eq!(reason(&now), Some(NotPosted::GithubUnreachable));
+    assert_eq!(rig.fake.posts().len(), 1);
+    assert_eq!(
+        review_reads_after_the_post(&rig.fake, 7),
+        1,
+        "one read, then the background reconcile sleeps first"
+    );
+    // Not re-offered: nobody can answer it again.
+    assert!(matches!(
+        rig.engine.answer(&d.id, Answer::Approve, mac(MAC_NAME)),
+        AnswerResult::AnsweredElsewhere { .. }
+    ));
+    assert_eq!(rig.get(&d.id).state, DecisionState::Posting);
+    assert_eq!(rig.fake.posts().len(), 1, "still one POST");
+    assert!(rig.approvals().is_empty());
+    rig.fake.verify();
+}
+
+// Merged: re-offered at once, so nothing ever reconciled the review that exists.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_posting_decision_left_unreadable_after_a_5xx_is_reconciled_in_the_background() {
+    let mut rig = Rig::new().await;
+    rig.engine = engine_with_retry(&rig, Duration::from_millis(150), 12);
+    let h = head('a');
+    rig.fake.add_pr(REPO, 7, &h, "alice");
+    rig.fake
+        .script_posts(vec![PostReply::StatusAfterCreating(502)]);
+    rig.fake
+        .edit(REPO, 7, |p| p.reviews_status_after_post = Some(500));
+    let d = rig.propose(approve(pr(7, &h)));
+
+    rig.engine.answer(&d.id, Answer::Approve, mac(MAC_NAME));
+    wait_until("the unreadable outcome is recorded", || {
+        let now = rig.get(&d.id);
+        now.state != DecisionState::Posting || reason(&now).is_some()
+    })
+    .await;
+    assert_eq!(rig.get(&d.id).state, DecisionState::Posting);
+    assert_eq!(reason(&rig.get(&d.id)), Some(NotPosted::GithubUnreachable));
+
+    // GitHub becomes readable again: the background reconcile finds the review.
+    rig.fake
+        .edit(REPO, 7, |p| p.reviews_status_after_post = None);
+    wait_until("the background reconcile ends the decision", || {
+        rig.get(&d.id).state != DecisionState::Posting
+    })
+    .await;
+
+    let after = rig.get(&d.id);
+    assert_eq!(after.state, DecisionState::Posted);
+    let o = after.outcome.unwrap();
+    assert_eq!(o.review_ids, rig.fake.created());
+    assert_eq!(
+        o.posted_digests,
+        vec![review_digest(&review_for(&d, Answer::Approve).unwrap())]
+    );
+    assert_eq!(rig.fake.posts().len(), 1, "one POST in total");
+    rig.settle().await;
+    rig.fake.verify();
+}
+
+// Merged: a 404 on the POST was re-offered as `github_unreachable`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_404_on_the_post_is_github_refused_and_terminal() {
+    let rig = Rig::new().await;
+    let h = head('a');
+    rig.fake.add_pr(REPO, 7, &h, "alice");
+    rig.fake.script_posts(vec![PostReply::Status(404, vec![])]);
+    let d = rig.propose(approve(pr(7, &h)));
+
+    rig.engine.answer(&d.id, Answer::Approve, mac(MAC_NAME));
+    rig.settle().await;
+
+    let after = rig.get(&d.id);
+    assert_eq!(after.state, DecisionState::NotPosted);
+    assert_eq!(reason(&after), Some(NotPosted::GithubRefused));
+    assert_eq!(rig.fake.posts().len(), 1);
+    assert!(rig.approvals().is_empty());
+    assert!(matches!(
+        rig.engine.answer(&d.id, Answer::Approve, mac(MAC_NAME)),
+        AnswerResult::AnsweredElsewhere { .. }
+    ));
+    rig.settle().await;
+    assert_eq!(rig.fake.posts().len(), 1);
+    rig.fake.verify();
+}
+
+// ── 3: auto's CI check is strict ─────────────────────────────────────────────
+
+fn check_run(status: &str, conclusion: Option<&str>) -> Value {
+    json!({"name": "ci", "status": status, "conclusion": conclusion})
+}
+
+fn passing_run() -> Value {
+    check_run("completed", Some("success"))
+}
+
+fn runs_of(n: usize, conclusion: &str) -> Vec<Value> {
+    (0..n)
+        .map(|i| json!({"name": format!("job-{i}"), "status": "completed", "conclusion": conclusion}))
+        .collect()
+}
+
+/// An auto approval of PR 7, after `shape` set up the fake's CI.
+async fn auto_approval_with(shape: impl FnOnce(&mut FakePr)) -> (Rig, PerriDecision) {
+    let rig = Rig::armed().await;
+    let h = head('a');
+    rig.fake.add_pr(REPO, 7, &h, "alice");
+    rig.fake.edit(REPO, 7, shape);
+    let d = rig.propose(approve(pr(7, &h)));
+    assert_eq!(
+        rig.engine.answer_auto(&d.id, GRANT),
+        AutoAnswerResult::Accepted(Answer::Approve)
+    );
+    rig.settle().await;
+    (rig, d)
+}
+
+fn assert_refused_as_not_green(rig: &Rig, d: &PerriDecision, what: &str) {
+    assert!(rig.fake.posts().is_empty(), "{what}: no POST");
+    let after = rig.get(&d.id);
+    assert_reoffered(d, &after);
+    assert_eq!(after.auto_skip, Some(AutoSkip::CiNotGreen), "{what}");
+    assert!(rig.approvals().is_empty(), "{what}");
+    rig.fake.verify();
+}
+
+/// Which `page=` values the check-runs route was asked for.
+fn check_run_pages(fake: &Fake) -> Vec<usize> {
+    fake.requests()
+        .iter()
+        .filter(|r| r.method == "GET" && r.path.ends_with("/check-runs"))
+        .map(|r| {
+            r.query
+                .split('&')
+                .find_map(|kv| kv.strip_prefix("page="))
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(1)
+        })
+        .collect()
+}
+
+// Merged: only `failure`/pending counted against a run; cancelled, skipped,
+// neutral, stale and unrecognised conclusions or states rolled up as green.
+#[tokio::test(flavor = "multi_thread")]
+async fn auto_does_not_approve_on_anything_but_completed_success() {
+    let mystery_status = json!({"context": "legacy", "state": "mystery"});
+    let cases: Vec<(&str, Vec<Value>, Vec<Value>)> = vec![
+        (
+            "a success and a cancelled run",
+            vec![passing_run(), check_run("completed", Some("cancelled"))],
+            vec![],
+        ),
+        (
+            "a success and a skipped run",
+            vec![passing_run(), check_run("completed", Some("skipped"))],
+            vec![],
+        ),
+        (
+            "a success and a neutral run",
+            vec![passing_run(), check_run("completed", Some("neutral"))],
+            vec![],
+        ),
+        (
+            "a success and a stale run",
+            vec![passing_run(), check_run("completed", Some("stale"))],
+            vec![],
+        ),
+        (
+            "a success and a timed out run",
+            vec![passing_run(), check_run("completed", Some("timed_out"))],
+            vec![],
+        ),
+        (
+            "a success and a run needing action",
+            vec![
+                passing_run(),
+                check_run("completed", Some("action_required")),
+            ],
+            vec![],
+        ),
+        (
+            "a completed run with no conclusion",
+            vec![passing_run(), check_run("completed", None)],
+            vec![],
+        ),
+        (
+            "an unrecognised conclusion",
+            vec![passing_run(), check_run("completed", Some("mystery"))],
+            vec![],
+        ),
+        (
+            "an unrecognised run status",
+            vec![passing_run(), check_run("sleeping", Some("success"))],
+            vec![],
+        ),
+        (
+            "only a skipped run",
+            vec![check_run("completed", Some("skipped"))],
+            vec![],
+        ),
+        (
+            "an unrecognised commit status state",
+            green_runs(),
+            vec![mystery_status.clone()],
+        ),
+        (
+            "a success and an unrecognised commit status state",
+            green_runs(),
+            vec![
+                json!({"context": "ci/legacy", "state": "success"}),
+                mystery_status,
+            ],
+        ),
+        (
+            "a commit status in error",
+            green_runs(),
+            vec![json!({"context": "legacy", "state": "error"})],
+        ),
+    ];
+    for (what, runs, statuses) in cases {
+        let (rig, d) = auto_approval_with(|p| {
+            p.check_runs = runs;
+            p.statuses = statuses;
+        })
+        .await;
+        assert_refused_as_not_green(&rig, &d, what);
+    }
+}
+
+// Guard (the merged engine passed it): strictness must not refuse real greens.
+#[tokio::test(flavor = "multi_thread")]
+async fn auto_approves_when_every_run_and_status_is_a_success_and_there_is_at_least_one() {
+    let cases: Vec<(&str, Vec<Value>, Vec<Value>)> = vec![
+        ("runs only", vec![passing_run(), passing_run()], vec![]),
+        ("a status only", vec![], green_statuses()),
+        ("runs and a status", green_runs(), green_statuses()),
+        (
+            "exactly one full page of runs",
+            runs_of(100, "success"),
+            vec![],
+        ),
+    ];
+    for (what, runs, statuses) in cases {
+        let (rig, d) = auto_approval_with(|p| {
+            p.check_runs = runs;
+            p.statuses = statuses;
+        })
+        .await;
+        assert_eq!(rig.fake.posts().len(), 1, "{what}: posted");
+        assert_eq!(rig.get(&d.id).state, DecisionState::Posted, "{what}");
+        rig.fake.verify();
+    }
+}
+
+// Merged: read one page of 100 runs and never asked for the second.
+#[tokio::test(flavor = "multi_thread")]
+async fn auto_reads_check_runs_page_by_page_and_approves_101_successes() {
+    let (rig, d) = auto_approval_with(|p| p.check_runs = runs_of(101, "success")).await;
+    assert_eq!(rig.get(&d.id).state, DecisionState::Posted);
+    assert_eq!(rig.fake.posts().len(), 1);
+    let pages = check_run_pages(&rig.fake);
+    assert!(
+        pages.contains(&1) && pages.contains(&2),
+        "pages read: {pages:?}"
+    );
+    for r in rig
+        .fake
+        .requests()
+        .iter()
+        .filter(|r| r.path.ends_with("/check-runs"))
+    {
+        assert!(
+            r.query.split('&').any(|kv| kv == "per_page=100"),
+            "per_page=100: {}",
+            r.query
+        );
+    }
+    rig.fake.verify();
+}
+
+// Merged: a failing 101st run was never read, so CI looked green.
+#[tokio::test(flavor = "multi_thread")]
+async fn auto_refuses_when_the_101st_check_run_failed() {
+    let (rig, d) = auto_approval_with(|p| {
+        let mut runs = runs_of(100, "success");
+        runs.extend(runs_of(1, "failure"));
+        p.check_runs = runs;
+    })
+    .await;
+    assert_refused_as_not_green(&rig, &d, "a failure on page 2");
+}
+
+// Merged: read the first page only, all green, and posted.
+#[tokio::test(flavor = "multi_thread")]
+async fn auto_refuses_when_there_are_more_than_500_check_runs() {
+    let (rig, d) = auto_approval_with(|p| p.check_runs = runs_of(501, "success")).await;
+    assert_refused_as_not_green(&rig, &d, "501 runs");
+    let pages = check_run_pages(&rig.fake);
+    assert!(
+        pages.iter().all(|p| *p <= 5),
+        "at most five pages are read: {pages:?}"
+    );
+}
+
+// Merged: ignored `total_count`.
+#[tokio::test(flavor = "multi_thread")]
+async fn auto_refuses_when_check_runs_claim_more_than_500_in_total() {
+    let (rig, d) = auto_approval_with(|p| {
+        p.check_runs = vec![passing_run()];
+        p.check_runs_total = Some(501);
+    })
+    .await;
+    assert_refused_as_not_green(&rig, &d, "total_count 501");
+}
+
+// Merged: ignored the combined status's `total_count`, so a status it could
+// not see counted as absent.
+#[tokio::test(flavor = "multi_thread")]
+async fn auto_refuses_when_the_combined_status_has_more_statuses_than_it_returned() {
+    let (rig, d) = auto_approval_with(|p| {
+        p.statuses = green_statuses();
+        p.statuses_total = Some(2);
+    })
+    .await;
+    assert_refused_as_not_green(&rig, &d, "total_count 2 with one status listed");
+}
+
+// ── 4: the head is read again immediately before the gate and the POST ───────
+
+// Merged: the head was read once, at the start; a push after that was posted over.
+#[tokio::test(flavor = "multi_thread")]
+async fn auto_does_not_post_when_the_head_moves_while_ci_is_read() {
+    let rig = Rig::armed().await;
+    let h = head('a');
+    rig.fake.add_pr(REPO, 7, &h, "alice");
+    rig.fake
+        .edit(REPO, 7, |p| p.move_head_on_check_runs = Some(head('b')));
+    let d = rig.propose(approve(pr(7, &h)));
+
+    assert_eq!(
+        rig.engine.answer_auto(&d.id, GRANT),
+        AutoAnswerResult::Accepted(Answer::Approve)
+    );
+    rig.settle().await;
+
+    assert!(rig.fake.posts().is_empty(), "no POST on a moved head");
+    let after = rig.get(&d.id);
+    assert_eq!(after.state, DecisionState::NotPosted);
+    assert_eq!(reason(&after), Some(NotPosted::HeadMoved));
+    assert!(
+        rig.gate.calls().is_empty(),
+        "the gate is never asked about a head that moved"
+    );
+    assert!(rig.approvals().is_empty());
+    rig.fake.verify();
+}
+
+// Merged: a head that moved while the reviews were read was posted over.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_persons_answer_is_not_posted_when_the_head_moves_while_the_reviews_are_read() {
+    let rig = Rig::new().await;
+    let h = head('a');
+    rig.fake.add_pr(REPO, 7, &h, "alice");
+    rig.fake
+        .edit(REPO, 7, |p| p.move_head_on_reviews = Some(head('b')));
+    let d = rig.propose(approve(pr(7, &h)));
+
+    rig.engine.answer(&d.id, Answer::Approve, mac(MAC_NAME));
+    rig.settle().await;
+
+    assert!(rig.fake.posts().is_empty(), "no POST on a moved head");
+    let after = rig.get(&d.id);
+    assert_eq!(after.state, DecisionState::NotPosted);
+    assert_eq!(reason(&after), Some(NotPosted::HeadMoved));
+    assert!(rig.approvals().is_empty());
+    rig.fake.verify();
+}
+
+// Merged: one pull read, no second one before the gate and the POST.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_pull_is_read_again_after_the_reviews_and_right_before_the_gate_and_the_post() {
+    let pull = "GET /repos/acme/web/pulls/7".to_string();
+    let reviews = format!("GET {}", reviews_path(7));
+    let post = format!("POST {}", reviews_path(7));
+
+    // A person's answer.
+    let rig = Rig::new().await;
+    let h = head('a');
+    rig.fake.add_pr(REPO, 7, &h, "alice");
+    let d = rig.propose(approve(pr(7, &h)));
+    rig.engine.answer(&d.id, Answer::Approve, mac(MAC_NAME));
+    rig.settle().await;
+    assert_eq!(
+        rig.fake.sequence(),
+        vec![pull.clone(), reviews.clone(), pull.clone(), post.clone()],
+        "pull, reviews, pull again, POST"
+    );
+    rig.fake.verify();
+
+    // Auto's approval.
+    let rig = Rig::armed().await;
+    rig.fake.add_pr(REPO, 7, &h, "alice");
+    let d = rig.propose(approve(pr(7, &h)));
+    rig.engine.answer_auto(&d.id, GRANT);
+    rig.settle().await;
+    assert_eq!(
+        rig.fake.sequence(),
+        vec![
+            pull.clone(),
+            format!("GET /repos/acme/web/commits/{h}/check-runs"),
+            format!("GET /repos/acme/web/commits/{h}/status"),
+            reviews,
+            pull,
+            post,
+        ],
+        "pull, check runs, status, reviews, pull again, gate, POST"
+    );
+    let calls = rig.gate.calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        calls[0].1,
+        rig.fake.count() - 1,
+        "the very next request after the gate is the POST, and it is the last"
+    );
+    rig.fake.verify();
+}
+
+// ── 6: the operator's login is pinned and re-checked on every attempt ────────
+
+// Merged: the login was read once and cached, so a token that now belongs to
+// someone else kept posting as them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_persons_answer_is_refused_when_the_token_belongs_to_a_different_login() {
+    let rig = Rig::new().await;
+    let h = head('a');
+    for n in [7, 8] {
+        rig.fake.add_pr(REPO, n, &h, "alice");
+    }
+    let first = rig.propose(approve(pr(7, &h)));
+    let second = rig.propose(approve(pr(8, &h)));
+    assert_eq!(rig.fake.count_of("GET", "/user"), 0);
+
+    rig.engine.answer(&first.id, Answer::Approve, mac(MAC_NAME));
+    rig.settle().await;
+    assert_eq!(rig.get(&first.id).state, DecisionState::Posted);
+    assert_eq!(
+        rig.fake.count_of("GET", "/user"),
+        1,
+        "the login is resolved once per attempt"
+    );
+
+    rig.fake.set_login("someone-else");
+    rig.engine
+        .answer(&second.id, Answer::Approve, mac(MAC_NAME));
+    rig.settle().await;
+    assert_eq!(
+        rig.fake.posts().len(),
+        1,
+        "no second POST under another login"
+    );
+    let refused = rig.get(&second.id);
+    assert_reoffered(&second, &refused);
+    assert_eq!(reason(&refused), Some(NotPosted::IdentityChanged));
+    assert_eq!(rig.fake.count_of("GET", "/user"), 2, "one read per attempt");
+
+    // The first login is the pinned one: when the token is back to it, the
+    // re-offered decision posts.
+    rig.fake.set_login(ME);
+    assert_eq!(
+        rig.engine
+            .answer(&second.id, Answer::Approve, mac(MAC_NAME)),
+        AnswerResult::Accepted
+    );
+    rig.settle().await;
+    assert_eq!(rig.get(&second.id).state, DecisionState::Posted);
+    assert_eq!(rig.fake.posts().len(), 2);
+    assert_eq!(rig.fake.count_of("GET", "/user"), 3);
+    rig.fake.verify();
+}
+
+// Merged: as above, for auto.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_auto_answer_is_refused_when_the_token_belongs_to_a_different_login() {
+    let rig = Rig::armed().await;
+    let h = head('a');
+    for n in [7, 8] {
+        rig.fake.add_pr(REPO, n, &h, "alice");
+    }
+    let first = rig.propose(approve(pr(7, &h)));
+    let second = rig.propose(approve(pr(8, &h)));
+
+    rig.engine.answer_auto(&first.id, GRANT);
+    rig.settle().await;
+    assert_eq!(rig.get(&first.id).state, DecisionState::Posted);
+    assert_eq!(rig.fake.count_of("GET", "/user"), 1);
+
+    rig.fake.set_login("someone-else");
+    assert_eq!(
+        rig.engine.answer_auto(&second.id, GRANT),
+        AutoAnswerResult::Accepted(Answer::Approve)
+    );
+    rig.settle().await;
+    assert_eq!(
+        rig.fake.posts().len(),
+        1,
+        "no second POST under another login"
+    );
+    let refused = rig.get(&second.id);
+    assert_reoffered(&second, &refused);
+    assert_eq!(refused.auto_skip, Some(AutoSkip::IdentityChanged));
+    assert_eq!(rig.fake.count_of("GET", "/user"), 2, "one read per attempt");
+    assert_eq!(
+        rig.gate.calls().len(),
+        1,
+        "the gate is not asked about a refused attempt"
+    );
+    rig.fake.verify();
+}
+
+// Merged: reconcile used the cached login, found the review made by the
+// original login and ended the decision `posted`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reconcile_under_a_different_login_does_not_end_the_decision_posted() {
+    let rig = Rig::new().await;
+    let h = head('a');
+    rig.fake.add_pr(REPO, 7, &h, "alice");
+    rig.fake.script_posts(vec![PostReply::Created]);
+    let d = rig.propose(approve(pr(7, &h)));
+    rig.engine.inject_crash_after_post();
+    rig.engine.answer(&d.id, Answer::Approve, mac(MAC_NAME));
+    rig.settle().await;
+    assert_eq!(rig.fake.posts().len(), 1);
+    assert_eq!(rig.get(&d.id).state, DecisionState::Posting, "outcome lost");
+
+    // The same engine (it has pinned ME), a token that now says otherwise.
+    rig.fake.set_login("someone-else");
+    rig.engine.reconcile_on_start(Duration::from_secs(5)).await;
+    rig.settle().await;
+
+    let after = rig.get(&d.id);
+    assert_ne!(
+        after.state,
+        DecisionState::Posted,
+        "an unverifiable identity proves nothing"
+    );
+    assert!(
+        after
+            .outcome
+            .as_ref()
+            .is_none_or(|o| o.review_ids.is_empty()),
+        "no review is attributed to the operator"
+    );
+    assert_eq!(rig.fake.posts().len(), 1, "never re-posted");
     rig.fake.verify();
 }

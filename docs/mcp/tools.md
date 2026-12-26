@@ -962,7 +962,8 @@ for the same `repo#number@head` (`duplicate`, with `existing_id`). The reasoning
 session; withheld (`Forbidden`) from a session a network peer is steering.
 
 **Errors**: `invalid_args`, `not_allowed`, `not_in_queue`, `own_pr`, `head_not_current`, `pr_closed`, `unreachable`,
-`rate_limited`, `duplicate`, `save_failed`, `not_supported` (no daemon, or the store is not wired).
+`rate_limited`, `duplicate`, `store_full` (200 decisions held and none ended), `save_failed`, `not_supported` (no
+daemon, or the store is not wired).
 
 Source: `src/mcp/tools/perri_decisions.rs`
 
