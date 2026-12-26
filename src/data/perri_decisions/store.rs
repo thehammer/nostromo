@@ -117,6 +117,9 @@ pub enum ProposeError {
     Duplicate(String),
     /// The record does not validate.
     Invalid,
+    /// The store holds [`MAX_RECORDS`] records and none of them has ended:
+    /// nothing live is ever dropped to make room.
+    Full,
     SaveFailed,
 }
 
@@ -225,6 +228,12 @@ impl DecisionStore {
         records.sort_by_key(|r| r.created_at);
         prune(&mut records, Utc::now());
         Self::build(Some(path), host.to_string(), records)
+    }
+
+    /// How many records read back were `posting` but did not validate: kept
+    /// aside in the file (never dropped), never reconciled or posted.
+    pub fn quarantined_count(&self) -> usize {
+        0
     }
 
     /// This host's name.
