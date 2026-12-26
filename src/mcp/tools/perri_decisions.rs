@@ -529,6 +529,10 @@ pub async fn propose_decision(state: &McpSharedState, args: &Value, pty_id: Opti
             "the decision could not be saved; nothing was recorded",
         ),
         Err(ProposeError::Invalid) => invalid("not a valid decision"),
+        Err(ProposeError::Full) => err(
+            "store_full",
+            "too many decisions are waiting; answer or leave some first",
+        ),
     }
 }
 

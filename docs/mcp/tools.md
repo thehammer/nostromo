@@ -965,8 +965,8 @@ policy's denials since the previous successful proposal of the run). The reasoni
 session; withheld (`Forbidden`) from a session a network peer is steering.
 
 **Errors**: `invalid_args`, `not_allowed`, `not_in_queue`, `no_run`, `not_in_run`, `own_pr`, `head_not_current`,
-`pr_closed`, `unreachable`, `rate_limited`, `duplicate`, `save_failed`, `not_supported` (no daemon, or the store is not
-wired).
+`pr_closed`, `unreachable`, `rate_limited`, `duplicate`, `store_full` (200 decisions held and none ended),
+`save_failed`, `not_supported` (no daemon, or the store is not wired).
 
 Source: `src/mcp/tools/perri_decisions.rs`
 
