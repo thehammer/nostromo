@@ -77,10 +77,12 @@ pub const PERRI_RUN_MCP_TOOLS: [&str; 3] = [
 /// NotebookEdit, WebFetch or WebSearch.
 pub const PERRI_RUN_BUILTIN_TOOLS: [&str; 6] =
     ["Bash", "Read", "Grep", "Glob", "ToolSearch", "Agent"];
-/// Built-in tools pre-approved (`--allowedTools`). Never Bash: every Bash call
-/// reaches the broker and the run policy.
-pub const PERRI_RUN_PREAPPROVED_BUILTINS: [&str; 5] =
-    ["Read", "Grep", "Glob", "ToolSearch", "Agent"];
+/// Built-in tools pre-approved (`--allowedTools`) on any input. Never Bash:
+/// every Bash call reaches the broker and the run policy. `Read`, `Grep` and
+/// `Glob` are pre-approved only on the run's own directories and the review
+/// rules (path-scoped `Read(...)` rules, which the CLI applies to all three);
+/// anywhere else they reach the run policy too.
+pub const PERRI_RUN_PREAPPROVED_BUILTINS: [&str; 2] = ["ToolSearch", "Agent"];
 /// The most PRs one run reviews (queue order).
 pub const MAX_RUN_PRS: usize = 60;
 /// Name prefix of a run's scratch directory (`nostromo-perri-run-<run_id>`).
@@ -159,19 +161,44 @@ impl PerriRunConfig {
     }
 }
 
+/// What the run session may read with `Read`, `Grep` and `Glob` besides the
+/// directories a run names: the repositories' review rules the prompt points
+/// at (`~/.claude/layers/*/knowledge/review/`), as a CLI permission rule.
+pub const PERRI_RUN_REVIEW_RULES_READ: &str = "Read(~/.claude/layers/*/knowledge/review/**)";
+
+/// What a `perri-run` session runs under before any run has started one (the
+/// session manager registers it when it is built): the default config and no
+/// run directory to read.
+pub fn default_perri_run_restrictions() -> SessionRestrictions {
+    perri_run_restrictions(&PerriRunConfig::default(), &[])
+}
+
 /// What the run session runs under: Perri's read tools and Bash (decided by
 /// the broker, never pre-approved), the three run tools, the spend cap and
-/// the model.
-pub fn perri_run_restrictions(cfg: &PerriRunConfig) -> SessionRestrictions {
+/// the model. `readable` are the absolute directories of this run the read
+/// tools may read without asking (its scratch directory, its transcripts).
+pub fn perri_run_restrictions(cfg: &PerriRunConfig, readable: &[PathBuf]) -> SessionRestrictions {
+    // `Read(//<absolute path>/**)`. A path the rule syntax or the comma-joined
+    // `--allowedTools` could misread is left out: reads there reach the policy.
+    let own_reads = readable
+        .iter()
+        .filter(|d| d.is_absolute())
+        .filter_map(|d| d.to_str())
+        .filter(|d| !d.contains([',', '(', ')', '*', '?', '[', ']', '{', '}', '\\']))
+        .map(|d| format!("Read(/{}/**)", d.trim_end_matches('/')));
     SessionRestrictions {
         builtin_tools: PERRI_RUN_BUILTIN_TOOLS
             .iter()
             .map(|t| t.to_string())
             .collect(),
-        allowed_tools: PERRI_RUN_PREAPPROVED_BUILTINS
-            .iter()
-            .chain(PERRI_RUN_MCP_TOOLS.iter())
-            .map(|t| t.to_string())
+        allowed_tools: own_reads
+            .chain(std::iter::once(PERRI_RUN_REVIEW_RULES_READ.to_owned()))
+            .chain(
+                PERRI_RUN_PREAPPROVED_BUILTINS
+                    .iter()
+                    .chain(PERRI_RUN_MCP_TOOLS.iter())
+                    .map(|t| t.to_string()),
+            )
             .collect(),
         max_budget_usd: Some(cfg.max_budget_usd),
         model: (!cfg.model.is_empty()).then(|| cfg.model.clone()),
@@ -279,6 +306,9 @@ pub enum SessionSignal {
     },
     /// The session's process is gone.
     Gone,
+    /// The CLI ended a turn because the session's spend cap was reached (its
+    /// `error_max_budget_usd` result).
+    BudgetExhausted,
 }
 
 /// What the runner needs from the daemon's session manager (tests: a fake).
@@ -388,6 +418,8 @@ struct Inner {
     file: RunFile,
     /// The denial total when the current window opened.
     window_base: u64,
+    /// The run policy's call total when the current run started.
+    calls_base: u64,
     /// MCP tool calls the current run's session made.
     tool_calls: u64,
     /// Tells the current run's supervisor that the Mac stopped it.
@@ -434,11 +466,19 @@ impl PerriRunner {
     pub fn open(deps: RunnerDeps) -> Arc<Self> {
         let path = deps.state_root.join(state::FILE_NAME);
         let mut file = RunFile::load(&path);
+        let interrupted = file
+            .current
+            .as_ref()
+            .filter(|r| r.is_active())
+            .map(|r| (r.run_id.clone(), r.started_at_ms));
         if file.fail_interrupted(now_ms()) {
             warn!("a perri run was interrupted by a daemon restart; it is marked failed");
             if let Err(e) = file.save(&path) {
                 warn!("could not save the perri run state: {e}");
             }
+        }
+        if let Some((run_id, started_at_ms)) = interrupted {
+            remove_leftovers(&deps, &run_id, started_at_ms);
         }
         let runner = Arc::new(Self {
             deps,
@@ -490,6 +530,7 @@ impl PerriRunner {
             }
             inner.file = next;
             inner.window_base = self.deps.denials.total();
+            inner.calls_base = self.deps.denials.calls();
             inner.tool_calls = 0;
             inner.stop_tx = None;
             run_id
@@ -520,7 +561,12 @@ impl PerriRunner {
             return Err(self.fail_queued(run_id, RunFailure::GithubUnreachable));
         }
 
-        let snapshot = self.take_snapshot();
+        // A queue that never loaded, or whose last refresh failed, is not
+        // reviewed as if it were current (nor reported as nothing to review).
+        let Some(snapshot) = self.take_snapshot() else {
+            warn!(run = %run_id, "the perri queue is stale or failed to load; the run is not started");
+            return Err(self.fail_queued(run_id, RunFailure::GithubUnreachable));
+        };
         let all_done = snapshot.iter().all(|p| p.carried_over.is_some());
         {
             let mut inner = self.lock();
@@ -565,7 +611,16 @@ impl PerriRunner {
         }
 
         let host = &self.deps.host;
-        let restrictions = perri_run_restrictions(&self.deps.config);
+        // The read tools may read the run's own directories without asking.
+        let readable: Vec<PathBuf> = std::iter::once(cwd.clone())
+            .chain(
+                self.deps
+                    .projects_dir
+                    .as_deref()
+                    .map(|p| crate::data::work::picks::transcript_dir_for(p, &cwd)),
+            )
+            .collect();
+        let restrictions = perri_run_restrictions(&self.deps.config, &readable);
         let spawned = host
             .spawn(
                 PERRI_RUN_TAG,
@@ -615,17 +670,18 @@ impl PerriRunner {
 
     /// The actionable rows of the queue's last snapshot, at most
     /// [`MAX_RUN_PRS`], with any `open` / `left` decision for the same head
-    /// carried over.
-    fn take_snapshot(&self) -> Vec<SnapshotPr> {
+    /// carried over. `None` when there is no current snapshot: none was ever
+    /// published, or the last refresh failed (`stale`, `error`).
+    fn take_snapshot(&self) -> Option<Vec<SnapshotPr>> {
         let items = self
             .deps
             .queue
             .borrow()
             .as_ref()
-            .map(|s| s.items.clone())
-            .unwrap_or_default();
+            .filter(|s| !s.stale && s.error.is_none())
+            .map(|s| s.items.clone())?;
         let decisions = self.deps.engine.store().list();
-        items
+        let snapshot = items
             .into_iter()
             .take(MAX_RUN_PRS)
             .map(|item| {
@@ -654,7 +710,8 @@ impl PerriRunner {
                     carried_over,
                 }
             })
-            .collect()
+            .collect();
+        Some(snapshot)
     }
 
     /// Fail the queued run `run_id` with `reason`; returns the reason it ended
@@ -709,6 +766,9 @@ impl PerriRunner {
                         }
                         break self.died(started);
                     }
+                    Some(SessionSignal::BudgetExhausted) => {
+                        break End::Failed(RunFailure::PerriStopped, Some(StopDetail::SpendCap));
+                    }
                     Some(SessionSignal::Gone) | None => break self.died(started),
                 },
                 _ = tokio::time::sleep_until(deadline) => {
@@ -748,10 +808,15 @@ impl PerriRunner {
         }
     }
 
-    /// The session went away before its turn ended.
+    /// The session went away before its turn ended. It never started working
+    /// when, this soon, it made no MCP call and no request reached the run
+    /// policy (a Bash command).
     fn died(&self, started: Instant) -> End {
-        let calls = self.lock().tool_calls;
-        if calls == 0 && started.elapsed() < EARLY_DEATH {
+        let working = {
+            let inner = self.lock();
+            inner.tool_calls > 0 || self.deps.denials.calls() > inner.calls_base
+        };
+        if !working && started.elapsed() < EARLY_DEATH {
             End::Failed(RunFailure::ClaudeUnavailable, None)
         } else {
             End::Failed(RunFailure::PerriStopped, Some(StopDetail::SessionDied))
@@ -927,6 +992,60 @@ fn stopped_reason(file: &RunFile, run_id: &str) -> RunFailure {
         .unwrap_or(RunFailure::PerriStopped)
 }
 
+/// What the run's event stream should report after it lagged (events were
+/// lost, a turn end among them perhaps): `state` is the session's state now
+/// (`None`: no live session), `background` whether a background task was
+/// still running. `None`: keep listening.
+/// An idle session with no background task has ended its turn (its result
+/// was among the lost events; its cost is not known here).
+pub fn signal_after_lag(
+    state: Option<crate::ipc::stream_json::SessionState>,
+    background: bool,
+) -> Option<SessionSignal> {
+    use crate::ipc::stream_json::SessionState;
+    match state {
+        None | Some(SessionState::Crashed) => Some(SessionSignal::Gone),
+        Some(SessionState::Idle) if !background => Some(SessionSignal::TurnEnded {
+            error: false,
+            cost_usd: 0.0,
+            background: false,
+        }),
+        Some(SessionState::Idle | SessionState::MidTurn | SessionState::AwaitingPermission) => None,
+    }
+}
+
+/// Delete what an interrupted run (an earlier daemon's) left behind: its
+/// `nostromo-perri-run-<run_id>` scratch directory and its transcript
+/// directory. Only a run id of plain characters names a path; best effort.
+fn remove_leftovers(deps: &RunnerDeps, run_id: &str, started_at_ms: i64) {
+    if run_id.is_empty()
+        || !run_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return;
+    }
+    // Spelled as the run spelled its working directory (canonical), so the
+    // transcript directory derived from it is the same one.
+    let root = deps.scratch_root.clone().unwrap_or_else(std::env::temp_dir);
+    let root = std::fs::canonicalize(&root).unwrap_or(root);
+    let scratch = root.join(format!("{SCRATCH_PREFIX}{run_id}"));
+    let started =
+        SystemTime::UNIX_EPOCH + Duration::from_millis(u64::try_from(started_at_ms).unwrap_or(0));
+    let transcripts = deps
+        .projects_dir
+        .as_deref()
+        .map(|p| RunTranscripts::new(p, &scratch, SCRATCH_PREFIX, started));
+    if std::fs::symlink_metadata(&scratch).is_ok_and(|m| m.is_dir()) {
+        if let Err(e) = std::fs::remove_dir_all(&scratch) {
+            warn!(run = %run_id, "could not delete an interrupted perri run's scratch directory: {e}");
+        }
+    }
+    if let Some(t) = transcripts {
+        t.remove();
+    }
+}
+
 /// A run's scratch and transcript directories: removed when dropped.
 struct Cleanup {
     scratch: Option<ScratchDir>,
@@ -1029,6 +1148,8 @@ impl PerriRunHost for SessionManagerRunHost {
         use tokio::sync::broadcast::error::RecvError;
         let mut events = self.mgr().subscribe_events(tag)?;
         let (tx, rx) = mpsc::unbounded_channel();
+        let mgr = Arc::clone(&self.mgr);
+        let tag = tag.to_owned();
         tokio::spawn(async move {
             let mut background = false;
             loop {
@@ -1041,14 +1162,29 @@ impl PerriRunHost for SessionManagerRunHost {
                         continue;
                     }
                     Ok(SessionEvent::Delta(TurnDelta::TurnCompleted { summary, .. })) => {
-                        SessionSignal::TurnEnded {
-                            error: summary.is_error,
-                            cost_usd: summary.cost_usd,
-                            background,
+                        if summary.budget_exhausted {
+                            SessionSignal::BudgetExhausted
+                        } else {
+                            SessionSignal::TurnEnded {
+                                error: summary.is_error,
+                                cost_usd: summary.cost_usd,
+                                background,
+                            }
                         }
                     }
                     Ok(SessionEvent::Exited { .. }) | Err(RecvError::Closed) => SessionSignal::Gone,
-                    Ok(_) | Err(RecvError::Lagged(_)) => continue,
+                    // Events were lost (a turn end perhaps): ask the session.
+                    Err(RecvError::Lagged(_)) => {
+                        let state = mgr
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .live_session_state(&tag);
+                        match signal_after_lag(state, background) {
+                            Some(signal) => signal,
+                            None => continue,
+                        }
+                    }
+                    Ok(_) => continue,
                 };
                 let gone = signal == SessionSignal::Gone;
                 if tx.send(signal).is_err() || gone {
