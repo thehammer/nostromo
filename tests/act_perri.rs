@@ -1536,6 +1536,227 @@ async fn every_read_in_a_burst_is_answered_and_those_over_the_rate_are_busy() {
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
+// 7a. the primary's own checks of a read, with a satellite driven by hand: it
+// refuses nothing itself, so only the primary stands between it and the phone
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// A satellite socket the test answers for.
+struct HandSat {
+    ws: tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+}
+
+impl HandSat {
+    async fn join(primary: &Rig) -> HandSat {
+        let record = primary
+            .registry
+            .redeem_with_egress(
+                SAT,
+                DeviceKind::Satellite,
+                Some(SatelliteAdmin::RevokeOnly),
+                Some(Egress::Personal),
+                None,
+            )
+            .expect("a satellite record");
+        let mut req = format!("ws://127.0.0.1:{}/", primary.ws_port)
+            .into_client_request()
+            .unwrap();
+        req.headers_mut().insert(
+            "Authorization",
+            HeaderValue::from_str(&format!("Bearer {}", record.token)).unwrap(),
+        );
+        let (ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+        let mut sat = HandSat { ws };
+        sat.send(json!({"uplink": "client", "msg": {
+            "type": "hello",
+            "client_id": "hand-satellite",
+            "protocol_version": PROTOCOL_VERSION,
+            "role": {"kind": "satellite", "host": SAT, "egress": "personal"},
+        }}))
+        .await;
+        sat.send(json!({"uplink": "client", "msg": {"type": "subscribe", "topics": []}}))
+            .await;
+        Rig::wait_until("the uplink to be admitted", || {
+            primary.hub.router().is_connected(SAT)
+        })
+        .await;
+        sat
+    }
+
+    async fn send(&mut self, frame: Value) {
+        self.ws
+            .send(Message::Text(frame.to_string()))
+            .await
+            .expect("send an uplink frame");
+    }
+
+    /// Report exactly these devices as accepted here.
+    async fn accepts(&mut self, devices: &[(&str, &DeviceKey)]) {
+        let accepted: Vec<Value> = devices
+            .iter()
+            .map(|(id, key)| json!({"device_id": id, "key_id": key.key_id()}))
+            .collect();
+        self.send(json!({"uplink": "client", "msg": {
+            "type": "device_acceptances_report", "accepted": accepted,
+        }}))
+        .await;
+    }
+
+    /// The next review read routed here (its request id), if one comes within
+    /// `within`.
+    async fn next_read(&mut self, within: Duration) -> Option<String> {
+        let deadline = tokio::time::Instant::now() + within;
+        loop {
+            match tokio::time::timeout_at(deadline, self.ws.next()).await {
+                Err(_) => return None,
+                Ok(Some(Ok(Message::Text(t)))) => {
+                    let v: Value = serde_json::from_str(&t).unwrap();
+                    if v["uplink"] == "request" && v["msg"]["type"] == "perri_review_read" {
+                        return Some(v["id"].as_str().unwrap().to_string());
+                    }
+                }
+                Ok(Some(Ok(_))) => {}
+                Ok(other) => panic!("the primary closed the satellite's socket: {other:?}"),
+            }
+        }
+    }
+
+    /// Answer read `id` with the draft of `decision`.
+    async fn answer(&mut self, id: &str, decision: &str) {
+        let msg = ServerMsg::PerriReviewText {
+            host: Some(SAT.into()),
+            decision_id: decision.into(),
+            review: Some(approve_draft()),
+            withheld: None,
+        };
+        self.send(json!({"uplink": "reply", "id": id, "msg": serde_json::to_value(&msg).unwrap()}))
+            .await;
+    }
+}
+
+/// An accepted Act phone, its admin and the hand-driven satellite.
+async fn by_hand() -> (Rig, Conn, Phone, DeviceKey, HandSat) {
+    let primary = Rig::new().await;
+    let mut admin = primary.unix(vec![Topic::Devices], false).await;
+    let mut phone = Phone::new(&primary, PHONE).await;
+    let key = DeviceKey::new();
+    grant_act(&mut admin, &mut phone, &key).await;
+    let mut sat = HandSat::join(&primary).await;
+    sat.accepts(&[(&phone.id, &key)]).await;
+    phone
+        .state("the host accepting", |s| s.hosts == [SAT])
+        .await;
+    (primary, admin, phone, key, sat)
+}
+
+async fn ask_read(conn: &mut Conn, decision: &str) {
+    conn.send(&ClientMsg::PerriReviewRead {
+        host: SAT.into(),
+        decision_id: decision.into(),
+    })
+    .await;
+}
+
+async fn the_answer(conn: &mut Conn, id: &str) -> (Option<ReviewDraft>, Option<ReviewWithheld>) {
+    let m = conn
+        .next_matching("the answer to the read", |m| text_of(m, id).is_some())
+        .await;
+    text_of(&m, id).unwrap()
+}
+
+const A_READ_COMES: Duration = Duration::from_secs(10);
+const NO_READ_COMES: Duration = Duration::from_millis(700);
+
+/// A draft that comes back after the device lost its standing is not
+/// delivered: the primary checks Act and the host's acceptance again when the
+/// answer arrives, not only when the read was asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_draft_that_comes_back_after_the_device_lost_act_or_acceptance_is_not_delivered() {
+    let refused = (None, Some(ReviewWithheld::NotAccepted));
+
+    // Still entitled: the text, as the satellite sent it.
+    let (_primary, mut admin, mut phone, _key, mut sat) = by_hand().await;
+    let id = random_id();
+    ask_read(&mut phone.conn, &id).await;
+    let read = sat.next_read(A_READ_COMES).await.expect("the read");
+    sat.answer(&read, &id).await;
+    assert_eq!(
+        the_answer(&mut phone.conn, &id).await,
+        (Some(approve_draft()), None)
+    );
+
+    // An answer about another decision than the one asked for.
+    let id = random_id();
+    ask_read(&mut phone.conn, &id).await;
+    let read = sat.next_read(A_READ_COMES).await.expect("the read");
+    sat.answer(&read, &random_id()).await;
+    assert_eq!(the_answer(&mut phone.conn, &id).await, refused, "binding");
+
+    // Act taken back while the read is out.
+    let id = random_id();
+    ask_read(&mut phone.conn, &id).await;
+    let read = sat.next_read(A_READ_COMES).await.expect("the read");
+    admin
+        .send(&ClientMsg::DeviceSetTier {
+            request_id: request_id(),
+            device: phone.id.clone(),
+            tier: ActTierChange::Watch,
+        })
+        .await;
+    phone
+        .state("back on Watch", |s| s.tier == ActTier::Watch)
+        .await;
+    sat.answer(&read, &id).await;
+    assert_eq!(the_answer(&mut phone.conn, &id).await, refused, "act");
+    assert_no_text_delivered(&mut phone.conn, "act taken back").await;
+
+    // The Mac stops accepting the device while the read is out.
+    let (_primary, _admin, mut phone, _key, mut sat) = by_hand().await;
+    let id = random_id();
+    ask_read(&mut phone.conn, &id).await;
+    let read = sat.next_read(A_READ_COMES).await.expect("the read");
+    sat.accepts(&[]).await;
+    phone
+        .state("no host accepting", |s| s.hosts.is_empty())
+        .await;
+    sat.answer(&read, &id).await;
+    assert_eq!(the_answer(&mut phone.conn, &id).await, refused, "accepted");
+    assert_no_text_delivered(&mut phone.conn, "acceptance withdrawn").await;
+}
+
+/// The primary asks a satellite for no draft on behalf of a device that may
+/// not read it: the read stops at the primary.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_read_by_a_device_without_act_or_not_accepted_never_reaches_the_satellite() {
+    let (primary, mut admin, mut phone, key, mut sat) = by_hand().await;
+    let refused = (None, Some(ReviewWithheld::NotAccepted));
+
+    let mut view = connect_kind(&primary, "Viewing iPhone", DeviceKind::Iphone).await;
+    let mut other = connect_kind(&primary, IPAD, DeviceKind::Ipad).await;
+    let other_key = DeviceKey::new();
+    grant_act(&mut admin, &mut other, &other_key).await;
+    // The satellite even claims the View device: it holds no Act key here.
+    sat.accepts(&[(&phone.id, &key), (&view.id, &DeviceKey::new())])
+        .await;
+
+    for (what, dev) in [("view", &mut view), ("not accepted", &mut other)] {
+        let id = random_id();
+        ask_read(&mut dev.conn, &id).await;
+        assert_eq!(the_answer(&mut dev.conn, &id).await, refused, "{what}");
+        assert_eq!(
+            sat.next_read(NO_READ_COMES).await,
+            None,
+            "{what}: the satellite was asked for a draft"
+        );
+    }
+
+    // The satellite is listening: the accepted phone's read does arrive.
+    ask_read(&mut phone.conn, &random_id()).await;
+    assert!(sat.next_read(A_READ_COMES).await.is_some());
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
 // 8. a work host
 // ═════════════════════════════════════════════════════════════════════════════
 
