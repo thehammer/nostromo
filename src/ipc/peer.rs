@@ -156,12 +156,12 @@ pub fn is_perri_agent(name: &str) -> bool {
 /// paired device as sessions (their own tabs stay).
 ///
 /// The rule, which the Swift app copies: the tag is one of `fred`, `teri`,
-/// `huey`, `huey-run`, `teri-picks`, `mother`, `perri` (case-insensitive,
+/// `huey`, `huey-run`, `teri-picks`, `mother`, `perri`, `perri-run` (case-insensitive,
 /// trimmed), **or** the bare agent name (trimmed, case-insensitive, after the
 /// last `:` plugin qualifier) is one of `fred`, `teri`, `huey`, `mother`,
 /// `perri`.
 pub fn is_builtin_focus(tag: &str, agent: &str) -> bool {
-    const TAGS: [&str; 7] = [
+    const TAGS: [&str; 8] = [
         "fred",
         "teri",
         "huey",
@@ -169,6 +169,7 @@ pub fn is_builtin_focus(tag: &str, agent: &str) -> bool {
         "teri-picks",
         "mother",
         "perri",
+        "perri-run",
     ];
     const AGENTS: [&str; 5] = ["fred", "teri", "huey", "mother", "perri"];
     let tag = tag.trim();
@@ -1165,6 +1166,11 @@ pub fn classify_server_msg(msg: &ServerMsg) -> ServerClass<'_> {
         ServerMsg::PerriDecisions { .. } | ServerMsg::PerriDecisionAnswerResult { .. } => {
             ServerClass::LocalOnly
         }
+        // Perri's headless run: the operator app's alone (job 4 adds the
+        // device projection).
+        ServerMsg::PerriRunStartResult { .. } | ServerMsg::PerriRunState { .. } => {
+            ServerClass::LocalOnly
+        }
         // Client diagnostics: the result goes to the one paired phone that
         // reported, the response to the local asker; neither is ever broadcast
         // or uplinked.
@@ -2094,6 +2100,10 @@ pub fn network_policy(msg: &ClientMsg) -> NetworkPolicy {
         // Perri's review decisions: the operator app's alone.
         | ClientMsg::PerriDecisionsGet { .. }
         | ClientMsg::PerriDecisionAnswer { .. }
+        // Perri's headless run: the operator app's alone.
+        | ClientMsg::PerriRunStart { .. }
+        | ClientMsg::PerriRunStop { .. }
+        | ClientMsg::PerriRunGet { .. }
         // Device sharing: the operator app's alone; no network peer may ask or change it.
         | ClientMsg::DeviceSharingGet { .. }
         | ClientMsg::DeviceSharingSet { .. }
@@ -2212,6 +2222,10 @@ pub fn targets_sensitive_session(msg: &ClientMsg, tags: &SensitiveTags) -> bool 
         // Perri's review decisions: the operator app's alone.
         | ClientMsg::PerriDecisionsGet { .. }
         | ClientMsg::PerriDecisionAnswer { .. }
+        // Perri's headless run: the operator app's alone.
+        | ClientMsg::PerriRunStart { .. }
+        | ClientMsg::PerriRunStop { .. }
+        | ClientMsg::PerriRunGet { .. }
         | ClientMsg::DeviceSharingGet { .. }
         | ClientMsg::DeviceSharingSet { .. }
         | ClientMsg::SessionSharingSet { .. }
@@ -4533,6 +4547,16 @@ mod tests {
                 answer: crate::data::perri_decisions::Answer::Approve,
                 operator_nonce: None,
             },
+            ClientMsg::PerriRunStart {
+                request_id: "r".into(),
+                operator_nonce: None,
+            },
+            ClientMsg::PerriRunStop {
+                request_id: "r".into(),
+            },
+            ClientMsg::PerriRunGet {
+                request_id: "r".into(),
+            },
             ClientMsg::FocusDeviceSendSet {
                 request_id: "r".into(),
                 tag: "t".into(),
@@ -4876,7 +4900,7 @@ mod tests {
     /// number, bump this, and add a fixture to `every_client_msg()`; the test below fails
     /// otherwise, so a verb can't be added to the Allowed arm of `network_policy` without the
     /// fixture list (and so the exactness test) covering it.
-    const CLIENT_MSG_VARIANTS: usize = 167;
+    const CLIENT_MSG_VARIANTS: usize = 170;
 
     /// Wildcard-free: a new `ClientMsg` variant does not compile until it gets an ordinal.
     fn ordinal(msg: &ClientMsg) -> usize {
@@ -5051,6 +5075,9 @@ mod tests {
             ClientMsg::ClientDiagnosticsGet { .. } => 164,
             ClientMsg::PerriDecisionsGet { .. } => 165,
             ClientMsg::PerriDecisionAnswer { .. } => 166,
+            ClientMsg::PerriRunStart { .. } => 167,
+            ClientMsg::PerriRunStop { .. } => 168,
+            ClientMsg::PerriRunGet { .. } => 169,
         }
     }
 
@@ -5123,8 +5150,9 @@ mod tests {
         // 163 with the two Apple TV profile verbs (local admin clients only).
         // 165 with the two client diagnostics verbs (a paired iPhone or iPad's report, a local read).
         // 167 with Perri's two review-decision verbs (the verified operator app's alone).
-        assert_eq!(CLIENT_MSG_VARIANTS, 167);
-        assert_eq!(every_client_msg().len(), 167);
+        // 170 with Perri's three run verbs (start, stop, get: the verified operator app's alone).
+        assert_eq!(CLIENT_MSG_VARIANTS, 170);
+        assert_eq!(every_client_msg().len(), 170);
     }
 
     #[test]

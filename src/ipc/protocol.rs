@@ -1398,6 +1398,12 @@ pub const FEATURE_DEVICE_DECISIONS: &str = "device_decisions_v1";
 /// peers only.
 pub const FEATURE_PERRI_DECISIONS: &str = "perri_decisions_v1";
 
+/// The daemon takes `perri_run_start` / `perri_run_stop` / `perri_run_get` and
+/// sends `perri_run_start_result` / `perri_run_state`: Perri's headless review
+/// of her queue (verified Mac app only; `docs/perri-decisions.md`, "Runs").
+/// Advertised to local peers only.
+pub const FEATURE_PERRI_RUN: &str = "perri_run_v1";
+
 /// The primary answers a decision of its own sessions for an accepted Act
 /// iPhone or iPad (`device_act_decide` with `host` = `Welcome.host`) and tells
 /// each device whether it may (`decision_request.you_may_answer`). The phone
@@ -3809,6 +3815,24 @@ pub enum ClientMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         operator_nonce: Option<String>,
     },
+    /// Start Perri's standard review of her queue on this Mac (operator app
+    /// only, with the connection's nonce: it spends money). Answered
+    /// `PerriRunStartResult`; the run's state follows as `PerriRunState`.
+    PerriRunStart {
+        request_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operator_nonce: Option<String>,
+    },
+    /// Stop the current run (operator app only; a tightening, no nonce).
+    /// Answered `PerriRunState`.
+    PerriRunStop {
+        request_id: String,
+    },
+    /// Ask for the current (or last) run. Answered `PerriRunState`; an
+    /// operator-app connection then follows it.
+    PerriRunGet {
+        request_id: String,
+    },
     /// The Mac switches device messages on or off for focus `tag` (operator
     /// app only, with the connection's nonce). Answered `FocusDeviceGates`.
     FocusDeviceSendSet {
@@ -6077,6 +6101,21 @@ pub enum ServerMsg {
         request_id: String,
         decision_id: String,
         result: crate::data::perri_decisions::AnswerResult,
+    },
+    /// The answer to `perri_run_start`. `LocalOnly`.
+    PerriRunStartResult {
+        request_id: String,
+        result: crate::perri_run::StartResult,
+    },
+    /// Perri's current (or last) run, to the operator app: in reply to
+    /// `perri_run_get` / `perri_run_stop` (with its `request_id`) and sent to
+    /// the operator-app connections that follow it on every change (progress
+    /// at most once a second). `LocalOnly`: never to a network peer, an uplink
+    /// or the push engine.
+    PerriRunState {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        run: Option<crate::perri_run::PerriRunWire>,
     },
     /// A satellite to its local operator app: the devices (by name) that
     /// are attached to focus `tag` and accepted here. `LocalOnly`; display only.

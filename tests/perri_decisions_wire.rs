@@ -48,6 +48,10 @@ const FILES: &[&str] = &[
     "server-perri-decisions.json",
     "client-perri-decision-answer.json",
     "server-perri-decision-answer-result.json",
+    // Perri's run (job 2): built by `tests/perri_run_wire.rs`.
+    "server-perri-run-state.json",
+    "server-perri-run-start-result.json",
+    "client-perri-run-start.json",
 ];
 
 fn dir() -> PathBuf {

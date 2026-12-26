@@ -22,6 +22,7 @@ pub mod mdns;
 pub mod model;
 pub mod mother;
 pub mod perri_cli;
+pub mod perri_run;
 pub mod push;
 pub mod sensitive_text;
 pub mod terminal;

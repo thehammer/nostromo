@@ -634,6 +634,9 @@ fn a_restricted_session_keeps_the_arguments_it_had_and_never_sends_prompts_to_th
                 allowed_tools: vec!["Read".into()],
                 max_budget_usd: Some(1.5),
                 model: None,
+                prompts_to_broker: false,
+                agent_definition: None,
+                env: Vec::new(),
             };
             w.mgr.restrict_tag("restricted-1", restrictions.clone());
             let fake = w.spawn("restricted-1", false);

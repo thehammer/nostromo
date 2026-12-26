@@ -474,6 +474,21 @@ pub struct SessionRestrictions {
     /// The model the session runs on (`--model`); `None` is the CLI default.
     /// A restricted session never takes a focus's recorded model.
     pub model: Option<String>,
+    /// A tool outside the allow-list is asked about instead of denied by the
+    /// CLI: the session runs in the default permission mode with
+    /// `--permission-prompt-tool stdio` (not `dontAsk`) and is registered with
+    /// the approval broker, which decides every such request. Perri's run
+    /// sets it so each Bash call reaches the run policy; nothing is held for
+    /// a person.
+    pub prompts_to_broker: bool,
+    /// An agent defined inline (`--agents <json>`), so `--agent <name>`
+    /// resolves without loading the user's settings, plugins or agents
+    /// (`--setting-sources project` stays).
+    pub agent_definition: Option<String>,
+    /// Environment the session's process (and every command it runs) gets,
+    /// over the daemon's. The model cannot change it (Perri's run policy
+    /// refuses `env`, assignments and `$`).
+    pub env: Vec<(String, String)>,
 }
 
 // ── managed session ───────────────────────────────────────────────────────────
@@ -874,6 +889,8 @@ pub struct SessionManager {
     authored_pr_actions: Option<Arc<crate::data::authored_prs::AuthoredPrActions>>,
     /// Perri's review decisions and their posting engine; `None` until wired.
     perri_decisions: Option<Arc<crate::data::perri_decisions::Engine>>,
+    /// Perri's headless queue review; `None` until wired.
+    perri_run: Option<Arc<crate::perri_run::PerriRunner>>,
     /// The Perri queue's manual states (defer, ignore, hold); `None` unless
     /// Perri's queue runs here.
     perri_queue_handle: Option<crate::data::perri_curation::handle::HiddenStoreHandle>,
@@ -999,6 +1016,7 @@ impl SessionManager {
             authored_prs: None,
             authored_pr_actions: None,
             perri_decisions: None,
+            perri_run: None,
             perri_queue_handle: None,
             activity: ActivityBook::default(),
             commands: slash_commands::CommandBook::default(),
@@ -1764,6 +1782,11 @@ impl SessionManager {
             cmd.current_dir(dir);
         }
         augment_path(&mut cmd);
+        if let Some(r) = self.restrictions.get(&tag) {
+            for (k, v) in &r.env {
+                cmd.env(k, v);
+            }
+        }
 
         cmd.env(MARKER_ENV, self.ledger.marker());
         // Every agent session carries its focus tag, so the tunnel watcher can
@@ -1862,10 +1885,14 @@ impl SessionManager {
         // same test as the `--permission-prompt-tool` flag) gets a broker to
         // answer its permission requests.
         let guarded = self.session_has_guard(&args);
+        let prompts_to_broker = self
+            .restrictions
+            .get(&tag)
+            .is_some_and(|r| r.prompts_to_broker);
         let approval_generation = self
             .approvals
             .as_ref()
-            .filter(|_| !restricted && !remote_control)
+            .filter(|_| (!restricted || prompts_to_broker) && !remote_control)
             .map(|broker| {
                 let info = ApprovalSessionInfo {
                     tag: tag.clone(),
@@ -3347,6 +3374,23 @@ impl SessionManager {
     /// Perri's review decisions and their posting engine, when wired.
     pub fn perri_decisions(&self) -> Option<Arc<crate::data::perri_decisions::Engine>> {
         self.perri_decisions.clone()
+    }
+
+    /// Wire Perri's headless queue review (advertised as `perri_run_v1`).
+    pub fn configure_perri_run(&mut self, runner: Arc<crate::perri_run::PerriRunner>) {
+        self.perri_run = Some(runner);
+    }
+
+    /// Perri's headless queue review, when wired.
+    pub fn perri_run(&self) -> Option<Arc<crate::perri_run::PerriRunner>> {
+        self.perri_run.clone()
+    }
+
+    /// Everything session `tag`'s process reports from now on, or `None` when
+    /// no live process runs under it.
+    pub fn subscribe_events(&self, tag: &str) -> Option<broadcast::Receiver<SessionEvent>> {
+        let s = self.sessions.get(tag).filter(|s| s.alive())?;
+        Some(s.shared.event_tx.subscribe())
     }
 
     /// Route the Perri queue's manual-state verbs to the queue source.
@@ -5028,9 +5072,16 @@ pub fn build_claude_args_with(
             }
         }
         Some(r) => {
-            // No bypass: nothing outside the allow-list can run, and nothing
-            // prompts (a headless session could not answer anyway).
-            args.extend(["--permission-mode".into(), "dontAsk".into()]);
+            if r.prompts_to_broker {
+                // No bypass and no `dontAsk`: what the allow-list does not
+                // cover is asked about, and the daemon's broker answers every
+                // such request itself (Perri's run policy).
+                args.extend(["--permission-prompt-tool".into(), "stdio".into()]);
+            } else {
+                // No bypass: nothing outside the allow-list can run, and nothing
+                // prompts (a headless session could not answer anyway).
+                args.extend(["--permission-mode".into(), "dontAsk".into()]);
+            }
             // The allow-list decides what may run; the guard still vets each
             // allowed call (an allowed Bash could otherwise reach a prod shell).
             // `--setting-sources project` below doesn't drop it: inline
@@ -5046,6 +5097,9 @@ pub fn build_claude_args_with(
             args.push("--disable-slash-commands".into());
             if let Some(budget) = r.max_budget_usd {
                 args.extend(["--max-budget-usd".into(), format!("{budget}")]);
+            }
+            if let Some(def) = &r.agent_definition {
+                args.extend(["--agents".into(), def.clone()]);
             }
         }
     }
@@ -5392,6 +5446,9 @@ mod tests {
             ],
             max_budget_usd: Some(2.0),
             model: None,
+            prompts_to_broker: false,
+            agent_definition: None,
+            env: Vec::new(),
         }
     }
 
@@ -9836,6 +9893,9 @@ mod orphan_tests {
                 allowed_tools: vec!["ToolSearch".into()],
                 max_budget_usd: Some(1.0),
                 model: None,
+                prompts_to_broker: false,
+                agent_definition: None,
+                env: Vec::new(),
             },
         );
         let ready = dir.path().join("ready");

@@ -409,6 +409,8 @@ pub fn server_msg_tag(msg: &ServerMsg) -> MsgTag<'_> {
         | ServerMsg::DeviceDecisionsState { .. }
         | ServerMsg::PerriDecisions { .. }
         | ServerMsg::PerriDecisionAnswerResult { .. }
+        | ServerMsg::PerriRunStartResult { .. }
+        | ServerMsg::PerriRunState { .. }
         | ServerMsg::DeviceSharingResult { .. }
         | ServerMsg::DeviceSharingState { .. }
         | ServerMsg::Hosts { .. }

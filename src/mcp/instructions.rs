@@ -94,6 +94,11 @@ fn kind_part(agent_name: Option<&str>) -> Option<&'static str> {
 pub const HUEY_RUN_NOTE: &str = "You are Huey's unattended curating session in Nostromo: \
 use only huey_check_project and huey_publish_report, as the first message says.";
 
+/// The whole of the instructions Perri's hidden run session gets: it reads
+/// third-party PR text unattended and may call only its three run tools.
+pub const PERRI_RUN_NOTE: &str = "You are Perri's unattended review run in Nostromo: \
+use only perri_run_queue, perri_propose_decision and perri_list_decisions, as the first message says.";
+
 /// The instructions for a Nostromo-spawned session. `open_topic` is the topic
 /// of the board bound to the caller's focus, when there is one. `agent_name`
 /// is the focus's persona, used only to pick a kind part (never echoed).

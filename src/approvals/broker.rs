@@ -17,7 +17,10 @@
 //! # Invariants
 //!
 //! - **Never auto-approve (T-INV-3).** `"behavior":"allow"` is written by exactly
-//!   seven endings, and only they set [`Ending::allow`]. Four are the human's answer
+//!   eight endings, and only they set [`Ending::allow`]. The eighth is the Perri
+//!   run policy (`Ending::run_policy_allow`): only for the `perri-run` tag, after
+//!   the guard, when [`crate::perri_run::policy::decide`] finds the call on its
+//!   reviewed read-only allowlist (`docs/perri-decisions.md`, "Runs"). Of the other seven, four are the human's answer
 //!   to that very request ([`ApprovalBroker::answer`], which the server calls only
 //!   for the verified app's connection): `allow_once` (`allowed_once`),
 //!   `answer_questions` (`answered`; the answers fit the held `AskUserQuestion`
@@ -230,7 +233,8 @@ struct Ending {
     /// [`Ending::allowed_for_session`] and [`Ending::allowed_always`] (which only
     /// [`ApprovalBroker::answer`] calls) and [`Ending::allowed_by_session_rule`] and
     /// [`Ending::allowed_by_your_rule`] (which only [`Inner::process`] calls, for a rule
-    /// the human created).
+    /// the human created), and [`Ending::run_policy_allow`] (which only
+    /// `Inner::perri_run_ending` calls, for the `perri-run` tag).
     allow: Option<Value>,
     /// The deny also interrupts the agent (`deny_and_stop`).
     interrupt: bool,
@@ -309,6 +313,26 @@ impl Ending {
             allow: Some(input),
             rule: Some(rule),
             ..Self::silent(Outcome::AllowedBySessionRule)
+        }
+    }
+
+    /// The Perri run policy allowed this call of the `perri-run` session (a
+    /// reviewed read-only allowlist; see [`crate::perri_run::policy`]). The
+    /// input goes back unchanged.
+    fn run_policy_allow(input: Value) -> Self {
+        Self {
+            allow: Some(input),
+            by_window: Some(crate::perri_run::policy::POLICY_WINDOW.to_owned()),
+            ..Self::silent(Outcome::AllowedOnce)
+        }
+    }
+
+    /// The Perri run policy refused this call; the closed reason is logged.
+    fn run_policy_deny(why: crate::perri_run::DenyWhy) -> Self {
+        Self {
+            by_window: Some(crate::perri_run::policy::POLICY_WINDOW.to_owned()),
+            rule: Some(json!({ "run_policy": why.as_str() })),
+            ..Self::deny(Outcome::Denied, &crate::perri_run::deny_message(why))
         }
     }
 
@@ -712,6 +736,8 @@ struct Inner {
     rule_slots: rules::HelperCount,
     /// How long the worker waits for the quick pass (and the quick pass's own budget).
     preview_quick_wait: Mutex<std::time::Duration>,
+    /// Counts the Perri run policy's denials (the runner reads it).
+    perri_run_denials: Mutex<Option<Arc<crate::perri_run::DenyCounter>>>,
     weak: Weak<Inner>,
 }
 
@@ -1146,6 +1172,7 @@ impl ApprovalBroker {
             preview_slots: rules::HelperCount::default(),
             rule_slots: rules::HelperCount::default(),
             preview_quick_wait: Mutex::new(PREVIEW_QUICK_WAIT),
+            perri_run_denials: Mutex::new(None),
             weak: weak.clone(),
         });
         let worker = Arc::downgrade(&inner);
@@ -1154,6 +1181,12 @@ impl ApprovalBroker {
             .spawn(move || run_worker(worker, rx))
             .expect("spawn the approval broker thread");
         Self { inner }
+    }
+
+    /// Note every Perri run policy denial in `counter` (the run gives each
+    /// decision the denials since the previous one).
+    pub fn set_perri_run_denials(&self, counter: Arc<crate::perri_run::DenyCounter>) {
+        *lock(&self.inner.perri_run_denials) = Some(counter);
     }
 
     /// The audit store this broker writes.
@@ -3272,6 +3305,12 @@ impl Inner {
             }
             return;
         }
+        // Perri's unattended run: after the guard, before any rule, card, pending
+        // count or presenter, the run policy answers every request itself.
+        if ident.tag == crate::perri_run::PERRI_RUN_TAG {
+            self.finish(request_id, self.perri_run_ending(&req, cwd.as_deref()));
+            return;
+        }
         // The ordering rule, in code: a request is held for a human only if the
         // session carries the guard hook *and* someone who can answer is there.
         if session.guarded && self.parts.presenter.can_present(&ident.tag) {
@@ -3365,6 +3404,22 @@ impl Inner {
                 request_id,
                 Ending::cannot_ask(session.guarded, self.parts.presenter.app_connected()),
             );
+        }
+    }
+
+    /// The Perri run policy's answer to a request of the run session (whose
+    /// working directory is the run's scratch directory). A denial is counted.
+    fn perri_run_ending(&self, req: &PermissionRequest, cwd: Option<&Path>) -> Ending {
+        use crate::perri_run::{policy, RunVerdict};
+        let scratch = cwd.unwrap_or_else(|| Path::new(""));
+        match policy::decide(&req.tool_name, &req.input, scratch) {
+            RunVerdict::Allow => Ending::run_policy_allow(req.input.clone()),
+            RunVerdict::Deny(why) => {
+                if let Some(counter) = lock(&self.perri_run_denials).as_ref() {
+                    counter.note();
+                }
+                Ending::run_policy_deny(why)
+            }
         }
     }
 

@@ -105,20 +105,20 @@ fn literal_text(raw: &str, parsed: &ShellParse) -> bool {
 ///
 /// A flag is listed under `value` only if it always takes a value: the next
 /// word is then data and is not checked, so a wrong entry would hide a flag.
-pub(super) struct Flags {
+pub(crate) struct Flags {
     /// Short flags without a value, as a string of letters (`"nil"`).
-    pub(super) short: &'static str,
+    pub(crate) short: &'static str,
     /// Short flags with a value (attached or the next word).
-    pub(super) short_value: &'static str,
+    pub(crate) short_value: &'static str,
     /// Long flags without a required value (`--stat`, `--color[=when]`).
-    pub(super) long: &'static [&'static str],
+    pub(crate) long: &'static [&'static str],
     /// Long flags with a value (`--grep=x`, `--grep x`).
-    pub(super) long_value: &'static [&'static str],
+    pub(crate) long_value: &'static [&'static str],
     /// `-5` style numeric flags.
-    pub(super) digits: bool,
+    pub(crate) digits: bool,
 }
 
-const GIT_HISTORY: Flags = Flags {
+pub(crate) const GIT_HISTORY: Flags = Flags {
     short: "pswbiau",
     short_value: "nSGU",
     long: &[
@@ -185,7 +185,7 @@ const GIT_HISTORY: Flags = Flags {
     digits: true,
 };
 
-const GIT_GREP: Flags = Flags {
+pub(crate) const GIT_GREP: Flags = Flags {
     short: "nivwlLchHIaEFPqoWpr",
     short_value: "eABC",
     long: &[
@@ -292,7 +292,7 @@ const GIT_NOTES: Flags = Flags {
     digits: false,
 };
 
-pub(super) const GREP: Flags = Flags {
+pub(crate) const GREP: Flags = Flags {
     short: "nivwxlLcrRhHoqsEFPGaIUTbV",
     short_value: "eABCmdD",
     long: &[
@@ -340,7 +340,7 @@ pub(super) const GREP: Flags = Flags {
 
 /// Not `-z` / `--search-zip` (they run decompressors), `--pre`, `--pre-glob`,
 /// `--hostname-bin`, `--type-add` and the rest.
-pub(super) const RG: Flags = Flags {
+pub(crate) const RG: Flags = Flags {
     short: "nNilLwFSscvHIuUoqaPx",
     short_value: "egtTABCmrd",
     long: &[
@@ -406,7 +406,7 @@ pub(super) const AG: Flags = Flags {
     digits: false,
 };
 
-pub(super) const SORT: Flags = Flags {
+pub(crate) const SORT: Flags = Flags {
     short: "nrufbhVdiMcCsz",
     short_value: "kt",
     long: &[
@@ -422,7 +422,7 @@ pub(super) const SORT: Flags = Flags {
     digits: false,
 };
 
-pub(super) const UNIQ: Flags = Flags {
+pub(crate) const UNIQ: Flags = Flags {
     short: "cduiD",
     short_value: "fsw",
     long: &["count", "repeated", "unique", "ignore-case"],
@@ -432,7 +432,7 @@ pub(super) const UNIQ: Flags = Flags {
 
 /// `ls` takes short flags and no flag runs anything, but it is held to the
 /// same rule as the others: short letters only.
-pub(super) const LS: Flags = Flags {
+pub(crate) const LS: Flags = Flags {
     short: "1aAbBcCdFgGhHiIklLmnNopqQrRsStuUvxXZ",
     short_value: "",
     long: &[],
@@ -441,7 +441,7 @@ pub(super) const LS: Flags = Flags {
 };
 
 /// Is every flag in `args` on the list? Flag-like words end at a bare `--`.
-pub(super) fn flags_allowed(args: &[&str], spec: &Flags) -> bool {
+pub(crate) fn flags_allowed(args: &[&str], spec: &Flags) -> bool {
     let mut i = 0;
     while i < args.len() {
         let arg = args[i];
