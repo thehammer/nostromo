@@ -576,4 +576,26 @@ final class PerriDecisionsWireTests: XCTestCase {
         XCTAssertEqual(frame.requestId, "r9")
         XCTAssertEqual(frame.decisions.map(\.id), ["a", "b"])
     }
+
+    /// Decoded off the main thread with a bounded wait: a decoder that never gets past the `null` must fail this
+    /// test, not hang the run.
+    func testANullEntryInTheListIsSkippedAndTheDecodeFinishes() {
+        let decision = #"{"id":"a","prs":[{"repo":"o/r","number":1}]}"#
+        let cases: [(String, [String])] = [
+            ("[null,\(decision),null]", ["a"]),
+            ("[null]", []),
+        ]
+        for (list, expected) in cases {
+            let json = #"{"type":"perri_decisions","decisions":"# + list + "}"
+            let finished = expectation(description: "decoded \(list)")
+            var ids: [String]?
+            DispatchQueue.global().async {
+                let frame = try? JSONDecoder().decode(PerriDecisionsFrame.self, from: Data(json.utf8))
+                ids = frame?.decisions.map(\.id)
+                finished.fulfill()
+            }
+            wait(for: [finished], timeout: 10)
+            XCTAssertEqual(ids, expected, list)
+        }
+    }
 }

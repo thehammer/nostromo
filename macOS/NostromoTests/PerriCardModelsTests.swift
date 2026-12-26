@@ -39,14 +39,18 @@ private func runWire(_ state: PerriRunState, failure: PerriRunFailure? = nil, st
 }
 
 private func runModel(_ run: PerriRunWire?, waiting: Int = 27, notice: PerriRunCardModel.StartNotice? = nil,
-                      in tz: TimeZone = cardZone) -> PerriRunCardModel {
-    PerriRunCardModel(run: run, host: "kobe", queueWaiting: waiting, startNotice: notice, timeZone: tz)
+                      connected: Bool = true, verified: Bool = true, in tz: TimeZone = cardZone) -> PerriRunCardModel {
+    PerriRunCardModel(run: run, host: "kobe", queueWaiting: waiting, startNotice: notice, connected: connected,
+                      operatorVerified: verified, timeZone: tz)
 }
 
 private func pr(_ repo: String = "sample-org/sample-app", _ number: Int = 6463, title: String = "Fix referral status filter",
-                author: String = "sample-author", lines: Int? = 418, ci: CiState = .success) -> PerriDecisionPrWire {
-    PerriDecisionPrWire(repo: repo, number: number, title: title, author: author, changedLines: lines, ci: ci)
+                author: String = "sample-author", lines: Int? = 418, ci: CiState = .success,
+                head: String = "") -> PerriDecisionPrWire {
+    PerriDecisionPrWire(repo: repo, number: number, headSha: head, title: title, author: author, changedLines: lines, ci: ci)
 }
+
+private let sampleHead = "1a2b3c4d5e6f7a8b9c0d1a2b3c4d5e6f7a8b9c0d"
 
 private func decision(_ id: String = "d1", kind: PerriDecisionKind = .single, prs: [PerriDecisionPrWire]? = nil,
                       recommendation: PerriRecommendation = .approve, confidence: PerriConfidence = .high,
@@ -71,12 +75,13 @@ private func answered(_ by: PerriActorWire, _ answer: PerriAnswer, at: Date? = i
     PerriAnsweredWire(by: by, answer: answer, at: at)
 }
 
-private func model(_ d: PerriDecisionWire, last: PerriAnswerResult? = nil, in tz: TimeZone = cardZone) -> PerriDecisionCardModel {
-    PerriDecisionCardModel(decision: d, host: "kobe", lastResult: last, timeZone: tz)
+private func model(_ d: PerriDecisionWire, last: PerriAnswerResult? = nil, sending: Bool = false,
+                   in tz: TimeZone = cardZone) -> PerriDecisionCardModel {
+    PerriDecisionCardModel(decision: d, host: "kobe", lastResult: last, isSending: sending, timeZone: tz)
 }
 
-private func status(_ d: PerriDecisionWire, last: PerriAnswerResult? = nil) -> String? {
-    model(d, last: last).statusLine
+private func status(_ d: PerriDecisionWire, last: PerriAnswerResult? = nil, sending: Bool = false) -> String? {
+    model(d, last: last, sending: sending).statusLine
 }
 
 private func goldenDecisions() throws -> [String: PerriDecisionWire] {
@@ -192,13 +197,53 @@ final class PerriRunCardModelTests: XCTestCase {
         }
     }
 
-    func testARunInAStateThisBuildDoesNotKnowShowsLikeAnEndedRun() {
+    func testARunInAStateThisBuildDoesNotKnowSaysSoAndWillNotStartAnotherOverIt() {
         let m = runModel(runWire(.unknown, endedAt: ms(7, 42)))
-        XCTAssertEqual(m.detail, "Last review: unknown state · 7:42 am")
-        XCTAssertEqual(m.headline, "Perri on kobe · 27 PRs waiting")
+        XCTAssertEqual(m.headline, "Unknown state on kobe")
+        XCTAssertNil(m.detail)
         XCTAssertTrue(m.showsStart)
+        XCTAssertFalse(m.startEnabled)
         XCTAssertFalse(m.showsStop)
         XCTAssertNil(m.progress)
+    }
+
+    func testStartIsEnabledWhenThereIsNoRunOrTheLastOneEnded() {
+        XCTAssertTrue(runModel(nil).startEnabled)
+        XCTAssertTrue(runModel(runWire(.done, endedAt: ms(7, 42))).startEnabled)
+        XCTAssertTrue(runModel(runWire(.failed, failure: .githubUnreachable, endedAt: ms(7, 42))).startEnabled)
+    }
+
+    // MARK: Not connected, and not verified
+
+    func testDisconnectedItSaysNotConnectedAndOffersNothingWhateverItLastKnew() {
+        let runs: [PerriRunWire?] = [nil, runWire(.running), runWire(.done, endedAt: ms(7, 42)), runWire(.unknown)]
+        for run in runs {
+            // A dropped connection is also an unverified one: "Not connected" is what is true.
+            for verified in [true, false] {
+                let m = runModel(run, connected: false, verified: verified)
+                let what = "\(String(describing: run?.state)), verified \(verified)"
+                XCTAssertEqual(m.headline, "Perri on kobe · Not connected", what)
+                XCTAssertNil(m.detail, what)
+                XCTAssertNil(m.progress, what)
+                XCTAssertFalse(m.showsStart, what)
+                XCTAssertFalse(m.showsStop, what)
+            }
+        }
+    }
+
+    func testABuildTheDaemonHasNotVerifiedSaysWhyItCannotStartOrAnswer() {
+        let runs: [PerriRunWire?] = [nil, runWire(.running), runWire(.done, endedAt: ms(7, 42))]
+        for run in runs {
+            let m = runModel(run, waiting: 27, verified: false)
+            let what = String(describing: run?.state)
+            XCTAssertEqual(m.headline, "Perri on kobe · 27 PRs waiting", what)
+            XCTAssertEqual(m.detail,
+                           "This Nostromo build is not verified as the operator, so it cannot start or answer reviews", what)
+            XCTAssertTrue(m.showsStart, what)
+            XCTAssertFalse(m.startEnabled, what)
+            XCTAssertFalse(m.showsStop, what)
+            XCTAssertNil(m.progress, what)
+        }
     }
 
     // MARK: A run that is going
@@ -324,6 +369,28 @@ final class PerriDecisionCardModelTests: XCTestCase {
 
     func testABatchHasNoDetailLine() {
         XCTAssertNil(model(batch(3)).detailLine)
+    }
+
+    // MARK: The head
+
+    func testASinglesDetailEndsWithTheFirstSevenCharactersOfTheHeadShown() {
+        XCTAssertEqual(model(decision(prs: [pr(head: sampleHead)])).detailLine, "418 lines · CI passed · head 1a2b3c4")
+        XCTAssertEqual(model(decision(prs: [pr(lines: nil, head: sampleHead)])).detailLine, "CI passed · head 1a2b3c4")
+    }
+
+    func testWithNoHeadTheDetailSaysNothingAboutOne() {
+        XCTAssertEqual(model(decision(prs: [pr(head: "")])).detailLine, "418 lines · CI passed")
+    }
+
+    func testEveryMemberOfABatchNamesItsOwnHead() {
+        let members = [
+            pr("sample-org/sample-app", 7000, title: "Bump package 0", head: sampleHead),
+            pr("sample-org/sample-app", 7001, title: "Bump package 1", head: "9f8e7d6c5b4a39281706f5e4d3c2b1a098765432"),
+            pr("sample-org/sample-app", 7002, title: "Bump package 2", head: ""),
+        ]
+        let m = model(decision("batch", kind: .batch, prs: members, batchLabel: .dependencyBumps))
+        XCTAssertEqual(m.memberTitles,
+                       ["Bump package 0 · head 1a2b3c4", "Bump package 1 · head 9f8e7d6", "Bump package 2"])
     }
 
     // MARK: Who answered
@@ -486,6 +553,15 @@ final class PerriDecisionCardModelTests: XCTestCase {
         XCTAssertEqual(text, body + "\n\na.php:1 (right)\n[inline](y) <i>x</i>")
     }
 
+    func testHiddenCommentsMentionsAndImagesInADraftAreShownAsTyped() {
+        let body = "Looks fine.\n<!-- secret -->\n@sample-reviewer please look.\n![x](https://example.com/y.png)"
+        let draft = PerriDraftWire(event: .approve, body: body, comments: [
+            PerriDraftCommentWire(path: "a.php", line: 1, side: "right", body: "<!-- inline secret --> @sample-author"),
+        ])
+        XCTAssertEqual(model(decision(draft: draft)).draftText,
+                       body + "\n\na.php:1 (right)\n<!-- inline secret --> @sample-author")
+    }
+
     func testAnEmptyDraftSaysItIsEmpty() {
         XCTAssertEqual(model(decision(draft: PerriDraftWire(event: .approve, body: "", comments: []))).draftText, "(empty)")
     }
@@ -499,12 +575,11 @@ final class PerriDecisionCardModelTests: XCTestCase {
     private func labels(_ d: PerriDecisionWire) -> [String] { model(d).buttons.map(\.label) }
     private func answers(_ d: PerriDecisionWire) -> [PerriAnswer] { model(d).buttons.map(\.answer) }
 
-    func testWhenPerriRecommendsChangesRequestChangesComesFirstAndIsTheDefault() {
+    func testWhenPerriRecommendsChangesRequestChangesComesFirst() {
         let d = decision(recommendation: .requestChanges, answers: [.approve, .requestChanges, .leave])
         let buttons = model(d).buttons
         XCTAssertEqual(buttons.map(\.answer), [.requestChanges, .approve])
         XCTAssertEqual(buttons.map(\.label), ["Request changes", "Approve without her comments"])
-        XCTAssertEqual(buttons.map(\.isDefault), [true, false])
     }
 
     func testTheRecommendedAnswerComesFirstWhicheverOrderTheDaemonOffersThem() {
@@ -521,13 +596,11 @@ final class PerriDecisionCardModelTests: XCTestCase {
     func testApproveIsJustApproveWhenPerriRecommendsApproving() {
         let d = decision(recommendation: .approve, answers: [.approve, .requestChanges])
         XCTAssertEqual(labels(d), ["Approve", "Request changes"])
-        XCTAssertEqual(model(d).buttons.map(\.isDefault), [true, false])
     }
 
     func testOnlyTheAnswersTheDaemonOffersAreButtonsAndLeaveIsNeverOne() {
         let approveOnly = decision(recommendation: .approve, answers: [.approve, .leave])
         XCTAssertEqual(labels(approveOnly), ["Approve"])
-        XCTAssertEqual(model(approveOnly).buttons.map(\.isDefault), [true])
 
         let changesOnly = decision(recommendation: .requestChanges, answers: [.requestChanges, .leave])
         XCTAssertEqual(labels(changesOnly), ["Request changes"])
@@ -536,7 +609,6 @@ final class PerriDecisionCardModelTests: XCTestCase {
     func testTheApproveButtonAgainstChangesKeepsItsWordsEvenWhenItIsTheOnlyOne() {
         let d = decision(recommendation: .requestChanges, answers: [.approve, .leave])
         XCTAssertEqual(labels(d), ["Approve without her comments"])
-        XCTAssertEqual(model(d).buttons.map(\.isDefault), [true])
     }
 
     func testAnAnswerThisBuildDoesNotKnowIsNeverAButton() {
@@ -580,19 +652,18 @@ final class PerriDecisionCardModelTests: XCTestCase {
 
     // MARK: The confirmation
 
-    func testApprovingAgainstPerrisRecommendationAsksAboutThat() {
+    func testApprovingAgainstPerrisRecommendationAsksAboutThatAndNamesThePR() {
         let d = decision(recommendation: .requestChanges, answers: [.requestChanges, .approve])
-        XCTAssertEqual(model(d).confirmation(for: .approve), "Approve against Perri's recommendation?")
+        XCTAssertEqual(model(d).confirmation(for: .approve),
+                       "Approve sample-org/sample-app #6463 against Perri's recommendation?")
     }
 
-    func testAnyOtherSingleAnswerConfirmsPostingToThatPRAsYou() {
+    func testASinglesConfirmationSaysWhatWillBePostedAndWhere() {
         let d = decision(prs: [pr("sample-org/sample-app", 6463)], recommendation: .requestChanges,
                          answers: [.requestChanges, .approve])
-        XCTAssertEqual(model(d).confirmation(for: .requestChanges),
-                       "Post this review to sample-org/sample-app #6463 on GitHub as you?")
+        XCTAssertEqual(model(d).confirmation(for: .requestChanges), "Request changes on sample-org/sample-app #6463?")
         let approving = decision(prs: [pr("sample-org/sample-app", 6463)], recommendation: .approve)
-        XCTAssertEqual(model(approving).confirmation(for: .approve),
-                       "Post this review to sample-org/sample-app #6463 on GitHub as you?")
+        XCTAssertEqual(model(approving).confirmation(for: .approve), "Approve sample-org/sample-app #6463?")
     }
 
     func testABatchConfirmsApprovingThemAsYou() {
@@ -715,11 +786,62 @@ final class PerriDecisionCardModelTests: XCTestCase {
         XCTAssertEqual(status(openD, last: .notOperatorApp), "Could not post: try again")
     }
 
-    func testAnyOtherResultSaysNothing() {
-        let openD = decision(recommendation: .approve)
-        for last: PerriAnswerResult in [.accepted, .notOffered, .stale, .notOpen, .unknown] {
-            XCTAssertNil(status(openD, last: last), "\(last)")
+    func testEveryRefusalAndAFailedSendHasItsOwnLineOnAnOpenOrLeftDecision() {
+        let cases: [(PerriAnswerResult, String)] = [
+            (.notSent, "Not sent: try again"),
+            (.notOffered, "Not posted: that answer is no longer offered"),
+            (.stale, "Not posted: changed since Perri read it"),
+            (.notOpen, "Not posted: this decision is no longer open"),
+            (.unknown, "Unknown reply: check it on GitHub"),
+        ]
+        for state: PerriDecisionState in [.open, .left] {
+            let d = decision(recommendation: .approve, state: state)
+            for (last, words) in cases {
+                XCTAssertEqual(status(d, last: last), words, "\(state) \(last)")
+            }
         }
+    }
+
+    func testAnAcceptedAnswerSaysNothingUntilTheListDoes() {
+        XCTAssertNil(status(decision(recommendation: .approve), last: .accepted))
+    }
+
+    func testAFailedSendKeepsTheButtonsSoItCanBeTriedAgain() {
+        let d = decision(recommendation: .requestChanges, answers: [.requestChanges, .approve, .leave])
+        XCTAssertEqual(model(d, last: .notSent).buttons.map(\.answer), [.requestChanges, .approve])
+    }
+
+    /// Left from a device and then answered here: what happened to this Mac's answer is what must show.
+    func testAFailedSendShowsOnADecisionThatWasLeftFromADevice() {
+        let d = decision(recommendation: .requestChanges, state: .left, answered: answered(phone, .leave, at: instant(7, 40)),
+                         answers: [.requestChanges, .approve])
+        XCTAssertEqual(status(d, last: .notSent), "Not sent: try again")
+    }
+
+    // MARK: Sending
+
+    func testWhileAnAnswerIsBeingSentThereAreNoButtonsAndItSaysSending() {
+        for state: PerriDecisionState in [.open, .left] {
+            let d = decision(recommendation: .requestChanges, state: state, answers: [.requestChanges, .approve])
+            let m = model(d, sending: true)
+            XCTAssertTrue(m.buttons.isEmpty, "\(state)")
+            XCTAssertEqual(m.statusLine, "Sending\u{2026}", "\(state)")
+        }
+    }
+
+    func testSendingOutranksAnEarlierResultAndWhoLeftIt() {
+        let d = decision(recommendation: .requestChanges, state: .left, answered: answered(phone, .leave, at: instant(7, 40)),
+                         answers: [.requestChanges, .approve])
+        XCTAssertEqual(status(d, sending: true), "Sending\u{2026}")
+        XCTAssertEqual(status(decision(recommendation: .approve), last: .saveFailed, sending: true), "Sending\u{2026}")
+    }
+
+    func testOnceTheDaemonShowsItMovedOnTheCardSaysThatAndNotSending() {
+        XCTAssertEqual(status(decision(state: .posting, answered: answered(macActor, .approve)), sending: true),
+                       "Posting\u{2026}")
+        XCTAssertEqual(status(decision(state: .posted, answered: answered(macActor, .approve)), sending: true),
+                       "Approved on this Mac · 7:42 am")
+        XCTAssertEqual(status(decision(state: .stale, answers: []), sending: true), "Changed since Perri read it")
     }
 
     func testALeftDecisionShowsTheLostRaceToo() {
@@ -749,7 +871,7 @@ final class PerriDecisionCardModelTests: XCTestCase {
     func testTheGoldensOpenSingleReadsAsTheCardWillShowIt() throws {
         let m = model(try XCTUnwrap(try goldenDecisions()["open-single00000000000"]))
         XCTAssertEqual(m.headerLine, "sample-app #6463 · Sample change 6463 · by sample-author")
-        XCTAssertEqual(m.detailLine, "61 lines · CI passed")
+        XCTAssertEqual(m.detailLine, "61 lines · CI passed · head aaaaaaa")
         XCTAssertEqual(m.recommendationLine, "Perri recommends: Request changes · 2 blocking, 1 minor")
         XCTAssertEqual(m.confidenceLine, "Perri's confidence: medium")
         XCTAssertNil(m.incompleteLine)
@@ -769,15 +891,17 @@ final class PerriDecisionCardModelTests: XCTestCase {
             app/Legacy/Guard.php:7 (left)
             The guard removed here was load-bearing.
             """)
-        XCTAssertEqual(m.confirmation(for: .approve), "Approve against Perri's recommendation?")
-        XCTAssertEqual(m.confirmation(for: .requestChanges),
-                       "Post this review to sample-org/sample-app #6463 on GitHub as you?")
+        XCTAssertEqual(m.confirmation(for: .approve),
+                       "Approve sample-org/sample-app #6463 against Perri's recommendation?")
+        XCTAssertEqual(m.confirmation(for: .requestChanges), "Request changes on sample-org/sample-app #6463?")
     }
 
     func testTheGoldensOpenBatchReadsAsABatch() throws {
         let m = model(try XCTUnwrap(try goldenDecisions()["batch-open000000000000"]))
         XCTAssertEqual(m.headerLine, "3 dependency bumps")
-        XCTAssertEqual(m.memberTitles, ["Sample change 7001", "Sample change 7002", "Sample change 7003"])
+        XCTAssertEqual(m.memberTitles, [
+            "Sample change 7001 · head 2222222", "Sample change 7002 · head 3333333", "Sample change 7003 · head 4444444",
+        ])
         XCTAssertNil(m.detailLine)
         XCTAssertEqual(m.buttons.map(\.label), ["Approve"])
         XCTAssertEqual(m.confirmation(for: .approve), "Approve these 3 PRs on GitHub as you?")

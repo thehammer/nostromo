@@ -12,9 +12,13 @@ import AppKit
 //      Stop Review is a tightening, so anything may press it.
 //   3. Answering a decision posts a review to GitHub as the operator, which cannot be taken back. A person's click on an
 //      answer only opens an inline confirmation (nothing is sent); the confirmation's Post is armed after
-//      `PersonGate.armDelay`, ignores the second click of a double-click, and closes once it has sent.
+//      `PersonGate.armDelay`, ignores the second click of a double-click, and closes once it has sent. No posting
+//      control has a Return or default-action shortcut.
 //   4. The draft is plain text: what Perri wrote is shown character for character, never as markdown or links.
 //   5. Every request that changes anything carries the operator nonce; without one nothing is sent.
+//   6. An answer in flight shows as "Sending…" with no buttons; a send that failed and every refusal is visible.
+//   7. Not connected and not verified as the operator are said, never silently hidden.
+//   8. The pane keeps each decision's confirmation to itself and closes one whose decision changed.
 //
 // Harness notes. As in `DevicesSettingsSwitchTests`: a rig hosts the view in an offscreen window; a person is
 // `button.whileHandling(<mouse event>) { button.performClick(nil) }` (`DSS.humanClick`), an Accessibility press is
@@ -32,6 +36,7 @@ private final class PerriFakeTransport: PerriDecisionsTransport {
 
     var supportsPerriDecisions = true
     var supportsPerriRun = true
+    var isOperatorVerified = true
     /// What each verb reports: false pretends nothing was written.
     var accepts = true
 
@@ -78,11 +83,13 @@ private func runWire(_ state: PerriRunState, by: PerriActorWire = macActor, tota
 private func decisionWire(_ id: String = "d1", kind: PerriDecisionKind = .single, prs: [PerriDecisionPrWire]? = nil,
                           recommendation: PerriRecommendation = .requestChanges, state: PerriDecisionState = .open,
                           draft: PerriDraftWire? = nil, answered: PerriAnsweredWire? = nil,
-                          answers: [PerriAnswer] = [.requestChanges, .approve, .leave]) -> PerriDecisionWire {
+                          answers: [PerriAnswer] = [.requestChanges, .approve, .leave], reasoning: String = "",
+                          offeredAtMs: Int64 = 0) -> PerriDecisionWire {
     let single = PerriDecisionPrWire(repo: "sample-org/sample-app", number: 6463, title: "Fix referral status filter",
                                      author: "sample-author", changedLines: 418, ci: .success)
-    return PerriDecisionWire(id: id, kind: kind, prs: prs ?? [single], recommendation: recommendation, draft: draft,
-                             state: state, answered: answered, answers: answers)
+    return PerriDecisionWire(id: id, kind: kind, prs: prs ?? [single], recommendation: recommendation,
+                             reasoning: reasoning, draft: draft, state: state, answered: answered, answers: answers,
+                             offeredAtMs: offeredAtMs)
 }
 
 private func batchWire(_ id: String = "batch", count: Int = 3) -> PerriDecisionWire {
@@ -356,6 +363,191 @@ final class PerriDecisionsStoreTests: XCTestCase {
         XCTAssertEqual(transport.answers.count, 2)
     }
 
+    // MARK: A send that did not go
+
+    func testAStartThatCouldNotBeSentLeavesATryAgainNotice() {
+        connect()
+        transport.accepts = false
+        store.startReview(gesture: .click)
+        XCTAssertEqual(store.startNotice, .tryAgain)
+    }
+
+    func testAnAnswerThatCouldNotBeSentIsRememberedAsNotSentAndCanBeTriedAgain() {
+        connect()
+        store.handle(listFrame([decisionWire("d1"), decisionWire("d2")]))
+        transport.accepts = false
+        store.answer(decisionId: "d1", answer: .approve, gesture: .click)
+        XCTAssertFalse(store.isSending("d1"))
+        XCTAssertEqual(store.lastResults["d1"], .notSent)
+        XCTAssertNil(store.lastResults["d2"])
+
+        transport.accepts = true
+        transport.clear()
+        store.answer(decisionId: "d1", answer: .approve, gesture: .click)
+        XCTAssertEqual(transport.answers.count, 1)
+        XCTAssertTrue(store.isSending("d1"))
+        XCTAssertNil(store.lastResults["d1"])
+    }
+
+    // MARK: Sending
+
+    /// Lists `d1` and `d2`, answers `d1`, and returns the request id that answer went with.
+    private func answerD1() -> String {
+        connect()
+        store.handle(listFrame([decisionWire("d1"), decisionWire("d2")]))
+        transport.clear()
+        store.answer(decisionId: "d1", answer: .approve, gesture: .click)
+        return transport.answers.first?.request ?? ""
+    }
+
+    func testASecondAnswerWhileOneIsBeingSentSendsNothing() {
+        _ = answerD1()
+        XCTAssertTrue(store.isSending("d1"))
+        store.answer(decisionId: "d1", answer: .approve, gesture: .click)
+        store.answer(decisionId: "d1", answer: .requestChanges, gesture: .key)
+        XCTAssertEqual(transport.answers.count, 1)
+        XCTAssertTrue(store.isSending("d1"))
+    }
+
+    func testSendingOneDecisionDoesNotHoldUpAnother() {
+        _ = answerD1()
+        XCTAssertFalse(store.isSending("d2"))
+        store.answer(decisionId: "d2", answer: .approve, gesture: .click)
+        XCTAssertEqual(transport.answers.map(\.decision), ["d1", "d2"])
+    }
+
+    func testAnAnswerNoPersonMadeIsNotSending() {
+        connect()
+        store.handle(listFrame([decisionWire("d1")]))
+        store.answer(decisionId: "d1", answer: .approve, gesture: nil)
+        XCTAssertFalse(store.isSending("d1"))
+    }
+
+    func testEveryRefusalOfThisAnswerEndsSendingAndIsKept() {
+        let refusals: [PerriAnswerResult] = [
+            .notOffered, .stale, .notOpen, .unknown, .saveFailed, .notOperatorApp,
+            .answeredElsewhere(by: phoneActor, answer: .approve),
+        ]
+        for refusal in refusals {
+            let t = PerriFakeTransport()
+            var counter = 0
+            let s = PerriDecisionsStore(transport: t, makeId: { counter += 1; return "r\(counter)" })
+            s.connectionChanged(connected: true, decisionsSupported: true, runSupported: true)
+            s.handle(listFrame([decisionWire("d1")]))
+            s.answer(decisionId: "d1", answer: .approve, gesture: .click)
+            XCTAssertTrue(s.isSending("d1"), "harness: \(refusal)")
+
+            s.handle(answerResultFrame(t.answers[0].request, "d1", refusal))
+            XCTAssertFalse(s.isSending("d1"), "\(refusal)")
+            XCTAssertEqual(s.lastResults["d1"], refusal)
+        }
+    }
+
+    /// The daemon does not order its reply against the list that shows the post.
+    func testAnAcceptedReplyDoesNotEndSending() {
+        let request = answerD1()
+        store.handle(answerResultFrame(request, "d1", .accepted))
+        XCTAssertTrue(store.isSending("d1"))
+        store.answer(decisionId: "d1", answer: .approve, gesture: .click)
+        XCTAssertEqual(transport.answers.count, 1)
+    }
+
+    func testAReplyToSomeOtherRequestDoesNotEndSending() {
+        _ = answerD1()
+        store.handle(answerResultFrame("some-other-request", "d1", .stale))
+        XCTAssertTrue(store.isSending("d1"))
+        store.answer(decisionId: "d1", answer: .approve, gesture: .click)
+        XCTAssertEqual(transport.answers.count, 1)
+    }
+
+    func testAListThatStillOffersTheSameThingKeepsItSending() {
+        _ = answerD1()
+        store.handle(listFrame([decisionWire("d1"), decisionWire("d2", state: .posted, answers: [])]))
+        XCTAssertTrue(store.isSending("d1"))
+    }
+
+    func testAListThatShowsTheDecisionMovedOnEndsSending() {
+        let later: [(String, [PerriDecisionWire])] = [
+            ("gone", [decisionWire("d2")]),
+            ("posting", [decisionWire("d1", state: .posting, answers: [])]),
+            ("posted", [decisionWire("d1", state: .posted, answers: [])]),
+            ("not posted", [decisionWire("d1", state: .notPosted, answers: [])]),
+            ("stale", [decisionWire("d1", state: .stale, answers: [])]),
+            ("answered on GitHub", [decisionWire("d1", state: .answeredOnGithub, answers: [])]),
+            ("offered again", [decisionWire("d1", offeredAtMs: 1)]),
+        ]
+        for (what, list) in later {
+            let t = PerriFakeTransport()
+            let s = PerriDecisionsStore(transport: t, makeId: { "r" })
+            s.connectionChanged(connected: true, decisionsSupported: true, runSupported: true)
+            s.handle(listFrame([decisionWire("d1")]))
+            s.answer(decisionId: "d1", answer: .approve, gesture: .click)
+            XCTAssertTrue(s.isSending("d1"), "harness: \(what)")
+
+            s.handle(listFrame(list))
+            XCTAssertFalse(s.isSending("d1"), what)
+        }
+    }
+
+    func testAChangedConnectionEndsSending() {
+        _ = answerD1()
+        store.connectionChanged(connected: false, decisionsSupported: false, runSupported: false)
+        XCTAssertFalse(store.isSending("d1"), "disconnected")
+
+        _ = answerD1()
+        XCTAssertTrue(store.isSending("d1"), "harness")
+        connect()
+        XCTAssertFalse(store.isSending("d1"), "a new connection")
+    }
+
+    // MARK: Offline, and verified
+
+    private func disconnect() {
+        store.connectionChanged(connected: false, decisionsSupported: false, runSupported: false)
+    }
+
+    func testLosingADaemonThatOfferedPerriSaysOfflineAndKeepsTheSection() {
+        for (decisions, run) in [(true, true), (true, false), (false, true)] {
+            connect(decisions: decisions, run: run)
+            XCTAssertFalse(store.offline)
+            XCTAssertTrue(store.available)
+
+            disconnect()
+            XCTAssertTrue(store.offline, "decisions \(decisions), run \(run)")
+            XCTAssertTrue(store.available, "decisions \(decisions), run \(run)")
+
+            disconnect()
+            XCTAssertTrue(store.offline, "a second report of the same drop")
+            XCTAssertTrue(store.available)
+
+            connect(decisions: decisions, run: run)
+            XCTAssertFalse(store.offline, "reconnected")
+        }
+    }
+
+    func testADaemonThatNeverOfferedPerriIsNeverShownAsOffline() {
+        XCTAssertFalse(store.available, "before any connection")
+        disconnect()
+        XCTAssertFalse(store.offline)
+        XCTAssertFalse(store.available)
+
+        connect(decisions: false, run: false)
+        disconnect()
+        XCTAssertFalse(store.offline)
+        XCTAssertFalse(store.available)
+    }
+
+    func testTheStoreSaysWhetherTheDaemonVerifiedThisAppOnThisConnection() {
+        transport.isOperatorVerified = false
+        connect()
+        XCTAssertFalse(store.operatorVerified)
+
+        disconnect()
+        transport.isOperatorVerified = true
+        connect()
+        XCTAssertTrue(store.operatorVerified)
+    }
+
     // MARK: Losing the connection
 
     func testLosingTheConnectionEmptiesEverything() {
@@ -421,10 +613,11 @@ final class PerriReviewCardGateTests: MouseQueueTestCase {
     /// The review card on a connected store, in an offscreen window. VoiceOver and the QA instance are answered by
     /// the arguments (the machine's own settings must not matter). `run` is what the daemon has said so far.
     private func makeRig(voiceOver: Bool = false, allowsSynthetic: Bool = false, run: PerriRunWire? = nil,
-                         queueWaiting: Int = 27) -> Rig {
+                         queueWaiting: Int = 27, verified: Bool = true) -> Rig {
         let window = GestureFixtures.offscreenWindow()
         windows.append(window)
         let transport = PerriFakeTransport()
+        transport.isOperatorVerified = verified
         var counter = 0
         let store = PerriDecisionsStore(transport: transport, makeId: { counter += 1; return "r\(counter)" })
         store.connectionChanged(connected: true, decisionsSupported: true, runSupported: true)
@@ -510,6 +703,65 @@ final class PerriReviewCardGateTests: MouseQueueTestCase {
         DSS.humanClick(rig.card.startButton, in: rig.window, clock: rig.clock)
         XCTAssertEqual(rig.transport.starts.count, 1, "harness: the start went")
         rig.store.handle(startResultFrame(rig.transport.starts[0], .notOperatorApp))
+        rig.card.render()
+        XCTAssertEqual(rig.card.noticeLabel.stringValue, "Could not start: try again")
+        XCTAssertFalse(rig.card.noticeLabel.isHidden)
+    }
+
+    // MARK: When it cannot start
+
+    func testAVerifiedAppCanPressStart() {
+        let rig = makeRig()
+        XCTAssertTrue(rig.card.startButton.isEnabled)
+    }
+
+    func testAnUnverifiedBuildSaysWhyAndItsStartIsDisabledNotHidden() {
+        let rig = makeRig(verified: false)
+        XCTAssertFalse(rig.card.isHidden)
+        XCTAssertFalse(rig.card.startButton.isHidden)
+        XCTAssertFalse(rig.card.startButton.isEnabled)
+        XCTAssertFalse(rig.card.detailLabel.isHidden)
+        XCTAssertEqual(rig.card.detailLabel.stringValue,
+                       "This Nostromo build is not verified as the operator, so it cannot start or answer reviews")
+
+        DSS.humanClick(rig.card.startButton, in: rig.window, clock: rig.clock)
+        XCTAssertTrue(rig.transport.sentNothing)
+    }
+
+    func testARunStateThisBuildDoesNotKnowDisablesStartUntilAStateItDoes() {
+        let rig = makeRig(run: runWire(.unknown))
+        XCTAssertEqual(rig.card.headlineLabel.stringValue, "Unknown state on kobe")
+        XCTAssertFalse(rig.card.startButton.isHidden)
+        XCTAssertFalse(rig.card.startButton.isEnabled)
+        XCTAssertTrue(rig.card.stopButton.isHidden)
+        DSS.humanClick(rig.card.startButton, in: rig.window, clock: rig.clock)
+        XCTAssertTrue(rig.transport.sentNothing)
+
+        rig.store.handle(runFrame(runWire(.done)))
+        rig.card.render()
+        XCTAssertTrue(rig.card.startButton.isEnabled)
+    }
+
+    func testLosingTheDaemonSaysNotConnectedAndReconnectingBringsStartBack() {
+        let rig = makeRig(run: runWire(.running))
+        rig.store.connectionChanged(connected: false, decisionsSupported: false, runSupported: false)
+        rig.card.render()
+        XCTAssertEqual(rig.card.headlineLabel.stringValue, "Perri on kobe \u{00B7} Not connected")
+        XCTAssertTrue(rig.card.startButton.isHidden)
+        XCTAssertTrue(rig.card.stopButton.isHidden)
+        XCTAssertTrue(rig.card.progressBar.isHidden)
+
+        rig.store.connectionChanged(connected: true, decisionsSupported: true, runSupported: true)
+        rig.card.render()
+        XCTAssertEqual(rig.card.headlineLabel.stringValue, "Perri on kobe \u{00B7} 27 PRs waiting")
+        XCTAssertFalse(rig.card.startButton.isHidden)
+        XCTAssertTrue(rig.card.startButton.isEnabled)
+    }
+
+    func testAStartThatCouldNotBeSentSaysSo() {
+        let rig = makeRig()
+        rig.transport.accepts = false
+        DSS.humanClick(rig.card.startButton, in: rig.window, clock: rig.clock)
         rig.card.render()
         XCTAssertEqual(rig.card.noticeLabel.stringValue, "Could not start: try again")
         XCTAssertFalse(rig.card.noticeLabel.isHidden)
@@ -733,9 +985,102 @@ final class PerriDecisionCardGateTests: MouseQueueTestCase {
         XCTAssertEqual(rig.card.answerButtons.map(\.title), ["Request changes", "Approve without her comments"])
     }
 
-    func testTheFirstButtonIsTheDefaultAndTheOthersAreNot() {
+    // MARK: No key shortcut on anything that posts
+
+    private func returnKey(_ rig: Rig) -> NSEvent {
+        GestureFixtures.key(in: rig.window, characters: "\r", keyCode: 36, timestamp: rig.clock.now)
+    }
+
+    func testNoButtonOnTheCardHasAKeyShortcut() throws {
         let rig = makeRig(openDecision())
-        XCTAssertEqual(rig.card.answerButtons.map(\.keyEquivalent), ["\r", ""])
+        XCTAssertEqual(rig.card.answerButtons.map(\.keyEquivalent), ["", ""])
+        let post = try openConfirmation(rig, 0)
+        XCTAssertEqual(post.keyEquivalent, "")
+        XCTAssertEqual(try XCTUnwrap(rig.card.cancelButton).keyEquivalent, "")
+    }
+
+    func testReturnOpensNoConfirmationAndSendsNothing() {
+        let rig = makeRig(openDecision())
+        XCTAssertFalse(rig.card.performKeyEquivalent(with: returnKey(rig)), "nothing on the card claims Return")
+        for button in rig.card.answerButtons {
+            XCTAssertFalse(button.performKeyEquivalent(with: returnKey(rig)), button.title)
+        }
+        XCTAssertNil(rig.card.postButton)
+        XCTAssertTrue(rig.transport.sentNothing)
+    }
+
+    func testReturnOnAnArmedConfirmationPostsNothing() throws {
+        let rig = makeRig(openDecision())
+        let post = try openConfirmation(rig, 0)
+        rig.clock.passArmDelay()
+        _ = rig.card.performKeyEquivalent(with: returnKey(rig))
+        _ = post.performKeyEquivalent(with: returnKey(rig))
+        XCTAssertTrue(rig.transport.sentNothing)
+        XCTAssertTrue(rig.card.postButton === post, "the confirmation is still waiting for a person")
+    }
+
+    // MARK: Sending, and what did not go
+
+    /// A person confirms the card's first answer (Request changes, on the default open decision).
+    private func post(_ rig: Rig, file: StaticString = #filePath, line: UInt = #line) throws {
+        let button = try openConfirmation(rig, 0, file: file, line: line)
+        rig.clock.passArmDelay()
+        DSS.humanClick(button, in: rig.window, clock: rig.clock)
+    }
+
+    func testAfterPostTheCardSaysSendingAndOffersNothingToPressAgain() throws {
+        let rig = makeRig(openDecision())
+        XCTAssertFalse(rig.card.isSending)
+        try post(rig)
+        XCTAssertEqual(rig.transport.answers.count, 1, "harness: it went")
+        XCTAssertTrue(rig.card.isSending)
+        XCTAssertTrue(rig.card.answerButtons.isEmpty)
+        XCTAssertNil(rig.card.postButton)
+        XCTAssertNil(rig.card.cancelButton)
+        XCTAssertEqual(rig.card.statusLabel.stringValue, "Sending\u{2026}")
+        XCTAssertFalse(rig.card.statusLabel.isHidden)
+        let titles = allButtonTitles(in: rig.card)
+        for gone in ["Request changes", "Approve without her comments", "Post"] {
+            XCTAssertFalse(titles.contains(gone), "\(gone) in \(titles)")
+        }
+    }
+
+    func testAnotherCardForADecisionBeingSentHasNoButtonsEither() throws {
+        let rig = makeRig(openDecision())
+        try post(rig)
+        let again = PerriDecisionCardView(decision: openDecision(), host: "kobe", lastResult: nil, store: rig.store,
+                                          gate: DSS.gate(clock: rig.clock), timeZone: testZone)
+        XCTAssertTrue(again.isSending)
+        XCTAssertTrue(again.answerButtons.isEmpty)
+        XCTAssertEqual(again.statusLabel.stringValue, "Sending\u{2026}")
+    }
+
+    func testAPostThatCouldNotBeSentSaysSoAndBringsTheButtonsBack() throws {
+        let rig = makeRig(openDecision())
+        rig.transport.accepts = false
+        try post(rig)
+        XCTAssertFalse(rig.card.isSending)
+        XCTAssertEqual(rig.card.statusLabel.stringValue, "Not sent: try again")
+        XCTAssertFalse(rig.card.statusLabel.isHidden)
+        XCTAssertEqual(rig.card.answerButtons.map(\.title), ["Request changes", "Approve without her comments"])
+
+        rig.transport.accepts = true
+        rig.transport.clear()
+        try post(rig)
+        XCTAssertEqual(rig.transport.answers.count, 1, "the second try goes")
+        XCTAssertTrue(rig.card.isSending)
+    }
+
+    // MARK: The head
+
+    func testTheCardShowsTheHeadPerriRead() {
+        let single = PerriDecisionPrWire(repo: "sample-org/sample-app", number: 6463,
+                                         headSha: "1a2b3c4d5e6f7a8b9c0d1a2b3c4d5e6f7a8b9c0d",
+                                         title: "Fix referral status filter", author: "sample-author",
+                                         changedLines: 418, ci: .success)
+        let rig = makeRig(decisionWire("head", prs: [single]))
+        let texts = DSS.texts(in: rig.card)
+        XCTAssertTrue(texts.contains("418 lines \u{00B7} CI passed \u{00B7} head 1a2b3c4"), "\(texts)")
     }
 
     func testTheButtonsEqualTheModelsButtonsForOtherDecisionsToo() {
@@ -814,7 +1159,7 @@ final class PerriDecisionCardGateTests: MouseQueueTestCase {
 
         XCTAssertNotNil(rig.card.confirmationLabel)
         XCTAssertNotNil(rig.card.cancelButton)
-        XCTAssertEqual(rig.card.confirmationLabel?.stringValue, "Post this review to sample-org/sample-app #6463 on GitHub as you?")
+        XCTAssertEqual(rig.card.confirmationLabel?.stringValue, "Request changes on sample-org/sample-app #6463?")
         XCTAssertTrue(rig.transport.sentNothing, "an answer posts to GitHub only once it is confirmed")
     }
 
@@ -831,7 +1176,19 @@ final class PerriDecisionCardGateTests: MouseQueueTestCase {
     func testApprovingAgainstThePerrisRecommendationAsksAboutThat() throws {
         let rig = makeRig(openDecision())
         _ = try openConfirmation(rig, 1)
-        XCTAssertEqual(rig.card.confirmationLabel?.stringValue, "Approve against Perri's recommendation?")
+        XCTAssertEqual(rig.card.confirmationLabel?.stringValue,
+                       "Approve sample-org/sample-app #6463 against Perri's recommendation?")
+    }
+
+    func testPostTellsAssistiveTechnologyWhatItWillPost() throws {
+        let cases: [(Int, String)] = [
+            (0, "Post: Request changes on sample-org/sample-app #6463?"),
+            (1, "Post: Approve sample-org/sample-app #6463 against Perri's recommendation?"),
+        ]
+        for (index, label) in cases {
+            let post = try openConfirmation(makeRig(openDecision()), index)
+            XCTAssertEqual(post.accessibilityLabel(), label)
+        }
     }
 
     func testABatchConfirmsApprovingThemAll() throws {
@@ -1066,6 +1423,292 @@ final class PerriDecisionCardGateTests: MouseQueueTestCase {
             if value != nil { links += 1 }
         }
         XCTAssertEqual(links, 0)
+    }
+
+    func testHiddenCommentsMentionsAndImagesAreShownAsTypedWithNoLinkOrAttachment() throws {
+        let body = "Looks fine.\n<!-- secret -->\n@sample-reviewer please look.\n![x](https://example.com/y.png)"
+        let rig = makeRig(decisionWire("draft", draft: PerriDraftWire(event: .approve, body: body)))
+        XCTAssertEqual(rig.card.draftTextView.string, body)
+        let storage = try XCTUnwrap(rig.card.draftTextView.textStorage)
+        let whole = NSRange(location: 0, length: storage.length)
+        for key in [NSAttributedString.Key.link, .attachment] {
+            var found = 0
+            storage.enumerateAttribute(key, in: whole) { value, _, _ in
+                if value != nil { found += 1 }
+            }
+            XCTAssertEqual(found, 0, key.rawValue)
+        }
+    }
+}
+
+// MARK: - The pane (one card per decision)
+
+final class PerriDecisionsPaneGateTests: MouseQueueTestCase {
+
+    private var windows: [NSWindow] = []
+    private var keepAlive: [AnyObject] = []
+
+    override func tearDown() {
+        for window in windows {
+            window.contentView = nil
+            window.close()
+        }
+        windows = []
+        keepAlive = []
+        super.tearDown()
+    }
+
+    private struct Rig {
+        let pane: PerriDecisionsPaneView
+        let store: PerriDecisionsStore
+        let transport: PerriFakeTransport
+        let window: NSWindow
+        let clock: DSSClock
+    }
+
+    private func makeRig(_ decisions: [PerriDecisionWire]) -> Rig {
+        let window = GestureFixtures.offscreenWindow(size: NSSize(width: 640, height: 900))
+        windows.append(window)
+        let transport = PerriFakeTransport()
+        var counter = 0
+        let store = PerriDecisionsStore(transport: transport, makeId: { counter += 1; return "r\(counter)" })
+        store.connectionChanged(connected: true, decisionsSupported: true, runSupported: true)
+        store.handle(listFrame(decisions))
+        transport.clear()
+        let clock = DSSClock()
+        let pane = PerriDecisionsPaneView(store: store, gate: DSS.gate(clock: clock), host: "kobe", queueWaiting: 3,
+                                          timeZone: testZone)
+        DSS.host(pane, in: window)
+        pane.layoutSubtreeIfNeeded()
+        DSS.pump()
+        keepAlive += [transport, store]
+        return Rig(pane: pane, store: store, transport: transport, window: window, clock: clock)
+    }
+
+    /// Two open decisions on different PRs, "a" (#101) and "b" (#102).
+    private func decisionOn(_ id: String, _ number: Int, reasoning: String = "", state: PerriDecisionState = .open,
+                            answers: [PerriAnswer] = [.requestChanges, .approve, .leave],
+                            offeredAtMs: Int64 = 0) -> PerriDecisionWire {
+        let pr = PerriDecisionPrWire(repo: "sample-org/sample-app", number: number, title: "Sample change \(number)",
+                                     author: "sample-author")
+        return decisionWire(id, prs: [pr], state: state, answers: answers, reasoning: reasoning, offeredAtMs: offeredAtMs)
+    }
+
+    private var a: PerriDecisionWire { decisionOn("a", 101) }
+    private var b: PerriDecisionWire { decisionOn("b", 102) }
+
+    private func list(_ rig: Rig, _ decisions: [PerriDecisionWire]) {
+        rig.store.handle(listFrame(decisions))
+        DSS.pump()
+    }
+
+    /// The card on screen now for the decision `id`.
+    private func card(_ rig: Rig, _ id: String, file: StaticString = #filePath,
+                      line: UInt = #line) throws -> PerriDecisionCardView {
+        let card = try XCTUnwrap(rig.pane.decisionCards.first { $0.decision.id == id }, "no card for \(id)",
+                                 file: file, line: line)
+        XCTAssertTrue(card.window === rig.window, "the card for \(id) is on screen", file: file, line: line)
+        return card
+    }
+
+    private func openConfirmation(_ rig: Rig, _ id: String, _ index: Int = 0, file: StaticString = #filePath,
+                                  line: UInt = #line) throws -> PersonPressButton {
+        let shown = try card(rig, id, file: file, line: line)
+        let answer = try XCTUnwrap(shown.answerButtons.indices.contains(index) ? shown.answerButtons[index] : nil,
+                                   "no answer button \(index) on \(id)", file: file, line: line)
+        DSS.humanClick(answer, in: rig.window, clock: rig.clock)
+        return try XCTUnwrap(shown.postButton, "a confirmation on \(id)", file: file, line: line)
+    }
+
+    private func press(_ post: PersonPressButton, _ rig: Rig) {
+        rig.clock.passArmDelay()
+        DSS.humanClick(post, in: rig.window, clock: rig.clock)
+        DSS.pump()
+    }
+
+    func testThereIsACardPerDecisionInTheOrderShown() {
+        let rig = makeRig([decisionOn("done", 100, state: .posted, answers: []), a, b])
+        XCTAssertEqual(rig.pane.decisionCards.map(\.decision.id), ["a", "b", "done"])
+        list(rig, [b])
+        XCTAssertEqual(rig.pane.decisionCards.map(\.decision.id), ["b"])
+    }
+
+    // MARK: A confirmation belongs to its decision
+
+    func testAnOpenConfirmationClosesWhenItsDecisionChanges() throws {
+        let rig = makeRig([a, b])
+        let stalePost = try openConfirmation(rig, "a")
+        list(rig, [decisionOn("a", 101, reasoning: "Read again."), b])
+
+        let now = try card(rig, "a")
+        XCTAssertNil(now.postButton)
+        XCTAssertNil(now.confirmationLabel)
+        XCTAssertFalse(now.answerButtons.isEmpty, "it can be answered afresh")
+        press(stalePost, rig)
+        XCTAssertTrue(rig.transport.sentNothing, "the old confirmation posts nothing")
+    }
+
+    func testAnOpenConfirmationClosesWhenItsDecisionGoesStale() throws {
+        let rig = makeRig([a, b])
+        let stalePost = try openConfirmation(rig, "a")
+        list(rig, [decisionOn("a", 101, state: .stale, answers: []), b])
+
+        let now = try card(rig, "a")
+        XCTAssertNil(now.postButton)
+        XCTAssertNil(now.confirmationLabel)
+        XCTAssertTrue(now.answerButtons.isEmpty)
+        XCTAssertEqual(now.statusLabel.stringValue, "Changed since Perri read it")
+        press(stalePost, rig)
+        XCTAssertTrue(rig.transport.sentNothing)
+    }
+
+    func testAnOpenConfirmationStaysWhileAnotherDecisionChanges() throws {
+        let rig = makeRig([a, b])
+        _ = try openConfirmation(rig, "a")
+        list(rig, [a, decisionOn("b", 102, reasoning: "Read again.")])
+        list(rig, [a])
+
+        let post = try XCTUnwrap(try card(rig, "a").postButton)
+        press(post, rig)
+        XCTAssertEqual(rig.transport.answers.map(\.decision), ["a"])
+    }
+
+    func testTwoDecisionsKeepTheirOwnConfirmations() throws {
+        let rig = makeRig([a, b])
+        let postA = try openConfirmation(rig, "a", 0)
+        XCTAssertNil(try card(rig, "b").postButton, "b was not asked")
+        _ = try openConfirmation(rig, "b", 1)
+
+        XCTAssertEqual(try card(rig, "a").confirmationLabel?.stringValue,
+                       "Request changes on sample-org/sample-app #101?")
+        XCTAssertEqual(try card(rig, "b").confirmationLabel?.stringValue,
+                       "Approve sample-org/sample-app #102 against Perri's recommendation?")
+
+        press(postA, rig)
+        XCTAssertEqual(rig.transport.answers.map(\.decision), ["a"])
+        XCTAssertEqual(rig.transport.answers.map(\.answer), [.requestChanges])
+
+        let postB = try XCTUnwrap(try card(rig, "b").postButton, "b's confirmation is still open")
+        press(postB, rig)
+        XCTAssertEqual(rig.transport.answers.map(\.decision), ["a", "b"])
+        XCTAssertEqual(rig.transport.answers.map(\.answer), [.requestChanges, .approve])
+    }
+
+    // MARK: Sending and its replies
+
+    func testACardBeingSentHasNoButtonsEvenWhenItIsRebuiltUntilTheListSaysPosting() throws {
+        let rig = makeRig([a, b])
+        press(try openConfirmation(rig, "a"), rig)
+
+        XCTAssertTrue(try card(rig, "a").isSending)
+        XCTAssertTrue(try card(rig, "a").answerButtons.isEmpty)
+        XCTAssertNil(try card(rig, "a").postButton)
+        XCTAssertFalse(try card(rig, "b").answerButtons.isEmpty, "the other can still be answered")
+
+        list(rig, [decisionOn("a", 101, reasoning: "Read again."), b])
+        XCTAssertTrue(try card(rig, "a").answerButtons.isEmpty)
+        XCTAssertEqual(try card(rig, "a").statusLabel.stringValue, "Sending\u{2026}")
+
+        rig.store.handle(answerResultFrame(rig.transport.answers[0].request, "a", .accepted))
+        DSS.pump()
+        XCTAssertTrue(try card(rig, "a").answerButtons.isEmpty, "accepted is not yet posted")
+        XCTAssertEqual(try card(rig, "a").statusLabel.stringValue, "Sending\u{2026}")
+
+        list(rig, [decisionOn("a", 101, state: .posting, answers: []), b])
+        XCTAssertEqual(try card(rig, "a").statusLabel.stringValue, "Posting\u{2026}")
+    }
+
+    func testEachRefusalShowsItsLineAndBringsTheButtonsBack() throws {
+        let cases: [(PerriAnswerResult, String)] = [
+            (.notOffered, "Not posted: that answer is no longer offered"),
+            (.stale, "Not posted: changed since Perri read it"),
+            (.notOpen, "Not posted: this decision is no longer open"),
+            (.unknown, "Unknown reply: check it on GitHub"),
+            (.saveFailed, "Could not post: try again"),
+            (.notOperatorApp, "Could not post: try again"),
+            (.answeredElsewhere(by: phoneActor, answer: .approve), "Already approved from Sample iPhone"),
+        ]
+        for (refusal, words) in cases {
+            let rig = makeRig([a])
+            press(try openConfirmation(rig, "a"), rig)
+            rig.store.handle(answerResultFrame(rig.transport.answers[0].request, "a", refusal))
+            DSS.pump()
+
+            let now = try card(rig, "a")
+            XCTAssertFalse(now.isSending, "\(refusal)")
+            XCTAssertEqual(now.statusLabel.stringValue, words, "\(refusal)")
+            XCTAssertFalse(now.statusLabel.isHidden, "\(refusal)")
+            XCTAssertFalse(now.answerButtons.isEmpty, "\(refusal)")
+        }
+    }
+
+    func testTheSameRefusalTwiceRunningStillEndsSendingTheSecondTime() throws {
+        let rig = makeRig([a])
+        for attempt in 0 ..< 2 {
+            press(try openConfirmation(rig, "a"), rig)
+            XCTAssertEqual(rig.transport.answers.count, attempt + 1, "attempt \(attempt) went")
+            rig.store.handle(answerResultFrame(rig.transport.answers[attempt].request, "a", .saveFailed))
+            DSS.pump()
+            XCTAssertEqual(try card(rig, "a").statusLabel.stringValue, "Could not post: try again", "attempt \(attempt)")
+            XCTAssertFalse(try card(rig, "a").answerButtons.isEmpty, "attempt \(attempt)")
+        }
+    }
+
+    // MARK: Losing the daemon
+
+    func testAfterADisconnectThePaneSaysNotConnectedAndShowsNoDecisions() {
+        let rig = makeRig([a, b])
+        rig.store.connectionChanged(connected: false, decisionsSupported: false, runSupported: false)
+        DSS.pump()
+        XCTAssertEqual(rig.pane.reviewCard.headlineLabel.stringValue, "Perri on kobe \u{00B7} Not connected")
+        XCTAssertTrue(rig.pane.reviewCard.startButton.isHidden)
+        XCTAssertTrue(rig.pane.decisionCards.isEmpty)
+    }
+}
+
+// MARK: - No key shortcut anywhere in Perri's cards
+
+/// A fitness function beside the behaviour tests above: Return must never reach a control that posts, including one
+/// added later, so the Perri views declare no key handling of their own at all.
+final class PerriNoKeyShortcutScanTests: XCTestCase {
+
+    /// A key equivalent given anything but the empty string, or any other way of taking a key.
+    private static let pattern = [
+        #"keyEquivalent *(=(?!=)|:) *(?!"")[^ ]"#, "performKeyEquivalent", #"\.keyboardShortcut\("#,
+        "defaultAction", "defaultButtonCell", "keyDown",
+    ].joined(separator: "|")
+
+    private func matches(_ text: String) throws -> Bool {
+        let regex = try NSRegularExpression(pattern: Self.pattern)
+        return regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil
+    }
+
+    func testTheScanSeesAShortcutAndNotAnEmptyOne() throws {
+        XCTAssertTrue(try matches(#"b.keyEquivalent = "\r""#))
+        XCTAssertTrue(try matches(#"b.keyEquivalent = isFirst ? "\r" : """#))
+        XCTAssertTrue(try matches(#"override func performKeyEquivalent(with event: NSEvent) -> Bool {"#))
+        XCTAssertFalse(try matches(#"b.keyEquivalent = """#))
+        XCTAssertFalse(try matches(#"if b.keyEquivalent == "x" {"#))
+    }
+
+    func testNoPerriViewDeclaresAKeyShortcut() throws {
+        // …/macOS/NostromoTests/PerriCardGateTests.swift -> …/macOS/Nostromo/UI/Perri
+        let folder = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Nostromo/UI/Perri")
+        let files = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+            .filter { $0.pathExtension == "swift" }
+        let names = Set(files.map(\.lastPathComponent))
+        XCTAssertTrue(names.isSuperset(of: ["PerriDecisionCardView.swift", "PerriDecisionsPaneView.swift",
+                                            "PerriReviewCardView.swift"]), "the scan must see the views: \(names)")
+        for file in files {
+            let lines = try String(contentsOf: file, encoding: .utf8).components(separatedBy: "\n")
+            for (index, line) in lines.enumerated() {
+                guard try matches(line) else { continue }
+                XCTFail("\(file.lastPathComponent):\(index + 1) takes a key: \(line.trimmingCharacters(in: .whitespaces))")
+            }
+        }
     }
 }
 
