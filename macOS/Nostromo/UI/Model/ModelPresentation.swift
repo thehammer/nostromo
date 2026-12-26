@@ -303,8 +303,8 @@ enum ModelPresentation {
     /// `sonnet`), or of what is running.
     private static func catalogFamily(of state: SessionModelStateWire?, in catalog: ModelCatalogState?) -> ModelFamilyWire? {
         guard let catalog, let state else { return nil }
-        let own = state.recorded?.model ?? state.reported?.model
-        if let version = catalog.newer.first(where: { $0.alias == own }) { return version }
+        let checked = currentAlias(state: state, catalog: catalog)
+        if let version = catalog.newer.first(where: { $0.alias == checked }) { return version }
         let candidates = [state.recorded?.model, state.reported?.family, state.reported?.model].compactMap { $0 }
         for model in candidates {
             if let exact = catalog.families.first(where: { $0.alias == model }) { return exact }

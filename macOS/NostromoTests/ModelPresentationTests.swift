@@ -861,7 +861,10 @@ final class ModelPresentationTests: XCTestCase {
         // The `sonnet` default stops at high; this 5.6 offers low and xhigh only.
         let c = newerCatalog(sonnetEfforts: ["low", "xhigh"])
         let reportedOnly = state(reported: ReportedModelWire(model: "claude-sonnet-5-6", family: "sonnet"), running: true)
-        for s in [running("claude-sonnet-5-6"), state(recorded: recorded("claude-sonnet-5-6")), reportedOnly] {
+        let aliasRunningIt = state(recorded: recorded("sonnet"),
+                                   reported: ReportedModelWire(model: "claude-sonnet-5-6", family: "sonnet"), running: true)
+        for s in [running("claude-sonnet-5-6"), state(recorded: recorded("claude-sonnet-5-6")), reportedOnly,
+                  aliasRunningIt] {
             let rows = effortRows(s, c)
             XCTAssertEqual(rows.map(\.value), ["default", "low", "medium", "high", "xhigh", "max"])
             XCTAssertEqual(rows.map(\.isEnabled), [true, true, false, false, true, false])
