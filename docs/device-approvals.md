@@ -10,7 +10,8 @@ signing are slice 1c. The operator-facing parts of Act (grant, accept, activity)
 [README](../README.md#act-tier-letting-a-phone-send-to-sessions-grant-only) and [device-activity.md](device-activity.md).
 
 Answering a decision a session asked (`nostromo.ask_decision`) from a device is the sibling feature, with its own
-switch: see [device-decisions.md](device-decisions.md).
+switch: see [device-decisions.md](device-decisions.md). Starting Perri's review and answering her decisions from a
+device is another, also with its own switch: see [perri-from-devices.md](perri-from-devices.md).
 
 ## The rule
 
