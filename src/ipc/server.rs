@@ -591,6 +591,11 @@ impl Server {
         self.hub.decisions()
     }
 
+    /// The Mac's "Perri from devices" switch (off until configured).
+    pub fn device_perri(&self) -> &Arc<super::device_perri::DevicePerriSwitch> {
+        self.hub.perri()
+    }
+
     /// The client diagnostics ring (one per daemon, in memory).
     pub fn client_diag(&self) -> Arc<super::client_diag::ClientDiagStore> {
         Arc::clone(self.hub.client_diag())
@@ -690,6 +695,10 @@ impl Server {
         let relay = super::uplink::UplinkRelay::new(setup.uplink.device_admin);
         relay.use_approvals_switch(Arc::clone(self.hub.approvals()));
         relay.use_decisions_switch(Arc::clone(self.hub.decisions()));
+        relay.use_perri_switch(Arc::clone(self.hub.perri()));
+        if let Some(runner) = session_mgr.lock().unwrap().perri_run() {
+            relay.use_perri_runner(runner);
+        }
         // Every satellite takes acceptances: a work one only ever acts on a
         // decide (`act::executor`), but a device must be accepted on it first.
         {
@@ -1575,6 +1584,7 @@ where
         if !trust.is_network() {
             features.push(FEATURE_DEVICE_APPROVALS.to_string());
             features.push(super::protocol::FEATURE_DEVICE_DECISIONS.to_string());
+            features.push(super::protocol::FEATURE_DEVICE_PERRI.to_string());
             // Perri's review decisions, when this daemon holds them.
             if session_mgr.lock().unwrap().perri_decisions().is_some() {
                 features.push(super::protocol::FEATURE_PERRI_DECISIONS.to_string());
@@ -2696,6 +2706,7 @@ where
                             | ClientMsg::FocusDeviceSendSet { operator_nonce: sent, .. }
                             | ClientMsg::DeviceApprovalsSet { operator_nonce: sent, .. }
                             | ClientMsg::DeviceDecisionsSet { operator_nonce: sent, .. }
+                            | ClientMsg::DevicePerriSet { operator_nonce: sent, .. }
                             | ClientMsg::PerriDecisionAnswer { operator_nonce: sent, .. }
                             | ClientMsg::PerriRunStart { operator_nonce: sent, .. }
                             | ClientMsg::DeviceSharingGet { operator_nonce: sent }
@@ -2792,6 +2803,18 @@ where
                             &session_mgr,
                             &decisions,
                             &broadcast_tx,
+                            &conn_key,
+                            &targeted_tx,
+                        ) {
+                            let _ = targeted_tx.send(reply);
+                            continue;
+                        }
+                        if let Some(reply) = perri_switch_reply(
+                            &msg,
+                            trust,
+                            answer_check.clone(),
+                            &hub,
+                            &session_mgr,
                             &conn_key,
                             &targeted_tx,
                         ) {
@@ -5872,6 +5895,8 @@ fn handle_client_msg(
         | ClientMsg::DeviceApprovalsGet { .. }
         | ClientMsg::DeviceDecisionsSet { .. }
         | ClientMsg::DeviceDecisionsGet { .. }
+        | ClientMsg::DevicePerriSet { .. }
+        | ClientMsg::DevicePerriGet { .. }
         | ClientMsg::PerriDecisionsGet { .. }
         | ClientMsg::PerriDecisionAnswer { .. }
         | ClientMsg::PerriRunStart { .. }
@@ -5906,6 +5931,9 @@ fn handle_client_msg(
         | ClientMsg::DeviceActApprove { .. }
         | ClientMsg::DeviceActDecide { .. }
         | ClientMsg::DeviceActPerriQueue { .. }
+        | ClientMsg::DeviceActPerriStart { .. }
+        | ClientMsg::DeviceActPerriDecide { .. }
+        | ClientMsg::PerriReviewRead { .. }
         | ClientMsg::DeviceActPairWatch { .. }
         | ClientMsg::DeviceActStatus { .. } => {
             warn!(?trust, "a device action from a local or routed peer was refused");
@@ -7054,6 +7082,67 @@ fn decisions_switch_reply(
         for frame in restamped {
             let _ = broadcast_tx.send(frame);
         }
+    }
+    switch.follow(conn_key, tx);
+    Some(switch.state(Some(request_id.clone()), None))
+}
+
+/// The answer to `DevicePerriGet` / `DevicePerriSet`, or `None` for any other
+/// message: [`approvals_switch_reply`] for the "Perri from devices" switch. A
+/// change is audited (`device_perri_switched`) and announced to the
+/// operator-app connections that follow the switch; a satellite's projection
+/// publisher sees it through the switch's own watch.
+fn perri_switch_reply(
+    msg: &ClientMsg,
+    trust: PeerTrust,
+    answer_check: Option<Result<(), String>>,
+    hub: &HubSlot,
+    session_mgr: &Arc<Mutex<SessionManager>>,
+    conn_key: &str,
+    tx: &mpsc::UnboundedSender<ServerMsg>,
+) -> Option<ServerMsg> {
+    use super::protocol::DevicePerriError;
+    let (request_id, set) = match msg {
+        ClientMsg::DevicePerriGet { request_id } => (request_id, None),
+        ClientMsg::DevicePerriSet {
+            request_id,
+            enabled,
+            ..
+        } => (request_id, Some(*enabled)),
+        _ => return None,
+    };
+    if trust.is_network() {
+        return None;
+    }
+    let switch = hub.perri();
+    let verified =
+        trust == PeerTrust::OperatorApp && (set.is_none() || matches!(answer_check, Some(Ok(()))));
+    if !verified {
+        warn!(
+            ?trust,
+            "a Perri-from-devices switch verb was refused: not the verified operator app"
+        );
+        return Some(switch.state(
+            Some(request_id.clone()),
+            Some(DevicePerriError::NotOperatorApp),
+        ));
+    }
+    let Some(enabled) = set else {
+        switch.follow(conn_key, tx);
+        return Some(switch.state(Some(request_id.clone()), None));
+    };
+    let was = switch.enabled();
+    if let Err(e) = switch.set(enabled) {
+        warn!("the Perri-from-devices switch could not be saved: nothing applied");
+        switch.follow(conn_key, tx);
+        return Some(switch.state(Some(request_id.clone()), Some(e)));
+    }
+    if was != enabled {
+        info!(enabled, "Perri from devices switched by the operator app");
+        if let Some(broker) = session_mgr.lock().unwrap().approvals() {
+            broker.record_device_perri_switched(enabled, "operator_app");
+        }
+        switch.announce();
     }
     switch.follow(conn_key, tx);
     Some(switch.state(Some(request_id.clone()), None))
@@ -8334,6 +8423,9 @@ fn retain_key(msg: &ServerMsg) -> Option<String> {
         }
         ServerMsg::TrackerSummary { tag, host, .. } => return tagged("tracker", host, Some(tag)),
         ServerMsg::FocusRegistryUpdated { host, .. } => return tagged("focuses", host, None),
+        ServerMsg::PerriDeviceState { host, .. } => {
+            return tagged(PERRI_DEVICE_RETAIN_KIND, host, None)
+        }
         _ => {}
     }
     match msg {
@@ -8526,12 +8618,20 @@ fn approval_zero(host: &str, tag: String) -> ServerMsg {
 /// a link drop is not an answer, and the push engine, which reads the same
 /// channel, must not see a count go to zero (it would withdraw the alert and
 /// alert again on reconnect).
+/// The retained kind of a host's `perri_device_state`.
+const PERRI_DEVICE_RETAIN_KIND: &str = "perri_device";
+
+/// Forget what `host` published, when it goes away. Its last
+/// `perri_device_state` is kept: a device still shows its last cards, marked
+/// not current by the `hosts` frame (the host is away), and a review that was
+/// running when the Mac went to sleep reads as such.
 pub(super) fn purge_host_retained(retained: &RetainedCache, host: &str) {
     let prefix = format!("host:{host}:");
+    let keep = format!("host:{host}:{PERRI_DEVICE_RETAIN_KIND}:");
     retained
         .lock()
         .unwrap()
-        .retain(|key, _| !key.starts_with(&prefix));
+        .retain(|key, _| !key.starts_with(&prefix) || key == &keep);
 }
 
 /// Retained frames kept for one satellite.

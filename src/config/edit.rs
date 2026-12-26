@@ -97,6 +97,20 @@ pub fn set_decisions_from_devices(config_path: &Path, enabled: bool) -> Result<(
     })
 }
 
+/// Set `[devices] perri_from_devices`, leaving every other key as it is. Same
+/// rules as [`set_decisions_from_devices`].
+pub fn set_perri_from_devices(config_path: &Path, enabled: bool) -> Result<()> {
+    edit_locked(config_path, |doc| {
+        let item = doc
+            .as_table_mut()
+            .entry("devices")
+            .or_insert_with(|| Item::Table(Table::new()));
+        let table = item.as_table_mut().context("[devices] is not a table")?;
+        table["perri_from_devices"] = value(enabled);
+        Ok(())
+    })
+}
+
 /// Set `[device_sharing] share_sessions_with_devices` and
 /// `also_share_remote_shell_sessions`, leaving every other key (and the third
 /// sharing key) as it is. Same rules as [`set_keep_awake_enabled`].

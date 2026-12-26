@@ -474,7 +474,9 @@ fn cache_key(msg: &ServerMsg) -> Option<String> {
     let v = serde_json::to_value(msg).ok()?;
     let ty = v.get("type")?.as_str()?;
     match ty {
-        "mother_jobs" | "mother_statusline" | "focus_registry_updated" => Some(ty.to_string()),
+        "mother_jobs" | "mother_statusline" | "focus_registry_updated" | "perri_device_state" => {
+            Some(ty.to_string())
+        }
         // An open decision is retained by request id (until it resolves), so a
         // reconnect sends it again and a change of what may be said of it is
         // judged against the frame as the daemon broadcast it.
@@ -1258,6 +1260,11 @@ pub struct UplinkRelay {
     approvals: Mutex<Arc<super::device_approvals::DeviceApprovalsSwitch>>,
     /// The "Decisions from devices" switch (off until the daemon configures it).
     decisions: Mutex<Arc<super::device_decisions::DeviceDecisionsSwitch>>,
+    /// The "Perri from devices" switch (off until the daemon configures it).
+    perri: Mutex<Arc<super::device_perri::DevicePerriSwitch>>,
+    /// Perri's headless run (and through it her decisions), when this Mac has
+    /// Perri wired.
+    perri_runner: std::sync::OnceLock<Arc<crate::perri_run::PerriRunner>>,
     /// What the uplink publishes under, for the operator's sharing state.
     facts: std::sync::OnceLock<UplinkFacts>,
     /// Which approval cards each device's attach holds, and since when (see
@@ -1480,6 +1487,8 @@ impl UplinkRelay {
             executor: std::sync::OnceLock::new(),
             approvals: Mutex::new(Arc::default()),
             decisions: Mutex::new(Arc::default()),
+            perri: Mutex::new(Arc::default()),
+            perri_runner: std::sync::OnceLock::new(),
             offers: Mutex::new(HashMap::new()),
             attach_seq: std::sync::atomic::AtomicU64::new(0),
             cards_withheld: std::sync::atomic::AtomicU64::new(0),
@@ -1686,6 +1695,31 @@ impl UplinkRelay {
     /// Is the "Decisions from devices" switch on?
     pub fn decisions_enabled(&self) -> bool {
         self.decisions.lock().unwrap().enabled()
+    }
+
+    /// Use the daemon's own "Perri from devices" switch.
+    pub fn use_perri_switch(&self, switch: Arc<super::device_perri::DevicePerriSwitch>) {
+        *self.perri.lock().unwrap() = switch;
+    }
+
+    /// The "Perri from devices" switch.
+    pub fn perri_switch(&self) -> Arc<super::device_perri::DevicePerriSwitch> {
+        Arc::clone(&self.perri.lock().unwrap())
+    }
+
+    /// Is the "Perri from devices" switch on?
+    pub fn perri_switch_enabled(&self) -> bool {
+        self.perri.lock().unwrap().enabled()
+    }
+
+    /// Use this Mac's Perri run (once, at start-up).
+    pub fn use_perri_runner(&self, runner: Arc<crate::perri_run::PerriRunner>) {
+        let _ = self.perri_runner.set(runner);
+    }
+
+    /// This Mac's Perri run, when Perri is wired here.
+    pub fn perri_runner(&self) -> Option<Arc<crate::perri_run::PerriRunner>> {
+        self.perri_runner.get().cloned()
     }
 
     /// Give a `personal` satellite its acceptance store. A `work` satellite
@@ -2893,6 +2927,13 @@ fn spawn_with_clock(env: Env, clock: Clock) {
         Arc::clone(&shared),
         env.sensitive.subscribe_changes(),
         env.dispatch.clone(),
+    ));
+    // Perri's device projection: broadcast here, shaped and retained by the
+    // filter above like every other state frame (a personal host's only).
+    tokio::spawn(perri_device::publisher_task(
+        Arc::clone(&env.relay),
+        env.tx.clone(),
+        env.sensitive.clone(),
     ));
     tokio::spawn(approval_recheck_task(
         Arc::clone(&shared),
@@ -4193,6 +4234,37 @@ impl ActTarget for SatelliteTarget {
     ) -> anyhow::Result<StopResult> {
         self.dispatch.act_stop(tag, device_name, turn_id)
     }
+
+    fn perri_gate(&self, device_id: &str) -> crate::ipc::act::perri::PerriGate {
+        self.relay
+            .upgrade()
+            .map_or(crate::ipc::act::perri::PerriGate::NotPersonal, |r| {
+                device_perri_gate(&r, device_id)
+            })
+    }
+
+    fn perri_start(&self, device_name: &str) -> crate::ipc::act::perri::PerriStartResult {
+        self.relay
+            .upgrade()
+            .map_or(crate::ipc::act::perri::PerriStartResult::Unavailable, |r| {
+                perri_device::start(&r, device_name)
+            })
+    }
+
+    fn perri_decide(
+        &self,
+        req: &crate::data::perri_decisions::DeviceAnswer<'_>,
+    ) -> crate::data::perri_decisions::DeviceAnswerResult {
+        self.relay.upgrade().map_or(
+            crate::data::perri_decisions::DeviceAnswerResult::SaveFailed,
+            |r| perri_device::decide(&r, req),
+        )
+    }
+
+    fn perri_focus_label(&self, decision_id: &str) -> Option<String> {
+        let relay = self.relay.upgrade()?;
+        perri_device::focus_label(&relay, decision_id)
+    }
 }
 
 /// One warning per kind of unexpected frame per hour.
@@ -4345,6 +4417,16 @@ fn handle_request_from(
     device_id: Option<String>,
     replay_end: bool,
 ) {
+    // A drafted review's text, for the one Act device the primary named: its
+    // own gate and its own targeted reply (never a routed peer).
+    if let ClientMsg::PerriReviewRead { decision_id, .. } = &msg {
+        if !personal || id.is_empty() || id.len() > MAX_ROUTED_ID {
+            note_dropped("a review read this satellite does not answer");
+            return;
+        }
+        perri_device::answer_review_read(env, out, id, decision_id, device_id.as_deref());
+        return;
+    }
     // Only a `personal` satellite answers, and only the six read verbs. A
     // `DecisionAnswer`, `ApprovalAnswer`, `MotherResume`, ... is never run.
     if !personal || !is_routable_read(&msg) {
@@ -5150,6 +5232,10 @@ fn after(msg: &ServerMsg, delivery: Delivery) -> AfterDelivery {
         (Delivery::Withheld, _) => AfterDelivery::Done,
     }
 }
+
+#[path = "uplink_perri.rs"]
+mod perri_device;
+pub(crate) use perri_device::device_perri_gate;
 
 #[cfg(test)]
 #[path = "uplink_push_facts_tests.rs"]

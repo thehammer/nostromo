@@ -217,7 +217,9 @@ pub fn server_msg_host(msg: &ServerMsg) -> Option<Option<&str>> {
         | ServerMsg::VisualUnavailable { host, .. }
         | ServerMsg::DecisionResolved { host, .. }
         | ServerMsg::ApprovalPending { host, .. }
-        | ServerMsg::TrackerSummary { host, .. } => host.as_deref(),
+        | ServerMsg::TrackerSummary { host, .. }
+        | ServerMsg::PerriDeviceState { host, .. }
+        | ServerMsg::PerriReviewText { host, .. } => host.as_deref(),
         ServerMsg::MotherStatusline(status) => status.host.as_deref(),
         ServerMsg::Activity(event) => event.host.as_deref(),
         _ => return None,
@@ -417,6 +419,11 @@ pub fn server_msg_tag(msg: &ServerMsg) -> MsgTag<'_> {
         | ServerMsg::PerriDecisionAnswerResult { .. }
         | ServerMsg::PerriRunStartResult { .. }
         | ServerMsg::PerriRunState { .. }
+        | ServerMsg::DevicePerriState { .. }
+        // Perri's device projection and a drafted review's text name no focus:
+        // the satellite withholds both when its `perri` tag is sensitive.
+        | ServerMsg::PerriDeviceState { .. }
+        | ServerMsg::PerriReviewText { .. }
         | ServerMsg::DeviceSharingResult { .. }
         | ServerMsg::DeviceSharingState { .. }
         | ServerMsg::Hosts { .. }
@@ -488,6 +495,7 @@ fn never_from_satellite(msg: &ServerMsg) -> bool {
             | ServerClass::Admin
             | ServerClass::SatelliteControl
             | ServerClass::ActCard(_)
+            | ServerClass::ActText
     ) {
         return true;
     }
@@ -1465,7 +1473,7 @@ impl Router {
                         device_id: device_id.map(String::from),
                         replay_end,
                         visual: None,
-                perri_decision: None,
+                        perri_decision: None,
                     },
                 );
                 id

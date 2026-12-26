@@ -61,7 +61,6 @@ use super::decide::{DecisionsGate, DeviceDecide, DeviceDecideResult};
 use super::images::{self, CheckedImage};
 use super::perri::{PerriGate, PerriStartResult};
 use super::perri_queue::{actor_label, closed_op, queue_op, refusal_of, validate_content};
-use crate::data::perri_decisions::{Answer, DeviceAnswer, DeviceAnswerResult};
 use super::proof::{self, PublicKey};
 use super::rules::{check_fresh_for, check_text, Action, DeviceLimits};
 use super::{
@@ -73,6 +72,7 @@ use crate::approvals::broker::{
 };
 use crate::approvals::device::ApprovalsGate;
 use crate::approvals::wire::QuestionAnswer;
+use crate::data::perri_decisions::{Answer, DeviceAnswer, DeviceAnswerResult as PerriAnswerResult};
 use crate::ipc::chat_safe::{self, QUESTION_TEXT_CAP};
 use crate::ipc::client_build::ClientBuild;
 use crate::ipc::devices::{DeviceKind, Egress};
@@ -211,9 +211,9 @@ pub trait ActTarget: Send + Sync {
     }
     /// The decision store's verdict on a device's signed answer
     /// (`Engine::answer_from_device`), and the post when it won.
-    fn perri_decide(&self, req: &DeviceAnswer<'_>) -> DeviceAnswerResult {
+    fn perri_decide(&self, req: &DeviceAnswer<'_>) -> PerriAnswerResult {
         let _ = req;
-        DeviceAnswerResult::NotOpen
+        PerriAnswerResult::NotOpen
     }
     /// A Device activity label for decision `decision_id` (`"<repo> #<n>"` or
     /// `"<k> <batch words>"`), if it is known here.
@@ -961,7 +961,7 @@ impl ActExecutor {
         });
         let refused = |reason| self.settle(device_id, action_id, ActState::Refused, Some(reason));
         match result {
-            DeviceAnswerResult::Accepted => self.settle_with(
+            PerriAnswerResult::Accepted => self.settle_with(
                 device_id,
                 action_id,
                 ActState::Answered,
@@ -969,7 +969,7 @@ impl ActExecutor {
                 Some(name.to_string()),
                 Some(d.answer.as_str().to_string()),
             ),
-            DeviceAnswerResult::AnsweredElsewhere { by, answer } => self.settle_with(
+            PerriAnswerResult::AnsweredElsewhere { by, answer } => self.settle_with(
                 device_id,
                 action_id,
                 ActState::AnsweredElsewhere,
@@ -977,12 +977,12 @@ impl ActExecutor {
                 Some(by.name),
                 Some(answer.as_str().to_string()),
             ),
-            DeviceAnswerResult::NotOpen => refused(ActRefusal::NotOpen),
-            DeviceAnswerResult::Stale => refused(ActRefusal::DecisionStale),
-            DeviceAnswerResult::ClockSkew => refused(ActRefusal::ClockSkew),
-            DeviceAnswerResult::Changed => refused(ActRefusal::DecisionChanged),
-            DeviceAnswerResult::NotAnswerable => refused(ActRefusal::NotAnswerable),
-            DeviceAnswerResult::SaveFailed => refused(ActRefusal::PerriUnavailable),
+            PerriAnswerResult::NotOpen => refused(ActRefusal::NotOpen),
+            PerriAnswerResult::Stale => refused(ActRefusal::DecisionStale),
+            PerriAnswerResult::ClockSkew => refused(ActRefusal::ClockSkew),
+            PerriAnswerResult::Changed => refused(ActRefusal::DecisionChanged),
+            PerriAnswerResult::NotAnswerable => refused(ActRefusal::NotAnswerable),
+            PerriAnswerResult::SaveFailed => refused(ActRefusal::PerriUnavailable),
         }
     }
 
@@ -1567,7 +1567,10 @@ impl ActExecutor {
         }
         // The kind of the line says what the action was: that is what tells a
         // restart this line is its last word (see `reload`).
-        let kept_kind = match (approve.map(|a| a.answer), perri.as_ref().and_then(|p| p.line)) {
+        let kept_kind = match (
+            approve.map(|a| a.answer),
+            perri.as_ref().and_then(|p| p.line),
+        ) {
             (Some(DeviceApproveAnswer::Deny), _) => ActivityKind::DeniedRequest,
             (Some(_), _) => ActivityKind::ApprovedRequest,
             (None, Some(line)) => line,

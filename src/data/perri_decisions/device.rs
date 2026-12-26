@@ -24,8 +24,8 @@ use sha2::{Digest, Sha256};
 
 use super::{
     answers_offered, review_for, Answer, AnsweredByKind, AutoSkip, BatchLabel, DecisionKind,
-    DecisionState, NotPosted, PerriDecision, Recommendation, ReviewDraft, ReviewEvent,
-    StaleReason, MAX_AUTHOR, MAX_REASONING, MAX_TITLE,
+    DecisionState, NotPosted, PerriDecision, Recommendation, ReviewDraft, ReviewEvent, StaleReason,
+    MAX_AUTHOR, MAX_REASONING, MAX_TITLE,
 };
 use crate::data::authored_prs::verdicts::plain_text;
 use crate::data::perri_queue::CiState;
@@ -301,8 +301,7 @@ fn has_text(d: &ReviewDraft) -> bool {
 fn draft_is_secret(d: &ReviewDraft) -> bool {
     let changes = |s: &str| crate::ipc::chat_safe::redact_text(s) != s;
     changes(&d.body)
-        || d
-            .comments
+        || d.comments
             .iter()
             .any(|c| changes(&c.body) || changes(&c.path))
 }
@@ -334,7 +333,10 @@ pub fn device_answers(d: &PerriDecision, proj: &Projection<'_>) -> Vec<Answer> {
     }
     let offered = answers_offered(d);
     if proj.any_protected(d) {
-        return offered.into_iter().filter(|a| *a == Answer::Leave).collect();
+        return offered
+            .into_iter()
+            .filter(|a| *a == Answer::Leave)
+            .collect();
     }
     let withheld = text_withheld(d, proj).is_some();
     offered
@@ -544,9 +546,10 @@ pub fn device_cards(
 /// the frame is small enough; open and posting cards are kept.
 pub fn fit_cards(cards: &mut Vec<PerriDecisionCard>, fits: impl Fn(&[PerriDecisionCard]) -> bool) {
     while !fits(cards) {
-        match cards.iter().rposition(|c| {
-            !matches!(c.state, DecisionState::Open | DecisionState::Posting)
-        }) {
+        match cards
+            .iter()
+            .rposition(|c| !matches!(c.state, DecisionState::Open | DecisionState::Posting))
+        {
             Some(i) => {
                 cards.remove(i);
             }

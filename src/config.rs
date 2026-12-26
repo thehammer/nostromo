@@ -529,6 +529,13 @@ pub struct DevicesConfig {
     /// daemon runs.
     #[serde(deserialize_with = "lenient_false")]
     pub decisions_from_devices: bool,
+    /// `perri_from_devices`: an accepted Act iPhone or iPad may start Perri's
+    /// review on this Mac and answer her decisions (her reviews post to GitHub
+    /// as you). Off unless it is exactly `true`; any other value warns and
+    /// stays off. The Mac app's switch, by a person's click on this Mac, is the
+    /// only live way to change it (`docs/perri-from-devices.md`).
+    #[serde(deserialize_with = "lenient_false")]
+    pub perri_from_devices: bool,
     /// `require_tls`: refuse plaintext connections from the network with HTTP
     /// 426 (loopback is exempt). `false` or absent is off; `true` is on; any
     /// other value is **on** with a startup error (a security switch fails

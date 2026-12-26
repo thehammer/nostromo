@@ -2494,6 +2494,8 @@ fn the_device_activity_vocabulary_matches_the_committed_file() {
             ActState::Answered => "answered",
             ActState::AnsweredElsewhere => "answered_elsewhere",
             ActState::Lost => "lost",
+            ActState::RunStarted => "run_started",
+            ActState::RunInProgress => "run_in_progress",
             ActState::Unknown => "unknown",
         }
     }
@@ -2508,6 +2510,8 @@ fn the_device_activity_vocabulary_matches_the_committed_file() {
         ActState::Answered,
         ActState::AnsweredElsewhere,
         ActState::Lost,
+        ActState::RunStarted,
+        ActState::RunInProgress,
         ActState::Unknown,
     ];
     let refusals = [
@@ -2541,6 +2545,10 @@ fn the_device_activity_vocabulary_matches_the_committed_file() {
         ActRefusal::PerriOff,
         ActRefusal::NotFound,
         ActRefusal::NoEffectOnChecks,
+        ActRefusal::PerriUnavailable,
+        ActRefusal::DecisionChanged,
+        ActRefusal::DecisionStale,
+        ActRefusal::NotOpen,
         ActRefusal::Unknown,
     ];
     // The names the daemon writes are serde's, not the ones above: check they agree.
@@ -2561,6 +2569,10 @@ fn the_device_activity_vocabulary_matches_the_committed_file() {
         nostromo::ipc::act::ActivityKind::Status,
         nostromo::ipc::act::ActivityKind::AddedWatch,
         nostromo::ipc::act::ActivityKind::ChangedReviewQueue,
+        nostromo::ipc::act::ActivityKind::StartedReview,
+        nostromo::ipc::act::ActivityKind::ApprovedPr,
+        nostromo::ipc::act::ActivityKind::RequestedChanges,
+        nostromo::ipc::act::ActivityKind::LeftReview,
     ]
     .iter()
     .map(|k| serde_json::to_value(k).unwrap())

@@ -123,7 +123,10 @@ pub enum DeviceAnswerResult {
     /// The answer won: `leave` is done, a posting answer is `posting`.
     Accepted,
     /// Someone answered first.
-    AnsweredElsewhere { by: AnsweredBy, answer: Answer },
+    AnsweredElsewhere {
+        by: AnsweredBy,
+        answer: Answer,
+    },
     /// No such decision, or it is not open (left, ended without an answer).
     NotOpen,
     /// The PR moved or left the queue.
@@ -544,7 +547,11 @@ impl DecisionStore {
                     }
                 }
                 let offered = u64::try_from(d.offered_at_ms).unwrap_or(0);
-                if req.signed_at_ms.saturating_add(DEVICE_SIGNED_BEFORE_OFFER_MS) < offered {
+                if req
+                    .signed_at_ms
+                    .saturating_add(DEVICE_SIGNED_BEFORE_OFFER_MS)
+                    < offered
+                {
                     return Err(DeviceAnswerResult::ClockSkew);
                 }
                 let card = device_card(d, proj);

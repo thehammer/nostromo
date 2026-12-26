@@ -47,6 +47,8 @@ pub struct HubCell {
     approvals: Arc<super::device_approvals::DeviceApprovalsSwitch>,
     /// The Mac's "Decisions from devices" switch (off until configured on).
     decisions: Arc<super::device_decisions::DeviceDecisionsSwitch>,
+    /// The Mac's "Perri from devices" switch (off until configured on).
+    perri: Arc<super::device_perri::DevicePerriSwitch>,
     /// The Mac app's device-sharing verbs and state (see `sharing_hub`).
     sharing: OnceLock<Arc<super::sharing_hub::SharingHub>>,
     /// Phones' and iPads' performance snapshots: in memory, one per daemon.
@@ -71,6 +73,11 @@ impl HubCell {
     /// The "Decisions from devices" switch.
     pub fn decisions(&self) -> &Arc<super::device_decisions::DeviceDecisionsSwitch> {
         &self.decisions
+    }
+
+    /// The "Perri from devices" switch.
+    pub fn perri(&self) -> &Arc<super::device_perri::DevicePerriSwitch> {
+        &self.perri
     }
 
     pub fn sharing(&self) -> Option<&Arc<super::sharing_hub::SharingHub>> {
@@ -1977,6 +1984,8 @@ impl DeviceHub {
         decision_id: &str,
         reply: &mpsc::UnboundedSender<ServerMsg>,
     ) {
+        use super::act::primary::ActHub;
+        use super::protocol::HostUnavailableReason;
         use crate::data::perri_decisions::device::ReviewWithheld;
         use crate::ipc::router::perri_review_withheld as withheld;
         let now = Instant::now();

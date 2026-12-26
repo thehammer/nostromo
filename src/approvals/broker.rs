@@ -1983,6 +1983,17 @@ impl ApprovalBroker {
         ));
     }
 
+    /// Record a change of the "Perri from devices" switch.
+    pub fn record_device_perri_switched(&self, enabled: bool, by: &str) {
+        self.inner.append(Entry::new(
+            Event::DevicePerriSwitched {
+                enabled,
+                by: by.to_owned(),
+            },
+            Utc::now(),
+        ));
+    }
+
     /// Record a change of the "Approvals from devices" switch.
     pub fn record_device_approvals_switched(&self, enabled: bool, by: &str) {
         self.inner.append(Entry::new(

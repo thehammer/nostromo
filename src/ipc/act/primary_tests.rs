@@ -428,7 +428,9 @@ impl Draft {
             ActKind::Answer => "answer",
             ActKind::Approve => "approve",
             ActKind::Decide => "decide",
-            ActKind::PerriQueue => unreachable!("a perri_queue is drafted in its own tests"),
+            ActKind::PerriQueue | ActKind::PerriStart | ActKind::PerriDecide => {
+                unreachable!("the Perri verbs are drafted in their own tests")
+            }
         };
         let bytes = canonical(
             kind,
@@ -496,7 +498,9 @@ impl Draft {
                     proof,
                 }
             }
-            ActKind::PerriQueue => unreachable!("a perri_queue is drafted in its own tests"),
+            ActKind::PerriQueue | ActKind::PerriStart | ActKind::PerriDecide => {
+                unreachable!("the Perri verbs are drafted in their own tests")
+            }
         }
     }
 }
@@ -2800,7 +2804,6 @@ mod primary_decide_tests {
             registry: Arc::clone(&registry),
             gate: Arc::new(move |_tag: &str| *g.lock().unwrap()),
             perri_queue: None,
-            perri_decide: None,
         });
         Local {
             r,

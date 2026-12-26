@@ -13,7 +13,9 @@ use std::time::Instant;
 use super::images::{
     images_body, CheckedImage, DeviceActImage, IMAGE_BYTES_PER_HOUR, IMAGE_BYTES_PER_MINUTE,
 };
-use super::perri::{perri_decide_body, perri_decide_shape_ok, PerriDecideBody, PERRI_START_BODY, PERRI_TAG};
+use super::perri::{
+    perri_decide_body, perri_decide_shape_ok, PerriDecideBody, PERRI_START_BODY, PERRI_TAG,
+};
 use super::perri_queue::{perri_queue_body, shape_ok, PerriQueueBody, PERRI_QUEUE_TAG};
 use super::proof::{self, PublicKey};
 use super::{ActKind, ActProof, ActRefusal};
