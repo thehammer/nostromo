@@ -18,15 +18,20 @@
 mod fakes;
 use fakes::*;
 
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
 use nostromo::data::perri_decisions::post::mac;
 use nostromo::data::perri_decisions::{Answer, AnswerResult, Recommendation};
+use nostromo::data::perri_queue::PrQueueSnapshot;
+use nostromo::data::work::picks::transcript_dir_for;
+use nostromo::ipc::stream_json::SessionState;
 use nostromo::perri_run::{
-    perri_run_restrictions, PerriRunConfig, ProposeGate, RunFailure, RunFile, RunRecord, RunState,
-    SessionSignal, StartOutcome, StopDetail, MAX_RUN_PRS, PERRI_RUN_PROMPT, PERRI_RUN_TAG,
+    perri_run_restrictions, signal_after_lag, PerriRunConfig, ProposeGate, RunFailure, RunFile,
+    RunRecord, RunState, SessionSignal, StartOutcome, StopDetail, MAX_RUN_PRS, PERRI_RUN_PROMPT,
+    PERRI_RUN_TAG,
 };
 use tokio::sync::Notify;
 
@@ -119,7 +124,19 @@ async fn a_start_is_queued_during_the_preflight_then_running_with_one_session_se
     assert_eq!(s.tag, PERRI_RUN_TAG);
     assert_eq!(s.agent, "perri");
     assert_eq!(s.view, "Perri run");
-    assert_eq!(s.restrictions, perri_run_restrictions(&w.config));
+    // The run's own configuration, plus a path-scoped read of its scratch
+    // directory (and nothing broader).
+    let own_read = format!("Read(/{}/**)", s.cwd.display());
+    let mut restrictions = s.restrictions.clone();
+    assert!(
+        restrictions.allowed_tools.contains(&own_read),
+        "{own_read} is pre-approved: {:?}",
+        restrictions.allowed_tools
+    );
+    restrictions
+        .allowed_tools
+        .retain(|t| !t.starts_with("Read(//"));
+    assert_eq!(restrictions, perri_run_restrictions(&w.config, &[]));
     let name = s.cwd.file_name().unwrap().to_string_lossy().into_owned();
     assert!(name.starts_with("nostromo-perri-run-"), "{name}");
     assert!(s.cwd.is_dir(), "the scratch directory exists while running");
@@ -963,5 +980,391 @@ async fn every_run_is_sent_the_same_fixed_prompt_byte_for_byte() {
     for (tag, text) in &sends {
         assert_eq!(tag, PERRI_RUN_TAG);
         assert_eq!(text.as_bytes(), PERRI_RUN_PROMPT.as_bytes());
+    }
+}
+
+// ── a daemon restart leaves nothing behind ───────────────────────────────────
+
+const CRASHED_ID: &str = "r1";
+
+fn scratch_name(run_id: &str) -> String {
+    format!("nostromo-perri-run-{run_id}")
+}
+
+/// What a session that was running when the daemon died leaves: its scratch
+/// directory (with a file in it) and the transcript directory `claude` keeps
+/// for that working directory (with a transcript naming it). `root` is a
+/// world's temp dir.
+fn plant_run_leftovers(root: &Path, run_id: &str) {
+    let scratch_root = root.join("scratch").canonicalize().unwrap();
+    let projects = root.join("projects");
+    let scratch = scratch_root.join(scratch_name(run_id));
+    std::fs::create_dir_all(scratch.join("wt")).unwrap();
+    std::fs::write(scratch.join("wt").join("notes.txt"), "third-party text").unwrap();
+    let transcripts = transcript_dir_for(&projects, &scratch);
+    std::fs::create_dir_all(&transcripts).unwrap();
+    std::fs::write(
+        transcripts.join("session.jsonl"),
+        format!("{{\"cwd\":\"{}\"}}\n", scratch.display()),
+    )
+    .unwrap();
+}
+
+/// A run's scratch directory and transcript directory, where `plant_run_leftovers` puts them.
+fn leftover_paths(w: &World, run_id: &str) -> (PathBuf, PathBuf) {
+    let scratch = w
+        .scratch_root()
+        .canonicalize()
+        .unwrap()
+        .join(scratch_name(run_id));
+    let transcripts = transcript_dir_for(&w.projects_dir(), &scratch);
+    (scratch, transcripts)
+}
+
+/// Another project's transcripts, which no run may touch.
+fn plant_unrelated_projects_entry(root: &Path) -> PathBuf {
+    let dir = root.join("projects").join("-home-op-code-sample-app");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("session.jsonl"),
+        "{\"cwd\":\"/home/op/code/sample-app\"}\n",
+    )
+    .unwrap();
+    dir
+}
+
+fn running_record(run_id: &str) -> RunRecord {
+    let mut record = RunRecord::queued(run_id.into(), by_mac(), 1_700_000_000_000);
+    record.run(1_700_000_001_000);
+    record
+}
+
+fn seeded(record: RunRecord) -> Option<RunFile> {
+    Some(RunFile {
+        current: Some(record),
+        history: vec![],
+    })
+}
+
+/// Give a restart's cleanup, if it runs in the background, time to finish.
+async fn settle() {
+    tokio::time::sleep(Duration::from_millis(300)).await;
+}
+
+#[tokio::test]
+async fn a_run_an_earlier_daemon_left_running_has_its_scratch_and_transcript_directories_deleted() {
+    let w = World::new(Setup {
+        seed_file: seeded(running_record(CRASHED_ID)),
+        before_open: Some(Box::new(|root: &Path| {
+            plant_run_leftovers(root, CRASHED_ID);
+            plant_run_leftovers(root, "other");
+            plant_unrelated_projects_entry(root);
+        })),
+        ..Setup::default()
+    });
+    let (scratch, transcripts) = leftover_paths(&w, CRASHED_ID);
+    let (other_scratch, other_transcripts) = leftover_paths(&w, "other");
+
+    assert_eq!(status(&w), stopped(StopDetail::DaemonRestarted));
+    eventually("the crashed run's scratch directory to be deleted", || {
+        !scratch.exists()
+    })
+    .await;
+    eventually(
+        "the crashed run's transcript directory to be deleted",
+        || !transcripts.exists(),
+    )
+    .await;
+    settle().await;
+
+    assert!(
+        other_scratch.join("wt").join("notes.txt").is_file(),
+        "another run's scratch directory is untouched"
+    );
+    assert!(
+        other_transcripts.join("session.jsonl").is_file(),
+        "another run's transcripts are untouched"
+    );
+    assert!(
+        w.projects_dir()
+            .join("-home-op-code-sample-app")
+            .join("session.jsonl")
+            .is_file(),
+        "an unrelated project's transcripts are untouched"
+    );
+}
+
+#[tokio::test]
+async fn a_run_an_earlier_daemon_left_queued_has_its_leftovers_deleted_too() {
+    let w = World::new(Setup {
+        seed_file: seeded(RunRecord::queued(
+            CRASHED_ID.into(),
+            by_mac(),
+            1_700_000_000_000,
+        )),
+        before_open: Some(Box::new(|root: &Path| {
+            plant_run_leftovers(root, CRASHED_ID)
+        })),
+        ..Setup::default()
+    });
+    let (scratch, transcripts) = leftover_paths(&w, CRASHED_ID);
+
+    assert_eq!(status(&w), stopped(StopDetail::DaemonRestarted));
+    eventually("the scratch directory to be deleted", || !scratch.exists()).await;
+    eventually("the transcript directory to be deleted", || {
+        !transcripts.exists()
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_run_that_had_already_ended_leaves_a_same_named_scratch_directory_alone() {
+    let mut record = running_record(CRASHED_ID);
+    record.finish(1_700_000_002_000);
+    assert_eq!(record.state, RunState::Done, "precondition");
+    let w = World::new(Setup {
+        seed_file: seeded(record),
+        before_open: Some(Box::new(|root: &Path| {
+            plant_run_leftovers(root, CRASHED_ID)
+        })),
+        ..Setup::default()
+    });
+    let (scratch, transcripts) = leftover_paths(&w, CRASHED_ID);
+
+    settle().await;
+
+    assert_eq!(status(&w), DONE, "an ended run is not failed by a restart");
+    assert!(
+        scratch.join("wt").join("notes.txt").is_file(),
+        "only a run that was in flight is cleaned up after"
+    );
+    assert!(transcripts.join("session.jsonl").is_file());
+}
+
+#[tokio::test]
+async fn a_run_id_that_climbs_out_of_the_scratch_root_deletes_nothing_outside_it() {
+    let w = World::new(Setup {
+        seed_file: seeded(running_record("../escape")),
+        before_open: Some(Box::new(|root: &Path| {
+            // What a path made from that id could reach.
+            for decoy in [
+                root.join("escape"),
+                root.join("scratch").join("escape"),
+                root.join("projects").join("escape"),
+                root.join("state").join("escape"),
+            ] {
+                std::fs::create_dir_all(&decoy).unwrap();
+                std::fs::write(decoy.join("keep.txt"), "mine").unwrap();
+            }
+            plant_run_leftovers(root, "other");
+        })),
+        ..Setup::default()
+    });
+
+    settle().await;
+
+    assert_eq!(
+        status(&w),
+        stopped(StopDetail::DaemonRestarted),
+        "the run is still failed"
+    );
+    let root = w.dir.path();
+    for decoy in [
+        root.join("escape"),
+        root.join("scratch").join("escape"),
+        root.join("projects").join("escape"),
+        root.join("state").join("escape"),
+    ] {
+        assert!(
+            decoy.join("keep.txt").is_file(),
+            "{} was deleted",
+            decoy.display()
+        );
+    }
+    assert!(w.file_path().is_file(), "the run file is still there");
+    let (other_scratch, _) = leftover_paths(&w, "other");
+    assert!(other_scratch.join("wt").join("notes.txt").is_file());
+}
+
+// ── a session that ran out of budget ─────────────────────────────────────────
+
+#[tokio::test(start_paused = true)]
+async fn the_cli_reporting_the_spend_cap_reached_is_perri_stopped_spend_cap_whatever_it_cost() {
+    let w = World::new(Setup {
+        config: config(60, 25.0),
+        ..Setup::default()
+    });
+    start_ok(&w).await;
+    tokio::time::advance(Duration::from_secs(10)).await;
+
+    // The cost the CLI reports can be under the cap (it stops before the
+    // call that would pass it): the signal, not the number, says why.
+    w.host.signal(SessionSignal::BudgetExhausted);
+
+    ended(&w, stopped(StopDetail::SpendCap)).await;
+    assert!(w.host.stops().iter().any(|t| t == PERRI_RUN_TAG));
+    assert!(w.projects_entries().is_empty(), "transcripts left behind");
+    assert_eq!(file_status(&w), stopped(StopDetail::SpendCap));
+}
+
+// ── what counts as the session having started working ────────────────────────
+
+#[tokio::test(start_paused = true)]
+async fn a_session_that_ran_commands_and_is_gone_within_ninety_seconds_is_perri_stopped_session_died(
+) {
+    let w = World::new(Setup::default());
+    start_ok(&w).await;
+    w.denials.note_call();
+    tokio::time::advance(Duration::from_secs(30)).await;
+
+    w.host.signal(SessionSignal::Gone);
+
+    ended(&w, stopped(StopDetail::SessionDied)).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn commands_judged_before_the_run_started_do_not_count_as_this_run_working() {
+    let w = World::new(Setup::default());
+    // An earlier run's (or an interactive session's) activity.
+    w.denials.note_call();
+    w.denials.note_call();
+    start_ok(&w).await;
+    tokio::time::advance(Duration::from_secs(30)).await;
+
+    w.host.signal(SessionSignal::Gone);
+
+    ended(&w, failed(RunFailure::ClaudeUnavailable)).await;
+}
+
+// ── a queue that is not trustworthy is not reviewed ──────────────────────────
+
+#[tokio::test]
+async fn a_stale_queue_snapshot_fails_the_run_github_unreachable_and_spawns_nothing() {
+    let w = World::new(Setup {
+        queue: PrQueueSnapshot {
+            stale: true,
+            ..queue_1_to(3)
+        },
+        ..Setup::default()
+    });
+    assert_eq!(
+        w.runner.start(by_mac()).await,
+        StartOutcome::Failed {
+            reason: RunFailure::GithubUnreachable
+        }
+    );
+    assert!(w.host.spawns().is_empty());
+    assert!(w.host.sends().is_empty());
+    assert_eq!(status(&w), failed(RunFailure::GithubUnreachable));
+    assert_eq!(file_status(&w), failed(RunFailure::GithubUnreachable));
+    assert!(w.scratch_entries().is_empty());
+}
+
+#[tokio::test]
+async fn a_queue_snapshot_that_carries_an_error_fails_the_run_github_unreachable_and_spawns_nothing(
+) {
+    let w = World::new(Setup {
+        queue: PrQueueSnapshot {
+            error: Some("rate limited".into()),
+            ..queue_1_to(3)
+        },
+        ..Setup::default()
+    });
+    assert_eq!(
+        w.runner.start(by_mac()).await,
+        StartOutcome::Failed {
+            reason: RunFailure::GithubUnreachable
+        }
+    );
+    assert!(w.host.spawns().is_empty());
+    assert_eq!(status(&w), failed(RunFailure::GithubUnreachable));
+}
+
+#[tokio::test]
+async fn no_queue_snapshot_at_all_fails_the_run_github_unreachable_and_spawns_nothing() {
+    let w = World::new(Setup::default());
+    w.queue.send_replace(None);
+
+    assert_eq!(
+        w.runner.start(by_mac()).await,
+        StartOutcome::Failed {
+            reason: RunFailure::GithubUnreachable
+        }
+    );
+    assert!(w.host.spawns().is_empty());
+    assert!(w.host.sends().is_empty());
+    assert_eq!(status(&w), failed(RunFailure::GithubUnreachable));
+    assert!(w.scratch_entries().is_empty());
+}
+
+#[tokio::test]
+async fn a_stale_queue_is_not_reported_as_nothing_to_review() {
+    // An empty queue that is only stale: not `done` (that would say the queue
+    // was reviewed and had nothing in it), and not run either.
+    let w = World::new(Setup {
+        queue: PrQueueSnapshot {
+            stale: true,
+            ..queue_1_to(0)
+        },
+        ..Setup::default()
+    });
+    w.runner.start(by_mac()).await;
+    assert_ne!(status(&w).0, RunState::Done);
+    assert!(w.host.spawns().is_empty());
+}
+
+#[tokio::test]
+async fn a_fresh_empty_queue_is_still_done_without_a_session() {
+    let w = World::new(Setup {
+        queue: queue_1_to(0),
+        ..Setup::default()
+    });
+    start_ok(&w).await;
+    assert_eq!(status(&w), DONE);
+    assert!(w.host.spawns().is_empty());
+}
+
+// ── after the event stream lagged ────────────────────────────────────────────
+
+#[test]
+fn a_session_that_is_gone_or_crashed_after_the_event_stream_lagged_is_gone() {
+    for background in [false, true] {
+        assert_eq!(
+            signal_after_lag(None, background),
+            Some(SessionSignal::Gone),
+            "no live session, background {background}"
+        );
+        assert_eq!(
+            signal_after_lag(Some(SessionState::Crashed), background),
+            Some(SessionSignal::Gone),
+            "crashed, background {background}"
+        );
+    }
+}
+
+#[test]
+fn an_idle_session_after_the_event_stream_lagged_has_ended_its_turn_unless_a_background_task_runs()
+{
+    assert_eq!(
+        signal_after_lag(Some(SessionState::Idle), false),
+        Some(SessionSignal::TurnEnded {
+            error: false,
+            cost_usd: 0.0,
+            background: false,
+        })
+    );
+    assert_eq!(signal_after_lag(Some(SessionState::Idle), true), None);
+}
+
+#[test]
+fn a_session_mid_turn_or_waiting_for_a_permission_after_the_event_stream_lagged_is_still_working() {
+    for background in [false, true] {
+        for state in [SessionState::MidTurn, SessionState::AwaitingPermission] {
+            assert_eq!(
+                signal_after_lag(Some(state), background),
+                None,
+                "{state:?}, background {background}"
+            );
+        }
     }
 }

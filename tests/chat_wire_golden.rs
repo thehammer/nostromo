@@ -269,6 +269,7 @@ fn frames() -> Vec<(&'static str, ServerMsg)> {
             cost_usd: 0.0421,
             is_error: false,
             interrupted: false,
+            budget_exhausted: false,
         },
         context_tokens: Some(48_210),
     });
