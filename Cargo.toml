@@ -167,6 +167,9 @@ core-foundation = "0.10"
 [dev-dependencies]
 nostromo = { path = ".", features = ["test-support"] }
 wiremock = "0.6"
+# The fake Graph (tests/support/fake_graph.rs) decodes message ids. Already in
+# the lock graph.
+percent-encoding = "2"
 # Enables tokio::time::{pause, advance} for deterministic staleness-tick tests
 # (pane_source_liveness / pane_sources staleness tests). Unified with the main
 # `tokio` dependency's feature set at build time (single-crate, not a workspace).

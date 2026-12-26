@@ -1569,6 +1569,7 @@ dependencies = [
  "notify",
  "oauth2",
  "octocrab",
+ "percent-encoding",
  "plist",
  "portable-pty",
  "pulldown-cmark",
