@@ -284,6 +284,7 @@ team_id="$(python3 -I -c 'import plistlib,sys; print(plistlib.load(open(sys.argv
 signing_value() {
   if [ "$dry" = 1 ] && [ "$platform" = tvos ]; then echo "\$$1"; else echo "${!1:-}"; fi
 }
+# shellcheck disable=SC2016  # the single-quoted $(...) is an Xcode build-setting reference, not shell
 archive_cmd=(xcodebuild archive -project "$project" -scheme "$scheme" -configuration Release
   -destination "$destination" -archivePath "$archive"
   "CURRENT_PROJECT_VERSION=$build" CODE_SIGN_STYLE=Manual "CODE_SIGN_IDENTITY=$(signing_value NOSTROMO_DIST_IDENTITY)"
