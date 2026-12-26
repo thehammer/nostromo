@@ -220,7 +220,8 @@ run's `denied_commands`.
 | Any tool other than `Bash` | `tool_not_allowed` |
 | A `$`, backtick, `<(` or `>(` anywhere (quoted or not) | `expansion` |
 | Does not parse whole (line continuations are joined as the shell joins them), has a here-doc, or an unquoted `#` | `unparsed` |
-| An output redirection to anything but `/dev/null` | `redirect` |
+| An output redirection to anything but `/dev/null` (`>&word` counts as one unless the word is a descriptor number or `-`) | `redirect` |
+| Unquoted `(` or `)` (a subshell, or a zsh glob qualifier or `=( )`, both of which run commands) | `command_not_allowed` |
 | Any simple command (in every pipeline, list, group, subshell) not on the table, not by bare name, with a flag not listed, an unquoted brace, or a word that starts with an unquoted glob | `command_not_allowed` |
 
 The table (flags not listed are refused; long flags match exactly):
@@ -232,7 +233,7 @@ The table (flags not listed are refused; long flags match exactly):
 | `git log`, `show`, `diff`, `grep`, `status`, `rev-parse`, `ls-files`, `blame`, `cat-file`, `merge-base`, `branch --list` | the read flags of each (no `--output`, `--ext-diff`, `--textconv`, `--open-files-in-pager`); global options only `-C <dir>`, `--no-pager` |
 | `git fetch`, `git clone`, `git worktree add/remove/list` | every path argument and the `-C` directory inside the scratch directory; the repository is a remote name, a local path or `https://github.com/…` (no other host, no `ssh`, scp-style or `ext::` source); no `--upload-pack`, `--template`, `-c` |
 | `jq`, `rg`, `grep`, `cat`, `head`, `tail`, `wc`, `sort`, `uniq` (one input), `cut`, `tr`, `ls`, `diff`, `date` (not `-s`), `echo`, `printf` (no options), `basename`, `dirname`, `test`, `true` | the reviewed flags of each (`rg` never `--pre`; `sort` never `-o`) |
-| `cd` | into the scratch directory only |
+| `cd` | into the scratch directory only, as an absolute path or a `./` path (a bare name could resolve through `CDPATH` or a zsh named directory); no options, `-`, `+N` or `~` |
 | `sed` | `-n` with a print-only script (`10,20p`, `/re/p`); never `-i`, `w`, `e` |
 | `find` | never `-exec`, `-execdir`, `-ok`, `-okdir`, `-delete`, `-fprint*`, `-fls` |
 

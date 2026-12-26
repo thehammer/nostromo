@@ -226,6 +226,10 @@ const BYPASSES: &[(&str, Want)] = &[
     ("gh pr view 1 \\\\\ngh pr review 1", ANY),
     ("cat a 2>&1#; gh pr review 1", ANY),
     ("gh pr view 1 #\ngh pr review 1", ANY),
+    // Subshells and zsh glob qualifiers / `=( )`.
+    ("ls a*(e:'gh pr review 1':)", ANY),
+    ("cat =(gh pr review 1)", ANY),
+    ("ls a*(+true)", ANY),
 ];
 
 #[test]
@@ -242,6 +246,11 @@ const FILE_WRITES: &[(&str, Want)] = &[
     ("cat a >| b", RED),
     ("gh pr view 1 &> out", RED),
     ("echo x > /dev/nullx", RED),
+    // `>&word` copies a descriptor only when the word is a number or `-`.
+    ("echo x >&1foo", RED),
+    ("echo x >&1/.git/config", RED),
+    ("echo x >&-foo", RED),
+    ("echo x 2>&1x", RED),
     ("echo hi | tee out", CNA),
     ("sed -i s/a/b/ f", CNA),
     ("sed s/a/b/ f", CNA),
@@ -328,6 +337,18 @@ const GIT_DENIED: &[(&str, Want)] = &[
     ("git clone ssh://github.com/o/r wt/x", CNA),
     ("git clone https://evil.example/x wt/x", CNA),
     ("git clone https://github.com.evil.example/o/r wt/x", CNA),
+    // `cd` that leaves the scratch directory: options, a directory-stack
+    // entry, and a bare name CDPATH or a zsh named directory could resolve.
+    ("cd -P", CNA),
+    ("cd -L", CNA),
+    ("cd --", CNA),
+    ("cd +1", CNA),
+    ("cd", CNA),
+    ("cd wt/pr1", CNA),
+    ("cd .claude", CNA),
+    ("cd -P && git clone https://github.com/o/r x", CNA),
+    ("git clone https://github.com/o/r -x", CNA),
+    ("git clone https://github.com/o/r =x", CNA),
 ];
 
 #[test]
@@ -414,9 +435,10 @@ const ALLOWED: &[(&str, Want)] = &[
     ("test -f x", ALLOW),
     ("test -f x && echo yes", ALLOW),
     ("true", ALLOW),
-    ("cd wt/pr1", ALLOW),
+    ("cd ./wt/pr1", ALLOW),
     ("cd <scratch>/wt", ALLOW),
-    ("cd wt/pr1 && git log -1", ALLOW),
+    ("cd ./wt/pr1 && git log -1", ALLOW),
+    ("cd .", ALLOW),
     ("sed -n '1,20p' f", ALLOW),
     ("sed -n '/fn main/p' f", ALLOW),
     ("sed -n -e '5p' f", ALLOW),
@@ -426,6 +448,8 @@ const ALLOWED: &[(&str, Want)] = &[
     ("gh pr view 1 --repo o/r > /dev/null", ALLOW),
     ("gh pr view 1 --repo o/r 2>&1 | head", ALLOW),
     ("echo x >/dev/null 2>&1", ALLOW),
+    ("echo x >&2", ALLOW),
+    ("echo x 2>&-", ALLOW),
     // A line continuation inside an allowed command is fine.
     ("gh pr view 1 \\\n  --repo o/r", ALLOW),
 ];

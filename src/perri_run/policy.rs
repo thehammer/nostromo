@@ -144,10 +144,13 @@ pub fn decide_bash(command: &str, scratch: &Path) -> RunVerdict {
     {
         return RunVerdict::Deny(DenyWhy::Redirect);
     }
-    if parsed
-        .commands
-        .iter()
-        .all(|c| command_allowed(command, c, scratch))
+    // Unquoted parentheses: a subshell to bash, a glob qualifier (which can
+    // run a command) or `=( )` to zsh. A review needs none of them.
+    if !unquoted(command).contains(['(', ')'])
+        && parsed
+            .commands
+            .iter()
+            .all(|c| command_allowed(command, c, scratch))
     {
         RunVerdict::Allow
     } else {
@@ -693,7 +696,9 @@ fn values_removed<'a>(args: &[&'a str], spec: &Flags) -> Vec<&'a str> {
 /// (`..`): the session's working directory is the scratch directory, and `cd`
 /// never leaves it. A `~` path never counts.
 fn inside(path: &str, scratch: &Path) -> bool {
-    if path.is_empty() || path.starts_with('~') {
+    // `~` is a home directory, `-` a flag, `+N` / `-N` a zsh directory-stack
+    // entry and `=cmd` a zsh path expansion.
+    if path.is_empty() || path.starts_with(['~', '-', '+', '=']) {
         return false;
     }
     let p = Path::new(path);
@@ -706,9 +711,13 @@ fn inside(path: &str, scratch: &Path) -> bool {
     true
 }
 
-/// `cd <dir>` only into the scratch directory (never bare, `-` or `~`).
+/// `cd <dir>` only into the scratch directory: an absolute path inside it or a
+/// `./` path. A bare relative name may be resolved through `CDPATH`, a zsh
+/// named directory or `cdable_vars` to somewhere else entirely; options
+/// (`-P`, `--`), `-`, `~` and a bare `cd` are refused.
 fn cd_allowed(args: &[&str], scratch: &Path) -> bool {
-    matches!(args, [dir] if *dir != "-" && inside(dir, scratch))
+    matches!(args, [dir] if inside(dir, scratch)
+        && (Path::new(dir).is_absolute() || *dir == "." || dir.starts_with("./")))
 }
 
 /// `sed -n '<addr>p' [files]` (or `-e`): it prints lines and nothing else (no
