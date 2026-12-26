@@ -5983,6 +5983,16 @@ fn handle_client_msg(
 
         // These are already handled during handshake; ignore duplicates.
         ClientMsg::Hello { .. } | ClientMsg::Subscribe { .. } => {}
+
+        // TEMPORARY: lets `ClientMsg::FredArchiveConsent` be added before its
+        // handler exists. The handler's task removes this arm so the compiler
+        // checks every variant again.
+        #[allow(unreachable_patterns)]
+        _ => {
+            let _ = targeted_tx.send(ServerMsg::Error {
+                message: "request not supported by this daemon".to_owned(),
+            });
+        }
     }
 }
 
