@@ -931,7 +931,8 @@ What it does NOT catch on a pull request: (a) a change to an unlisted file that 
 function that `#[cfg(target_os = "macos")]` code calls); the run on every push to `main`, where `rsmac` is always `true`,
 is the net for that; (b) behavioural differences in code without a platform cfg (POSIX `libc` code that behaves differently
 on macOS), beyond `tests/run_orphan_sweep.rs`. Compile-only on macOS: `src/terminal/session.rs` (no tests),
-`tests/ws_heartbeat.rs` (timing test of Linux ACK behaviour) and `tests/linux_startup.rs` (Linux-only).
+`tests/ws_heartbeat.rs` (timing test of Linux ACK behaviour), `tests/act_perri.rs` (its silent-uplink test uses the
+same ACK trick) and `tests/linux_startup.rs` (Linux-only).
 
 **Fixtures by reader.** A fixture path is keyed by its first segment under `tests/fixtures/`
 (`tests/fixtures/standup/copy/x.txt` is `standup`; a file directly in `tests/fixtures/` is its own key,

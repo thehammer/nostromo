@@ -22,9 +22,12 @@ mod executor_decide_tests;
 #[cfg(test)]
 mod executor_perri_queue_tests;
 #[cfg(test)]
+mod executor_perri_tests;
+#[cfg(test)]
 mod executor_tests;
 pub mod image_staging;
 pub mod images;
+pub mod perri;
 pub mod perri_queue;
 pub mod primary;
 #[cfg(test)]
@@ -225,6 +228,10 @@ pub enum ActState {
     Lost,
     /// Status only: this satellite never received the id.
     Unknown,
+    /// A `perri_start` started Perri's review (`run_id` names the run).
+    RunStarted,
+    /// A `perri_start` found a review already running (`run_id` names it).
+    RunInProgress,
 }
 
 impl ActState {
@@ -288,12 +295,24 @@ pub enum ActRefusal {
     ImageTooLarge,
     /// Not base64, not the media type's bytes, or no dimensions in its header.
     ImageUnreadable,
-    /// A `perri_queue` for a primary whose Perri queue is not running.
+    /// A `perri_queue` for a primary whose Perri queue is not running; a
+    /// `perri_start` or `perri_decide` for a Mac whose "Perri from devices"
+    /// switch is off.
     PerriOff,
     /// A `perri_queue` for a PR that is not in the queue's ledger.
     NotFound,
     /// An unhide of a row that is waiting on its checks and has no note to clear.
     NoEffectOnChecks,
+    /// Perri is not set up on that Mac (`[agents.perri]` turns her off there).
+    PerriUnavailable,
+    /// A Perri decision's nonce, card digest or review digest is not the
+    /// current offer's.
+    DecisionChanged,
+    /// The PR of a Perri decision moved or left the queue.
+    DecisionStale,
+    /// No such open Perri decision (unknown, left, posting or ended, and not
+    /// answered by someone else).
+    NotOpen,
     #[serde(other)]
     Unknown,
 }
@@ -331,6 +350,10 @@ impl ActRefusal {
             ActRefusal::PerriOff => "perri_off",
             ActRefusal::NotFound => "not_found",
             ActRefusal::NoEffectOnChecks => "no_effect_on_checks",
+            ActRefusal::PerriUnavailable => "perri_unavailable",
+            ActRefusal::DecisionChanged => "decision_changed",
+            ActRefusal::DecisionStale => "decision_stale",
+            ActRefusal::NotOpen => "not_open",
             ActRefusal::Unknown => "unknown",
         }
     }
@@ -354,6 +377,10 @@ pub enum ActKind {
     /// Defer, ignore, hold or unhide a PR in the Perri queue. Run by the
     /// primary only.
     PerriQueue,
+    /// Start Perri's review on a personal satellite.
+    PerriStart,
+    /// Answer one of Perri's decisions on a personal satellite.
+    PerriDecide,
 }
 
 impl ActKind {
@@ -365,6 +392,8 @@ impl ActKind {
             ActKind::Approve => "approve",
             ActKind::Decide => "decide",
             ActKind::PerriQueue => "perri_queue",
+            ActKind::PerriStart => "perri_start",
+            ActKind::PerriDecide => "perri_decide",
         }
     }
 }
@@ -391,6 +420,14 @@ pub enum ActivityKind {
     /// ignored, held or unhid a PR). The row's `op` names which; never the PR,
     /// the reason or the person.
     ChangedReviewQueue,
+    /// A device started Perri's review on this Mac.
+    StartedReview,
+    /// A device approved a PR (or a batch) Perri proposed.
+    ApprovedPr,
+    /// A device posted Perri's request for changes.
+    RequestedChanges,
+    /// A device left Perri's decision for this Mac.
+    LeftReview,
 }
 
 /// One line of a Mac's Device activity log (`device-activity.jsonl`). Never

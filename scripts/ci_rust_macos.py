@@ -20,7 +20,7 @@ is gated AND run:
   * `tests/support/*.rs` are helpers and run nothing.
 
 Compile-only files (compiled by the clippy step, not run): `src/terminal/session.rs` has no tests,
-`tests/linux_startup.rs` is Linux-only, `tests/ws_heartbeat.rs` is in COMPILE_ONLY.
+`tests/linux_startup.rs` is Linux-only, `tests/act_perri.rs` and `tests/ws_heartbeat.rs` are in COMPILE_ONLY.
 
 KNOWN_MACOS_FAILURES is a libtest `--skip` list of exact test names that fail on macOS today, each
 with a reason and the owner it was reported to. It is empty unless a failure of a test that never ran
@@ -41,6 +41,7 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 
 # File -> reason: compiled by the clippy step, never run on macOS.
 COMPILE_ONLY = {
+    "tests/act_perri.rs": "its silent-uplink test reads Linux ACK behaviour; its macOS branch only skips quickack",
     "tests/ws_heartbeat.rs": "timing test of Linux ACK behaviour; its macOS branch only skips quickack",
 }
 

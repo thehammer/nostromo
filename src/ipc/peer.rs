@@ -1035,6 +1035,16 @@ pub enum ServerClass<'a> {
     /// broadcast, subscription, replay or snapshot, whatever its trust (see
     /// [`may_receive`]). Only the router's targeted reply path sends it.
     ActCard(&'a str),
+    /// Perri's capped device projection (`perri_device_state`): delivered to
+    /// local peers and to paired iPhones and iPads (View and Act tier), never
+    /// to an unauthenticated `Tcp` peer nor a `Satellite`. Built on the
+    /// satellite by `device_card`, the only place a card is made.
+    PerriDevice,
+    /// A drafted review's full text (`perri_review_text`): never delivered
+    /// to any peer by broadcast, subscription, replay, snapshot or uplink
+    /// `Publish`, whatever its trust (see [`may_receive`]). It moves only on
+    /// the router's targeted reply path to the one device that asked.
+    ActText,
 }
 
 // ── What is NOT gated (read this before trusting the exhaustive matches) ─────
@@ -1171,6 +1181,13 @@ pub fn classify_server_msg(msg: &ServerMsg) -> ServerClass<'_> {
         ServerMsg::PerriRunStartResult { .. } | ServerMsg::PerriRunState { .. } => {
             ServerClass::LocalOnly
         }
+        // The Mac's "Perri from devices" switch: the operator app's alone.
+        ServerMsg::DevicePerriState { .. } => ServerClass::LocalOnly,
+        // Perri's capped projection for devices: closed facts, capped and
+        // redacted titles and reasoning, never a draft (`device_card`).
+        ServerMsg::PerriDeviceState { .. } => ServerClass::PerriDevice,
+        // A drafted review's text for the one Act device that asked.
+        ServerMsg::PerriReviewText { .. } => ServerClass::ActText,
         // Client diagnostics: the result goes to the one paired phone that
         // reported, the response to the local asker; neither is ever broadcast
         // or uplinked.
@@ -1456,7 +1473,9 @@ pub fn is_sensitive_server_msg(msg: &ServerMsg) -> SensitiveClass {
         | ServerClass::LocalOnly
         | ServerClass::Admin
         | ServerClass::SatelliteControl
-        | ServerClass::ActCard(_) => SensitiveClass::NotSensitive,
+        | ServerClass::ActCard(_)
+        | ServerClass::PerriDevice
+        | ServerClass::ActText => SensitiveClass::NotSensitive,
     }
 }
 
@@ -1549,7 +1568,10 @@ pub fn is_refusal(msg: &ServerMsg) -> bool {
 pub fn may_receive(trust: PeerTrust, msg: &ServerMsg, tags: &SensitiveTags) -> bool {
     // A card is withheld from every trust, local included: it has exactly one
     // way out, the router's targeted reply to the device that asked.
-    if matches!(classify_server_msg(msg), ServerClass::ActCard(_)) {
+    if matches!(
+        classify_server_msg(msg),
+        ServerClass::ActCard(_) | ServerClass::ActText
+    ) {
         return false;
     }
     // Slack's state and conversations go to the installed, pinned Mac app and to
@@ -1600,6 +1622,11 @@ pub fn may_receive(trust: PeerTrust, msg: &ServerMsg, tags: &SensitiveTags) -> b
         ServerClass::LocalOnly => false,
         // Local peers always pass (above); a satellite was handled above; any other network peer: no.
         ServerClass::Admin | ServerClass::SatelliteControl | ServerClass::ActCard(_) => false,
+        // A paired iPhone or iPad only: never an unauthenticated TCP peer.
+        // The satellite that built it judged its own Perri focus
+        // (`uplink::device_perri_gate`); this Mac's registry says nothing of it.
+        ServerClass::PerriDevice => trust == PeerTrust::Paired,
+        ServerClass::ActText => false,
     }
 }
 
@@ -2086,6 +2113,17 @@ pub fn network_policy(msg: &ClientMsg) -> NetworkPolicy {
         // A device's signed change to the Perri queue: no session is named; the
         // primary runs it itself.
         | ClientMsg::DeviceActPerriQueue { .. }
+        // Perri from devices: a signed Start review and a signed answer to one
+        // of her decisions, checked on the primary and again by the satellite,
+        // and the read of one drafted review's text (routed to the satellite
+        // for the one Act device that asked). All taken by `act_dispatch` for
+        // `(Paired, Some(device_id))` only.
+        | ClientMsg::DeviceActPerriStart { .. }
+        | ClientMsg::DeviceActPerriDecide { .. }
+        | ClientMsg::PerriReviewRead { .. }
+        // The "Perri from devices" switch: the operator app's alone.
+        | ClientMsg::DevicePerriSet { .. }
+        | ClientMsg::DevicePerriGet { .. }
         // A phone's signed request for a watch pairing code: the same hook, for
         // a `Paired` peer that holds Act only.
         | ClientMsg::DeviceActPairWatch { .. }
@@ -2213,6 +2251,11 @@ pub fn targets_sensitive_session(msg: &ClientMsg, tags: &SensitiveTags) -> bool 
         | ClientMsg::DeviceActApprove { .. }
         | ClientMsg::DeviceActDecide { .. }
         | ClientMsg::DeviceActPerriQueue { .. }
+        | ClientMsg::DeviceActPerriStart { .. }
+        | ClientMsg::DeviceActPerriDecide { .. }
+        | ClientMsg::PerriReviewRead { .. }
+        | ClientMsg::DevicePerriSet { .. }
+        | ClientMsg::DevicePerriGet { .. }
         | ClientMsg::DeviceActPairWatch { .. }
         | ClientMsg::FocusDeviceSendSet { .. }
         | ClientMsg::DeviceApprovalsSet { .. }
@@ -4557,6 +4600,39 @@ mod tests {
             ClientMsg::PerriRunGet {
                 request_id: "r".into(),
             },
+            ClientMsg::DeviceActPerriStart {
+                host: "h".into(),
+                proof: crate::ipc::act::ActProof {
+                    action_id: "a".into(),
+                    created_at_ms: 0,
+                    sig: "s".into(),
+                },
+            },
+            ClientMsg::DeviceActPerriDecide {
+                host: "h".into(),
+                decision_id: "d".repeat(22),
+                card_digest: "c".repeat(43),
+                review_digest: "r".repeat(43),
+                nonce: "n".repeat(22),
+                answer: crate::data::perri_decisions::Answer::Approve,
+                proof: crate::ipc::act::ActProof {
+                    action_id: "a".into(),
+                    created_at_ms: 0,
+                    sig: "s".into(),
+                },
+            },
+            ClientMsg::PerriReviewRead {
+                host: "h".into(),
+                decision_id: "d".repeat(22),
+            },
+            ClientMsg::DevicePerriSet {
+                request_id: "r".into(),
+                enabled: true,
+                operator_nonce: None,
+            },
+            ClientMsg::DevicePerriGet {
+                request_id: "r".into(),
+            },
             ClientMsg::FocusDeviceSendSet {
                 request_id: "r".into(),
                 tag: "t".into(),
@@ -4900,7 +4976,7 @@ mod tests {
     /// number, bump this, and add a fixture to `every_client_msg()`; the test below fails
     /// otherwise, so a verb can't be added to the Allowed arm of `network_policy` without the
     /// fixture list (and so the exactness test) covering it.
-    const CLIENT_MSG_VARIANTS: usize = 170;
+    const CLIENT_MSG_VARIANTS: usize = 175;
 
     /// Wildcard-free: a new `ClientMsg` variant does not compile until it gets an ordinal.
     fn ordinal(msg: &ClientMsg) -> usize {
@@ -5078,6 +5154,11 @@ mod tests {
             ClientMsg::PerriRunStart { .. } => 167,
             ClientMsg::PerriRunStop { .. } => 168,
             ClientMsg::PerriRunGet { .. } => 169,
+            ClientMsg::DeviceActPerriStart { .. } => 170,
+            ClientMsg::DeviceActPerriDecide { .. } => 171,
+            ClientMsg::PerriReviewRead { .. } => 172,
+            ClientMsg::DevicePerriSet { .. } => 173,
+            ClientMsg::DevicePerriGet { .. } => 174,
         }
     }
 
@@ -5151,8 +5232,10 @@ mod tests {
         // 165 with the two client diagnostics verbs (a paired iPhone or iPad's report, a local read).
         // 167 with Perri's two review-decision verbs (the verified operator app's alone).
         // 170 with Perri's three run verbs (start, stop, get: the verified operator app's alone).
-        assert_eq!(CLIENT_MSG_VARIANTS, 170);
-        assert_eq!(every_client_msg().len(), 170);
+        // 175 with Perri from devices: the two signed verbs, the review read (the Act hook's
+        // alone) and the switch's two verbs (the verified operator app's alone).
+        assert_eq!(CLIENT_MSG_VARIANTS, 175);
+        assert_eq!(every_client_msg().len(), 175);
     }
 
     #[test]
@@ -5410,7 +5493,15 @@ mod tests {
 
     /// Device Act verbs the daemon takes that no phone sends yet: the phone job
     /// moves each into [`ACT_DEVICE_VERBS`] (precedent: device approvals slice 1).
-    const ACT_DEVICE_VERBS_AHEAD_OF_THE_PHONE: &[&str] = &["DeviceActPairWatch"];
+    /// Perri from devices (job 4): the two signed verbs and the review read;
+    /// job 5's phone moves them (`OutboundPolicy.actDeviceTypes` must equal
+    /// [`ACT_DEVICE_VERBS`]).
+    const ACT_DEVICE_VERBS_AHEAD_OF_THE_PHONE: &[&str] = &[
+        "DeviceActPairWatch",
+        "DeviceActPerriDecide",
+        "DeviceActPerriStart",
+        "PerriReviewRead",
+    ];
 
     #[test]
     fn the_act_hook_takes_exactly_the_device_act_verbs_for_a_paired_device_only() {

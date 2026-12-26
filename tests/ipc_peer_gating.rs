@@ -14697,6 +14697,82 @@ async fn the_decisions_switch_is_the_verified_operator_apps_alone() {
 }
 
 #[tokio::test]
+async fn the_perri_switch_is_the_verified_operator_apps_alone() {
+    let h = spawn_paired_server().await;
+    let (mut ws, _) = h.paired(vec![]).await;
+    let (mut local, _) = h.unix(vec![]).await;
+    assert!(!h.server.device_perri().enabled(), "off by default");
+
+    fn state_of(
+        frames: &[ServerMsg],
+    ) -> (
+        Option<bool>,
+        Option<nostromo::ipc::protocol::DevicePerriError>,
+    ) {
+        frames
+            .iter()
+            .find_map(|m| match m {
+                ServerMsg::DevicePerriState { enabled, error, .. } => Some((*enabled, *error)),
+                _ => None,
+            })
+            .expect("a verb is answered")
+    }
+
+    // A change without the connection's own nonce is refused and nothing changes;
+    // the refusal does not say whether the switch is on.
+    let frames = attack(
+        &mut local,
+        ClientMsg::DevicePerriSet {
+            request_id: "r-set".into(),
+            enabled: true,
+            operator_nonce: Some("guess".into()),
+        },
+    )
+    .await;
+    assert_eq!(
+        state_of(&frames),
+        (
+            None,
+            Some(nostromo::ipc::protocol::DevicePerriError::NotOperatorApp)
+        ),
+        "a change without the nonce is refused and not told the switch"
+    );
+    assert!(!h.server.device_perri().enabled());
+
+    // The verified operator app may read it.
+    let frames = attack(
+        &mut local,
+        ClientMsg::DevicePerriGet {
+            request_id: "r-get".into(),
+        },
+    )
+    .await;
+    assert_eq!(state_of(&frames), (Some(false), None));
+
+    // A paired device's switch verbs are refused before any dispatch.
+    for frame in [
+        json!({"type": "device_perri_set", "request_id": "r", "enabled": true,
+               "operator_nonce": "guess"}),
+        json!({"type": "device_perri_get", "request_id": "r"}),
+    ] {
+        send_json(&mut ws, &frame).await;
+        let frames = raw_sync(&mut ws).await.expect("still served");
+        assert!(
+            frames.iter().any(|f| f["type"] == "error"
+                && f["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("requires_secure_connection"))),
+            "{frame}: {frames:?}"
+        );
+        assert!(
+            !types(&frames).iter().any(|t| t == "device_perri_state"),
+            "{frame}: the switch answered a device: {frames:?}"
+        );
+    }
+    assert!(!h.server.device_perri().enabled());
+}
+
+#[tokio::test]
 async fn a_paired_device_s_queue_take_back_and_remove_are_refused_before_the_queue_hears_of_them() {
     let h = spawn_paired_server().await;
     let (mut ws, _) = h.paired(vec![]).await;

@@ -14,13 +14,14 @@
 //! Every enum here is `snake_case` with a `#[serde(other)] Unknown`, so an
 //! older reader decodes a newer value. Nothing in this module logs.
 
+pub mod device;
 pub mod digest;
 pub mod post;
 pub mod store;
 
 pub use digest::review_digest;
 pub use post::{AutoGate, Engine, NeverArmed, PostEvent, PostTrigger};
-pub use store::{AnswerResult, AutoAnswerResult, DecisionStore};
+pub use store::{AnswerResult, AutoAnswerResult, DecisionStore, DeviceAnswer, DeviceAnswerResult};
 
 use chrono::{DateTime, Utc};
 use rand::RngCore;

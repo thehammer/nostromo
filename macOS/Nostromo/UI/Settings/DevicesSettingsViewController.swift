@@ -48,6 +48,8 @@ final class DevicesSettingsViewController: NSViewController {
     let approvalsSection: DeviceApprovalsSettingsSection
     /// "Decisions from devices", directly under the approvals switch.
     let decisionsSection: DeviceDecisionsSettingsSection
+    /// "Perri from devices", beside the approvals and decisions switches.
+    let perriSection: DevicePerriSettingsSection
     private(set) var sections: [DevicesSettingsSection] = []
     private let column = NSStackView()
 
@@ -56,6 +58,7 @@ final class DevicesSettingsViewController: NSViewController {
         sharingSection = SessionSharingSettingsSection(sharing: sharing, gate: gate)
         approvalsSection = DeviceApprovalsSettingsSection(model: approvals, gate: gate)
         decisionsSection = DeviceDecisionsSettingsSection(model: approvals, gate: gate)
+        perriSection = DevicePerriSettingsSection(model: approvals, gate: gate)
         super.init(nibName: nil, bundle: nil)
         title = "Devices"
     }
@@ -80,6 +83,7 @@ final class DevicesSettingsViewController: NSViewController {
         addSection(sharingSection)
         addSection(approvalsSection)
         addSection(decisionsSection)
+        addSection(perriSection)
     }
 
     /// Add `section` under the ones already here.

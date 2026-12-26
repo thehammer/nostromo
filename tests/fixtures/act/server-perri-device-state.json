@@ -1,0 +1,222 @@
+{
+  "type": "perri_device_state",
+  "host": "kobe",
+  "gate": "open",
+  "queue_count": 27,
+  "run": {
+    "run_id": "RunRunRunRunRunRunRun0",
+    "state": "running",
+    "failure": null,
+    "started_by": {
+      "kind": "device",
+      "name": "Rivera iPhone"
+    },
+    "started_at_ms": 1794999000000,
+    "updated_at_ms": 1794999900000,
+    "ended_at_ms": null,
+    "total": 27,
+    "reviewed": 6,
+    "decided": 4,
+    "left_for_host": 2,
+    "waiting": 3
+  },
+  "decisions": [
+    {
+      "id": "AbCdEfGhIjKlMnOpQrStUv",
+      "nonce": "n0Nc3-n0Nc3_n0Nc3-n0Nc",
+      "offered_at_ms": 1794999990000,
+      "kind": "single",
+      "recommendation": "request_changes",
+      "prs": [
+        {
+          "repo": "carefeed/web-app",
+          "number": 6463,
+          "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "title": "Retry the export upload",
+          "author": "dana-k",
+          "changed_lines": 418,
+          "ci": "success",
+          "protected": false
+        }
+      ],
+      "counts": {
+        "blocking": 2,
+        "minor": 1,
+        "nit": 0
+      },
+      "reasoning": "The retry loop has no backoff, so an outage spins the worker.",
+      "reasoning_withheld": false,
+      "review": {
+        "event": "request_changes",
+        "has_text": true,
+        "comment_count": 2,
+        "text_withheld": null
+      },
+      "batch_label": null,
+      "state": "open",
+      "answered": null,
+      "auto_skip": null,
+      "not_posted": null,
+      "stale_reason": null,
+      "answers": [
+        "request_changes",
+        "approve",
+        "leave"
+      ],
+      "card_digest": "cOwp0KDkfQSyam5gzGqVIp7A3orwTt3zaAbX_d3JQSc"
+    },
+    {
+      "id": "AbCdEfGhIjKlMnOpQrStUv",
+      "nonce": "n0Nc3-n0Nc3_n0Nc3-n0Nc",
+      "offered_at_ms": 1794999990000,
+      "kind": "single",
+      "recommendation": "request_changes",
+      "prs": [
+        {
+          "repo": "carefeed/admin-portal",
+          "number": 912,
+          "head_sha": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "title": "Show the resident's room",
+          "author": "dana-k",
+          "changed_lines": 418,
+          "ci": "success",
+          "protected": true
+        }
+      ],
+      "counts": {
+        "blocking": 2,
+        "minor": 1,
+        "nit": 0
+      },
+      "reasoning": "",
+      "reasoning_withheld": true,
+      "review": {
+        "event": "request_changes",
+        "has_text": true,
+        "comment_count": 2,
+        "text_withheld": "protected"
+      },
+      "batch_label": null,
+      "state": "open",
+      "answered": null,
+      "auto_skip": null,
+      "not_posted": null,
+      "stale_reason": null,
+      "answers": [
+        "leave"
+      ],
+      "card_digest": "ZYa4979UzdTwM8uaxajiUyUvW-D2NO-Jjb0VS7Sgxi0"
+    },
+    {
+      "id": "AbCdEfGhIjKlMnOpQrStUv",
+      "nonce": "n0Nc3-n0Nc3_n0Nc3-n0Nc",
+      "offered_at_ms": 1794999990000,
+      "kind": "batch",
+      "recommendation": "approve",
+      "prs": [
+        {
+          "repo": "carefeed/web-app",
+          "number": 101,
+          "head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "title": "Bump serde from 1.0.210 to 1.0.215",
+          "author": "dana-k",
+          "changed_lines": 418,
+          "ci": "success",
+          "protected": false
+        },
+        {
+          "repo": "carefeed/web-app",
+          "number": 102,
+          "head_sha": "cccccccccccccccccccccccccccccccccccccccc",
+          "title": "Bump tokio from 1.40.0 to 1.41.1",
+          "author": "dana-k",
+          "changed_lines": 418,
+          "ci": "success",
+          "protected": false
+        },
+        {
+          "repo": "carefeed/api",
+          "number": 77,
+          "head_sha": "dddddddddddddddddddddddddddddddddddddddd",
+          "title": "Bump rustls from 0.23.13 to 0.23.16",
+          "author": "dana-k",
+          "changed_lines": null,
+          "ci": "pending",
+          "protected": false
+        }
+      ],
+      "counts": {
+        "blocking": 0,
+        "minor": 0,
+        "nit": 0
+      },
+      "reasoning": "Patch bumps with green CI.",
+      "reasoning_withheld": false,
+      "review": {
+        "event": null,
+        "has_text": false,
+        "comment_count": 0,
+        "text_withheld": null
+      },
+      "batch_label": "dependency_bumps",
+      "state": "open",
+      "answered": null,
+      "auto_skip": null,
+      "not_posted": null,
+      "stale_reason": null,
+      "answers": [
+        "approve",
+        "leave"
+      ],
+      "card_digest": "EIUFjkiVaBf6jnJKknw0DP3EzfA4ke0fNdvALo42L9c"
+    },
+    {
+      "id": "ZyXwVuTsRqPoNmLkJiHgFe",
+      "nonce": "n0Nc3-n0Nc3_n0Nc3-n0Nc",
+      "offered_at_ms": 1794999990000,
+      "kind": "single",
+      "recommendation": "request_changes",
+      "prs": [
+        {
+          "repo": "carefeed/web-app",
+          "number": 6463,
+          "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "title": "Retry the export upload",
+          "author": "dana-k",
+          "changed_lines": 418,
+          "ci": "success",
+          "protected": false
+        }
+      ],
+      "counts": {
+        "blocking": 2,
+        "minor": 1,
+        "nit": 0
+      },
+      "reasoning": "The retry loop has no backoff, so an outage spins the worker.",
+      "reasoning_withheld": false,
+      "review": {
+        "event": "request_changes",
+        "has_text": true,
+        "comment_count": 2,
+        "text_withheld": null
+      },
+      "batch_label": null,
+      "state": "posted",
+      "answered": {
+        "by": {
+          "kind": "device",
+          "name": "Rivera iPhone"
+        },
+        "answer": "request_changes",
+        "at_ms": 1794995040000
+      },
+      "auto_skip": null,
+      "not_posted": null,
+      "stale_reason": null,
+      "answers": [],
+      "card_digest": "lsNeIs3bxyGfgTcxM2F7sr342d4OXZYiNG_rK_uyaQc"
+    }
+  ],
+  "updated_at_ms": 1795000000500
+}

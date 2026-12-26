@@ -9,7 +9,11 @@
     "refused_action",
     "status",
     "added_watch",
-    "changed_review_queue"
+    "changed_review_queue",
+    "started_review",
+    "approved_pr",
+    "requested_changes",
+    "left_review"
   ],
   "reasons": [
     "not_act",
@@ -42,6 +46,10 @@
     "perri_off",
     "not_found",
     "no_effect_on_checks",
+    "perri_unavailable",
+    "decision_changed",
+    "decision_stale",
+    "not_open",
     "unknown"
   ],
   "results": [
@@ -55,6 +63,8 @@
     "answered",
     "answered_elsewhere",
     "lost",
+    "run_started",
+    "run_in_progress",
     "unknown"
   ]
 }

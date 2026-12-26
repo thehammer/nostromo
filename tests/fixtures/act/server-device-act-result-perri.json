@@ -1,0 +1,116 @@
+{
+  "answered": {
+    "action_id": "8e2d4c61-1a3b-4f5e-9c7d-6b0a2f4e8d13",
+    "at_ms": 1795000001000,
+    "by": "Rivera iPhone",
+    "choice": "request_changes",
+    "host": "kobe",
+    "reason": null,
+    "server_time_ms": 1795000001050,
+    "state": "answered",
+    "type": "device_act_result"
+  },
+  "answered_elsewhere": {
+    "action_id": "8e2d4c61-1a3b-4f5e-9c7d-6b0a2f4e8d13",
+    "at_ms": 1795000001000,
+    "by": "kobe",
+    "choice": "approve",
+    "host": "kobe",
+    "reason": null,
+    "server_time_ms": 1795000001050,
+    "state": "answered_elsewhere",
+    "type": "device_act_result"
+  },
+  "clock_skew": {
+    "action_id": "8e2d4c61-1a3b-4f5e-9c7d-6b0a2f4e8d13",
+    "at_ms": 1795000001000,
+    "host": "kobe",
+    "reason": "clock_skew",
+    "server_time_ms": 1795000001050,
+    "state": "refused",
+    "type": "device_act_result"
+  },
+  "decision_changed": {
+    "action_id": "8e2d4c61-1a3b-4f5e-9c7d-6b0a2f4e8d13",
+    "at_ms": 1795000001000,
+    "host": "kobe",
+    "reason": "decision_changed",
+    "server_time_ms": 1795000001050,
+    "state": "refused",
+    "type": "device_act_result"
+  },
+  "decision_stale": {
+    "action_id": "8e2d4c61-1a3b-4f5e-9c7d-6b0a2f4e8d13",
+    "at_ms": 1795000001000,
+    "host": "kobe",
+    "reason": "decision_stale",
+    "server_time_ms": 1795000001050,
+    "state": "refused",
+    "type": "device_act_result"
+  },
+  "not_accepted": {
+    "action_id": "8e2d4c61-1a3b-4f5e-9c7d-6b0a2f4e8d13",
+    "at_ms": 1795000001000,
+    "host": "kobe",
+    "reason": "not_accepted",
+    "server_time_ms": 1795000001050,
+    "state": "refused",
+    "type": "device_act_result"
+  },
+  "not_answerable": {
+    "action_id": "8e2d4c61-1a3b-4f5e-9c7d-6b0a2f4e8d13",
+    "at_ms": 1795000001000,
+    "host": "kobe",
+    "reason": "not_answerable",
+    "server_time_ms": 1795000001050,
+    "state": "refused",
+    "type": "device_act_result"
+  },
+  "not_open": {
+    "action_id": "8e2d4c61-1a3b-4f5e-9c7d-6b0a2f4e8d13",
+    "at_ms": 1795000001000,
+    "host": "kobe",
+    "reason": "not_open",
+    "server_time_ms": 1795000001050,
+    "state": "refused",
+    "type": "device_act_result"
+  },
+  "perri_off": {
+    "action_id": "8e2d4c61-1a3b-4f5e-9c7d-6b0a2f4e8d13",
+    "at_ms": 1795000001000,
+    "host": "kobe",
+    "reason": "perri_off",
+    "server_time_ms": 1795000001050,
+    "state": "refused",
+    "type": "device_act_result"
+  },
+  "perri_unavailable": {
+    "action_id": "8e2d4c61-1a3b-4f5e-9c7d-6b0a2f4e8d13",
+    "at_ms": 1795000001000,
+    "host": "kobe",
+    "reason": "perri_unavailable",
+    "server_time_ms": 1795000001050,
+    "state": "refused",
+    "type": "device_act_result"
+  },
+  "run_in_progress": {
+    "action_id": "3b9c1f20-7d4e-4a51-8b6c-2e0f9a1d3c45",
+    "at_ms": 1795000001000,
+    "host": "kobe",
+    "reason": null,
+    "run_id": "RunRunRunRunRunRunRun0",
+    "server_time_ms": 1795000001050,
+    "state": "run_in_progress",
+    "type": "device_act_result"
+  },
+  "run_started": {
+    "action_id": "3b9c1f20-7d4e-4a51-8b6c-2e0f9a1d3c45",
+    "at_ms": 1795000001000,
+    "host": "kobe",
+    "reason": null,
+    "run_id": "RunRunRunRunRunRunRun0",
+    "server_time_ms": 1795000001050,
+    "state": "run_started",
+    "type": "device_act_result"
+  }
+}

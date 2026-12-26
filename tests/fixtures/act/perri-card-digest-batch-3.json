@@ -1,0 +1,67 @@
+{
+  "bytes_b64": "bm9zdHJvbW8tcGVycmktZGVjaXNpb24vMQpBYkNkRWZHaElqS2xNbk9wUXJTdFV2Cm4wTmMzLW4wTmMzX24wTmMzLW4wTmMKMTc5NDk5OTk5MDAwMApiYXRjaAphcHByb3ZlCjMKMTY6Y2FyZWZlZWQvd2ViLWFwcAkxMDEJYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYgkzNDpCdW1wIHNlcmRlIGZyb20gMS4wLjIxMCB0byAxLjAuMjE1CTY6ZGFuYS1rCTQxOAlzdWNjZXNzCTAKMTY6Y2FyZWZlZWQvd2ViLWFwcAkxMDIJY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjYwkzMjpCdW1wIHRva2lvIGZyb20gMS40MC4wIHRvIDEuNDEuMQk2OmRhbmEtawk0MTgJc3VjY2VzcwkwCjEyOmNhcmVmZWVkL2FwaQk3NwlkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkCTM1OkJ1bXAgcnVzdGxzIGZyb20gMC4yMy4xMyB0byAwLjIzLjE2CTY6ZGFuYS1rCS0JcGVuZGluZwkwCjAJMAkwCjI2OlBhdGNoIGJ1bXBzIHdpdGggZ3JlZW4gQ0kuCi0JMAkwCS0KZGVwZW5kZW5jeV9idW1wcwo",
+  "card": {
+    "answered": null,
+    "answers": [
+      "approve",
+      "leave"
+    ],
+    "auto_skip": null,
+    "batch_label": "dependency_bumps",
+    "card_digest": "EIUFjkiVaBf6jnJKknw0DP3EzfA4ke0fNdvALo42L9c",
+    "counts": {
+      "blocking": 0,
+      "minor": 0,
+      "nit": 0
+    },
+    "id": "AbCdEfGhIjKlMnOpQrStUv",
+    "kind": "batch",
+    "nonce": "n0Nc3-n0Nc3_n0Nc3-n0Nc",
+    "not_posted": null,
+    "offered_at_ms": 1794999990000,
+    "prs": [
+      {
+        "author": "dana-k",
+        "changed_lines": 418,
+        "ci": "success",
+        "head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "number": 101,
+        "protected": false,
+        "repo": "carefeed/web-app",
+        "title": "Bump serde from 1.0.210 to 1.0.215"
+      },
+      {
+        "author": "dana-k",
+        "changed_lines": 418,
+        "ci": "success",
+        "head_sha": "cccccccccccccccccccccccccccccccccccccccc",
+        "number": 102,
+        "protected": false,
+        "repo": "carefeed/web-app",
+        "title": "Bump tokio from 1.40.0 to 1.41.1"
+      },
+      {
+        "author": "dana-k",
+        "changed_lines": null,
+        "ci": "pending",
+        "head_sha": "dddddddddddddddddddddddddddddddddddddddd",
+        "number": 77,
+        "protected": false,
+        "repo": "carefeed/api",
+        "title": "Bump rustls from 0.23.13 to 0.23.16"
+      }
+    ],
+    "reasoning": "Patch bumps with green CI.",
+    "reasoning_withheld": false,
+    "recommendation": "approve",
+    "review": {
+      "comment_count": 0,
+      "event": null,
+      "has_text": false,
+      "text_withheld": null
+    },
+    "stale_reason": null,
+    "state": "open"
+  },
+  "digest": "EIUFjkiVaBf6jnJKknw0DP3EzfA4ke0fNdvALo42L9c"
+}

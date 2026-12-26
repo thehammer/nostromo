@@ -591,6 +591,18 @@ impl Server {
         self.hub.decisions()
     }
 
+    /// Every frame the retained cache holds now: what a (re)connecting peer
+    /// may be replayed. A test seam (`tests/perri_device_privacy.rs`).
+    #[doc(hidden)]
+    pub fn retained_frames(&self) -> Vec<ServerMsg> {
+        self.retained.lock().unwrap().values().cloned().collect()
+    }
+
+    /// The Mac's "Perri from devices" switch (off until configured).
+    pub fn device_perri(&self) -> &Arc<super::device_perri::DevicePerriSwitch> {
+        self.hub.perri()
+    }
+
     /// The client diagnostics ring (one per daemon, in memory).
     pub fn client_diag(&self) -> Arc<super::client_diag::ClientDiagStore> {
         Arc::clone(self.hub.client_diag())
@@ -690,6 +702,11 @@ impl Server {
         let relay = super::uplink::UplinkRelay::new(setup.uplink.device_admin);
         relay.use_approvals_switch(Arc::clone(self.hub.approvals()));
         relay.use_decisions_switch(Arc::clone(self.hub.decisions()));
+        relay.use_perri_switch(Arc::clone(self.hub.perri()));
+        relay.use_perri_tags(session_mgr.lock().unwrap().sensitive_tags());
+        if let Some(runner) = session_mgr.lock().unwrap().perri_run() {
+            relay.use_perri_runner(runner);
+        }
         // Every satellite takes acceptances: a work one only ever acts on a
         // decide (`act::executor`), but a device must be accepted on it first.
         {
@@ -1575,6 +1592,7 @@ where
         if !trust.is_network() {
             features.push(FEATURE_DEVICE_APPROVALS.to_string());
             features.push(super::protocol::FEATURE_DEVICE_DECISIONS.to_string());
+            features.push(super::protocol::FEATURE_DEVICE_PERRI.to_string());
             // Perri's review decisions, when this daemon holds them.
             if session_mgr.lock().unwrap().perri_decisions().is_some() {
                 features.push(super::protocol::FEATURE_PERRI_DECISIONS.to_string());
@@ -2696,6 +2714,7 @@ where
                             | ClientMsg::FocusDeviceSendSet { operator_nonce: sent, .. }
                             | ClientMsg::DeviceApprovalsSet { operator_nonce: sent, .. }
                             | ClientMsg::DeviceDecisionsSet { operator_nonce: sent, .. }
+                            | ClientMsg::DevicePerriSet { operator_nonce: sent, .. }
                             | ClientMsg::PerriDecisionAnswer { operator_nonce: sent, .. }
                             | ClientMsg::PerriRunStart { operator_nonce: sent, .. }
                             | ClientMsg::DeviceSharingGet { operator_nonce: sent }
@@ -2792,6 +2811,18 @@ where
                             &session_mgr,
                             &decisions,
                             &broadcast_tx,
+                            &conn_key,
+                            &targeted_tx,
+                        ) {
+                            let _ = targeted_tx.send(reply);
+                            continue;
+                        }
+                        if let Some(reply) = perri_switch_reply(
+                            &msg,
+                            trust,
+                            answer_check.clone(),
+                            &hub,
+                            &session_mgr,
                             &conn_key,
                             &targeted_tx,
                         ) {
@@ -3066,7 +3097,7 @@ where
                 admitted.release();
             }
             if h.router().unregister(name, *conn_id) {
-                purge_host_retained(&retained, name);
+                purge_host_retained(&retained, name, keeps_perri_device(h.registry(), name));
                 h.host_disconnected(name);
             }
         }
@@ -3632,10 +3663,15 @@ pub(super) fn targeted_outbound(
     // connection's own targeted queue.
     let is_diag_result_for_device =
         trust == PeerTrust::Paired && matches!(msg, ServerMsg::ClientDiagnosticsResult { .. });
+    // A drafted review's text (or why not) for the one Act device that asked:
+    // the router put it here after its own Act, acceptance and host checks.
+    let is_review_text_for_device =
+        trust == PeerTrust::Paired && matches!(msg, ServerMsg::PerriReviewText { .. });
     if is_card_for_device
         || is_watch_pair_outcome
         || is_visual_for_device
         || is_diag_result_for_device
+        || is_review_text_for_device
     {
         Some(msg)
     } else {
@@ -5872,6 +5908,8 @@ fn handle_client_msg(
         | ClientMsg::DeviceApprovalsGet { .. }
         | ClientMsg::DeviceDecisionsSet { .. }
         | ClientMsg::DeviceDecisionsGet { .. }
+        | ClientMsg::DevicePerriSet { .. }
+        | ClientMsg::DevicePerriGet { .. }
         | ClientMsg::PerriDecisionsGet { .. }
         | ClientMsg::PerriDecisionAnswer { .. }
         | ClientMsg::PerriRunStart { .. }
@@ -5906,6 +5944,9 @@ fn handle_client_msg(
         | ClientMsg::DeviceActApprove { .. }
         | ClientMsg::DeviceActDecide { .. }
         | ClientMsg::DeviceActPerriQueue { .. }
+        | ClientMsg::DeviceActPerriStart { .. }
+        | ClientMsg::DeviceActPerriDecide { .. }
+        | ClientMsg::PerriReviewRead { .. }
         | ClientMsg::DeviceActPairWatch { .. }
         | ClientMsg::DeviceActStatus { .. } => {
             warn!(?trust, "a device action from a local or routed peer was refused");
@@ -7054,6 +7095,67 @@ fn decisions_switch_reply(
         for frame in restamped {
             let _ = broadcast_tx.send(frame);
         }
+    }
+    switch.follow(conn_key, tx);
+    Some(switch.state(Some(request_id.clone()), None))
+}
+
+/// The answer to `DevicePerriGet` / `DevicePerriSet`, or `None` for any other
+/// message: [`approvals_switch_reply`] for the "Perri from devices" switch. A
+/// change is audited (`device_perri_switched`) and announced to the
+/// operator-app connections that follow the switch; a satellite's projection
+/// publisher sees it through the switch's own watch.
+fn perri_switch_reply(
+    msg: &ClientMsg,
+    trust: PeerTrust,
+    answer_check: Option<Result<(), String>>,
+    hub: &HubSlot,
+    session_mgr: &Arc<Mutex<SessionManager>>,
+    conn_key: &str,
+    tx: &mpsc::UnboundedSender<ServerMsg>,
+) -> Option<ServerMsg> {
+    use super::protocol::DevicePerriError;
+    let (request_id, set) = match msg {
+        ClientMsg::DevicePerriGet { request_id } => (request_id, None),
+        ClientMsg::DevicePerriSet {
+            request_id,
+            enabled,
+            ..
+        } => (request_id, Some(*enabled)),
+        _ => return None,
+    };
+    if trust.is_network() {
+        return None;
+    }
+    let switch = hub.perri();
+    let verified =
+        trust == PeerTrust::OperatorApp && (set.is_none() || matches!(answer_check, Some(Ok(()))));
+    if !verified {
+        warn!(
+            ?trust,
+            "a Perri-from-devices switch verb was refused: not the verified operator app"
+        );
+        return Some(switch.state(
+            Some(request_id.clone()),
+            Some(DevicePerriError::NotOperatorApp),
+        ));
+    }
+    let Some(enabled) = set else {
+        switch.follow(conn_key, tx);
+        return Some(switch.state(Some(request_id.clone()), None));
+    };
+    let was = switch.enabled();
+    if let Err(e) = switch.set(enabled) {
+        warn!("the Perri-from-devices switch could not be saved: nothing applied");
+        switch.follow(conn_key, tx);
+        return Some(switch.state(Some(request_id.clone()), Some(e)));
+    }
+    if was != enabled {
+        info!(enabled, "Perri from devices switched by the operator app");
+        if let Some(broker) = session_mgr.lock().unwrap().approvals() {
+            broker.record_device_perri_switched(enabled, "operator_app");
+        }
+        switch.announce();
     }
     switch.follow(conn_key, tx);
     Some(switch.state(Some(request_id.clone()), None))
@@ -8334,6 +8436,9 @@ fn retain_key(msg: &ServerMsg) -> Option<String> {
         }
         ServerMsg::TrackerSummary { tag, host, .. } => return tagged("tracker", host, Some(tag)),
         ServerMsg::FocusRegistryUpdated { host, .. } => return tagged("focuses", host, None),
+        ServerMsg::PerriDeviceState { host, .. } => {
+            return tagged(PERRI_DEVICE_RETAIN_KIND, host, None)
+        }
         _ => {}
     }
     match msg {
@@ -8397,6 +8502,31 @@ fn apply_retention(cache: &mut BTreeMap<String, ServerMsg>, msg: ServerMsg) -> R
         ServerMsg::WorkSourceStatus { status } if status.state == SourceState::NotConfigured => {
             let prefix = format!("work:{}:", status.source.as_str());
             cache.retain(|key, _| !key.starts_with(&prefix));
+        }
+        // The device list after any change: a satellite's kept Perri projection
+        // goes once it is revoked or removed (or is no longer personal), even
+        // while it is away (its link drop kept it).
+        ServerMsg::Devices { devices, hosts } => {
+            let personal: std::collections::HashSet<&str> = devices
+                .iter()
+                .chain(hosts)
+                .filter(|d| {
+                    d.kind.is_satellite()
+                        && d.revoked_at.is_none()
+                        && d.egress.unwrap_or_default() == super::devices::Egress::Personal
+                })
+                .map(|d| d.name.as_str())
+                .collect();
+            let suffix = format!(":{PERRI_DEVICE_RETAIN_KIND}:");
+            cache.retain(|key, _| {
+                let Some(host) = key
+                    .strip_prefix("host:")
+                    .and_then(|rest| rest.strip_suffix(&suffix))
+                else {
+                    return true;
+                };
+                personal.contains(host)
+            });
         }
         // A satellite's focus list is also its retraction: a focus it no longer
         // lists under that tag (kept on its Mac, or re-held, and now published
@@ -8526,12 +8656,31 @@ fn approval_zero(host: &str, tag: String) -> ServerMsg {
 /// a link drop is not an answer, and the push engine, which reads the same
 /// channel, must not see a count go to zero (it would withdraw the alert and
 /// alert again on reconnect).
-pub(super) fn purge_host_retained(retained: &RetainedCache, host: &str) {
+/// The retained kind of a host's `perri_device_state`.
+const PERRI_DEVICE_RETAIN_KIND: &str = "perri_device";
+
+/// Forget what `host` published, when its link goes away. Its last
+/// `perri_device_state` is kept while `host` is still an active personal
+/// satellite ([`keeps_perri_device`]): a device still shows its last cards,
+/// marked not current by the `hosts` frame (the host is away), and a review
+/// that was running when the Mac went to sleep reads as such. A revoked or
+/// removed host (or one that is no longer personal) keeps nothing.
+pub(super) fn purge_host_retained(retained: &RetainedCache, host: &str, keep_perri_device: bool) {
     let prefix = format!("host:{host}:");
+    let keep = format!("host:{host}:{PERRI_DEVICE_RETAIN_KIND}:");
     retained
         .lock()
         .unwrap()
-        .retain(|key, _| !key.starts_with(&prefix));
+        .retain(|key, _| !key.starts_with(&prefix) || (keep_perri_device && key == &keep));
+}
+
+/// Is `host` still an active `personal` satellite in `registry` (so its last
+/// Perri projection outlives a dropped link)?
+pub(super) fn keeps_perri_device(registry: &super::devices::DeviceRegistry, host: &str) -> bool {
+    registry
+        .satellite_last_seen()
+        .iter()
+        .any(|s| s.host == host && !s.work)
 }
 
 /// Retained frames kept for one satellite.
@@ -10342,7 +10491,7 @@ mod satellite_retention_tests {
         assert_eq!(keys_of(&cache, "kobe"), 3);
         let retained: RetainedCache = Arc::new(Mutex::new(cache));
 
-        purge_host_retained(&retained, "kobe");
+        purge_host_retained(&retained, "kobe", false);
 
         let cache = retained.lock().unwrap();
         assert_eq!(keys_of(&cache, "kobe"), 0, "{:?}", cache.keys());
@@ -10354,7 +10503,7 @@ mod satellite_retention_tests {
         assert!(cache.contains_key("hosts"), "the daemon's own frames stay");
         drop(cache);
 
-        purge_host_retained(&retained, "never-connected");
+        purge_host_retained(&retained, "never-connected", false);
         assert_eq!(retained.lock().unwrap().len(), 2, "nothing else went");
     }
 
@@ -10521,7 +10670,7 @@ mod approval_zero_tests {
         apply_retention(&mut cache, approvals("other", "cody-3", 2));
         let retained: RetainedCache = Arc::new(Mutex::new(cache));
 
-        purge_host_retained(&retained, "kobe");
+        purge_host_retained(&retained, "kobe", false);
 
         let cache = retained.lock().unwrap();
         assert_eq!(
@@ -10633,7 +10782,7 @@ mod approval_zero_tests {
         let mut cache = BTreeMap::new();
         apply_retention(&mut cache, ask.clone());
         let retained: RetainedCache = Arc::new(Mutex::new(cache));
-        purge_host_retained(&retained, "sendai");
+        purge_host_retained(&retained, "sendai", false);
         assert!(retained.lock().unwrap().is_empty());
         drop(tx);
         while let Ok(msg) = rx.try_recv() {

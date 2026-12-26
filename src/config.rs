@@ -529,6 +529,13 @@ pub struct DevicesConfig {
     /// daemon runs.
     #[serde(deserialize_with = "lenient_false")]
     pub decisions_from_devices: bool,
+    /// `perri_from_devices`: an accepted Act iPhone or iPad may start Perri's
+    /// review on this Mac and answer her decisions (her reviews post to GitHub
+    /// as you). Off unless it is exactly `true`; any other value warns and
+    /// stays off. The Mac app's switch, by a person's click on this Mac, is the
+    /// only live way to change it (`docs/perri-from-devices.md`).
+    #[serde(deserialize_with = "lenient_false")]
+    pub perri_from_devices: bool,
     /// `require_tls`: refuse plaintext connections from the network with HTTP
     /// 426 (loopback is exempt). `false` or absent is off; `true` is on; any
     /// other value is **on** with a startup error (a security switch fails
@@ -2819,6 +2826,31 @@ mod devices_tests {
             assert!(
                 cfg.is_ok_and(
                     |c| !c.devices.decisions_from_devices && c.devices.approvals_from_devices
+                ),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn perri_from_devices_is_off_unless_it_is_exactly_true() {
+        assert!(!DevicesConfig::default().perri_from_devices);
+        assert!(!devices("").perri_from_devices, "an absent key");
+        assert!(!devices("[devices]\n").perri_from_devices);
+        assert!(
+            !devices("[devices]\napprovals_from_devices = true\n").perri_from_devices,
+            "the approvals switch does not turn it on"
+        );
+        assert!(devices("[devices]\nperri_from_devices = true\n").perri_from_devices);
+        assert!(!devices("[devices]\nperri_from_devices = false\n").perri_from_devices);
+        // A bad value warns and stays off; the rest of the file still loads.
+        for bad in ["\"yes\"", "1", "[true]", "{ a = 1 }"] {
+            let cfg = toml::from_str::<Config>(&format!(
+                "[devices]\nperri_from_devices = {bad}\napprovals_from_devices = true\n"
+            ));
+            assert!(
+                cfg.is_ok_and(
+                    |c| !c.devices.perri_from_devices && c.devices.approvals_from_devices
                 ),
                 "{bad}"
             );

@@ -835,6 +835,11 @@ pub fn redact_for_uplink_metadata(
         // Perri's headless run never leaves this Mac on the uplink.
         | ServerMsg::PerriRunStartResult { .. }
         | ServerMsg::PerriRunState { .. }
+        // Perri from devices is a personal host's: a work host publishes no
+        // projection and never serves a drafted review's text.
+        | ServerMsg::DevicePerriState { .. }
+        | ServerMsg::PerriDeviceState { .. }
+        | ServerMsg::PerriReviewText { .. }
         | ServerMsg::FocusDevicePresence { .. }
         | ServerMsg::FocusDeviceGates { .. }
         | ServerMsg::DeviceSharingResult { .. }
