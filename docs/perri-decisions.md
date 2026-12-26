@@ -2,9 +2,9 @@
 
 Perri reviews a PR in her queue, drafts the review and **proposes a decision**; the decision waits on this Mac
 until someone answers it; the daemon then posts exactly the review that answer implies, once. This is the daemon
-half (job 1 of 6 in `.claude/plans/perri-from-devices-index.md`; PRD `docs/prds/device-chat-and-perri-review.md`,
-Feature B). Decisions are proposed by the headless run (`perri-run`, see "Runs" below). No device
-can see or answer a decision yet (job 4). The Mac shows them from job 3.
+half (job 1 of the Perri-from-devices plan; PRD `docs/prds/device-chat-and-perri-review.md`, Feature B).
+Decisions are proposed by the headless run (`perri-run`, see "Runs" below). No device can see or answer a
+decision yet (job 4). The Mac shows them from job 3.
 
 Code: `src/data/perri_decisions/` (record, mapping, store, engine, digest), `src/mcp/tools/perri_decisions.rs`
 (the two MCP tools), `src/ipc/server.rs` (`perri_decisions_reply`, the operator-app verbs).
@@ -12,8 +12,15 @@ Code: `src/data/perri_decisions/` (record, mapping, store, engine, digest), `src
 ## The record
 
 `<state_root>/perri-decisions.json` (beside `perri-verdicts.json`), mode 0600, written atomically, read leniently: a
-record that does not validate is dropped, a file that does not parse starts empty and its bytes are kept as a
-backup. At most 200 records; ended ones are pruned 7 days after they ended.
+record that does not validate is dropped (one warning with the counts, never a record's text), a file that does not
+parse starts empty and its bytes are kept as a backup. A dropped record that was `posting` may have a POST behind
+it, so it is **quarantined**: kept as read in the file's `quarantined` list, never reconciled, posted or shown,
+counted in a warning at start ("check it on GitHub"), and a new proposal for a PR and head it names is refused as
+a `duplicate`.
+
+At most 200 records; ended ones are pruned 7 days after they ended, and only ended ones make room at the cap. An
+`open`, `posting` or `left` decision is never pruned: at 200 with nothing ended, `perri.propose_decision` answers
+`store_full`.
 
 ```text
 PerriDecision {
@@ -43,7 +50,9 @@ path (its output is not stored).
 
 Two additions to the list in the plan, noted in the PR: `ended_at` (the 24-hour list window and the prune count
 from it), and `turned_off` / `ci_not_green` as `not_posted` reasons, used only when auto mode had already posted part
-of a batch (with nothing posted, the decision goes back to `open` instead).
+of a batch (with nothing posted, the decision goes back to `open` instead). Later: `identity_changed` as a
+`not_posted` reason and a batch member's result (the token's login changed under a running daemon), and the file's
+`quarantined` list.
 
 ## The mapping (decision P2)
 
@@ -71,32 +80,49 @@ An answer that wins (`DecisionStore::answer` or `answer_auto`, the one first-ans
 the file **before** any request. The engine (`Engine::start_posting`, one entry for both triggers) then, for each PR
 in order:
 
+0. (once per attempt) reads `GET /user`: the login must be the one the engine first saw since the daemon started.
+   A different login refuses the attempt with `identity_changed` (a person's answer is re-offered; an auto answer
+   goes back to `open` with `auto_skip = identity_changed`). A reconcile treats it as unreadable.
 1. reads `GET /repos/{repo}/pulls/{n}`: open (else `pr_closed`), the decision's head (else `head_moved`), not the
    token's own login (else `own_pr`);
-2. reads the PR's reviews (at most 3 pages; a longer list refuses): an own review on that head submitted since the
-   decision was created ends it `answered_on_github`. This covers a review posted at the Mac by hand and the second
-   half of an interrupted attempt;
-3. posts `POST /repos/{repo}/pulls/{n}/reviews` with exactly `{ commit_id, event, body, comments }` from
-   `review_for` (a bare approval sends `"body": ""` and no `comments`). Only the status decides: 422 on a draft with
-   comments is `anchor_gone` (a stale inline anchor is not posted; comments are never moved into the body), 401/403
-   is `github_refused`, 429 or a 403 limit is `rate_limited` (its `Retry-After` is obeyed), a transport error or 5xx
-   is `github_unreachable`;
-4. after an APPROVE, appends the queue's approval signal (`approvals.jsonl`, `queue.dirty`).
+2. reads the PR's reviews (at most 3 pages; a longer list refuses): any own review on that head submitted since the
+   decision was created (a COMMENTED thread reply included) ends it `answered_on_github`. This covers a review posted
+   at the Mac by hand and the second half of an interrupted attempt. The answer recorded is the latest own approval
+   or change request's, else `unknown` (in a batch, the members' common answer, else `unknown`). "Since" allows 60
+   seconds before `created_at` wherever a review is looked for: this Mac's clock and GitHub's may disagree;
+3. reads the pull again: the head must still be the decision's (else `head_moved`, nothing posted);
+4. posts `POST /repos/{repo}/pulls/{n}/reviews` with exactly `{ commit_id, event, body, comments }` from
+   `review_for` (a bare approval sends `"body": ""` and no `comments`), following no redirect. Only the status
+   decides: a 422 is `anchor_gone` when the draft has comments (a stale inline anchor is not posted; comments are
+   never moved into the body) and `github_refused` otherwise; 401, a 403 that is not a limit, 404 and a redirect are
+   `github_refused`; 429 or a 403 limit is `rate_limited` (its `Retry-After` is obeyed); a connection that never
+   opened is `github_unreachable`. A transport error after connecting, a timeout or a 5xx may come after GitHub
+   created the review, so the engine reads the reviews once: an own review on the head in the posted event's state
+   is `posted`; none (and readable) is `github_unreachable`; unreadable keeps the decision `posting` with reason
+   `github_unreachable` and the reviews already posted, and it is reconciled (below), never re-offered blindly;
+5. after an APPROVE, appends the queue's approval signal (`approvals.jsonl`, `queue.dirty`).
 
-`github_unreachable` and `rate_limited` with nothing posted **re-offer** the decision: back to `open` with a new nonce
-and a later `offered_at_ms`, so a signature for the earlier offer cannot be replayed. That is safe even when the
-failed POST did reach GitHub: the next attempt finds the review in step 2. Every other reason is terminal. In a
-batch, members already posted stay posted and a failed member is not retried.
+`github_unreachable`, `rate_limited` and `identity_changed` with nothing posted **re-offer** the decision: back to
+`open` with a new nonce and a later `offered_at_ms`, so a signature for the earlier offer cannot be replayed. Every
+other reason is terminal. In a batch, members already posted stay posted and a failed member is not retried.
+
+An auto approval also needs every check on the head passing, read live before step 2: every check run `completed`
+with `success` (all pages, at most 500 runs; more refuses), every commit status `success`, and at least one of
+either. Cancelled, skipped, neutral, stale, pending and unrecognised states are not green (`ci_not_green`).
 
 The engine never calls a merge endpoint, GraphQL or any write other than the review POST.
 
 ## Never two reviews
 
 - `posting` is on disk before the POST; a second task for the same decision is refused.
-- **Reconcile**: at daemon start (before the server takes connections, one bounded read pass) and when a posting
-  task ended without recording, the engine reads step 2 for each PR. Found: `posted`. Not found while GitHub is
-  readable: `not_posted(outcome_unknown)`, terminal ("check it on GitHub"); it is **never** re-posted. Unreadable:
-  stays `posting` and is read again every 5 minutes, at most 12 times, then `outcome_unknown`.
+- **Reconcile**: at daemon start (before the server takes connections, one read pass bounded as a whole) and when a
+  posting task ended without recording, the engine reads step 2 for each PR, counting only an own review in the
+  state the posted event gives (APPROVED for an approval, CHANGES_REQUESTED for a change request; a COMMENTED reply
+  proves nothing), and records digests only for those. Found on every PR: `posted`. Not found while GitHub is
+  readable: `not_posted(outcome_unknown)`, terminal ("check it on GitHub"); it is **never** re-posted. The one
+  exception is a decision held after a failed POST with nothing found posted: it is re-offered
+  (`github_unreachable`), as the read right after the POST would have done. Unreadable: stays `posting` and is read
+  again every 5 minutes, at most 12 times, then `outcome_unknown` (keeping any review ids it already knew).
 - The operator's own review on the head closes the decision.
 
 ## The local wire

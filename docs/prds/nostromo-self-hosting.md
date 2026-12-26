@@ -1,3 +1,12 @@
+---
+node_id: nostromo-self-hosting
+title: "Nostromo self-hosting — build and upgrade Nostromo from inside Nostromo"
+grain: goal
+status: framing
+parent_id: null
+created: 2026-10-06
+updated: 2026-10-06
+---
 # PRD: Nostromo self-hosting — build and upgrade Nostromo from inside Nostromo
 
 **Author:** Ada

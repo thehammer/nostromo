@@ -1,3 +1,12 @@
+---
+node_id: persistent-bidirectional-session-host
+title: "Persistent bidirectional session host + remote control"
+grain: goal
+status: framing
+parent_id: null
+created: 2026-05-30
+updated: 2026-05-30
+---
 # PRD: Persistent bidirectional session host + remote control
 
 **Author:** Ada
