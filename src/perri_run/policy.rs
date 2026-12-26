@@ -697,8 +697,12 @@ fn values_removed<'a>(args: &[&'a str], spec: &Flags) -> Vec<&'a str> {
 /// never leaves it. A `~` path never counts.
 fn inside(path: &str, scratch: &Path) -> bool {
     // `~` is a home directory, `-` a flag, `+N` / `-N` a zsh directory-stack
-    // entry and `=cmd` a zsh path expansion.
-    if path.is_empty() || path.starts_with(['~', '-', '+', '=']) {
+    // entry and `=cmd` a zsh path expansion. A glob character could expand to
+    // `..` (`./.[.]`), so none is allowed anywhere (quoted or not).
+    if path.is_empty()
+        || path.starts_with(['~', '-', '+', '='])
+        || path.contains(['*', '?', '[', ']'])
+    {
         return false;
     }
     let p = Path::new(path);

@@ -347,6 +347,13 @@ const GIT_DENIED: &[(&str, Want)] = &[
     ("cd wt/pr1", CNA),
     ("cd .claude", CNA),
     ("cd -P && git clone https://github.com/o/r x", CNA),
+    // A glob that could expand to `..`.
+    ("cd ./.[.]", CNA),
+    ("cd ./.?", CNA),
+    ("cd <scratch>/.?", CNA),
+    ("git clone https://github.com/o/r ./.?/x", CNA),
+    ("git worktree add ./.[.]/x abc", CNA),
+    ("git -C ./.? worktree add wt/x abc", CNA),
     ("git clone https://github.com/o/r -x", CNA),
     ("git clone https://github.com/o/r =x", CNA),
 ];
