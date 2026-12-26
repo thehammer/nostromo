@@ -285,6 +285,7 @@ enum DeviceAdminCopy {
     static let tvGone = "That request is gone. It may have expired or been closed."
     static let tvSaveFailed = "The code was right but the Apple TV couldn't be saved. Try again."
     static let tvLevelNotChanged = "Not changed: the TV still shows what it showed before. Try again."
+    static let tvLevelNotSaved = "The change is in effect now but couldn't be saved, so it is undone when the daemon restarts. Try again."
     static let tvFailed = "Couldn't finish that. Try again."
     static let tvKeyFallback = "Check the TV shows the same Server key as `nostromo tls show` on this server."
 
@@ -1139,7 +1140,7 @@ final class DeviceAdminModel: ObservableObject {
             return
         }
         if let deviceId = pendingTvLevels.removeValue(forKey: w.requestId) {
-            tvProfileNotice = DeviceAdminCopy.tvLevelNotChanged
+            tvProfileNotice = w.reason == "not_saved" ? DeviceAdminCopy.tvLevelNotSaved : DeviceAdminCopy.tvLevelNotChanged
             requestTvProfile(deviceId: deviceId)
             return
         }
