@@ -121,6 +121,8 @@ class AppStore: ObservableObject {
         send: { [weak self] level in self?.client.sendAuthoredPrsDemand(level: level) })
     /// Device administration (Pair a Device…, Devices…): state for the two windows.
     lazy var deviceAdmin = DeviceAdminModel(transport: client)
+    /// Perri's review decisions and her headless run, as the daemon last said them (`perri_decisions_v1`, `perri_run_v1`).
+    lazy var perriDecisions = PerriDecisionsStore(transport: client)
     /// Who can reach each session from a paired device, and why not (`device_sharing_v1`): the composer chip,
     /// the sidebar lock and Settings ▸ Devices read it.
     lazy var deviceSharing = DeviceSharingStore(transport: client)
@@ -852,6 +854,9 @@ class AppStore: ObservableObject {
                     self.deviceAdmin.connectionChanged(connected: connected,
                                                        devicesSupported: connected && self.client.daemonAdvertisesDevices,
                                                        approvalsSupported: connected && self.client.supportsDeviceApprovals)
+                    self.perriDecisions.connectionChanged(connected: connected,
+                                                          decisionsSupported: connected && self.client.supportsPerriDecisions,
+                                                          runSupported: connected && self.client.supportsPerriRun)
                     self.deviceSharing.connectionChanged(connected: connected,
                                                          supported: connected && self.client.daemonAdvertisesDeviceSharing)
                     if connected { self.operatorPresence.connectionStarted() } else { self.operatorPresence.connectionLost() }
@@ -2179,6 +2184,9 @@ class AppStore: ObservableObject {
 
         case .deviceSharingState, .deviceSharingResult:
             deviceSharing.handle(msg)
+
+        case .perriDecisions, .perriDecisionAnswerResult, .perriRunState, .perriRunStartResult:
+            perriDecisions.handle(msg)
 
         case .authoredPrs(let snapshot):
             if snapshot != authoredPrs { authoredPrs = snapshot }

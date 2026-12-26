@@ -369,6 +369,11 @@ enum ServerMsg {
     case focusDevicePresence(FocusDevicePresenceWire)
     case focusDeviceGates(FocusDeviceGatesWire)
     case deviceApprovalsState(DeviceApprovalsStateWire)
+    // ── Perri's review decisions and her headless run (`perri_decisions_v1`, `perri_run_v1`; operator app only) ──
+    case perriDecisions(PerriDecisionsFrame)
+    case perriDecisionAnswerResult(PerriDecisionAnswerResultWire)
+    case perriRunState(PerriRunStateFrame)
+    case perriRunStartResult(PerriRunStartResultWire)
     // ── device sharing (`device_sharing_v1`; this Mac's own daemon, operator app only) ──
     case deviceSharingState(DeviceSharingStateWire)
     case deviceSharingResult(DeviceSharingResultWire)
@@ -1549,6 +1554,59 @@ class NostromodClient {
     }
 
     static let deviceDecisionsFeature = "device_decisions_v1"
+
+    // MARK: Perri's decisions and run (`perri_decisions_v1`, `perri_run_v1`)
+
+    static let perriDecisionsFeature = "perri_decisions_v1"
+    static let perriRunFeature = "perri_run_v1"
+
+    var supportsPerriDecisions: Bool {
+        sendLock.lock(); defer { sendLock.unlock() }
+        return advertisedFeatures.contains(NostromodClient.perriDecisionsFeature)
+    }
+
+    var supportsPerriRun: Bool {
+        sendLock.lock(); defer { sendLock.unlock() }
+        return advertisedFeatures.contains(NostromodClient.perriRunFeature)
+    }
+
+    /// The verbs below go to this Mac's own daemon, only when it advertised the feature, and over a connection
+    /// that has the operator nonce. False: nothing was sent.
+    @discardableResult
+    func perriDecisionsGet(requestId: String) -> Bool {
+        sendOperatorNonceVerb("perri_decisions_get", requiring: NostromodClient.perriDecisionsFeature) { _ in
+            ClientPerriDecisionsGet(requestId: requestId)
+        }
+    }
+
+    /// Posts exactly the review `answer` implies, once. The nonce rides with it; the person gate is the caller's.
+    @discardableResult
+    func perriDecisionAnswer(requestId: String, decisionId: String, answer: PerriAnswer) -> Bool {
+        sendOperatorNonceVerb("perri_decision_answer", requiring: NostromodClient.perriDecisionsFeature) {
+            ClientPerriDecisionAnswer(requestId: requestId, decisionId: decisionId, answer: answer, operatorNonce: $0)
+        }
+    }
+
+    @discardableResult
+    func perriRunGet(requestId: String) -> Bool {
+        sendOperatorNonceVerb("perri_run_get", requiring: NostromodClient.perriRunFeature) { _ in
+            ClientPerriRunGet(requestId: requestId)
+        }
+    }
+
+    @discardableResult
+    func perriRunStart(requestId: String) -> Bool {
+        sendOperatorNonceVerb("perri_run_start", requiring: NostromodClient.perriRunFeature) {
+            ClientPerriRunStart(requestId: requestId, operatorNonce: $0)
+        }
+    }
+
+    @discardableResult
+    func perriRunStop(requestId: String) -> Bool {
+        sendOperatorNonceVerb("perri_run_stop", requiring: NostromodClient.perriRunFeature) { _ in
+            ClientPerriRunStop(requestId: requestId)
+        }
+    }
 
     /// Whether the current connection's daemon advertised `device_decisions_v1`.
     var supportsDeviceDecisions: Bool {
@@ -3054,6 +3112,24 @@ class NostromodClient {
         case "device_approvals_state":
             if let m = try? decoder.decode(DeviceApprovalsStateWire.self, from: raw) { return .deviceApprovalsState(m) }
             log.error("failed to decode device_approvals_state")
+
+        case "perri_decisions":
+            if let m = try? decoder.decode(PerriDecisionsFrame.self, from: raw) { return .perriDecisions(m) }
+            log.error("failed to decode perri_decisions")
+
+        case "perri_decision_answer_result":
+            if let m = try? decoder.decode(PerriDecisionAnswerResultWire.self, from: raw) {
+                return .perriDecisionAnswerResult(m)
+            }
+            log.error("failed to decode perri_decision_answer_result")
+
+        case "perri_run_state":
+            if let m = try? decoder.decode(PerriRunStateFrame.self, from: raw) { return .perriRunState(m) }
+            log.error("failed to decode perri_run_state")
+
+        case "perri_run_start_result":
+            if let m = try? decoder.decode(PerriRunStartResultWire.self, from: raw) { return .perriRunStartResult(m) }
+            log.error("failed to decode perri_run_start_result")
 
         case "device_decisions_state":
             // Rides the approvals case: `AppStore` routes that one to the device model, which splits on the flag.

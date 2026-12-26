@@ -252,6 +252,7 @@ _FIXTURE_READERS = {
     "hosts": frozenset(("mac", "kit")),
     "mother-contract": frozenset(("mac", "kit")),
     "mother-v2": frozenset(("mac", "kit")),
+    "perri_decisions": frozenset(("mac",)),
     "perri_queue": frozenset(("mac", "kit")),
     "push-detail": frozenset(("kit",)),
     "push-vocab": frozenset(("kit",)),

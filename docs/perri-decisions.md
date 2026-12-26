@@ -315,6 +315,32 @@ PerriRunWire {
 
 `redact_for_uplink_metadata` drops both frames, no network peer may send the verbs, and the push engine maps none.
 
+## On the Mac
+
+The Perri pane shows two things above the queue when the daemon advertises `perri_decisions_v1` or `perri_run_v1`
+(neither flag: nothing new). Code: `macOS/Nostromo/Data/PerriDecisionsWire.swift` (the wire, unknown words read
+`unknown`), `PerriDecisionsStore.swift` (what the daemon last said; the three requests the Mac may send),
+`macOS/Nostromo/UI/Perri/` (`PerriCardModels.swift` holds every sentence; the views only draw them). The pane is
+`PerriCuratedQueueView`, the live one; `PerriView.swift` is not on screen on the Mac.
+
+- **The review card**: "Perri on kobe · 27 PRs waiting" and **Start review**; while a run is queued or running, its
+  progress ("Reviewing · 6 of 27 · 3 decisions waiting"), who started it and **Stop review**; after it, how it ended
+  (done, or why it failed, with the stop detail the Mac alone shows). Start needs a person: a `PersonPressButton`
+  through `PersonGate`, so a synthetic or app-control event, a stale event and an Accessibility press with VoiceOver
+  off send nothing. It has no confirmation step (it posts nothing). Stop is a tightening: no gesture, no confirmation.
+- **A card per decision** (open and left first, then posting, then the last 24 hours): the PR, her recommendation with
+  counts, her reasoning, her **full draft** as plain text (selectable, monospaced, its own scroll; never markdown,
+  never a link), and exactly the answers the daemon offers, minus Leave (Leave is the device's "answer it at the Mac";
+  at the Mac the operator just does not click), the recommended one first and the Return default. Discuss and skip
+  have no buttons. A click on an answer only opens an inline confirmation ("Post this review to <repo> #<n> on GitHub
+  as you?", or "Approve against Perri's recommendation?"); its **Post** acts for a single click after the
+  confirmation has been on screen 0.6 s, through the same gate. The request carries the connection's operator nonce.
+  The card then shows the daemon's word, never its own click: "Posting…", then "Approved on this Mac · 7:42 am",
+  "Approved from <device> · 7:42 am" (job 4 needs no Mac change), "Approved by auto mode · 7:42 am" with an "Auto" tag,
+  "Answered on GitHub", or why it was not posted. A click that loses the race reads "Already approved from <who>".
+- Open decisions also say "Not posted by auto mode: <why>" (`auto_skip`), "Perri's confidence: medium|low" and "Perri
+  could not check everything on this PR" when those fields say so.
+
 ## Threat notes
 
 - The daemon posts under the operator's GitHub identity with the token the queue already reads. Two paths reach the
