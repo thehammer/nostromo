@@ -967,6 +967,14 @@ pub async fn tool_descriptors_for(state: &McpSharedState, pty_id: Option<&str>) 
                 .and_then(Value::as_str)
                 .is_some_and(|n| PERRI_RUN_TOOLS.contains(&n))
         });
+        // A run a network peer is steering is offered none of them either.
+        if is_network_driven(state, pty_id) {
+            descriptors.retain(|d| {
+                !d.get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(is_network_withheld_tool)
+            });
+        }
         return descriptors;
     }
     if is_network_driven(state, pty_id) {
@@ -1036,6 +1044,8 @@ fn is_network_withheld_tool(name: &str) -> bool {
         // proposed or read on a network peer's say.
         || name == perri_decisions::PROPOSE_TOOL
         || name == perri_decisions::LIST_TOOL
+        // The run's queue (third-party titles) is Perri's run's alone.
+        || name == PERRI_RUN_QUEUE_TOOL
         // What Perri's queue keeps out of sight is the operator's business: never on a network peer's say.
         || perri_queue_ops::is_queue_ops_tool(name)
         // Where notices go is the operator's business: never on a network peer's say.

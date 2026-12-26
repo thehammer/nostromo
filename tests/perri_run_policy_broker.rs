@@ -571,6 +571,41 @@ async fn only_denials_are_counted_each_with_its_own_reason() {
     assert_eq!(held_broadcasts(&rig.events(), RUN), 0);
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_subagent_s_bash_calls_are_judged_by_the_policy_and_its_denials_counted() {
+    // A subagent runs inside the run's CLI process: its requests arrive on the
+    // run's tag carrying an `agent_id`, and are judged and counted the same.
+    let rig = Rig::new(true, &[]);
+    let from_subagent = |tool_use_id: &str, command: &str| {
+        let mut req = bash_request(tool_use_id, command);
+        req["agent_id"] = json!("agent-sub-1");
+        req
+    };
+
+    rig.submit(
+        RUN,
+        "cli-1",
+        from_subagent("toolu_s1", "gh pr diff 1 --repo o/r"),
+    );
+    rig.submit(
+        RUN,
+        "cli-2",
+        from_subagent("toolu_s2", "gh pr review 1 --approve"),
+    );
+    for id in ["toolu_s1", "toolu_s2"] {
+        let outcome = rig.wait_outcome(id).await;
+        assert_eq!(outcome_window(&outcome), Some(POLICY_WINDOW), "{id}");
+    }
+
+    let writes = rig.writes(RUN);
+    let (_, allowed) = writes.iter().find(|(id, _)| id == "cli-1").unwrap();
+    assert_eq!(allowed["behavior"], "allow", "{allowed}");
+    assert_policy_deny(&writes, "cli-2", DenyWhy::CommandNotAllowed);
+    assert_eq!(rig.denials.total(), 1, "the subagent's denial is counted");
+    assert_eq!(rig.presenter.asked(RUN), 0);
+    assert_eq!(held_broadcasts(&rig.events(), RUN), 0);
+}
+
 // ── every other tag: the normal path, unchanged ───────────────────────────────
 
 #[tokio::test(start_paused = true)]
