@@ -40,6 +40,7 @@ pub mod device_sharing;
 pub mod devices;
 pub mod drawn_reports;
 pub mod focus_activity;
+pub mod fred_archive_verbs;
 pub mod glance;
 pub mod hidden_sync;
 pub mod memory_pressure;
