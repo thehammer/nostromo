@@ -203,7 +203,7 @@ The prompt (`src/perri_run/prompt.rs`, pinned by `tests/fixtures/perri_run/promp
   own config): `safe.bareRepository=explicit` (a bare repository inside a PR cannot supply config that runs a
   program), `core.fsmonitor=false`, `core.hooksPath=/dev/null`, `core.symlinks=false` (a checkout in the scratch
   directory makes no symlink out of it), `protocol.ext.allow=never`, `GIT_ALLOW_PROTOCOL=https:file`,
-  `GIT_TERMINAL_PROMPT=0`. The run policy refuses `env`, assignments and `$`, so the model cannot change them.
+  `GIT_TERMINAL_PROMPT=0`, and `GH_HOST=github.com`. The run policy refuses `env`, assignments and `$`, so the model cannot change them.
 - `perri-run` is a built-in focus (Rust `is_builtin_focus`, Swift `isBuiltInFocus`): never listed or attachable on a
   device; its transcript never leaves the Mac.
 
@@ -222,13 +222,13 @@ run's `denied_commands`.
 | Does not parse whole (line continuations are joined as the shell joins them), has a here-doc, or an unquoted `#` | `unparsed` |
 | An output redirection to anything but `/dev/null` (`>&word` counts as one unless the word is a descriptor number or `-`) | `redirect` |
 | Unquoted `(` or `)` (a subshell, or a zsh glob qualifier or `=( )`, both of which run commands) | `command_not_allowed` |
-| Any simple command (in every pipeline, list, group, subshell) not on the table, not by bare name, with a flag not listed, an unquoted brace, or a word that starts with an unquoted glob | `command_not_allowed` |
+| Any simple command (in every pipeline, list, group, subshell) not on the table, not by bare name, with a flag not listed, an unquoted brace, or an unquoted glob in a word whose first character is not a plain letter, digit, `.`, `/` or `_` (`""*` or `-*` could expand to a checked-out file named `--pre=…`) | `command_not_allowed` |
 
 The table (flags not listed are refused; long flags match exactly):
 
 | Command | Allowed |
 |---|---|
-| `gh pr view`, `diff`, `checks`, `list`; `gh run view`, `list`; `gh repo view`; `gh auth status` | read flags only (`--repo`, `--json`, `--jq`, ...; never `--web`, `--show-token`) |
+| `gh pr view`, `diff`, `checks`, `list`; `gh run view`, `list`; `gh repo view`; `gh auth status` | read flags only (`--repo`, `--json`, `--jq`, ...; never `--web`, `--show-token`); every `-R`/`--repo` is `OWNER/NAME` or `https://github.com/…`, and no positional is a URL on another host |
 | `gh api <path>` | one path, not `graphql`, not a full URL; `-X`/`--method` only `GET` (any case, any form); `--paginate`, `--jq`/`-q`, `--cache`, `-H 'Accept: …'` only; never `-f`, `-F`, `--field`, `--raw-field`, `--input` |
 | `git log`, `show`, `diff`, `grep`, `status`, `rev-parse`, `ls-files`, `blame`, `cat-file`, `merge-base`, `branch --list` | the read flags of each (no `--output`, `--ext-diff`, `--textconv`, `--open-files-in-pager`); global options only `-C <dir>`, `--no-pager` |
 | `git fetch`, `git clone`, `git worktree add/remove/list` | every path argument and the `-C` directory inside the scratch directory; the repository is a remote name, a local path or `https://github.com/…` (no other host, no `ssh`, scp-style or `ext::` source); no `--upload-pack`, `--template`, `-c` |

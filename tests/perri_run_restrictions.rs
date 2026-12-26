@@ -139,6 +139,7 @@ fn git_in_the_run_session_ignores_repo_hooks_fsmonitor_symlinks_and_non_https_tr
     }
     assert_eq!(env.get("GIT_ALLOW_PROTOCOL"), Some(&"https:file"));
     assert_eq!(env.get("GIT_TERMINAL_PROMPT"), Some(&"0"));
+    assert_eq!(env.get("GH_HOST"), Some(&"github.com"));
 }
 
 #[test]

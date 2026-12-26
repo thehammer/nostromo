@@ -206,7 +206,15 @@ fn not_plain(raw: &str, word: &shell::Word) -> bool {
     if word.text == "}" {
         return false;
     }
-    unquoted(written).contains(['{', '}']) || written.starts_with(['*', '?', '['])
+    let bare = unquoted(written);
+    // A glob can only expand to names that start with the word's first
+    // written character, so that character must be a plain literal: not a
+    // quote (`""*`), a backslash, a dash (`-*`) or a glob itself.
+    let safe_start = written
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '/' | '_'));
+    bare.contains(['{', '}']) || (bare.contains(['*', '?', '[']) && !safe_start)
 }
 
 /// The characters of `word` as written that are outside quotes and not escaped.
@@ -342,18 +350,73 @@ fn gh_allowed(args: &[&str]) -> bool {
         return false;
     };
     let rest = &args[2..];
+    let read = |spec: &Flags| inert::flags_allowed(rest, spec) && gh_targets_github(rest, spec);
     match (*group, *verb) {
-        ("pr", "view") => inert::flags_allowed(rest, &GH_PR_VIEW),
-        ("pr", "diff") => inert::flags_allowed(rest, &GH_PR_DIFF),
-        ("pr", "checks") => inert::flags_allowed(rest, &GH_PR_CHECKS),
-        ("pr", "list") => inert::flags_allowed(rest, &GH_PR_LIST),
-        ("run", "view") => inert::flags_allowed(rest, &GH_RUN_VIEW),
-        ("run", "list") => inert::flags_allowed(rest, &GH_RUN_LIST),
-        ("repo", "view") => inert::flags_allowed(rest, &GH_REPO_VIEW),
+        ("pr", "view") => read(&GH_PR_VIEW),
+        ("pr", "diff") => read(&GH_PR_DIFF),
+        ("pr", "checks") => read(&GH_PR_CHECKS),
+        ("pr", "list") => read(&GH_PR_LIST),
+        ("run", "view") => read(&GH_RUN_VIEW),
+        ("run", "list") => read(&GH_RUN_LIST),
+        ("repo", "view") => {
+            read(&GH_REPO_VIEW)
+                && values_removed(rest, &GH_REPO_VIEW)
+                    .iter()
+                    .all(|r| gh_repo_ok(r))
+        }
         ("auth", "status") => inert::flags_allowed(rest, &GH_AUTH_STATUS),
         ("api", _) => gh_api_allowed(&args[1..]),
         _ => false,
     }
+}
+
+/// Every repository a gh read names (`-R`/`--repo`, any form) is
+/// `OWNER/NAME` or a `https://github.com/` URL, and no positional is a URL on
+/// another host: `--repo evil.example/o/r` would send the request (and
+/// whatever the model put in it) to another host.
+fn gh_targets_github(rest: &[&str], spec: &Flags) -> bool {
+    let mut i = 0;
+    while i < rest.len() {
+        let a = rest[i];
+        i += 1;
+        if a == "--" {
+            break;
+        }
+        let repo = if a == "--repo" {
+            Some(rest.get(i).copied().unwrap_or(""))
+        } else if let Some(v) = a.strip_prefix("--repo=") {
+            Some(v)
+        } else if let Some(cluster) = a.strip_prefix('-').filter(|c| !c.starts_with('-')) {
+            // The first value-taking short flag ends the cluster.
+            match cluster
+                .char_indices()
+                .find(|(_, c)| spec.short_value.contains(*c))
+            {
+                Some((at, 'R')) if at + 1 == cluster.len() => {
+                    Some(rest.get(i).copied().unwrap_or(""))
+                }
+                Some((at, 'R')) => Some(&cluster[at + 1..]),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if repo.is_some_and(|r| !gh_repo_ok(r)) {
+            return false;
+        }
+    }
+    values_removed(rest, spec)
+        .iter()
+        .all(|p| !p.contains("://") || p.starts_with("https://github.com/"))
+}
+
+/// `OWNER/NAME` on github.com, or a `https://github.com/` URL.
+fn gh_repo_ok(repo: &str) -> bool {
+    if repo.starts_with("https://github.com/") {
+        return true;
+    }
+    let parts: Vec<&str> = repo.split('/').collect();
+    parts.len() == 2 && parts.iter().all(|p| !p.is_empty()) && !repo.contains([':', '@'])
 }
 
 /// `gh api <path>`: GET only, no fields or input (they make it a POST), never

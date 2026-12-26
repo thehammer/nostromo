@@ -189,8 +189,9 @@ pub fn perri_run_restrictions(cfg: &PerriRunConfig) -> SessionRestrictions {
 /// repository's own config). A PR's content cannot bring config that runs a
 /// program: an embedded bare repository is refused, no fsmonitor, no hooks;
 /// a checkout makes no symlinks (a path inside the scratch directory stays
-/// inside); only HTTPS and local transports; git never prompts.
-pub const PERRI_RUN_GIT_ENV: [(&str, &str); 13] = [
+/// inside); only HTTPS and local transports; git never prompts. `gh` talks to
+/// github.com by default (`GH_HOST`).
+pub const PERRI_RUN_GIT_ENV: [(&str, &str); 14] = [
     ("GIT_CONFIG_COUNT", "5"),
     ("GIT_CONFIG_KEY_0", "safe.bareRepository"),
     ("GIT_CONFIG_VALUE_0", "explicit"),
@@ -204,6 +205,7 @@ pub const PERRI_RUN_GIT_ENV: [(&str, &str); 13] = [
     ("GIT_CONFIG_VALUE_4", "never"),
     ("GIT_ALLOW_PROTOCOL", "https:file"),
     ("GIT_TERMINAL_PROMPT", "0"),
+    ("GH_HOST", "github.com"),
 ];
 
 // ── the operator verbs' results ──────────────────────────────────────────────
