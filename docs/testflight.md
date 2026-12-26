@@ -1,10 +1,11 @@
-# TestFlight for the iPhone / iPad app
+# TestFlight for the iPhone / iPad and Apple TV apps
 
 Internal testing only: no App Review, no public listing. What it gives you over a build from Xcode:
 over-the-air updates to your devices, and Apple's **production** push endpoint.
 
 `scripts/testflight.sh` archives, verifies, exports and uploads (`make testflight`). You run it on your Mac. CI never
-runs it and never calls Apple: CI's only part is an unsigned archive check (see the end).
+runs it and never calls Apple: CI's only part is an unsigned archive check (see the end). Everything here is about the
+iOS app unless it says [tvOS](#tvos).
 
 ## One-time setup
 
@@ -118,6 +119,62 @@ failure's output goes to `iOS/build/testflight/upload.log` (untracked) rather th
   installed profile exactly, or the profile does not include the certificate.
 * **A new required-reason API in the code** fails `tests/ios_policy` until its category (and an Apple-listed
   reason code) is added to both `PrivacyInfo.xcprivacy` files.
+
+## tvOS
+
+`scripts/testflight.sh --platform tvos` does the same for the Apple TV app (scheme `NostromoTV`). It reads the same
+bundle id as the iOS app, so one App Store Connect record carries both (universal purchase; docs/tv-app.md).
+Without `--platform` the script builds the iOS app, as before.
+
+### One-time setup
+
+The iOS setup above (record, agreements, API key, environment, tester, Distribution certificate) is shared. In addition:
+
+1. **Platform.** In App Store Connect, open the existing app record and add the **tvOS** platform to it. Do not
+   create a second record.
+2. **Profile.** At developer.apple.com, create a **tvOS App Store** provisioning profile for the app's bundle id
+   (`com.hammer.nostromo.ios`) with the same Apple Distribution certificate. Download it and double-click it to install.
+   The iOS app's profile does not work: it has the same bundle id but another platform. The TV app has no
+   extensions, so this is the only profile.
+3. **Environment.** In your shell profile: `export NOSTROMO_PROFILE_TV="<the tvOS profile's name>"`.
+4. **SDK.** The tvOS platform must be installed in Xcode (Settings, Components).
+
+### Each release
+
+```
+git checkout main && git pull
+make testflight-tv-check             # one OK/FAIL line per precondition; nothing is built or sent
+make testflight-tv                   # archive, verify, export, upload
+```
+
+`ARGS=` passes `--no-upload`, `--allow-branch` or `--dry-run` through, and `scripts/testflight.sh --platform tvos
+--since-last` counts the commits since the last **tvOS** upload that touched `iOS/NostromoTV`, the Xcode project,
+`iOS/Version.xcconfig` or `Shared/`. The tvOS dry run shows the signing variables by name, not by value.
+
+* **Build numbers are shared.** iOS and tvOS builds of one commit carry the same number (the commit count). App
+  Store Connect requires a number to be unique per platform only, so sharing is valid, and one number then names
+  one commit on both.
+* **Records are separate.** `last-upload.json` holds one entry per platform, so an iOS upload never marks tvOS as
+  done. A record written before this was added is read as the iOS one.
+* **Separate output.** The tvOS archive, export and `upload.log` are in `iOS/build/testflight-tv`.
+* **What is checked.** The archive's build number and encryption declaration. The TV target stamps no build commit,
+  so the clean-tree and `origin/main` guards are what tie the build to a commit; it has no push, app group or
+  extension, so no entitlement is checked.
+
+### Getting the build onto an Apple TV
+
+1. On the Apple TV, install **TestFlight** from the tvOS App Store.
+2. Sign in to it with the same Apple ID as your internal tester.
+3. When App Store Connect has finished processing the upload, accept the build in TestFlight and install it.
+
+Builds expire after 90 days, as on iOS.
+
+### If App Store Connect rejects a tvOS build
+
+* **Missing API declaration** (`ITMS-91053`): the TV target ships no `PrivacyInfo.xcprivacy`, though the app uses
+  `UserDefaults`. Add one to the target's Resources, as the iOS app has.
+* **Icon or Top Shelf image**: the images in `iOS/NostromoTV/Assets.xcassets` are placeholders (docs/tv-app.md).
+* A failed upload's output is in `iOS/build/testflight-tv/upload.log`; a later processing problem arrives by email.
 
 ## CI
 
