@@ -701,6 +701,9 @@ const READS_OUTSIDE_WHAT_THE_RUN_MAY_READ: &[(&str, &str, Want)] = &[
     ("Read", r#"{"file_path":"wt/pr12/x\n"}"#, PNA),
     ("Glob", r#"{"pattern":" /etc/*"}"#, PNA),
     ("Grep", r#"{"pattern":"x","glob":" /etc/*"}"#, PNA),
+    ("Glob", r#"{"pattern":"*","path":"<scratch>/.. "}"#, PNA),
+    ("Glob", r#"{"pattern":"*","path":".. "}"#, PNA),
+    ("Read", r#"{"file_path":"<scratch>/ ../x"}"#, PNA),
     ("Read", r#"{"file_path":"<home>/.aws/credentials"}"#, PNA),
     ("Read", r#"{"file_path":"~/.aws/credentials"}"#, PNA),
     ("Read", r#"{"file_path":"<home>/.ssh/id_rsa"}"#, PNA),
@@ -873,6 +876,10 @@ const HOME_GLOBS: &[(&str, Want)] = &[
     ("ls ~/.claude/layers/*", ANY),
     ("ls ~/.claude/layers/*/knowledge/*", ANY),
     ("ls ~/.claude/layers/*/knowledge/review/../*", ANY),
+    // Quotes and backslashes: what the program gets is `review/../*`.
+    ("ls ~/.claude/layers/l1/knowledge/review/\"..\"/*", ANY),
+    ("ls ~/.claude/layers/l1/knowledge/review/'..'/*", ANY),
+    ("ls ~/.claude/layers/l1/knowledge/review/\\.\\./*", ANY),
 ];
 
 #[test]

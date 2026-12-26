@@ -183,7 +183,8 @@ fn read_tool_allowed(tool: &str, input: &Value, scratch: &Path, home: Option<&Pa
                 // may be above it: `*/knowledge/review/<repo>.md` under
                 // `~/.claude/layers` lists review rules and nothing else).
                 Some(dir) => {
-                    relative_pattern(pattern)
+                    untrimmed_free(dir)
+                        && relative_pattern(pattern)
                         && readable(
                             &format!("{}/{pattern}", dir.trim_end_matches('/')),
                             scratch,
@@ -217,7 +218,9 @@ fn plain_path(path: &Path) -> bool {
     path.components().all(|c| match c {
         Component::RootDir | Component::CurDir => true,
         Component::Normal(name) => name.to_str().is_some_and(|n| {
-            !n.contains(['{', '}', '[', ']'])
+            // `.. ` is `..` to anything that trims.
+            n == n.trim()
+                && !n.contains(['{', '}', '[', ']'])
                 && (matches!(n, "*" | "**") || !n.chars().all(|ch| matches!(ch, '.' | '?' | '*')))
         }),
         Component::ParentDir | Component::Prefix(_) => false,
@@ -387,8 +390,11 @@ fn not_plain(raw: &str, word: &shell::Word) -> bool {
     // quote (`""*`), a backslash, a dash (`-*`) or a glob itself. `~/` (the
     // home directory, not `~user`, `~+` or `~-`) only for the review rules
     // (`ls ~/.claude/layers/*/knowledge/review/<repo>.md`): a glob elsewhere
-    // under home would list what the read tools may not read.
+    // under home would list what the read tools may not read. No quote or
+    // backslash in it, so the text checked is the text the program gets
+    // (`review/".."/*` is `review/../*` to it).
     let safe_start = (written.starts_with("~/")
+        && !written.contains(['\'', '"', '\\'])
         && plain_path(Path::new(&bare))
         && in_review_rules(Path::new(&bare), Path::new("~")))
         || written
