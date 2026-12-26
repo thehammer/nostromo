@@ -5179,6 +5179,10 @@ pub enum ServerMsg {
         stale: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fetched_at: Option<chrono::DateTime<chrono::Utc>>,
+        /// Pinned versions newer than what their family's alias resolves to;
+        /// each row's `alias` is the full name to ask for.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        newer: Vec<ModelFamilyWire>,
     },
     /// One focus's model: recorded, reported, any switch in progress.
     /// Replayed per tag on attach and broadcast on every change.

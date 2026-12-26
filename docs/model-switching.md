@@ -1,0 +1,16 @@
+# Model switching: the pickers
+
+The model chip's popup and the create-focus sheet list one row per model family (Haiku, Sonnet, Opus, Fable).
+Choosing a family row asks for the alias, which the installed Claude CLI resolves to a version of its choosing.
+
+## Newer versions
+
+The CLI can list a version before the family alias points at it (for example Sonnet 5.6 while `sonnet` still
+resolves to 5.5). The pickers offer each such version as an extra row under its family, marked "newer than the
+default", so it can be used without waiting for the alias to move. Choosing it asks for the full model name. Once
+the alias moves up to that version the extra row disappears and the family row resolves to it.
+
+On the wire, `model_catalog` carries these rows in an optional `newer` list, shaped like `families`, where `alias`
+and `resolved` are both the full name. It is left out when empty, and a client that doesn't know it ignores it.
+A row qualifies when its name is `claude-<family>-<major>-<minor>` (optionally followed by a date) and its version
+is strictly higher than the one the family alias resolves to (`ModelCatalog::newer_wire`, `src/model/catalog.rs`).

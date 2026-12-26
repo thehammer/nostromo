@@ -85,10 +85,10 @@ final class ModelDefaultsView: NSView {
     }
 
     private static func describe(model: String, effort: String?, catalog: ModelCatalogState?) -> String {
-        let family = catalog?.families.first { $0.alias == model }?.displayName
+        let name = catalog?.row(for: model)?.displayName
             ?? ModelPresentation.familyName(forModel: model)
-        guard let effort, effort != "default" else { return family }
-        return "\(family) \u{00B7} \(effort)"
+        guard let effort, effort != "default" else { return name }
+        return "\(name) \u{00B7} \(effort)"
     }
 
     /// Press Clear on `agent`'s row, as a click does.

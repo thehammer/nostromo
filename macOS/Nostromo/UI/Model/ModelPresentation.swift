@@ -23,10 +23,10 @@ enum ModelPresentation {
     }
 
     struct ModelRow: Equatable {
-        /// The alias a selection asks for (`"opus"`).
+        /// What a selection asks for: a family alias (`"opus"`), or a newer version's full name.
         var alias: String
         var title: String
-        /// The full model name the alias currently resolves to.
+        /// The full model name the alias currently resolves to; for a newer version, the hint.
         var secondary: String
         var isCurrent: Bool
         var accessibilityLabel: String
@@ -44,6 +44,8 @@ enum ModelPresentation {
         var accessibilityLabel: String
     }
 
+    /// What sets a newer version's row apart from its family's.
+    static let newerHint = "newer than the default"
     static let staleCatalogNotice = "Model list may be out of date"
     static let disconnectedTooltip = "Not connected to nostromd"
     /// The chip's accessibility hint: the shortcut that opens the popup.
@@ -85,15 +87,36 @@ enum ModelPresentation {
         return word.prefix(1).uppercased() + word.dropFirst()
     }
 
+    /// `"Sonnet 5.6"` for `claude-sonnet-5-6`; the family name for a name with no version.
+    private static func versionedName(forModel model: String) -> String {
+        // Eight digits are a release date, not part of the version.
+        let version = model.split(separator: "-").filter { $0.count < 8 && $0.allSatisfy(\.isNumber) }
+        let family = familyName(forModel: model)
+        return version.isEmpty ? family : "\(family) \(version.joined(separator: "."))"
+    }
+
+    /// Is `pending` another version of the family the focus is on (a full name on one side),
+    /// rather than the same model with a new effort?
+    private static func changesVersion(_ state: SessionModelStateWire, to pending: PendingModelWire) -> Bool {
+        let recorded = state.recorded?.model
+        guard pending.model != recorded, pending.model != state.reported?.model else { return false }
+        return [pending.model, recorded ?? ""].contains { $0.hasPrefix("claude-") }
+    }
+
     private static func connectedChip(for state: SessionModelStateWire) -> Chip {
         let current = currentDisplay(of: state)
 
         if let pending = state.pending, state.phase != .steady {
-            if let current, familyName(forModel: pending.model) == current.family {
-                return effortOnlyPendingChip(current: current, state: state, pending: pending)
+            var from = current?.family ?? "Default"
+            var to = familyName(forModel: pending.model)
+            if let current, to == current.family {
+                guard changesVersion(state, to: pending) else {
+                    return effortOnlyPendingChip(current: current, state: state, pending: pending)
+                }
+                // Two versions of one family: the family name alone would read "Sonnet → Sonnet".
+                from = versionedName(forModel: current.model)
+                to = versionedName(forModel: pending.model)
             }
-            let from = current?.family ?? "Default"
-            let to = familyName(forModel: pending.model)
             switch state.phase {
             case .applying:
                 return chip("Switching\u{2026}", "Switching model", style: .pending,
@@ -146,6 +169,8 @@ enum ModelPresentation {
 
     private struct Display {
         let family: String
+        /// The reported full name, else the recorded model.
+        let model: String
         let origin: Origin
     }
 
@@ -154,12 +179,13 @@ enum ModelPresentation {
     private static func currentDisplay(of state: SessionModelStateWire) -> Display? {
         if state.running, let reported = state.reported {
             let family = reported.family.map { familyName(forModel: $0) } ?? familyName(forModel: reported.model)
-            return Display(family: family, origin: .reported(reported.model))
+            return Display(family: family, model: reported.model, origin: .reported(reported.model))
         }
         if let recorded = state.recorded {
             // A running session that has not reported yet is not fact either.
             let chosen = !state.running && recorded.source.isChosen
-            return Display(family: familyName(forModel: recorded.model), origin: .recorded(chosen: chosen))
+            return Display(family: familyName(forModel: recorded.model), model: recorded.model,
+                           origin: .recorded(chosen: chosen))
         }
         return nil
     }
@@ -192,19 +218,22 @@ enum ModelPresentation {
 
     /// The alias whose row carries the check mark: the model a running session REPORTS (the chip
     /// shows it too), else the recorded model. A pinned full name (`claude-opus-5-5`) resolves to
-    /// its catalogue family; a name no family claims checks nothing.
+    /// its catalogue family, unless it is a newer version with a row of its own; a name no family
+    /// claims checks nothing.
     static func currentAlias(state: SessionModelStateWire?, catalog: ModelCatalogState?) -> String? {
         guard let state, let catalog else { return nil }
         if state.running, let reported = state.reported {
+            if catalog.newer.contains(where: { $0.alias == reported.model }) { return reported.model }
             if let family = reported.family, catalog.families.contains(where: { $0.alias == family }) { return family }
             return resolveAlias(reported.model, in: catalog)
         }
         return state.recorded.flatMap { resolveAlias($0.model, in: catalog) }
     }
 
-    /// The catalogue alias a model name stands for: an alias itself, the name an alias resolves
-    /// to, or a name of the family's line (`claude-sonnet-4-6`).
+    /// The row a model name stands for: an alias or a newer version itself, the name an alias
+    /// resolves to, or a name of the family's line (`claude-sonnet-4-6`).
     private static func resolveAlias(_ model: String, in catalog: ModelCatalogState) -> String? {
+        if catalog.newer.contains(where: { $0.alias == model }) { return model }
         if let exact = catalog.families.first(where: { $0.alias == model || $0.resolved == model }) { return exact.alias }
         let family = familyName(forModel: model).lowercased()
         return catalog.families.first { $0.alias == family }?.alias
@@ -218,14 +247,23 @@ enum ModelPresentation {
     static func modelRows(state: SessionModelStateWire?, catalog: ModelCatalogState?) -> [ModelRow] {
         guard let catalog else { return [] }
         let current = currentAlias(state: state, catalog: catalog)
-        return catalog.families.sorted { $0.rank < $1.rank }.map { family in
-            let title = familyName(forModel: family.alias)
-            let isCurrent = family.alias == current
-            let label = [title, family.resolved, isCurrent ? "selected" : nil]
-                .compactMap { $0 }.joined(separator: ", ")
-            return ModelRow(alias: family.alias, title: title, secondary: family.resolved ?? "",
+        func row(_ alias: String, title: String, detail: String?) -> ModelRow {
+            let isCurrent = alias == current
+            let label = [title, detail, isCurrent ? "selected" : nil].compactMap { $0 }.joined(separator: ", ")
+            return ModelRow(alias: alias, title: title, secondary: detail ?? "",
                             isCurrent: isCurrent, accessibilityLabel: label, tooltip: nil)
         }
+        return catalog.families.sorted { $0.rank < $1.rank }.flatMap { family in
+            [row(family.alias, title: familyName(forModel: family.alias), detail: family.resolved)]
+                + newerVersions(of: family.alias, in: catalog).map {
+                    row($0.alias, title: $0.displayName, detail: newerHint)
+                }
+        }
+    }
+
+    /// The newer versions listed under a family's row.
+    static func newerVersions(of family: String, in catalog: ModelCatalogState) -> [ModelFamilyWire] {
+        catalog.newer.filter { familyName(forModel: $0.alias).lowercased() == family }
     }
 
     static func effortRows(state: SessionModelStateWire?, catalog: ModelCatalogState?) -> [EffortRow] {
@@ -260,10 +298,13 @@ enum ModelPresentation {
         return effortLevels.filter(offered.contains) + unseen
     }
 
-    /// The catalogue entry whose efforts apply to the current model: the recorded alias, or the
-    /// family of a pinned full name (`claude-sonnet-4-6` → `sonnet`), or of what is running.
+    /// The catalogue entry whose efforts apply to the current model: a newer version's own row,
+    /// else the recorded alias, or the family of a pinned full name (`claude-sonnet-4-6` →
+    /// `sonnet`), or of what is running.
     private static func catalogFamily(of state: SessionModelStateWire?, in catalog: ModelCatalogState?) -> ModelFamilyWire? {
         guard let catalog, let state else { return nil }
+        let own = state.recorded?.model ?? state.reported?.model
+        if let version = catalog.newer.first(where: { $0.alias == own }) { return version }
         let candidates = [state.recorded?.model, state.reported?.family, state.reported?.model].compactMap { $0 }
         for model in candidates {
             if let exact = catalog.families.first(where: { $0.alias == model }) { return exact }

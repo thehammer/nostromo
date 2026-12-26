@@ -288,7 +288,7 @@ enum ServerMsg {
     // ── model switching (delivered only to a client subscribed to the `model` topic,
     // except for the targeted replies to its own requests) ─────────────────────
     /// The model families the installed CLI offers, cheapest first.
-    case modelCatalog(families: [ModelFamilyWire], stale: Bool, fetchedAt: String?)
+    case modelCatalog(families: [ModelFamilyWire], stale: Bool, fetchedAt: String?, newer: [ModelFamilyWire] = [])
     /// One focus's model: recorded, reported, any switch in progress. Retained per
     /// tag by the daemon and replayed on subscribe.
     case sessionModelState(SessionModelStateWire)
@@ -2791,7 +2791,7 @@ class NostromodClient {
         // ── model switching ──────────────────────────────────────────────────
         case "model_catalog":
             if let m = try? decoder.decode(ModelCatalogFrame.self, from: raw) {
-                return .modelCatalog(families: m.families, stale: m.stale, fetchedAt: m.fetchedAt)
+                return .modelCatalog(families: m.families, stale: m.stale, fetchedAt: m.fetchedAt, newer: m.newer)
             }
 
         case "session_model_state":

@@ -117,6 +117,9 @@ impl ModelPaths {
 
 /// How a model reads in a note: `"Opus"` for a family (also for a full name
 /// of a known family, e.g. `claude-sonnet-4-6` → `"Sonnet"`), else the name.
+/// A version newer than its family's default keeps its own name
+/// (`"Sonnet 5.6"`), so a switch between the two doesn't read "Sonnet (from
+/// Sonnet)".
 pub fn display_model(model: &str, catalog: &ModelCatalog) -> String {
     if model == "default" {
         return "Default".to_owned();
@@ -126,6 +129,9 @@ pub fn display_model(model: &str, catalog: &ModelCatalog) -> String {
     }
     if let Some(entry) = catalog.family_for_resolved(model) {
         return family_display(&entry.value);
+    }
+    if let Some(row) = catalog.newer_wire().into_iter().find(|r| r.alias == model) {
+        return row.display_name;
     }
     match cost::known_family_of(model) {
         Some(family) => family_display(family),
