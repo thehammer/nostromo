@@ -1966,10 +1966,6 @@ impl DeviceHub {
                 .is_some_and(|r| r.contains(&(device_id.to_string(), key_id)))
     }
 
-    /// The pre-dispatch hook for the paired device's Act verbs: the confirm,
-    /// and (slice 2) send, stop and status. The device acts only as its own
-    /// record: the id comes from the connection, never from the frame. Every
-    /// other peer is left for the normal refusal path.
     /// A paired device's read of one Perri decision's review text on a personal
     /// satellite: the device holds Act now (an iPhone or iPad), the host is
     /// connected and personal and its last report accepts the device, the
@@ -2017,6 +2013,10 @@ impl DeviceHub {
             return refuse(ReviewWithheld::NotOpen);
         }
         if !router.take_perri_read(device_id, now) {
+            let _ = reply.send(ServerMsg::HostUnavailable {
+                host: host.to_string(),
+                reason: HostUnavailableReason::Busy,
+            });
             return;
         }
         let ask = crate::ipc::router::PerriReadAsk {
@@ -2033,6 +2033,10 @@ impl DeviceHub {
         }
     }
 
+    /// The pre-dispatch hook for the paired device's Act verbs: the confirm,
+    /// and (slice 2) send, stop and status. The device acts only as its own
+    /// record: the id comes from the connection, never from the frame. Every
+    /// other peer is left for the normal refusal path.
     pub fn act_dispatch(
         self: &Arc<Self>,
         msg: &ClientMsg,

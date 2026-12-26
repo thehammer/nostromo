@@ -123,6 +123,10 @@ struct Opts {
     no_transcripts: bool,
     /// The effective protected-repository list (default: the world's own two).
     phi_repos: Option<Vec<String>>,
+    /// Perri's headless run (and through it her decision engine), wired into
+    /// the satellite's session manager before its uplink binds, as `nostromd`
+    /// wires it (`configure_perri_decisions`, `configure_perri_run`).
+    perri_run: Option<Arc<nostromo::perri_run::PerriRunner>>,
 }
 
 fn setup_with(
@@ -177,6 +181,10 @@ fn start_with(
     );
     let mut mgr = SessionManager::with_store_path(tmp.path().join("ids.json"));
     mgr.configure_approvals(broker.clone());
+    if let Some(runner) = &opts.perri_run {
+        mgr.configure_perri_decisions(Arc::clone(runner.engine()));
+        mgr.configure_perri_run(Arc::clone(runner));
+    }
     let session_mgr = Arc::new(Mutex::new(mgr));
     let decisions = Arc::new(Mutex::new(DecisionRegistry::new()));
     let perri = tmp.path().join("perri");

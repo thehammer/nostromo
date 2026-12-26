@@ -22,6 +22,8 @@ mod executor_decide_tests;
 #[cfg(test)]
 mod executor_perri_queue_tests;
 #[cfg(test)]
+mod executor_perri_tests;
+#[cfg(test)]
 mod executor_tests;
 pub mod image_staging;
 pub mod images;

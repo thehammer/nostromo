@@ -34,6 +34,9 @@ const REPO: &str = "acme/web";
 /// A repo this Mac's rule protects in [`phi_rule`].
 const PHI_REPO: &str = "acme/admin-portal";
 
+/// One change to a decision, for the tables of what a digest covers.
+type Change = Box<dyn Fn(&mut PerriDecision)>;
+
 // ── builders ──────────────────────────────────────────────────────────────────
 
 fn no_rule(_: &str) -> bool {
@@ -617,7 +620,7 @@ fn the_card_digest_is_sha256_of_the_contracts_bytes_over_the_projected_values() 
 fn the_card_digest_is_not_moved_by_state_answered_auto_skip_not_posted_or_answers() {
     let d = request_changes();
     let before = device_card(&d, &proj()).card_digest;
-    let changes: Vec<(&str, Box<dyn Fn(&mut PerriDecision)>)> = vec![
+    let changes: Vec<(&str, Change)> = vec![
         (
             "auto_skip",
             Box::new(|d| d.auto_skip = Some(AutoSkip::LowConfidence)),
@@ -665,7 +668,7 @@ fn the_card_digest_is_not_moved_by_state_answered_auto_skip_not_posted_or_answer
 fn the_card_digest_moves_with_anything_a_signature_covers() {
     let d = request_changes();
     let before = device_card(&d, &proj()).card_digest;
-    let changes: Vec<(&str, Box<dyn Fn(&mut PerriDecision)>)> = vec![
+    let changes: Vec<(&str, Change)> = vec![
         ("nonce", Box::new(|d| d.nonce = id('C'))),
         ("offered_at_ms", Box::new(|d| d.offered_at_ms += 1)),
         ("title", Box::new(|d| d.prs[0].title.push('!'))),
