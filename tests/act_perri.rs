@@ -1494,6 +1494,47 @@ async fn perri_disabled_on_the_satellite_is_perri_unavailable_for_both_verbs() {
     w.assert_untouched(&before, "perri disabled");
 }
 
+/// Over the status-read rate a read is refused in a word (`busy`), so the
+/// phone never waits for an answer that will not come.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_read_in_a_burst_is_answered_and_those_over_the_rate_are_busy() {
+    let mut w = PW::new().await;
+    let d = w.propose(approve_on(1));
+    w.card_now(&d.id).await;
+    const SENT: usize = 20;
+    for _ in 0..SENT {
+        w.phone
+            .conn
+            .send(&ClientMsg::PerriReviewRead {
+                host: SAT.into(),
+                decision_id: d.id.clone(),
+            })
+            .await;
+    }
+    let (mut texts, mut busy) = (0, 0);
+    for _ in 0..SENT {
+        let m = w
+            .phone
+            .conn
+            .next_matching("an answer to every read", |m| {
+                text_of(m, &d.id).is_some() || matches!(m, ServerMsg::HostUnavailable { .. })
+            })
+            .await;
+        match m {
+            ServerMsg::HostUnavailable { host, reason } => {
+                assert_eq!(
+                    (host.as_str(), reason),
+                    (SAT, nostromo::ipc::protocol::HostUnavailableReason::Busy)
+                );
+                busy += 1;
+            }
+            _ => texts += 1,
+        }
+    }
+    assert!(texts >= 1, "the first reads are answered with the text");
+    assert!(busy >= 1, "{SENT} at once is over the rate");
+}
+
 // ═════════════════════════════════════════════════════════════════════════════
 // 8. a work host
 // ═════════════════════════════════════════════════════════════════════════════

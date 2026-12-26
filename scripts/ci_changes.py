@@ -354,6 +354,7 @@ _RUST_PLATFORM_FILES = frozenset(
         "src/terminal/session.rs",
         "src/visuals/encode.rs",
         "src/visuals/path_policy.rs",
+        "tests/act_perri.rs",
         "tests/agent_visuals_encode.rs",
         "tests/graph_connect_timeout.rs",
         "tests/linux_startup.rs",
