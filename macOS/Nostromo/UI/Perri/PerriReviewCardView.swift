@@ -12,7 +12,7 @@ final class PerriReviewCardView: NSStackView {
     let startButton = PersonPressButton(title: PerriRunCardModel.startTitle, target: nil, action: nil)
     let stopButton = NSButton(title: PerriRunCardModel.stopTitle, target: nil, action: nil)
     let headlineLabel = NSTextField(labelWithString: "")
-    let detailLabel = NSTextField(labelWithString: "")
+    let detailLabel = NSTextField(wrappingLabelWithString: "")
     let noticeLabel = NSTextField(labelWithString: "")
     let progressBar = NSProgressIndicator()
 
@@ -37,7 +37,7 @@ final class PerriReviewCardView: NSStackView {
         self.timeZone = timeZone
         super.init(frame: .zero)
         build()
-        subscription = Publishers.Merge(store.$run.map { _ in () }, store.$startNotice.map { _ in () })
+        subscription = store.objectWillChange
             .receive(on: DispatchQueue.main)
             .sink { [weak self] in self?.render() }
         render()
@@ -45,11 +45,20 @@ final class PerriReviewCardView: NSStackView {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
+    /// Wrapping text wraps at the card's width.
+    override func layout() {
+        super.layout()
+        let width = max(0, bounds.width - 20)
+        if detailLabel.preferredMaxLayoutWidth != width { detailLabel.preferredMaxLayoutWidth = width }
+    }
+
     func render() {
         let model = PerriRunCardModel(run: store.run, host: host, queueWaiting: queueWaiting,
-                                      startNotice: store.startNotice, timeZone: timeZone)
+                                      startNotice: store.startNotice, connected: !store.offline,
+                                      operatorVerified: store.operatorVerified, timeZone: timeZone)
         let before = (headlineLabel.stringValue, detailLabel.stringValue, noticeLabel.stringValue,
                       startButton.isHidden, stopButton.isHidden, progressBar.isHidden)
+        startButton.isEnabled = model.startEnabled
         headlineLabel.stringValue = model.headline
         detailLabel.stringValue = model.detail ?? ""
         detailLabel.isHidden = model.detail == nil
@@ -79,8 +88,9 @@ final class PerriReviewCardView: NSStackView {
         for label in [detailLabel, noticeLabel] {
             label.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
             label.textColor = .secondaryLabelColor
-            label.lineBreakMode = .byTruncatingTail
         }
+        detailLabel.isSelectable = false
+        noticeLabel.lineBreakMode = .byTruncatingTail
         progressBar.isIndeterminate = false
         progressBar.minValue = 0
         progressBar.maxValue = 1
@@ -115,5 +125,7 @@ final class PerriReviewCardView: NSStackView {
         // Full width inside the insets.
         top.widthAnchor.constraint(equalTo: widthAnchor, constant: -20).isActive = true
         progressBar.widthAnchor.constraint(equalTo: widthAnchor, constant: -20).isActive = true
+        detailLabel.translatesAutoresizingMaskIntoConstraints = false
+        detailLabel.widthAnchor.constraint(equalTo: widthAnchor, constant: -20).isActive = true
     }
 }

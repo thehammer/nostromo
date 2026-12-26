@@ -42,7 +42,7 @@ struct RunCommandGate {
 /// handling a real `mouseDown` (the whole click, whose action fires on the mouse-up the tracking loop
 /// reads), `keyDown` or `performKeyEquivalent`. An Accessibility press runs the action with no event, and so
 /// does any other `performClick`; `RunCommandGate` then allows it only while VoiceOver is on.
-class PersonPressButton: NSButton {
+final class PersonPressButton: NSButton {
     private var realEvent: NSEvent?
 
     /// The event behind the action now running, nil when it is not a real event on this button.

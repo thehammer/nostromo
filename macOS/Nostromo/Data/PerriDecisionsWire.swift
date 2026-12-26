@@ -356,6 +356,8 @@ struct PerriDecisionsFrame: Decodable, Equatable {
         var list = try c.nestedUnkeyedContainer(forKey: .decisions)
         var out: [PerriDecisionWire] = []
         while !list.isAtEnd {
+            // A failed decode does not move past a `null`: take it first, or the loop never ends.
+            if (try? list.decodeNil()) == true { continue }
             if let one = try? list.decode(PerriDecisionWire.self) { out.append(one) } else { _ = try? list.decode(PerriSkip.self) }
         }
         decisions = out
@@ -371,6 +373,8 @@ enum PerriAnswerResult: Equatable {
     case notOffered, stale, notOpen, notOperatorApp, saveFailed
     /// A code this app does not know.
     case unknown
+    /// This app's own, never on the wire: the answer did not reach the daemon.
+    case notSent
 }
 
 struct PerriDecisionAnswerResultWire: Decodable, Equatable {
@@ -432,7 +436,7 @@ struct PerriRunWire: Decodable, Equatable {
     }
 
     init(runId: String = "run", state: PerriRunState, failure: PerriRunFailure? = nil, stopDetail: PerriStopDetail? = nil,
-         startedBy: PerriActorWire = PerriActorWire(kind: .mac, name: "kobe"), startedAtMs: Int64 = 0,
+         startedBy: PerriActorWire, startedAtMs: Int64 = 0,
          updatedAtMs: Int64 = 0, endedAtMs: Int64? = nil, total: Int = 0, reviewed: Int = 0, decided: Int = 0,
          leftForHost: Int = 0, waiting: Int = 0) {
         self.runId = runId

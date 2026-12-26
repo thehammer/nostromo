@@ -344,8 +344,11 @@ PerriRunWire {
 ## On the Mac
 
 The Perri pane shows two things above the queue when the daemon advertises `perri_decisions_v1` or `perri_run_v1`
-(neither flag: nothing new). Code: `macOS/Nostromo/Data/PerriDecisionsWire.swift` (the wire, unknown words read
-`unknown`), `PerriDecisionsStore.swift` (what the daemon last said; the three requests the Mac may send),
+(neither flag: nothing new). If that connection drops, the card says "Not connected". A build the daemon has not
+verified as the operator says it cannot start or answer reviews, and Start is off. A run state this build does not
+know reads "Unknown state on <host>", with Start off.
+
+Code: `macOS/Nostromo/Data/PerriDecisionsWire.swift` (the wire, unknown words read `unknown`), `PerriDecisionsStore.swift` (what the daemon last said; the three requests the Mac may send),
 `macOS/Nostromo/UI/Perri/` (`PerriCardModels.swift` holds every sentence; the views only draw them). The pane is
 `PerriCuratedQueueView`, the live one; `PerriView.swift` is not on screen on the Mac.
 
@@ -357,10 +360,13 @@ The Perri pane shows two things above the queue when the daemon advertises `perr
 - **A card per decision** (open and left first, then posting, then the last 24 hours): the PR, her recommendation with
   counts, her reasoning, her **full draft** as plain text (selectable, monospaced, its own scroll; never markdown,
   never a link), and exactly the answers the daemon offers, minus Leave (Leave is the device's "answer it at the Mac";
-  at the Mac the operator just does not click), the recommended one first and the Return default. Discuss and skip
-  have no buttons. A click on an answer only opens an inline confirmation ("Post this review to <repo> #<n> on GitHub
-  as you?", or "Approve against Perri's recommendation?"); its **Post** acts for a single click after the
+  at the Mac the operator just does not click), the recommended one first. No button that leads to a post has a key
+  shortcut or is a default button. Discuss and skip have no buttons. The card shows the head (7 characters) the review
+  would post on. A click on an answer only opens an inline confirmation ("Approve <repo> #<n>?", "Request changes on
+  <repo> #<n>?", or "Approve <repo> #<n> against Perri's recommendation?"); its **Post** acts for a single click after the
   confirmation has been on screen 0.6 s, through the same gate. The request carries the connection's operator nonce.
+  After Post the card reads "Sending…", with no buttons, until the daemon refuses or its list shows the decision
+  moved. A send that fails, or a refusal, is said on the card.
   The card then shows the daemon's word, never its own click: "Posting…", then "Approved on this Mac · 7:42 am",
   "Approved from <device> · 7:42 am" (job 4 needs no Mac change), "Approved by auto mode · 7:42 am" with an "Auto" tag,
   "Answered on GitHub", or why it was not posted. A click that loses the race reads "Already approved from <who>".

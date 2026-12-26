@@ -1671,8 +1671,7 @@ class NostromodClient {
             return false
         }
         guard let body = try? encoder.encode(build(nonce)) else { return false }
-        writeFrameLocked(body, to: curFd, type: type, tag: nil)
-        return true
+        return writeFrameLocked(body, to: curFd, type: type, tag: nil)
     }
 
     /// Fred's Slack verbs. The daemon answers them for the verified app alone (`operator_nonce`), and

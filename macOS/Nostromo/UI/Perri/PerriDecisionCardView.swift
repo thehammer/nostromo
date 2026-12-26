@@ -21,9 +21,12 @@ final class PerriDecisionCardView: NSStackView {
     var onSizeChange: (() -> Void)?
 
     let decision: PerriDecisionWire
-    let lastResult: PerriAnswerResult?
+    private(set) var lastResult: PerriAnswerResult?
+    private(set) var isSending: Bool
 
-    private let model: PerriDecisionCardModel
+    private let host: String
+    private let timeZone: TimeZone
+    private var model: PerriDecisionCardModel
     private let store: PerriDecisionsStore
     private let gate: PersonGate
     private let draftScroll: PerriDraftScrollView
@@ -37,7 +40,12 @@ final class PerriDecisionCardView: NSStackView {
         self.lastResult = lastResult
         self.store = store
         self.gate = gate
-        self.model = PerriDecisionCardModel(decision: decision, host: host, lastResult: lastResult, timeZone: timeZone)
+        self.host = host
+        self.timeZone = timeZone
+        let sending = store.isSending(decision.id)
+        self.isSending = sending
+        self.model = PerriDecisionCardModel(decision: decision, host: host, lastResult: lastResult,
+                                            isSending: sending, timeZone: timeZone)
         let scroll = PerriDraftScrollView()
         self.draftScroll = scroll
         self.draftTextView = scroll.textView
@@ -82,8 +90,7 @@ final class PerriDecisionCardView: NSStackView {
 
         statusLabel.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         statusLabel.textColor = .secondaryLabelColor
-        statusLabel.stringValue = model.statusLine ?? ""
-        statusLabel.isHidden = model.statusLine == nil
+        showStatus()
         addFullWidth(statusLabel)
 
         actionRow.orientation = .horizontal
@@ -141,15 +148,19 @@ final class PerriDecisionCardView: NSStackView {
 
     // MARK: Answering
 
+    private func showStatus() {
+        statusLabel.stringValue = model.statusLine ?? ""
+        statusLabel.isHidden = model.statusLine == nil
+    }
+
     /// The answer buttons, or (after a person's click on one) the confirmation.
     private func showAnswers() {
         clearActionRow()
         confirming = nil
         confirmationShownAt = nil
         answerButtons = model.buttons.map { button in
-            let b = PerriAnswerButton(title: button.label, target: self, action: #selector(answerPressed(_:)))
+            let b = PersonPressButton(title: button.label, target: self, action: #selector(answerPressed(_:)))
             b.bezelStyle = .rounded
-            b.keyEquivalent = button.isDefault ? "\r" : ""
             b.identifier = NSUserInterfaceItemIdentifier(button.answer.rawValue)
             b.setAccessibilityLabel(button.label)
             return b
@@ -168,7 +179,7 @@ final class PerriDecisionCardView: NSStackView {
         label.preferredMaxLayoutWidth = 320
         let post = PersonPressButton(title: "Post", target: self, action: #selector(postPressed(_:)))
         post.bezelStyle = .rounded
-        post.setAccessibilityLabel("Post")
+        post.setAccessibilityLabel("Post: " + model.confirmation(for: answer))
         let cancel = NSButton(title: "Cancel", target: self, action: #selector(cancelPressed(_:)))
         cancel.bezelStyle = .rounded
         confirmationLabel = label
@@ -203,20 +214,22 @@ final class PerriDecisionCardView: NSStackView {
         guard sender === postButton, let answer = confirming else { return }
         guard let gesture = gate.permitConfirmation(button: sender, shownAt: confirmationShownAt) else { return }
         store.answer(decisionId: decision.id, answer: answer, gesture: gesture)
+        // Now, not on the pane's next rebuild: no button may be left to press while this one is on its way.
+        lastResult = store.lastResults[decision.id]
+        isSending = store.isSending(decision.id)
+        model = PerriDecisionCardModel(decision: decision, host: host, lastResult: lastResult, isSending: isSending,
+                                       timeZone: timeZone)
+        showStatus()
         showAnswers()
     }
 
     @objc private func cancelPressed(_ sender: NSButton) {
         showAnswers()
     }
-}
 
-/// An answer button. Return answers it only when nobody is typing: a text view (the Perri composer, the draft)
-/// keeps its Return.
-private final class PerriAnswerButton: PersonPressButton {
-    override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        if window?.firstResponder is NSTextView { return false }
-        return super.performKeyEquivalent(with: event)
+    /// For a card being replaced or removed: its Post, however long something holds on to it, does nothing.
+    func closeConfirmation() {
+        if confirming != nil { showAnswers() }
     }
 }
 

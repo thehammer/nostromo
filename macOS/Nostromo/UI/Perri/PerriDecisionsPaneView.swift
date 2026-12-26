@@ -12,7 +12,7 @@ enum PerriHostName {
 }
 
 /// The review card, then a "Decisions" section with one card per decision. It follows the store: cards whose
-/// decision and last result did not change are kept (an open confirmation stays open while another
+/// decision, last result and sending state did not change are kept (an open confirmation stays open while another
 /// decision changes); a card whose decision changed is rebuilt and its confirmation closes.
 final class PerriDecisionsPaneView: NSStackView {
     let reviewCard: PerriReviewCardView
@@ -28,6 +28,9 @@ final class PerriDecisionsPaneView: NSStackView {
             reviewCard.render()
         }
     }
+
+    /// The decision cards, in on-screen order.
+    var decisionCards: [PerriDecisionCardView] { cardsStack.arrangedSubviews.compactMap { $0 as? PerriDecisionCardView } }
 
     /// Called when the pane's height may have changed.
     var onSizeChange: (() -> Void)?
@@ -52,7 +55,7 @@ final class PerriDecisionsPaneView: NSStackView {
         super.init(frame: .zero)
         build()
         reviewCard.onSizeChange = { [weak self] in self?.sizeChanged() }
-        subscription = Publishers.Merge(store.$decisions.map { _ in () }, store.$lastResults.map { _ in () })
+        subscription = store.objectWillChange
             .receive(on: DispatchQueue.main)
             .sink { [weak self] in self?.rebuildCards() }
         rebuildCards()
@@ -87,7 +90,8 @@ final class PerriDecisionsPaneView: NSStackView {
         var order: [PerriDecisionCardView] = []
         for decision in store.decisions {
             let result = store.lastResults[decision.id]
-            if let old = cards[decision.id], old.decision == decision, old.lastResult == result {
+            if let old = cards[decision.id], old.decision == decision, old.lastResult == result,
+               old.isSending == store.isSending(decision.id) {
                 kept[decision.id] = old
                 order.append(old)
                 continue
@@ -98,6 +102,7 @@ final class PerriDecisionsPaneView: NSStackView {
             kept[decision.id] = card
             order.append(card)
         }
+        for (id, old) in cards where kept[id] !== old { old.closeConfirmation() }
         let same = order.count == cardsStack.arrangedSubviews.count
             && zip(order, cardsStack.arrangedSubviews).allSatisfy { $0 === $1 }
         cards = kept

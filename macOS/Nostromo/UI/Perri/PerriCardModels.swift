@@ -35,13 +35,27 @@ struct PerriRunCardModel: Equatable {
     let detail: String?
     let progress: Double?
     let showsStart: Bool
+    let startEnabled: Bool
     let showsStop: Bool
     let notice: String?
 
     init(run: PerriRunWire?, host: String, queueWaiting: Int, startNotice: StartNotice? = nil,
-         timeZone: TimeZone = .current) {
+         connected: Bool = true, operatorVerified: Bool = true, timeZone: TimeZone = .current) {
+        // A run state this build cannot read might be a review in progress: Start stays off.
+        startEnabled = connected && operatorVerified && run?.state != .unknown
+        guard connected else {
+            (headline, detail, notice) = ("Perri on \(host) · Not connected", nil, nil)
+            (progress, showsStart, showsStop) = (nil, false, false)
+            return
+        }
         notice = startNotice.map { "Could not start: " + Self.noticeWords($0, host: host) }
         let idle = "Perri on \(host) · \(Self.plural(queueWaiting, "PR")) waiting"
+        guard operatorVerified else {
+            headline = idle
+            detail = "This Nostromo build is not verified as the operator, so it cannot start or answer reviews"
+            (progress, showsStart, showsStop) = (nil, true, false)
+            return
+        }
         guard let run else {
             (headline, detail, progress, showsStart, showsStop) = (idle, nil, nil, true, false)
             return
@@ -57,7 +71,9 @@ struct PerriRunCardModel: Equatable {
             progress = run.total > 0 ? min(1, max(0, Double(run.reviewed) / Double(run.total))) : 0
             (showsStart, showsStop) = (false, true)
             detail = Self.startedLine(run, timeZone)
-        case .done, .failed, .unknown:
+        case .unknown:
+            (headline, detail, progress, showsStart, showsStop) = ("Unknown state on \(host)", nil, nil, true, false)
+        case .done, .failed:
             (headline, progress, showsStart, showsStop) = (idle, nil, true, false)
             detail = "Last review" + Self.endedWords(run, host: host)
                 + " · " + PerriCardTime.text(ms: run.endedAtMs ?? run.updatedAtMs, in: timeZone)
@@ -84,7 +100,7 @@ struct PerriRunCardModel: Equatable {
         case .failed:
             return " failed: " + failureWords(run.failure, detail: run.stopDetail, host: host)
         default:
-            return ": unknown state"
+            return ""
         }
     }
 
@@ -126,7 +142,6 @@ struct PerriDecisionCardModel: Equatable {
     struct Button: Equatable {
         let answer: PerriAnswer
         let label: String
-        let isDefault: Bool
     }
 
     let headerLead: String
@@ -147,13 +162,14 @@ struct PerriDecisionCardModel: Equatable {
 
     private let decision: PerriDecisionWire
 
-    init(decision: PerriDecisionWire, host: String, lastResult: PerriAnswerResult? = nil, timeZone: TimeZone = .current) {
+    init(decision: PerriDecisionWire, host: String, lastResult: PerriAnswerResult? = nil, isSending: Bool = false,
+         timeZone: TimeZone = .current) {
         self.decision = decision
         let first = decision.prs.first
         if decision.kind == .batch {
             headerLead = "\(decision.prs.count) " + Self.batchWords(decision.batchLabel)
             headerRest = ""
-            memberTitles = decision.prs.map(\.title)
+            memberTitles = decision.prs.map { pr in [pr.title, Self.head(pr)].compactMap { $0 }.joined(separator: " · ") }
             detailLine = nil
         } else {
             let shortRepo = first.map { $0.repo.split(separator: "/").last.map(String.init) ?? $0.repo } ?? ""
@@ -171,18 +187,19 @@ struct PerriDecisionCardModel: Equatable {
         reasoningLine = decision.reasoning.isEmpty ? nil
             : "\u{201C}\(decision.reasoning)\u{201D}" + (decision.reasoningRedacted ? " (redacted)" : "")
         draftText = decision.draft.map(Self.plainDraft)
-        buttons = Self.buttons(for: decision)
-        statusLine = Self.status(decision, host: host, lastResult: lastResult, zone: timeZone)
+        let inFlight = isSending && (decision.state == .open || decision.state == .left)
+        buttons = inFlight ? [] : Self.buttons(for: decision)
+        statusLine = inFlight ? "Sending\u{2026}"
+            : Self.status(decision, host: host, lastResult: lastResult, zone: timeZone)
     }
 
     /// What the inline confirmation asks before a posting answer goes.
     func confirmation(for answer: PerriAnswer) -> String {
-        if answer == .approve, decision.recommendation == .requestChanges, decision.kind != .batch {
-            return "Approve against Perri's recommendation?"
-        }
         if decision.kind == .batch { return "Approve these \(decision.prs.count) PRs on GitHub as you?" }
         let target = decision.prs.first.map { "\($0.repo) #\($0.number)" } ?? "this PR"
-        return "Post this review to \(target) on GitHub as you?"
+        if answer == .requestChanges { return "Request changes on \(target)?" }
+        if decision.recommendation == .requestChanges { return "Approve \(target) against Perri's recommendation?" }
+        return "Approve \(target)?"
     }
 
     // MARK: Header and lines
@@ -204,8 +221,13 @@ struct PerriDecisionCardModel: Equatable {
         case .pending: ci = "CI running"
         case .unknown: ci = "CI status unknown"
         }
-        guard let lines = pr.changedLines else { return ci }
-        return "\(lines) \(lines == 1 ? "line" : "lines") · \(ci)"
+        let size = pr.changedLines.map { "\($0) \($0 == 1 ? "line" : "lines")" }
+        return [size, ci, head(pr)].compactMap { $0 }.joined(separator: " · ")
+    }
+
+    /// The commit the review would post on, short.
+    private static func head(_ pr: PerriDecisionPrWire) -> String? {
+        pr.headSha.isEmpty ? nil : "head " + pr.headSha.prefix(7)
     }
 
     private static func recommendation(_ d: PerriDecisionWire) -> String? {
@@ -279,13 +301,13 @@ struct PerriDecisionCardModel: Equatable {
             offered.remove(at: at)
             offered.insert(recommended, at: 0)
         }
-        return offered.enumerated().map { index, answer in
+        return offered.map { answer in
             let label: String
             switch answer {
             case .approve: label = d.recommendation == .requestChanges ? "Approve without her comments" : "Approve"
             default: label = "Request changes"
             }
-            return Button(answer: answer, label: label, isDefault: index == 0)
+            return Button(answer: answer, label: label)
         }
     }
 
@@ -356,11 +378,17 @@ struct PerriDecisionCardModel: Equatable {
                                    zone: TimeZone) -> String? {
         if d.recommendation == .discuss { return "Perri wants to talk this through" }
         if d.recommendation == .skip { return "Perri skipped this PR" }
+        // What came of a click here outranks who left it earlier.
+        if let line = lastResult.flatMap({ resultWords($0, host: host) }) { return line }
         if d.state == .left, let answered = d.answered, answered.answer == .leave, answered.by.kind == .device {
             return "Left for \(host) from \(answered.by.name)" + time(answered.at, zone)
         }
-        switch lastResult {
-        case .answeredElsewhere(let by, let answer)?:
+        return nil
+    }
+
+    private static func resultWords(_ result: PerriAnswerResult, host: String) -> String? {
+        switch result {
+        case .answeredElsewhere(let by, let answer):
             let what: String
             switch answer {
             case .approve: what = "approved"
@@ -369,10 +397,13 @@ struct PerriDecisionCardModel: Equatable {
             case .unknown: what = "answered"
             }
             return "Already \(what) \(who(by))"
-        case .saveFailed?, .notOperatorApp?:
-            return "Could not post: try again"
-        default:
-            return nil
+        case .saveFailed, .notOperatorApp: return "Could not post: try again"
+        case .notSent: return "Not sent: try again"
+        case .notOffered: return "Not posted: that answer is no longer offered"
+        case .stale: return "Not posted: changed since Perri read it"
+        case .notOpen: return "Not posted: this decision is no longer open"
+        case .unknown: return "Unknown reply: check it on GitHub"
+        case .accepted: return nil
         }
     }
 }
