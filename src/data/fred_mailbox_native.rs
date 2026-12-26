@@ -592,13 +592,9 @@ fn build_snapshot(
         generated_at: Some(now),
         unread_count,
         items,
-        stale: false,
-        error: None,
-        auth_prompt: None,
         state,
         updated_at: Some(now),
-        retry_at: None,
-        accounts: Vec::new(),
+        ..Default::default()
     }
 }
 
