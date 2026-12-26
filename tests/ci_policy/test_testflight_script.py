@@ -52,7 +52,26 @@ FAKE_BUILD_TOOL = SHIM_PRELUDE + textwrap.dedent(
     record()
     if "-authenticationKeyPath" in argv or "-authenticationKeyID" in argv or "-authenticationKeyIssuerID" in argv:
         violation("xcodebuild must not carry the App Store Connect key")
-    if "archive" in argv:
+    TV_APP = os.path.join("Products", "Applications", "NostromoTV.app")
+    if argv == ["-showsdks"]:
+        print("iOS SDKs:\\n\\tiOS 26.0\\t-sdk iphoneos26.0\\n")
+        if not os.environ.get("FAKE_NO_TVOS_SDK"):
+            print("tvOS SDKs:\\n\\ttvOS 26.0\\t-sdk appletvos26.0\\n")
+        print("tvOS Simulator SDKs:\\n\\tSimulator - tvOS 26.0\\t-sdk appletvsimulator26.0")
+    elif "archive" in argv and opt("-scheme") == "NostromoTV":
+        # The real TV target has no extension, no privacy manifest and no NostromoBuildCommit.
+        build = [a.split("=", 1)[1] for a in argv if a.startswith("CURRENT_PROJECT_VERSION=")][0]
+        app = os.path.join(opt("-archivePath"), TV_APP)
+        os.makedirs(app)
+        with open(os.path.join(app, "Info.plist"), "wb") as fh:
+            plistlib.dump({"CFBundleShortVersionString": "0.1",
+                           "CFBundleVersion": os.environ.get("FAKE_TV_BUILD", build),
+                           "ITSAppUsesNonExemptEncryption": bool(os.environ.get("FAKE_TV_ENCRYPTION"))}, fh)
+    elif "-exportArchive" in argv and os.path.isdir(os.path.join(opt("-archivePath"), TV_APP)):
+        os.makedirs(opt("-exportPath"))
+        with zipfile.ZipFile(os.path.join(opt("-exportPath"), "NostromoTV.ipa"), "w") as z:
+            z.writestr("Payload/NostromoTV.app/Info.plist", "x")
+    elif "archive" in argv:
         build = [a.split("=", 1)[1] for a in argv if a.startswith("CURRENT_PROJECT_VERSION=")][0]
         app = os.path.join(opt("-archivePath"), "Products", "Applications", "Nostromo.app")
         ext = os.path.join(app, "PlugIns", "NostromoNotificationService.appex")
@@ -120,6 +139,8 @@ FAKE_CODESIGN = textwrap.dedent(
     ent = {"aps-environment": os.environ.get("FAKE_APS", "production")}
     if not os.environ.get("FAKE_NO_GROUP"):
         ent["com.apple.security.application-groups"] = ["group.com.hammer.nostromo.ios"]
+    if sys.argv[-1].endswith("NostromoTV.app"):
+        ent = {"application-identifier": "656WFH973S.com.hammer.nostromo.ios"}
     sys.stdout.buffer.write(plistlib.dumps(ent))
     '''
 )
@@ -132,9 +153,10 @@ FAKE_SECURITY = SHIM_PRELUDE + textwrap.dedent(
             print('  1) AAAA "Apple Distribution: Test Person (TEAM123456)"')
     elif argv[:2] == ["cms", "-D"]:
         import datetime
-        name = open(argv[3]).read().strip()
+        text = open(argv[3]).read().strip()
+        info = json.loads(text) if text.startswith("{") else {"Name": text}
         exp = datetime.datetime(2999, 1, 1) if not os.environ.get("FAKE_PROFILE_EXPIRED") else datetime.datetime(2000, 1, 1)
-        sys.stdout.buffer.write(plistlib.dumps({"Name": name, "ExpirationDate": exp}))
+        sys.stdout.buffer.write(plistlib.dumps({**info, "ExpirationDate": exp}))
     else:
         violation("unexpected security call " + json.dumps(argv))
     '''
@@ -145,6 +167,33 @@ SIGNING = {
     "NOSTROMO_PROFILE_APP": "Test App Profile",
     "NOSTROMO_PROFILE_NSE": "Test NSE Profile",
 }
+
+TV_PROFILE = "Test TV Profile"
+TV_APP_IDENTIFIER = "656WFH973S.com.hammer.nostromo.ios"
+
+# `--dry-run` for iOS, byte for byte, as it was before --platform existed.
+IOS_DRY_RUN = (
+    "dry run: nothing below is executed\n"
+    "commit:       {head}\n"
+    "build number: 3\n"
+    "1. xcodebuild archive -project {repo}/iOS/Nostromo.xcodeproj -scheme Nostromo -configuration Release"
+    " -destination generic/platform=iOS -archivePath {out}/Nostromo.xcarchive CURRENT_PROJECT_VERSION=3"
+    " CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY={identity} DEVELOPMENT_TEAM=656WFH973S"
+    " PROVISIONING_PROFILE_SPECIFIER=$(NOSTROMO_PROFILE_FOR_$(TARGET_NAME))"
+    " NOSTROMO_PROFILE_FOR_Nostromo={app}"
+    " NOSTROMO_PROFILE_FOR_NostromoNotificationService={nse}\n"
+    "2. verify the archive: clean commit, matching versions, privacy manifests, encryption declaration\n"
+    "3. xcodebuild -exportArchive -archivePath {out}/Nostromo.xcarchive -exportPath {out}/export"
+    " -exportOptionsPlist {out}/ExportOptions.export.plist (manual signing: the certificate and profiles"
+    " named in NOSTROMO_DIST_IDENTITY, NOSTROMO_PROFILE_APP, NOSTROMO_PROFILE_NSE)\n"
+    "4. check aps-environment = production in the exported app\n"
+    "{step5}\n"
+)
+IOS_DRY_RUN_UPLOAD = (
+    "5. upload the exported .ipa with xcrun altool --upload-app (xcrun iTMSTransporter if this Xcode's altool"
+    " cannot upload), authenticating with the App Store Connect API key from the environment; then record the"
+    " upload in ~/.nostromo/testflight/last-upload.json"
+)
 
 KEY_NAME = "AuthKey_SENTINELKEYID123.p8"
 TIME_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$")
@@ -209,6 +258,7 @@ class TestflightScriptTests(unittest.TestCase):
         if with_asc:
             e.update(SENTINELS, ASC_KEY_PATH=str(self.key))
         e.update(env or {})
+        e = {k: v for k, v in e.items() if v is not None}
         return subprocess.run(["/bin/bash", str(SCRIPT), *args], env=e, capture_output=True, text=True, cwd=self.tmp)
 
     def records(self):
@@ -498,7 +548,8 @@ class TestflightScriptTests(unittest.TestCase):
         r = self.run_script()
         self.assertEqual(r.returncode, 0, r.stderr)
         text = self.record.read_text()
-        data = json.loads(text)
+        self.assertEqual(set(json.loads(text)), {"ios"})
+        data = json.loads(text)["ios"]
         self.assertEqual(set(data), {"commit", "build", "version", "time"})
         self.assertEqual(data["commit"], self.head())
         self.assertEqual(str(data["build"]), "3")
@@ -519,7 +570,7 @@ class TestflightScriptTests(unittest.TestCase):
         self.commit_file("g.txt", "next")
         git(self.repo, "push", "origin", "main")
         self.assertEqual(self.run_script(env={"FAKE_COMMIT": self.head()[:12]}).returncode, 0)
-        data = json.loads(self.record.read_text())
+        data = json.loads(self.record.read_text())["ios"]
         self.assertEqual((data["commit"], str(data["build"])), (self.head(), "4"))
 
     def test_nothing_is_recorded_unless_the_upload_succeeded(self):
@@ -806,6 +857,404 @@ class TestflightScriptTests(unittest.TestCase):
         self.run_script("--since-last")
         self.assertEqual(self.record.read_text(), before)
         self.assertFalse(self.out.exists())
+
+    # ---- --platform
+
+    def golden(self, upload=True):
+        return IOS_DRY_RUN.format(
+            head=self.head(), repo=self.repo, out=self.out, identity=SIGNING["NOSTROMO_DIST_IDENTITY"],
+            app=SIGNING["NOSTROMO_PROFILE_APP"], nse=SIGNING["NOSTROMO_PROFILE_NSE"],
+            step5=IOS_DRY_RUN_UPLOAD if upload else "5. no upload (--no-upload)")
+
+    def test_the_default_dry_run_output_is_unchanged(self):
+        for args, upload in ((("--dry-run",), True), (("--dry-run", "--no-upload"), False)):
+            r = self.run_script(*args)
+            self.assertEqual((r.returncode, r.stdout, r.stderr), (0, self.golden(upload), ""), args)
+
+    def test_platform_ios_is_the_default(self):
+        for args, upload in ((("--dry-run",), True), (("--dry-run", "--no-upload"), False)):
+            r = self.run_script("--platform", "ios", *args)
+            self.assertEqual((r.returncode, r.stdout, r.stderr), (0, self.golden(upload), ""), args)
+
+    def test_a_bad_or_missing_platform_is_refused_before_any_tool_runs(self):
+        for args in (("--platform", "watchos"), ("--platform", ""), ("--platform",), ("--no-upload", "--platform"),
+                     ("--platform", "--dry-run"), ("--check", "--platform", "macos"), ("--since-last", "--platform")):
+            r = self.run_script(*args)
+            self.assertNotEqual(r.returncode, 0, args)
+            self.assertIn("--platform", r.stderr, args)
+            self.assertNotIn("unknown argument: --platform", r.stderr, args)
+            self.assertEqual(self.tool_calls(), [], args)
+            self.assertFalse(self.out.exists(), args)
+
+    def test_each_platform_has_its_own_default_output_directory(self):
+        unset = {"NOSTROMO_TESTFLIGHT_OUT": None}
+        r = self.run_script("--dry-run", env=unset)
+        self.assertIn(f"-archivePath {self.repo}/iOS/build/testflight/Nostromo.xcarchive ", r.stdout)
+        r = self.run_script("--platform", "tvos", "--dry-run", env=unset)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f"-archivePath {self.repo}/iOS/build/testflight-tv/", r.stdout)
+        self.assertNotIn(f"{self.repo}/iOS/build/testflight/", r.stdout)
+
+    def test_a_tvos_release_leaves_the_ios_output_directory_alone(self):
+        marker = self.repo / "iOS" / "build" / "testflight" / "keep"
+        marker.parent.mkdir(parents=True)
+        marker.write_text("x")
+        r = self.run_tv("--no-upload", env={"NOSTROMO_TESTFLIGHT_OUT": None})
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(marker.exists())
+        self.assertTrue((self.repo / "iOS" / "build" / "testflight-tv" / "export" / "NostromoTV.ipa").exists())
+
+    # ---- tvOS
+
+    def install_profile(self, filename, name=TV_PROFILE, platform=("tvOS",), app_id=TV_APP_IDENTIFIER):
+        profiles = self.home / "Library" / "Developer" / "Xcode" / "UserData" / "Provisioning Profiles"
+        (profiles / f"{filename}.mobileprovision").write_text(json.dumps(
+            {"Name": name, "Platform": list(platform), "Entitlements": {"application-identifier": app_id}}))
+
+    def run_tv(self, *args, env=None, **kw):
+        """A tvOS run with the TV profile configured and installed, and no iOS profile configured."""
+        self.install_profile("tv")
+        e = {"NOSTROMO_PROFILE_TV": TV_PROFILE, "NOSTROMO_PROFILE_APP": "", "NOSTROMO_PROFILE_NSE": ""}
+        e.update(env or {})
+        return self.run_script("--platform", "tvos", *args, env=e, **kw)
+
+    def builds(self):
+        return [c for c in self.tool_calls() if c[0] == "xcodebuild"]
+
+    def archives(self):
+        return [c for c in self.builds() if "archive" in c]
+
+    def test_tvos_dry_run_describes_five_steps_and_runs_nothing(self):
+        r = self.run_tv("--dry-run")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(re.findall(r"(?m)^(\d)\. ", r.stdout), ["1", "2", "3", "4", "5"], r.stdout)
+        for needle in ("nothing below is executed", "-scheme NostromoTV ", "-destination generic/platform=tvOS ",
+                       "-configuration Release ", "CODE_SIGN_STYLE=Manual", "CURRENT_PROJECT_VERSION=3",
+                       "NOSTROMO_DIST_IDENTITY", "NOSTROMO_PROFILE_TV", "appletvos"):
+            self.assertIn(needle, r.stdout)
+        for absent in ("NOSTROMO_PROFILE_APP", "NOSTROMO_PROFILE_NSE", "generic/platform=iOS"):
+            self.assertNotIn(absent, r.stdout)
+        self.assertEqual(self.tool_calls(), [])
+        self.assertFalse(self.out.exists())
+
+    def test_tvos_dry_run_prints_no_signing_or_key_value(self):
+        values = {"NOSTROMO_DIST_IDENTITY": "SENTINEL-IDENTITY-VALUE", "NOSTROMO_PROFILE_TV": "SENTINEL-TV-PROFILE"}
+        for extra in ((), ("--no-upload",)):
+            r = self.run_tv("--dry-run", *extra, env=values)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            for value in values.values():
+                self.assertNotIn(value, r.stdout + r.stderr, extra)
+            self.assert_no_secret(r, extra)
+
+    def test_tvos_dry_run_does_not_require_the_signing_variables(self):
+        r = self.run_tv("--dry-run", env={"NOSTROMO_DIST_IDENTITY": "", "NOSTROMO_PROFILE_TV": ""})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("NostromoTV", r.stdout)
+
+    def test_tvos_dry_run_with_no_upload_says_no_upload(self):
+        r = self.run_tv("--dry-run", "--no-upload")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertRegex(r.stdout, r"(?m)^5\. no upload")
+        self.assertNotIn("altool", r.stdout)
+
+    def test_the_tvos_archive_is_signed_manually_for_the_tv_target_only(self):
+        r = self.run_tv("--no-upload", env={"NOSTROMO_PROFILE_APP": SIGNING["NOSTROMO_PROFILE_APP"],
+                                            "NOSTROMO_PROFILE_NSE": SIGNING["NOSTROMO_PROFILE_NSE"]})
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(len(self.archives()), 1)
+        archive = self.archives()[0]
+        self.assertEqual(archive[archive.index("-scheme") + 1], "NostromoTV")
+        self.assertEqual(archive[archive.index("-destination") + 1], "generic/platform=tvOS")
+        self.assertEqual(archive[archive.index("-configuration") + 1], "Release")
+        for setting in ("CURRENT_PROJECT_VERSION=3", "CODE_SIGN_STYLE=Manual",
+                        "CODE_SIGN_IDENTITY=" + SIGNING["NOSTROMO_DIST_IDENTITY"], "DEVELOPMENT_TEAM=656WFH973S",
+                        "PROVISIONING_PROFILE_SPECIFIER=$(NOSTROMO_PROFILE_FOR_$(TARGET_NAME))",
+                        "NOSTROMO_PROFILE_FOR_NostromoTV=" + TV_PROFILE):
+            self.assertIn(setting, archive)
+        self.assertEqual([a for a in archive if a.startswith("NOSTROMO_PROFILE_FOR_")],
+                         ["NOSTROMO_PROFILE_FOR_NostromoTV=" + TV_PROFILE])
+        for call in self.tool_calls():
+            self.assertNotIn("-allowProvisioningUpdates", call)
+
+    def test_ios_and_tvos_get_the_same_build_number_for_the_same_commit(self):
+        count = {"NOSTROMO_COMMIT_COUNT": "742"}
+        self.assertEqual(self.run_script("--no-upload", env=count).returncode, 0)
+        r = self.run_tv("--no-upload", env=count)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        numbers = [[a for a in c if a.startswith("CURRENT_PROJECT_VERSION=")] for c in self.archives()]
+        self.assertEqual(numbers, [["CURRENT_PROJECT_VERSION=742"]] * 2)
+
+    def test_the_tvos_export_signs_manually_with_the_tv_profile(self):
+        r = self.run_tv("--no-upload")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(len(self.exports()), 1)
+        with open(self.out / "ExportOptions.export.plist", "rb") as fh:
+            opts = plistlib.load(fh)
+        self.assertEqual(opts["signingStyle"], "manual")
+        self.assertEqual(opts["method"], "app-store-connect")
+        self.assertEqual(opts["destination"], "export")
+        self.assertEqual(opts["signingCertificate"], SIGNING["NOSTROMO_DIST_IDENTITY"])
+        self.assertEqual(opts["provisioningProfiles"], {"com.hammer.nostromo.ios": TV_PROFILE})
+
+    def test_tvos_upload_sends_the_ipa_as_appletvos_and_reports_the_head_commit(self):
+        r = self.run_tv()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        ups = self.altool_uploads()
+        self.assertEqual(len(ups), 1)
+        argv = ups[0]["argv"]
+        self.assertEqual(argv[argv.index("-t") + 1], "appletvos")
+        self.assertTrue(argv[argv.index("-f") + 1].endswith("NostromoTV.ipa"))
+        self.assertTrue(ups[0]["file_exists"])
+        self.assertRegex(r.stdout, r"(?m)^commit:\s+" + self.head()[:12])
+        self.assertNotIn("unknown", r.stdout)
+        for needle in ("marketing version: 0.1", "build number:      3"):
+            self.assertIn(needle, r.stdout)
+        self.assert_no_secret(r)
+
+    def test_tvos_upload_falls_back_to_itmstransporter(self):
+        r = self.run_tv(env={"FAKE_ALTOOL_NO_UPLOAD": "1", "FAKE_HAS_TRANSPORTER": "1"})
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        ups = self.uploads()
+        self.assertEqual(len(ups), 1)
+        argv = ups[0]["argv"]
+        self.assertEqual(argv[:3], ["iTMSTransporter", "-m", "upload"])
+        self.assertTrue(argv[argv.index("-assetFile") + 1].endswith("NostromoTV.ipa"))
+        self.assertTrue(ups[0]["file_exists"])
+
+    def test_a_missing_tvos_signing_variable_stops_before_any_build(self):
+        for name in ("NOSTROMO_PROFILE_TV", "NOSTROMO_DIST_IDENTITY"):
+            r = self.run_tv("--no-upload", env={name: ""})
+            self.assertNotEqual(r.returncode, 0, name)
+            self.assertIn(name, r.stderr)
+            self.assertEqual(self.builds(), [], name)
+
+    def test_an_ios_release_does_not_need_the_tv_profile(self):
+        r = self.run_script("--platform", "ios", env={"NOSTROMO_PROFILE_TV": None})
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.altool_uploads()[0]["argv"][self.altool_uploads()[0]["argv"].index("-t") + 1], "ios")
+
+    def assert_stopped_after_the_tvos_archive(self, r):
+        self.assertNotEqual(r.returncode, 0, r.stdout)
+        self.assertEqual(len(self.archives()), 1, r.stderr)
+        self.assertEqual(self.exports(), [])
+        self.assertEqual(self.uploads(), [])
+        self.assertFalse(self.record.exists())
+
+    def test_a_tvos_encryption_declaration_mismatch_stops_before_the_export(self):
+        r = self.run_tv(env={"FAKE_TV_ENCRYPTION": "1"})
+        self.assert_stopped_after_the_tvos_archive(r)
+        self.assertIn("ITSAppUsesNonExemptEncryption", r.stderr)
+
+    def test_a_tvos_build_number_mismatch_stops_before_the_export(self):
+        r = self.run_tv(env={"FAKE_TV_BUILD": "99"})
+        self.assert_stopped_after_the_tvos_archive(r)
+        self.assertIn("build number", r.stderr)
+
+    def test_the_asc_values_appear_nowhere_in_tvos_output(self):
+        for args in ((), ("--no-upload",), ("--dry-run",), ("--check",), ("--since-last",)):
+            for extra in ({}, {"FAKE_TV_BUILD": "99"}, {"FAKE_ALTOOL_FAIL": "1"}):
+                r = self.run_tv(*args, env=extra)
+                self.assertNotIn("unknown argument", r.stderr, (args, extra))
+                self.assert_no_secret(r, (args, extra))
+
+    # ---- --check --platform tvos
+
+    def check_tv(self, env=None):
+        e = {"NOSTROMO_TESTFLIGHT_MIN_FREE_GB": "1"}
+        e.update(env or {})
+        return self.run_tv("--check", env=e)
+
+    def assert_tv_check_quiet(self, r):
+        """Holds for every tvOS check: only line-per-precondition output, no value, nothing built or written."""
+        for line in self.lines(r):
+            self.assertRegex(line, r"^(OK|FAIL|NOTE) ")
+        for value in (SIGNING["NOSTROMO_DIST_IDENTITY"], TV_PROFILE, "Some Other Profile"):
+            self.assertNotIn(value, r.stdout + r.stderr)
+        self.assert_no_secret(r)
+        for absent in ("NOSTROMO_PROFILE_APP", "NOSTROMO_PROFILE_NSE"):
+            self.assertNotIn(absent, r.stdout + r.stderr)
+        for call in self.builds():
+            self.assertEqual(call, ["xcodebuild", "-showsdks"])
+        self.assertEqual(self.uploads(), [])
+        self.assertFalse(self.out.exists())
+        self.assertFalse((self.home / ".nostromo").exists())
+
+    def assert_tv_check_failed(self, r, pattern):
+        self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+        fails = self.lines(r, "FAIL ")
+        self.assertTrue(any(re.search(pattern, l) for l in fails), (pattern, r.stdout, r.stderr))
+        self.assert_tv_check_quiet(r)
+
+    def assert_only_the_tv_profile_failed(self, r):
+        self.assert_tv_check_failed(r, "NOSTROMO_PROFILE_TV")
+        self.assertEqual([l for l in self.lines(r, "FAIL ") if "NOSTROMO_PROFILE_TV" not in l], [], r.stdout)
+
+    def test_tvos_check_passes_when_everything_is_present(self):
+        r = self.check_tv()
+        self.assert_check_clean(r)
+        oks = self.lines(r, "OK ")
+        for name in ("ASC_KEY_ID", "ASC_ISSUER_ID", "ASC_KEY_PATH", "NOSTROMO_DIST_IDENTITY", "NOSTROMO_PROFILE_TV"):
+            self.assertTrue(any(name in l for l in oks), (name, r.stdout))
+        self.assert_tv_check_quiet(r)
+
+    def test_tvos_check_fails_when_the_tv_profile_variable_is_unset(self):
+        self.assert_only_the_tv_profile_failed(self.check_tv(env={"NOSTROMO_PROFILE_TV": ""}))
+
+    def test_tvos_check_fails_when_no_installed_profile_has_that_name(self):
+        self.assert_only_the_tv_profile_failed(self.check_tv(env={"NOSTROMO_PROFILE_TV": "Some Other Profile"}))
+
+    def test_tvos_check_fails_when_the_tv_profile_has_expired(self):
+        self.assert_tv_check_failed(self.check_tv(env={"FAKE_PROFILE_EXPIRED": "1"}), "NOSTROMO_PROFILE_TV")
+
+    def test_tvos_check_fails_for_a_profile_of_another_app(self):
+        for app_id in ("656WFH973S.com.hammer.nostromo.ios.NotificationService", "656WFH973S.com.example.other",
+                       "OTHERTEAM1.com.hammer.nostromo.ios"):
+            self.install_profile("other", name="Some Other Profile", app_id=app_id)
+            self.assert_only_the_tv_profile_failed(self.check_tv(env={"NOSTROMO_PROFILE_TV": "Some Other Profile"}))
+
+    def test_tvos_check_fails_for_a_profile_that_is_not_for_tvos(self):
+        # The iOS app profile: same bundle id, Platform ["iOS"].
+        self.install_profile("other", name="Some Other Profile", platform=("iOS",))
+        self.assert_only_the_tv_profile_failed(self.check_tv(env={"NOSTROMO_PROFILE_TV": "Some Other Profile"}))
+
+    def test_tvos_check_fails_when_the_identity_is_unset(self):
+        self.assert_tv_check_failed(self.check_tv(env={"NOSTROMO_DIST_IDENTITY": ""}), "NOSTROMO_DIST_IDENTITY")
+
+    def test_tvos_check_fails_when_the_identity_is_not_in_the_keychain(self):
+        self.assert_tv_check_failed(self.check_tv(env={"FAKE_NO_IDENTITY": "1"}), "code-signing identity")
+
+    def test_tvos_check_fails_without_a_tvos_device_sdk(self):
+        r = self.check_tv(env={"FAKE_NO_TVOS_SDK": "1"})
+        self.assert_tv_check_failed(r, r"(?i)sdk")
+        self.assertIn(["xcodebuild", "-showsdks"], self.builds())
+
+    def test_tvos_check_fails_when_free_disk_is_under_the_floor(self):
+        r = self.check_tv(env={"NOSTROMO_TESTFLIGHT_MIN_FREE_GB": "999999999"})
+        self.assert_tv_check_failed(r, r"(?i)disk|free|space")
+
+    # ---- the record, per platform
+
+    LEGACY = {"commit": "a" * 40, "build": "2", "version": "0.1", "time": "2026-01-01T00:00:00Z"}
+
+    def put_record(self, data):
+        self.record.parent.mkdir(parents=True, exist_ok=True)
+        self.record.write_text(json.dumps(data))
+
+    def assert_entry(self, entry):
+        self.assertEqual(set(entry), {"commit", "build", "version", "time"})
+        self.assertEqual((entry["commit"], str(entry["build"]), entry["version"]), (self.head(), "3", "0.1"))
+        self.assertRegex(entry["time"], TIME_RE)
+
+    def test_a_tvos_upload_records_under_tvos_privately_and_without_secrets(self):
+        r = self.run_tv()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        text = self.record.read_text()
+        data = json.loads(text)
+        self.assertEqual(set(data), {"tvos"})
+        self.assert_entry(data["tvos"])
+        self.assertEqual(stat.S_IMODE(self.record.stat().st_mode), 0o600)
+        self.assertEqual([p.name for p in self.record.parent.iterdir()], ["last-upload.json"])
+        for secret in self.secrets() + (str(self.keys), KEY_NAME, TV_PROFILE, SIGNING["NOSTROMO_DIST_IDENTITY"]):
+            self.assertNotIn(secret, text)
+
+    def test_an_upload_of_one_platform_keeps_the_other_platforms_entry(self):
+        for platform, run, other in (("tvos", self.run_tv, "ios"), ("ios", self.run_script, "tvos")):
+            self.put_record({other: self.LEGACY, platform: {**self.LEGACY, "build": "1"}})
+            r = run()
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            data = json.loads(self.record.read_text())
+            self.assertEqual(set(data), {"ios", "tvos"}, platform)
+            self.assertEqual(data[other], self.LEGACY, platform)
+            self.assert_entry(data[platform])
+            self.assertEqual(stat.S_IMODE(self.record.stat().st_mode), 0o600)
+
+    def test_a_tvos_upload_keeps_a_legacy_flat_record_as_the_ios_entry(self):
+        self.put_record(self.LEGACY)
+        r = self.run_tv()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        data = json.loads(self.record.read_text())
+        self.assertEqual(set(data), {"ios", "tvos"})
+        self.assertEqual(data["ios"], self.LEGACY)
+        self.assert_entry(data["tvos"])
+
+    def test_a_tvos_run_that_does_not_upload_leaves_the_record_alone(self):
+        self.put_record({"ios": self.LEGACY})
+        before = self.record.read_text()
+        for args, extra, code_is_zero in ((("--no-upload",), {}, True), (("--dry-run",), {}, True),
+                                          ((), {"FAKE_ALTOOL_FAIL": "1"}, False)):
+            r = self.run_tv(*args, env=extra)
+            self.assertEqual(r.returncode == 0, code_is_zero, (args, r.stderr))
+            self.assertEqual(self.record.read_text(), before, args)
+
+    # ---- --since-last, per platform
+
+    def test_since_last_tvos_never_takes_an_ios_upload_for_a_tvos_one(self):
+        for data in (self.LEGACY, {"ios": self.LEGACY}):
+            self.put_record(data)
+            r = self.run_tv("--since-last")
+            self.assertEqual(r.returncode, 0, (data, r.stderr))
+            self.assertIn("no tvOS upload recorded", r.stdout, data)
+            self.assertEqual(self.tool_calls(), [], data)
+
+    def test_since_last_tvos_without_a_record_says_so(self):
+        r = self.run_tv("--since-last")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("no tvOS upload recorded", r.stdout)
+
+    def test_since_last_tvos_counts_only_the_paths_the_tv_app_is_built_from(self):
+        entry = {**self.LEGACY, "commit": self.head()}
+        self.put_record({"tvos": entry, "ios": {**self.LEGACY, "commit": "0" * 40}})
+        counted = {"iOS/NostromoTV/a.swift": "tv-source", "iOS/Nostromo.xcodeproj/project.pbxproj": "tv-project",
+                   "iOS/Version.xcconfig": "tv-version", "Shared/y/b.swift": "tv-shared"}
+        ignored = {"iOS/Nostromo/c.swift": "phone-only", "iOS/NostromoNotificationService/d.swift": "nse-only",
+                   "docs/z.md": "docs-only"}
+        for path, subject in {**counted, **ignored}.items():
+            self.commit_file(path, subject)
+        git(self.repo, "push", "origin", "main")
+        r = self.run_tv("--since-last")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertRegex(r.stdout, r"\b4 commit")
+        for subject in counted.values():
+            self.assertIn(subject, r.stdout)
+        for subject in ignored.values():
+            self.assertNotIn(subject, r.stdout)
+        self.assertEqual(self.tool_calls(), [])
+
+    def test_since_last_ios_reads_the_ios_entry_of_the_map(self):
+        self.put_record({"ios": {**self.LEGACY, "commit": self.head()},
+                         "tvos": {**self.LEGACY, "commit": "0" * 40}})
+        self.commit_file("iOS/Nostromo/a.swift", "phone change")
+        git(self.repo, "push", "origin", "main")
+        for args in ((), ("--platform", "ios")):
+            r = self.run_script("--since-last", *args)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertRegex(r.stdout, r"\b1 commit", args)
+            self.assertIn("phone change", r.stdout)
+
+    def test_since_last_ios_ignores_a_tvos_upload(self):
+        self.put_record({"tvos": {**self.LEGACY, "commit": self.head()}})
+        r = self.run_script("--since-last")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("no upload recorded", r.stdout)
+
+    # ---- the Makefile
+
+    def make_plan(self, *args):
+        env = {k: v for k, v in os.environ.items() if k not in ("MAKEFLAGS", "MFLAGS", "MAKELEVEL", "ARGS")}
+        r = subprocess.run(["make", "-n", "--no-print-directory", *args], cwd=ROOT, env=env,
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout.split()
+
+    def test_make_has_testflight_targets_for_the_tv(self):
+        self.assertEqual(self.make_plan("testflight-tv", "ARGS=--no-upload"),
+                         ["scripts/testflight.sh", "--platform", "tvos", "--no-upload"])
+        self.assertEqual(self.make_plan("testflight-tv-check", "ARGS=--allow-branch"),
+                         ["scripts/testflight.sh", "--check", "--platform", "tvos", "--allow-branch"])
+
+    def test_the_ios_make_targets_are_unchanged(self):
+        self.assertEqual(self.make_plan("testflight", "ARGS=--no-upload"), ["scripts/testflight.sh", "--no-upload"])
+        self.assertEqual(self.make_plan("testflight-check"), ["scripts/testflight.sh", "--check"])
 
     # ---- the plan's other contract points, as files
 
