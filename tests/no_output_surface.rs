@@ -177,6 +177,8 @@ const OUTPUT_CLASSIFICATION: &[(&str, OutputReach, &str)] = &[
     ("perri.set_selected_index", Never, "sets a selection"),
     ("perri.get_selected_index", Never, "reads a selection"),
     ("perri.record_verdict", Never, "records a verdict; returns an ack"),
+    ("perri.propose_decision", Never, "records a decision in a store; returns an id and the answers"),
+    ("perri.list_decisions", Never, "reads a store: ids, PRs, states; no draft text"),
     ("perri.defer_pr", Never, "changes a note in the daemon's own queue store; no shell, no GitHub, no output"),
     ("perri.ignore_pr", Never, "changes a note in the daemon's own queue store; no shell, no GitHub, no output"),
     ("perri.hold_pr", Never, "changes a note in the daemon's own queue store; no shell, no GitHub, no output"),

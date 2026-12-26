@@ -1392,6 +1392,12 @@ pub const FEATURE_DEVICE_APPROVALS: &str = "device_approvals_v1";
 /// Mac app only; `docs/device-decisions.md`). Advertised to local peers only.
 pub const FEATURE_DEVICE_DECISIONS: &str = "device_decisions_v1";
 
+/// The daemon takes `perri_decisions_get` / `perri_decision_answer` and sends
+/// `perri_decisions` / `perri_decision_answer_result`: Perri's review decisions
+/// (verified Mac app only; `docs/perri-decisions.md`). Advertised to local
+/// peers only.
+pub const FEATURE_PERRI_DECISIONS: &str = "perri_decisions_v1";
+
 /// The primary answers a decision of its own sessions for an accepted Act
 /// iPhone or iPad (`device_act_decide` with `host` = `Welcome.host`) and tells
 /// each device whether it may (`decision_request.you_may_answer`). The phone
@@ -3788,6 +3794,21 @@ pub enum ClientMsg {
     DeviceDecisionsGet {
         request_id: String,
     },
+    /// Ask for Perri's review decisions (operator app only; `docs/perri-decisions.md`).
+    /// Answered `PerriDecisions`; the connection then follows the list.
+    PerriDecisionsGet {
+        request_id: String,
+    },
+    /// Answer one of Perri's review decisions (operator app only, with the
+    /// connection's nonce). Answered `PerriDecisionAnswerResult`; the posting
+    /// outcome arrives as the decision's new state in `PerriDecisions`.
+    PerriDecisionAnswer {
+        request_id: String,
+        decision_id: String,
+        answer: crate::data::perri_decisions::Answer,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operator_nonce: Option<String>,
+    },
     /// The Mac switches device messages on or off for focus `tag` (operator
     /// app only, with the connection's nonce). Answered `FocusDeviceGates`.
     FocusDeviceSendSet {
@@ -6039,6 +6060,23 @@ pub enum ServerMsg {
         enabled: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<DeviceDecisionsError>,
+    },
+    /// Perri's review decisions, to the operator app: the whole local list
+    /// (open, posting, left, and the last 24 h of ended ones), each draft's
+    /// full text included. In reply to `perri_decisions_get` (with its
+    /// `request_id`) and sent to the operator-app connections that follow it on
+    /// every change. `LocalOnly`: never to a network peer, an uplink or the
+    /// push engine.
+    PerriDecisions {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        decisions: Vec<crate::data::perri_decisions::PerriDecisionWire>,
+    },
+    /// The answer to `perri_decision_answer`. `LocalOnly`.
+    PerriDecisionAnswerResult {
+        request_id: String,
+        decision_id: String,
+        result: crate::data::perri_decisions::AnswerResult,
     },
     /// A satellite to its local operator app: the devices (by name) that
     /// are attached to focus `tag` and accepted here. `LocalOnly`; display only.
@@ -13920,6 +13958,62 @@ mod act_send_wire_tests {
         assert_eq!(state["error"], "not_operator_app");
         assert!(state.get("enabled").is_none(), "hidden from a refused peer");
         assert!(state.get("request_id").is_none());
+    }
+
+    #[test]
+    fn the_perri_decision_verbs_and_frames_round_trip() {
+        use crate::data::perri_decisions::{Answer, AnswerResult, AnsweredBy, AnsweredByKind};
+        use serde_json::json;
+        let get = round_trip_client(ClientMsg::PerriDecisionsGet {
+            request_id: "r".into(),
+        });
+        assert_eq!(
+            get,
+            json!({"type": "perri_decisions_get", "request_id": "r"})
+        );
+        let answer = round_trip_client(ClientMsg::PerriDecisionAnswer {
+            request_id: "r".into(),
+            decision_id: "d".repeat(22),
+            answer: Answer::RequestChanges,
+            operator_nonce: Some("n".into()),
+        });
+        assert_eq!(answer["type"], "perri_decision_answer");
+        assert_eq!(answer["answer"], "request_changes");
+        assert_eq!(answer["operator_nonce"], "n");
+        let list = round_trip_server(ServerMsg::PerriDecisions {
+            request_id: None,
+            decisions: vec![],
+        });
+        assert_eq!(list, json!({"type": "perri_decisions", "decisions": []}));
+        let result = round_trip_server(ServerMsg::PerriDecisionAnswerResult {
+            request_id: "r".into(),
+            decision_id: "d".into(),
+            result: AnswerResult::AnsweredElsewhere {
+                by: AnsweredBy {
+                    kind: AnsweredByKind::Mac,
+                    name: "kobe".into(),
+                },
+                answer: Answer::Approve,
+            },
+        });
+        assert_eq!(result["type"], "perri_decision_answer_result");
+        assert_eq!(
+            result["result"],
+            json!({"code": "answered_elsewhere", "by": {"kind": "mac", "name": "kobe"}, "answer": "approve"})
+        );
+        // A newer daemon's answer or result code still decodes.
+        let newer: ServerMsg = serde_json::from_value(json!({
+            "type": "perri_decision_answer_result", "request_id": "r", "decision_id": "d",
+            "result": {"code": "a_new_code"}
+        }))
+        .unwrap();
+        assert!(matches!(
+            newer,
+            ServerMsg::PerriDecisionAnswerResult {
+                result: AnswerResult::Unknown,
+                ..
+            }
+        ));
     }
 
     #[test]

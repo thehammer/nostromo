@@ -922,6 +922,68 @@ Source: `src/mcp/tools/perri_verdict.rs`
 
 ---
 
+### `perri.propose_decision`
+
+Perri's run session records a **review decision** for one PR (or a batch of 2 to 10) in the daemon's store, for the
+operator to answer later (`docs/perri-decisions.md`). It **records only**: it never posts, never answers and never
+writes to GitHub. It makes two read-only checks: the token's own login (`GET /user`, cached) and each PR's live head
+(`GET /repos/{repo}/pulls/{n}`).
+
+**Input** (closed: an unknown key is `invalid_args`):
+
+```json
+{"repo":"owner/name","pr":6463,"head_sha":"<40 hex>",
+ "recommendation":"approve|request_changes|comment|discuss|skip",
+ "confidence":"high|medium|low","checks_incomplete":false,
+ "counts":{"blocking":2,"minor":1,"nit":0},
+ "reasoning":"<= 280 characters",
+ "review":{"event":"approve|request_changes","body":"...","comments":[{"path":"app/X.php","line":42,"side":"right","body":"..."}]}}
+```
+
+or, for a batch, `{"batch":{"label":"dependency_bumps|trivial_changes|clean_prs","members":[{"repo","pr","head_sha"},
+...]},"recommendation":"approve","confidence":"high","checks_incomplete":false,"reasoning":"..."}`. `confidence` is
+required (never defaulted); `checks_incomplete` defaults to `false`; `counts` to zeros.
+
+**Validation, in order** (each `{ "error", "detail" }`, nothing recorded): shape and caps (`invalid_args`: body
+≤ 16 KiB, ≤ 30 comments, relative paths without `..` ≤ 300 characters, line ≥ 1, comment body ≤ 4 KiB, counts ≤ 99,
+reasoning ≤ 280 characters after control and invisible characters are dropped, a `comment` event refused); the
+mapping table (`invalid_args`: approve and comment take an `approve` review, comment with a body or a comment;
+request_changes takes a `request_changes` review with a body; discuss and skip take none; a batch is approve only
+and takes none); each PR is an actionable row of the daemon's queue on this Mac (`not_in_queue`; a deferred,
+ignored or held PR is not); not the operator's own (`own_pr`); `head_sha` is the live head (`head_not_current`;
+closed or merged: `pr_closed`; unreadable: `unreachable` / `rate_limited`); no other open, posting or left decision
+for the same `repo#number@head` (`duplicate`, with `existing_id`). The reasoning is stored after the chat redactor
+(`reasoning_redacted`); the draft is stored raw, with `draft_secret` set when the redactor would change it.
+
+**Output**: `{ "ok": true, "decision_id": "<22 chars>", "answers": ["request_changes","approve","leave"] }`. A
+`skip` is recorded as `left`, with no answers.
+
+**Who may call it**: only the session whose `pty_id` is `perri-run`; anyone else gets `not_allowed`. Listed for every
+session; withheld (`Forbidden`) from a session a network peer is steering.
+
+**Errors**: `invalid_args`, `not_allowed`, `not_in_queue`, `own_pr`, `head_not_current`, `pr_closed`, `unreachable`,
+`rate_limited`, `duplicate`, `save_failed`, `not_supported` (no daemon, or the store is not wired).
+
+Source: `src/mcp/tools/perri_decisions.rs`
+
+---
+
+### `perri.list_decisions`
+
+A status read of Perri's decisions of the last 7 days. **Input**: none, or `{ "repo": "owner/name", "pr": 123 }` to
+filter. **Output**: `{ "decisions": [{ "id", "kind", "prs": [{ "repo", "pr", "head" }], "recommendation", "state",
+"answered"?: { "by": { "kind", "name" }, "answer" } }] }`, `head` being the first 8 hex digits. No draft text and no
+reasoning.
+
+**Who may call it**: `perri-run`, the `perri` focus, or a registered focus running the `perri` agent; anyone else gets
+`not_allowed`. Withheld from a session a network peer is steering.
+
+**Errors**: `invalid_args`, `not_allowed`, `not_supported`.
+
+Source: `src/mcp/tools/perri_decisions.rs`
+
+---
+
 ### `perri.defer_pr`, `perri.ignore_pr`, `perri.hold_pr`, `perri.unhide_pr`, `perri.list_hidden`
 
 Perri's session parks a PR in its own queue, or brings it back. They change a note in the daemon's

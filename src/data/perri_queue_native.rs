@@ -168,6 +168,17 @@ pub(crate) fn api_base() -> String {
     })
 }
 
+/// The queue's actionable row for `repo#number` (`snap.items`: Needs you and
+/// ready to approve), or `None` when the PR is hidden (deferred, ignored,
+/// held, waiting) or not in the queue. Perri's decisions read the published
+/// snapshot through this; nothing is copied.
+pub fn find_actionable(snap: &PrQueueSnapshot, repo: &str, number: u64) -> Option<PrQueueItem> {
+    snap.items
+        .iter()
+        .find(|i| i.number == number && i.repo.eq_ignore_ascii_case(repo))
+        .cloned()
+}
+
 // ── GitHub API response shapes ────────────────────────────────────────────────
 
 #[derive(Deserialize)]
@@ -1436,6 +1447,9 @@ pub struct PerriQueueNativeSource {
     ticket_scope: TicketScope,
     /// Where the queue revision is persisted; `None` keeps it in memory.
     state_root: Option<std::path::PathBuf>,
+    /// Perri's review decisions: told about every published snapshot, so a
+    /// decision whose head moved or whose PR left the queue goes stale.
+    decisions: Option<Arc<crate::data::perri_decisions::DecisionStore>>,
 }
 
 impl PerriQueueNativeSource {
@@ -1446,7 +1460,17 @@ impl PerriQueueNativeSource {
             config,
             ticket_scope: TicketScope::default(),
             state_root: None,
+            decisions: None,
         }
+    }
+
+    /// Tell `store` about every snapshot this source publishes.
+    pub fn with_decisions(
+        mut self,
+        store: Arc<crate::data::perri_decisions::DecisionStore>,
+    ) -> Self {
+        self.decisions = Some(store);
+        self
     }
 
     /// Persist the queue revision under `state_root` (the daemon's state
@@ -1472,6 +1496,22 @@ impl PerriQueueNativeSource {
         state_root: Option<std::path::PathBuf>,
         manual: ManualStates,
         commands: HandleReceiver,
+    ) -> (
+        watch::Receiver<Option<PrQueueSnapshot>>,
+        mpsc::UnboundedSender<()>,
+        mpsc::UnboundedSender<QueueSignal>,
+    ) {
+        Self::spawn_observed(config, state_root, manual, commands, None)
+    }
+
+    /// [`Self::spawn`], telling Perri's review decisions about every snapshot
+    /// it publishes (see [`Self::publish_snapshot`]).
+    pub fn spawn_observed(
+        config: Config,
+        state_root: Option<std::path::PathBuf>,
+        manual: ManualStates,
+        commands: HandleReceiver,
+        decisions: Option<Arc<crate::data::perri_decisions::DecisionStore>>,
     ) -> (
         watch::Receiver<Option<PrQueueSnapshot>>,
         mpsc::UnboundedSender<()>,
@@ -1513,6 +1553,7 @@ impl PerriQueueNativeSource {
                 config,
                 ticket_scope,
                 state_root,
+                decisions,
             };
             source
                 .run(
@@ -2015,6 +2056,16 @@ impl PerriQueueNativeSource {
         scope: PrefetchScope<'_>,
     ) {
         debug!(prs = snap.items.len(), "perri queue refreshed");
+
+        // Perri's decisions follow the actionable rows: a moved head or a PR
+        // that left them makes a decision stale. Only a snapshot that fetched
+        // says anything (a failed one publishes nothing through here, and one
+        // carrying an error is not trusted either).
+        if let Some(decisions) = &self.decisions {
+            if snapshot_fetched(&snap) {
+                decisions.observe_queue(&snap.items);
+            }
+        }
 
         // Write the queue cache atomically so Swift reads a complete file.
         let state_dir = self.config.perri_state_dir();
@@ -2571,6 +2622,13 @@ pub async fn read_activity_facts(client: &GithubClient, me: &str, caches: &mut Q
         c.activity = Some(facts);
         c.activity_updated_at = Some(stamp);
     }
+}
+
+/// Did this snapshot come from a fetch that worked? A client-init failure or
+/// an unfetched queue carries an error, no time, or `stale`, and must never
+/// make a decision stale.
+pub fn snapshot_fetched(snap: &PrQueueSnapshot) -> bool {
+    snap.error.is_none() && !snap.stale && snap.generated_at.is_some()
 }
 
 /// What the run loop publishes when the GitHub client cannot be built. No fetch
@@ -4108,6 +4166,31 @@ mod urlencoding {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn snapshot_fetched_only_for_a_fetched_snapshot() {
+        use super::{client_init_failed_snapshot, snapshot_fetched};
+        let fetched = PrQueueSnapshot {
+            generated_at: Some(Utc::now()),
+            ..Default::default()
+        };
+        assert!(snapshot_fetched(&fetched));
+        assert!(!snapshot_fetched(&client_init_failed_snapshot(
+            &anyhow::anyhow!("no token")
+        )));
+        assert!(
+            !snapshot_fetched(&PrQueueSnapshot::default()),
+            "never fetched"
+        );
+        assert!(!snapshot_fetched(&PrQueueSnapshot {
+            stale: true,
+            ..fetched.clone()
+        }));
+        assert!(!snapshot_fetched(&PrQueueSnapshot {
+            error: Some("search failed".into()),
+            ..fetched
+        }));
+    }
+
     use super::*;
 
     /// Regression guard for the refresh-channel hot loop.

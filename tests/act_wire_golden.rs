@@ -995,6 +995,16 @@ async fn the_fixture_directory_holds_exactly_the_files_built_here() {
         .chain(images_golden::NAMES.iter().map(|s| s.to_string()))
         // Built by `perri_queue_golden`.
         .chain(perri_queue_golden::NAMES.iter().map(|s| s.to_string()))
+        // Perri's review digests: built by `tests/perri_decisions_store.rs`.
+        .chain(
+            [
+                "perri-review-digest-bare-approval.json",
+                "perri-review-digest-two-comments.json",
+                "perri-review-digest-request-changes.json",
+                "perri-review-digest-leave.json",
+            ]
+            .map(String::from),
+        )
         .collect();
     want.sort();
     let mut have: Vec<String> = std::fs::read_dir(dir())

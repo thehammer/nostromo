@@ -829,6 +829,9 @@ pub fn redact_for_uplink_metadata(
         | ServerMsg::ClientDiagnosticsResp { .. }
         | ServerMsg::DeviceApprovalsState { .. }
         | ServerMsg::DeviceDecisionsState { .. }
+        // Perri's review decisions never leave this Mac on the uplink.
+        | ServerMsg::PerriDecisions { .. }
+        | ServerMsg::PerriDecisionAnswerResult { .. }
         | ServerMsg::FocusDevicePresence { .. }
         | ServerMsg::FocusDeviceGates { .. }
         | ServerMsg::DeviceSharingResult { .. }

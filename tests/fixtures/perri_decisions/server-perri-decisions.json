@@ -1,0 +1,699 @@
+{
+  "empty": {
+    "decisions": [],
+    "request_id": "req-2",
+    "type": "perri_decisions"
+  },
+  "pushed": {
+    "decisions": [
+      {
+        "answers": [
+          "request_changes",
+          "approve",
+          "leave"
+        ],
+        "checks_incomplete": false,
+        "confidence": "medium",
+        "counts": {
+          "blocking": 2,
+          "minor": 1,
+          "nit": 0
+        },
+        "created_at": "2026-12-01T09:00:00Z",
+        "denied_commands": 0,
+        "draft": {
+          "body": "Please handle the timeout.\n\nDetails inline.",
+          "comments": [
+            {
+              "body": "This loop never backs off.",
+              "line": 42,
+              "path": "app/Importer.php",
+              "side": "right"
+            },
+            {
+              "body": "The guard removed here was load-bearing.",
+              "line": 7,
+              "path": "app/Legacy/Guard.php",
+              "side": "left"
+            }
+          ],
+          "event": "request_changes"
+        },
+        "draft_secret": false,
+        "id": "open-single00000000000",
+        "kind": "single",
+        "offered_at_ms": 1796115600000,
+        "prs": [
+          {
+            "author": "sample-author",
+            "changed_lines": 61,
+            "ci": "success",
+            "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "number": 6463,
+            "protected": false,
+            "repo": "sample-org/sample-app",
+            "title": "Sample change 6463"
+          }
+        ],
+        "reasoning": "The retry loop never backs off.",
+        "reasoning_redacted": false,
+        "recommendation": "request_changes",
+        "state": "open"
+      }
+    ],
+    "type": "perri_decisions"
+  },
+  "reply": {
+    "decisions": [
+      {
+        "answers": [
+          "request_changes",
+          "approve",
+          "leave"
+        ],
+        "checks_incomplete": false,
+        "confidence": "medium",
+        "counts": {
+          "blocking": 2,
+          "minor": 1,
+          "nit": 0
+        },
+        "created_at": "2026-12-01T09:00:00Z",
+        "denied_commands": 0,
+        "draft": {
+          "body": "Please handle the timeout.\n\nDetails inline.",
+          "comments": [
+            {
+              "body": "This loop never backs off.",
+              "line": 42,
+              "path": "app/Importer.php",
+              "side": "right"
+            },
+            {
+              "body": "The guard removed here was load-bearing.",
+              "line": 7,
+              "path": "app/Legacy/Guard.php",
+              "side": "left"
+            }
+          ],
+          "event": "request_changes"
+        },
+        "draft_secret": false,
+        "id": "open-single00000000000",
+        "kind": "single",
+        "offered_at_ms": 1796115600000,
+        "prs": [
+          {
+            "author": "sample-author",
+            "changed_lines": 61,
+            "ci": "success",
+            "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "number": 6463,
+            "protected": false,
+            "repo": "sample-org/sample-app",
+            "title": "Sample change 6463"
+          }
+        ],
+        "reasoning": "The retry loop never backs off.",
+        "reasoning_redacted": false,
+        "recommendation": "request_changes",
+        "state": "open"
+      },
+      {
+        "answered": {
+          "answer": "approve",
+          "at": "2026-12-01T10:00:00Z",
+          "by": {
+            "kind": "mac",
+            "name": "sample-mac"
+          }
+        },
+        "answers": [],
+        "checks_incomplete": false,
+        "confidence": "high",
+        "counts": {
+          "blocking": 0,
+          "minor": 0,
+          "nit": 0
+        },
+        "created_at": "2026-12-01T09:00:00Z",
+        "denied_commands": 0,
+        "draft": {
+          "body": "Looks good.",
+          "comments": [],
+          "event": "approve"
+        },
+        "draft_secret": false,
+        "id": "posting000000000000000",
+        "kind": "single",
+        "offered_at_ms": 1796115600000,
+        "prs": [
+          {
+            "author": "sample-author",
+            "changed_lines": 62,
+            "ci": "success",
+            "head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "number": 6464,
+            "protected": false,
+            "repo": "sample-org/sample-app",
+            "title": "Sample change 6464"
+          }
+        ],
+        "reasoning": "Sample reasoning.",
+        "reasoning_redacted": false,
+        "recommendation": "approve",
+        "state": "posting"
+      },
+      {
+        "answered": {
+          "answer": "approve",
+          "at": "2026-12-01T10:00:00Z",
+          "by": {
+            "kind": "device",
+            "name": "Sample iPhone"
+          }
+        },
+        "answers": [],
+        "checks_incomplete": false,
+        "confidence": "high",
+        "counts": {
+          "blocking": 0,
+          "minor": 0,
+          "nit": 0
+        },
+        "created_at": "2026-12-01T09:00:00Z",
+        "denied_commands": 0,
+        "draft": {
+          "body": "Looks good.",
+          "comments": [],
+          "event": "approve"
+        },
+        "draft_secret": false,
+        "ended_at": "2026-12-01T11:00:00Z",
+        "id": "posted-device000000000",
+        "kind": "single",
+        "offered_at_ms": 1796115600000,
+        "outcome": {
+          "per_pr": [],
+          "posted_digests": [
+            "uT1xBTHK7D14U4FiGMQru708LWtmF9ijPGqJ2b2i7nE"
+          ],
+          "review_ids": [
+            101
+          ]
+        },
+        "prs": [
+          {
+            "author": "sample-author",
+            "changed_lines": 63,
+            "ci": "success",
+            "head_sha": "cccccccccccccccccccccccccccccccccccccccc",
+            "number": 6465,
+            "protected": false,
+            "repo": "sample-org/sample-app",
+            "title": "Sample change 6465"
+          }
+        ],
+        "reasoning": "Sample reasoning.",
+        "reasoning_redacted": false,
+        "recommendation": "approve",
+        "state": "posted"
+      },
+      {
+        "answered": {
+          "answer": "request_changes",
+          "at": "2026-12-01T10:00:00Z",
+          "by": {
+            "kind": "mac",
+            "name": "sample-mac"
+          }
+        },
+        "answers": [],
+        "checks_incomplete": false,
+        "confidence": "high",
+        "counts": {
+          "blocking": 0,
+          "minor": 0,
+          "nit": 0
+        },
+        "created_at": "2026-12-01T09:00:00Z",
+        "denied_commands": 0,
+        "draft": {
+          "body": "Please handle the timeout.\n\nDetails inline.",
+          "comments": [
+            {
+              "body": "This loop never backs off.",
+              "line": 42,
+              "path": "app/Importer.php",
+              "side": "right"
+            },
+            {
+              "body": "The guard removed here was load-bearing.",
+              "line": 7,
+              "path": "app/Legacy/Guard.php",
+              "side": "left"
+            }
+          ],
+          "event": "request_changes"
+        },
+        "draft_secret": false,
+        "ended_at": "2026-12-01T11:00:00Z",
+        "id": "not-posted000000000000",
+        "kind": "single",
+        "offered_at_ms": 1796115600000,
+        "outcome": {
+          "per_pr": [],
+          "posted_digests": [],
+          "reason": "head_moved",
+          "review_ids": []
+        },
+        "prs": [
+          {
+            "author": "sample-author",
+            "changed_lines": 64,
+            "ci": "success",
+            "head_sha": "dddddddddddddddddddddddddddddddddddddddd",
+            "number": 6466,
+            "protected": false,
+            "repo": "sample-org/sample-app",
+            "title": "Sample change 6466"
+          }
+        ],
+        "reasoning": "Sample reasoning.",
+        "reasoning_redacted": false,
+        "recommendation": "request_changes",
+        "state": "not_posted"
+      },
+      {
+        "answers": [],
+        "checks_incomplete": false,
+        "confidence": "high",
+        "counts": {
+          "blocking": 0,
+          "minor": 0,
+          "nit": 0
+        },
+        "created_at": "2026-12-01T09:00:00Z",
+        "denied_commands": 0,
+        "draft_secret": false,
+        "id": "left-discuss0000000000",
+        "kind": "single",
+        "offered_at_ms": 1796115600000,
+        "prs": [
+          {
+            "author": "sample-author",
+            "changed_lines": 65,
+            "ci": "success",
+            "head_sha": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "number": 6467,
+            "protected": false,
+            "repo": "sample-org/sample-app",
+            "title": "Sample change 6467"
+          }
+        ],
+        "reasoning": "Sample reasoning.",
+        "reasoning_redacted": false,
+        "recommendation": "discuss",
+        "state": "left"
+      },
+      {
+        "answers": [
+          "request_changes",
+          "approve"
+        ],
+        "checks_incomplete": false,
+        "confidence": "high",
+        "counts": {
+          "blocking": 0,
+          "minor": 0,
+          "nit": 0
+        },
+        "created_at": "2026-12-01T09:00:00Z",
+        "denied_commands": 0,
+        "draft": {
+          "body": "Please handle the timeout.\n\nDetails inline.",
+          "comments": [
+            {
+              "body": "This loop never backs off.",
+              "line": 42,
+              "path": "app/Importer.php",
+              "side": "right"
+            },
+            {
+              "body": "The guard removed here was load-bearing.",
+              "line": 7,
+              "path": "app/Legacy/Guard.php",
+              "side": "left"
+            }
+          ],
+          "event": "request_changes"
+        },
+        "draft_secret": false,
+        "id": "left-request-changes00",
+        "kind": "single",
+        "offered_at_ms": 1796115600000,
+        "prs": [
+          {
+            "author": "sample-author",
+            "changed_lines": 70,
+            "ci": "success",
+            "head_sha": "9999999999999999999999999999999999999999",
+            "number": 6472,
+            "protected": false,
+            "repo": "sample-org/sample-app",
+            "title": "Sample change 6472"
+          }
+        ],
+        "reasoning": "Sample reasoning.",
+        "reasoning_redacted": false,
+        "recommendation": "request_changes",
+        "state": "left"
+      },
+      {
+        "answers": [],
+        "checks_incomplete": false,
+        "confidence": "high",
+        "counts": {
+          "blocking": 0,
+          "minor": 0,
+          "nit": 0
+        },
+        "created_at": "2026-12-01T09:00:00Z",
+        "denied_commands": 0,
+        "draft": {
+          "body": "Two small notes, neither blocking.",
+          "comments": [
+            {
+              "body": "nit: this name could be clearer.",
+              "line": 12,
+              "path": "app/Report.php",
+              "side": "right"
+            }
+          ],
+          "event": "approve"
+        },
+        "draft_secret": false,
+        "ended_at": "2026-12-01T11:00:00Z",
+        "id": "stale-comment000000000",
+        "kind": "single",
+        "offered_at_ms": 1796115600000,
+        "prs": [
+          {
+            "author": "sample-author",
+            "changed_lines": 66,
+            "ci": "success",
+            "head_sha": "ffffffffffffffffffffffffffffffffffffffff",
+            "number": 6468,
+            "protected": false,
+            "repo": "sample-org/sample-app",
+            "title": "Sample change 6468"
+          }
+        ],
+        "reasoning": "Sample reasoning.",
+        "reasoning_redacted": false,
+        "recommendation": "comment",
+        "stale_reason": "left_queue",
+        "state": "stale"
+      },
+      {
+        "answered": {
+          "answer": "approve",
+          "at": "2026-12-01T10:00:00Z",
+          "by": {
+            "kind": "github",
+            "name": "sample-mac"
+          }
+        },
+        "answers": [],
+        "checks_incomplete": false,
+        "confidence": "high",
+        "counts": {
+          "blocking": 0,
+          "minor": 0,
+          "nit": 0
+        },
+        "created_at": "2026-12-01T09:00:00Z",
+        "denied_commands": 0,
+        "draft": {
+          "body": "Looks good.",
+          "comments": [],
+          "event": "approve"
+        },
+        "draft_secret": false,
+        "ended_at": "2026-12-01T11:00:00Z",
+        "id": "on-github0000000000000",
+        "kind": "single",
+        "offered_at_ms": 1796115600000,
+        "prs": [
+          {
+            "author": "sample-author",
+            "changed_lines": 67,
+            "ci": "success",
+            "head_sha": "1111111111111111111111111111111111111111",
+            "number": 6469,
+            "protected": false,
+            "repo": "sample-org/sample-app",
+            "title": "Sample change 6469"
+          }
+        ],
+        "reasoning": "Sample reasoning.",
+        "reasoning_redacted": false,
+        "recommendation": "approve",
+        "state": "answered_on_github"
+      },
+      {
+        "answers": [
+          "approve",
+          "leave"
+        ],
+        "batch_label": "dependency_bumps",
+        "checks_incomplete": false,
+        "confidence": "high",
+        "counts": {
+          "blocking": 0,
+          "minor": 0,
+          "nit": 0
+        },
+        "created_at": "2026-12-01T09:00:00Z",
+        "denied_commands": 0,
+        "draft_secret": false,
+        "id": "batch-open000000000000",
+        "kind": "batch",
+        "offered_at_ms": 1796115600000,
+        "prs": [
+          {
+            "author": "sample-author",
+            "changed_lines": 17,
+            "ci": "success",
+            "head_sha": "2222222222222222222222222222222222222222",
+            "number": 7001,
+            "protected": false,
+            "repo": "sample-org/sample-app",
+            "title": "Sample change 7001"
+          },
+          {
+            "author": "sample-author",
+            "changed_lines": 18,
+            "ci": "success",
+            "head_sha": "3333333333333333333333333333333333333333",
+            "number": 7002,
+            "protected": true,
+            "repo": "sample-org/sample-portal",
+            "title": "Sample change 7002"
+          },
+          {
+            "author": "sample-author",
+            "changed_lines": 19,
+            "ci": "success",
+            "head_sha": "4444444444444444444444444444444444444444",
+            "number": 7003,
+            "protected": false,
+            "repo": "sample-org/sample-app",
+            "title": "Sample change 7003"
+          }
+        ],
+        "reasoning": "Sample reasoning.",
+        "reasoning_redacted": false,
+        "recommendation": "approve",
+        "state": "open"
+      },
+      {
+        "answered": {
+          "answer": "approve",
+          "at": "2026-12-01T10:00:00Z",
+          "by": {
+            "kind": "auto",
+            "name": "sample-mac"
+          },
+          "grant_id": "grant-0001"
+        },
+        "answers": [],
+        "checks_incomplete": false,
+        "confidence": "high",
+        "counts": {
+          "blocking": 0,
+          "minor": 0,
+          "nit": 0
+        },
+        "created_at": "2026-12-01T09:00:00Z",
+        "denied_commands": 0,
+        "draft": {
+          "body": "Looks good.",
+          "comments": [],
+          "event": "approve"
+        },
+        "draft_secret": false,
+        "ended_at": "2026-12-01T11:00:00Z",
+        "id": "auto-posted00000000000",
+        "kind": "single",
+        "offered_at_ms": 1796115600000,
+        "outcome": {
+          "per_pr": [],
+          "posted_digests": [
+            "uT1xBTHK7D14U4FiGMQru708LWtmF9ijPGqJ2b2i7nE"
+          ],
+          "review_ids": [
+            202
+          ]
+        },
+        "prs": [
+          {
+            "author": "sample-author",
+            "changed_lines": 68,
+            "ci": "success",
+            "head_sha": "5555555555555555555555555555555555555555",
+            "number": 6470,
+            "protected": false,
+            "repo": "sample-org/sample-app",
+            "title": "Sample change 6470"
+          }
+        ],
+        "reasoning": "Sample reasoning.",
+        "reasoning_redacted": false,
+        "recommendation": "approve",
+        "state": "posted"
+      },
+      {
+        "answers": [
+          "approve",
+          "leave"
+        ],
+        "auto_skip": "low_confidence",
+        "checks_incomplete": true,
+        "confidence": "low",
+        "counts": {
+          "blocking": 0,
+          "minor": 0,
+          "nit": 0
+        },
+        "created_at": "2026-12-01T09:00:00Z",
+        "denied_commands": 2,
+        "draft": {
+          "body": "Two small notes, neither blocking.",
+          "comments": [
+            {
+              "body": "nit: this name could be clearer.",
+              "line": 12,
+              "path": "app/Report.php",
+              "side": "right"
+            }
+          ],
+          "event": "approve"
+        },
+        "draft_secret": true,
+        "id": "open-auto-skip00000000",
+        "kind": "single",
+        "offered_at_ms": 1796115600000,
+        "prs": [
+          {
+            "author": "sample-author",
+            "changed_lines": 69,
+            "ci": "success",
+            "head_sha": "6666666666666666666666666666666666666666",
+            "number": 6471,
+            "protected": false,
+            "repo": "sample-org/sample-app",
+            "title": "Sample change 6471"
+          }
+        ],
+        "reasoning": "A credential-shaped string was [redacted].",
+        "reasoning_redacted": true,
+        "recommendation": "comment",
+        "state": "open"
+      },
+      {
+        "answered": {
+          "answer": "approve",
+          "at": "2026-12-01T10:00:00Z",
+          "by": {
+            "kind": "mac",
+            "name": "sample-mac"
+          }
+        },
+        "answers": [],
+        "batch_label": "trivial_changes",
+        "checks_incomplete": false,
+        "confidence": "high",
+        "counts": {
+          "blocking": 0,
+          "minor": 0,
+          "nit": 0
+        },
+        "created_at": "2026-12-01T09:00:00Z",
+        "denied_commands": 0,
+        "draft_secret": false,
+        "ended_at": "2026-12-01T11:00:00Z",
+        "id": "batch-partial000000000",
+        "kind": "batch",
+        "offered_at_ms": 1796115600000,
+        "outcome": {
+          "per_pr": [
+            [
+              7004,
+              "posted"
+            ],
+            [
+              7005,
+              "head_moved"
+            ]
+          ],
+          "posted_digests": [
+            "Qr6Paugsb0HhmQi5zh9DOE6a3ydPHdNZTX45y5xlE34"
+          ],
+          "reason": "head_moved",
+          "review_ids": [
+            303
+          ]
+        },
+        "prs": [
+          {
+            "author": "sample-author",
+            "changed_lines": 20,
+            "ci": "success",
+            "head_sha": "7777777777777777777777777777777777777777",
+            "number": 7004,
+            "protected": false,
+            "repo": "sample-org/sample-app",
+            "title": "Sample change 7004"
+          },
+          {
+            "author": "sample-author",
+            "changed_lines": 21,
+            "ci": "success",
+            "head_sha": "8888888888888888888888888888888888888888",
+            "number": 7005,
+            "protected": false,
+            "repo": "sample-org/sample-app",
+            "title": "Sample change 7005"
+          }
+        ],
+        "reasoning": "Sample reasoning.",
+        "reasoning_redacted": false,
+        "recommendation": "approve",
+        "state": "not_posted"
+      }
+    ],
+    "request_id": "req-1",
+    "type": "perri_decisions"
+  }
+}

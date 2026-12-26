@@ -407,6 +407,8 @@ pub fn server_msg_tag(msg: &ServerMsg) -> MsgTag<'_> {
         | ServerMsg::FocusDeviceGates { .. }
         | ServerMsg::DeviceApprovalsState { .. }
         | ServerMsg::DeviceDecisionsState { .. }
+        | ServerMsg::PerriDecisions { .. }
+        | ServerMsg::PerriDecisionAnswerResult { .. }
         | ServerMsg::DeviceSharingResult { .. }
         | ServerMsg::DeviceSharingState { .. }
         | ServerMsg::Hosts { .. }

@@ -484,6 +484,44 @@ async fn main() -> Result<()> {
         }
     };
     info!(app = %verifier.app_exe().display(), "operator app must run from");
+
+    // ── Perri's review decisions (docs/perri-decisions.md) ─────────────────────
+    // The store lives beside the verdict store. Any decision left `posting` by
+    // an earlier run is reconciled from GitHub before the server takes a
+    // connection (one read pass, bounded; what GitHub cannot answer for now
+    // keeps being read in the background). Nothing is ever posted at start.
+    {
+        let state_root = socket_path
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .to_path_buf();
+        let host = nostromo::push::local_host_label(config.host_name.as_deref());
+        let store = Arc::new(nostromo::data::perri_decisions::DecisionStore::open(
+            &state_root,
+            &host,
+        ));
+        let token_path = config.github_token_path.clone();
+        let token: nostromo::data::perri_decisions::post::TokenSource = Arc::new(move || {
+            nostromo::data::github_client::GithubClient::new(token_path.as_deref())
+                .ok()
+                .map(|c| c.token)
+        });
+        let mut engine_config = nostromo::data::perri_decisions::post::EngineConfig::new(
+            nostromo::data::github_client::GITHUB_API_BASE.to_string(),
+            token,
+            Some(config.perri_state_dir()),
+        );
+        engine_config.phi_repos = perri_decisions_phi_repos(&config);
+        let engine = nostromo::data::perri_decisions::Engine::new(store, engine_config);
+        engine
+            .reconcile_on_start(std::time::Duration::from_secs(10))
+            .await;
+        session_mgr
+            .lock()
+            .unwrap()
+            .configure_perri_decisions(engine);
+    }
+
     let server = Server::bind(
         &socket_path,
         Arc::clone(&session_mgr),
@@ -1804,6 +1842,25 @@ async fn run_peek_poller(
     }
 }
 
+/// The repos a Perri decision's PR is marked `protected` for on this Mac: a
+/// satellite's uplink PHI list, else the push table's (the built-in list after
+/// `phi_repos_exempt`).
+fn perri_decisions_phi_repos(config: &nostromo::config::Config) -> Vec<String> {
+    if matches!(
+        config.resolved_mode(),
+        nostromo::config::DaemonMode::Satellite
+    ) {
+        if let Ok(setup) = config.satellite_setup_unchecked() {
+            return setup.phi_repos;
+        }
+    }
+    config
+        .push
+        .as_ref()
+        .map(nostromo::config::PushConfig::resolved_phi_repos)
+        .unwrap_or_else(|| nostromo::config::PushConfig::default().resolved_phi_repos())
+}
+
 // ── perri broadcaster ─────────────────────────────────────────────────────────
 
 /// Every focus a `PerriState` frame could be addressed to — the lock-taking
@@ -1945,11 +2002,19 @@ impl nostromo::agents::AgentSpawner for RealAgentSpawner {
             .lock()
             .unwrap()
             .configure_perri_queue_handle(queue_handle);
-        let (queue_rx, queue_refresh_tx, queue_relay_tx) = PerriQueueNativeSource::spawn(
+        // Perri's review decisions go stale with the queue's actionable rows.
+        let decisions = self
+            .session_mgr
+            .lock()
+            .unwrap()
+            .perri_decisions()
+            .map(|engine| Arc::clone(engine.store()));
+        let (queue_rx, queue_refresh_tx, queue_relay_tx) = PerriQueueNativeSource::spawn_observed(
             self.config.clone(),
             Some(self.state_root.clone()),
             manual,
             queue_commands,
+            decisions,
         );
         // W7 — D8 backstop. The PR source serves a pin only while its focus still
         // exists, so a missed eviction cannot resurrect one. `None` until a client

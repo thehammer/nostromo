@@ -1575,6 +1575,10 @@ where
         if !trust.is_network() {
             features.push(FEATURE_DEVICE_APPROVALS.to_string());
             features.push(super::protocol::FEATURE_DEVICE_DECISIONS.to_string());
+            // Perri's review decisions, when this daemon holds them.
+            if session_mgr.lock().unwrap().perri_decisions().is_some() {
+                features.push(super::protocol::FEATURE_PERRI_DECISIONS.to_string());
+            }
         }
     }
     // The verified operator app is told it may manage device sharing.
@@ -2688,6 +2692,7 @@ where
                             | ClientMsg::FocusDeviceSendSet { operator_nonce: sent, .. }
                             | ClientMsg::DeviceApprovalsSet { operator_nonce: sent, .. }
                             | ClientMsg::DeviceDecisionsSet { operator_nonce: sent, .. }
+                            | ClientMsg::PerriDecisionAnswer { operator_nonce: sent, .. }
                             | ClientMsg::DeviceSharingGet { operator_nonce: sent }
                             | ClientMsg::DeviceSharingSet { operator_nonce: sent, .. }
                             | ClientMsg::SessionSharingSet { operator_nonce: sent, .. }
@@ -2782,6 +2787,17 @@ where
                             &session_mgr,
                             &decisions,
                             &broadcast_tx,
+                            &conn_key,
+                            &targeted_tx,
+                        ) {
+                            let _ = targeted_tx.send(reply);
+                            continue;
+                        }
+                        if let Some(reply) = perri_decisions_reply(
+                            &msg,
+                            trust,
+                            answer_check.clone(),
+                            &session_mgr,
                             &conn_key,
                             &targeted_tx,
                         ) {
@@ -5838,6 +5854,8 @@ fn handle_client_msg(
         | ClientMsg::DeviceApprovalsGet { .. }
         | ClientMsg::DeviceDecisionsSet { .. }
         | ClientMsg::DeviceDecisionsGet { .. }
+        | ClientMsg::PerriDecisionsGet { .. }
+        | ClientMsg::PerriDecisionAnswer { .. }
         | ClientMsg::DeviceSharingGet { .. }
         | ClientMsg::DeviceSharingSet { .. }
         | ClientMsg::SessionSharingSet { .. }
@@ -6714,6 +6732,83 @@ fn act_local_reply(
             relay.acceptances_view(Some(request_id.clone()))
         }
     })
+}
+
+/// The answer to `PerriDecisionsGet` / `PerriDecisionAnswer`, or `None` for any
+/// other message (and for a network peer, which the normal refusal path
+/// handles). Only the verified operator app may read the list (anyone else is
+/// sent an empty one) or answer (anyone else, or an answer without the
+/// connection's nonce, is `not_operator_app`). The operator app that asked
+/// follows the list from then on. An accepted Approve / Request changes starts
+/// the post; its outcome arrives as the decision's new state.
+fn perri_decisions_reply(
+    msg: &ClientMsg,
+    trust: PeerTrust,
+    answer_check: Option<Result<(), String>>,
+    session_mgr: &Arc<Mutex<SessionManager>>,
+    conn_key: &str,
+    tx: &mpsc::UnboundedSender<ServerMsg>,
+) -> Option<ServerMsg> {
+    use crate::data::perri_decisions::AnswerResult;
+    if !matches!(
+        msg,
+        ClientMsg::PerriDecisionsGet { .. } | ClientMsg::PerriDecisionAnswer { .. }
+    ) || trust.is_network()
+    {
+        return None;
+    }
+    let engine = session_mgr.lock().unwrap().perri_decisions();
+    match msg {
+        ClientMsg::PerriDecisionsGet { request_id } => {
+            let Some(engine) = engine.filter(|_| trust == PeerTrust::OperatorApp) else {
+                if trust != PeerTrust::OperatorApp {
+                    warn!(
+                        ?trust,
+                        "perri decisions were refused: not the verified operator app"
+                    );
+                }
+                return Some(ServerMsg::PerriDecisions {
+                    request_id: Some(request_id.clone()),
+                    decisions: Vec::new(),
+                });
+            };
+            engine.store().follow(conn_key, tx);
+            Some(engine.store().frame(Some(request_id.clone())))
+        }
+        ClientMsg::PerriDecisionAnswer {
+            request_id,
+            decision_id,
+            answer,
+            ..
+        } => {
+            let reply = |result| ServerMsg::PerriDecisionAnswerResult {
+                request_id: request_id.clone(),
+                decision_id: decision_id.clone(),
+                result,
+            };
+            if trust != PeerTrust::OperatorApp || !matches!(answer_check, Some(Ok(()))) {
+                warn!(
+                    ?trust,
+                    "a perri decision answer was refused: not the verified operator app"
+                );
+                return Some(reply(AnswerResult::NotOperatorApp));
+            }
+            let Some(engine) = engine else {
+                return Some(reply(AnswerResult::NotOpen));
+            };
+            engine.store().follow(conn_key, tx);
+            let by = crate::data::perri_decisions::post::mac(engine.store().host());
+            let result = engine.answer(decision_id, *answer, by);
+            info!(
+                decision = %decision_id,
+                answer = answer.as_str(),
+                result = result.code(),
+                "perri decision answered by the operator app"
+            );
+            Some(reply(result))
+        }
+        _ => None,
+    }
 }
 
 /// The answer to `DeviceApprovalsGet` / `DeviceApprovalsSet`, or `None` for any
@@ -8588,6 +8683,8 @@ pub(super) fn message_matches_topics(msg: &ServerMsg, topics: &[Topic]) -> bool 
         | ServerMsg::DeviceActivity { .. }
         | ServerMsg::DeviceApprovalsState { .. }
         | ServerMsg::DeviceDecisionsState { .. }
+        | ServerMsg::PerriDecisions { .. }
+        | ServerMsg::PerriDecisionAnswerResult { .. }
         | ServerMsg::PairOffer { .. }
         | ServerMsg::Paired { .. }
         | ServerMsg::PairRefused { .. }

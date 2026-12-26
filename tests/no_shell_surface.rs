@@ -111,6 +111,8 @@ const SHELL_WRITE_CLASSIFICATION: &[(&str, ShellWrite, &str)] = &[
     ("perri.set_selected_index", Never, "sets a selection"),
     ("perri.get_selected_index", Never, "reads a selection"),
     ("perri.record_verdict", Never, "records a verdict in a store; no shell, no GitHub"),
+    ("perri.propose_decision", Never, "records a decision in a store; no shell, no GitHub write"),
+    ("perri.list_decisions", Never, "reads a store"),
     ("perri.defer_pr", Never, "changes a note in the daemon's own queue store; no shell, no GitHub"),
     ("perri.ignore_pr", Never, "changes a note in the daemon's own queue store; no shell, no GitHub"),
     ("perri.hold_pr", Never, "changes a note in the daemon's own queue store; no shell, no GitHub"),
