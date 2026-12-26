@@ -1,0 +1,44 @@
+{
+  "not_accepted": {
+    "decision_id": "AbCdEfGhIjKlMnOpQrStUv",
+    "host": "kobe",
+    "review": null,
+    "type": "perri_review_text",
+    "withheld": "not_accepted"
+  },
+  "not_open": {
+    "decision_id": "AbCdEfGhIjKlMnOpQrStUv",
+    "host": "kobe",
+    "review": null,
+    "type": "perri_review_text",
+    "withheld": "not_open"
+  },
+  "perri_off": {
+    "decision_id": "AbCdEfGhIjKlMnOpQrStUv",
+    "host": "kobe",
+    "review": null,
+    "type": "perri_review_text",
+    "withheld": "perri_off"
+  },
+  "protected": {
+    "decision_id": "AbCdEfGhIjKlMnOpQrStUv",
+    "host": "kobe",
+    "review": null,
+    "type": "perri_review_text",
+    "withheld": "protected"
+  },
+  "secret": {
+    "decision_id": "AbCdEfGhIjKlMnOpQrStUv",
+    "host": "kobe",
+    "review": null,
+    "type": "perri_review_text",
+    "withheld": "secret"
+  },
+  "too_long": {
+    "decision_id": "AbCdEfGhIjKlMnOpQrStUv",
+    "host": "kobe",
+    "review": null,
+    "type": "perri_review_text",
+    "withheld": "too_long"
+  }
+}

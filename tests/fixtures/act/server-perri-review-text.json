@@ -1,0 +1,24 @@
+{
+  "type": "perri_review_text",
+  "host": "kobe",
+  "decision_id": "AbCdEfGhIjKlMnOpQrStUv",
+  "review": {
+    "event": "request_changes",
+    "body": "The retry loop has no backoff; please add one.",
+    "comments": [
+      {
+        "path": "src/retry.rs",
+        "line": 42,
+        "side": "right",
+        "body": "This spins when the API is down."
+      },
+      {
+        "path": "src/retry.rs",
+        "line": 7,
+        "side": "left",
+        "body": "Nit: the old constant can go."
+      }
+    ]
+  },
+  "withheld": null
+}

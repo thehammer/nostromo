@@ -5260,6 +5260,10 @@ mod push_facts_tests;
 mod decision_gate_tests;
 
 #[cfg(test)]
+#[path = "uplink_perri_gate_tests.rs"]
+mod perri_gate_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

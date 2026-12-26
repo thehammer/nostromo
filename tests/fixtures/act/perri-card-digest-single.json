@@ -1,0 +1,48 @@
+{
+  "bytes_b64": "bm9zdHJvbW8tcGVycmktZGVjaXNpb24vMQpBYkNkRWZHaElqS2xNbk9wUXJTdFV2Cm4wTmMzLW4wTmMzX24wTmMzLW4wTmMKMTc5NDk5OTk5MDAwMApzaW5nbGUKcmVxdWVzdF9jaGFuZ2VzCjEKMTY6Y2FyZWZlZWQvd2ViLWFwcAk2NDYzCWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWEJMjM6UmV0cnkgdGhlIGV4cG9ydCB1cGxvYWQJNjpkYW5hLWsJNDE4CXN1Y2Nlc3MJMAoyCTEJMAo2MTpUaGUgcmV0cnkgbG9vcCBoYXMgbm8gYmFja29mZiwgc28gYW4gb3V0YWdlIHNwaW5zIHRoZSB3b3JrZXIuCnJlcXVlc3RfY2hhbmdlcwkxCTIJLQotCg",
+  "card": {
+    "answered": null,
+    "answers": [
+      "request_changes",
+      "approve",
+      "leave"
+    ],
+    "auto_skip": null,
+    "batch_label": null,
+    "card_digest": "cOwp0KDkfQSyam5gzGqVIp7A3orwTt3zaAbX_d3JQSc",
+    "counts": {
+      "blocking": 2,
+      "minor": 1,
+      "nit": 0
+    },
+    "id": "AbCdEfGhIjKlMnOpQrStUv",
+    "kind": "single",
+    "nonce": "n0Nc3-n0Nc3_n0Nc3-n0Nc",
+    "not_posted": null,
+    "offered_at_ms": 1794999990000,
+    "prs": [
+      {
+        "author": "dana-k",
+        "changed_lines": 418,
+        "ci": "success",
+        "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "number": 6463,
+        "protected": false,
+        "repo": "carefeed/web-app",
+        "title": "Retry the export upload"
+      }
+    ],
+    "reasoning": "The retry loop has no backoff, so an outage spins the worker.",
+    "reasoning_withheld": false,
+    "recommendation": "request_changes",
+    "review": {
+      "comment_count": 2,
+      "event": "request_changes",
+      "has_text": true,
+      "text_withheld": null
+    },
+    "stale_reason": null,
+    "state": "open"
+  },
+  "digest": "cOwp0KDkfQSyam5gzGqVIp7A3orwTt3zaAbX_d3JQSc"
+}

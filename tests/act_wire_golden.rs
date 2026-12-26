@@ -973,6 +973,24 @@ const DECIDE_FIXTURES: &[&str] = &[
     "server-device-act-result-decide.json",
 ];
 
+/// The Perri-from-devices fixtures `tests/act_perri_golden.rs` commits here
+/// (its `NAMES`).
+const PERRI_DEVICE_FIXTURES: &[&str] = &[
+    "perri-card-digest-single.json",
+    "perri-card-digest-batch-3.json",
+    "perri-card-digest-protected.json",
+    "perri-card-digest-non-ascii-title.json",
+    "perri-card-digest-redacted-reasoning.json",
+    "perri-start-signed-bytes.json",
+    "perri-decide-signed-bytes.json",
+    "client-device-act-perri-start.json",
+    "client-device-act-perri-decide.json",
+    "server-perri-device-state.json",
+    "server-perri-review-text.json",
+    "server-perri-review-text-withheld.json",
+    "server-device-act-result-perri.json",
+];
+
 #[tokio::test]
 async fn the_fixture_directory_holds_exactly_the_files_built_here() {
     let f = fixtures().await;
@@ -991,6 +1009,8 @@ async fn the_fixture_directory_holds_exactly_the_files_built_here() {
         .chain(APPROVAL_FIXTURES.iter().map(|s| s.to_string()))
         // Built by `tests/act_decide_golden.rs`.
         .chain(DECIDE_FIXTURES.iter().map(|s| s.to_string()))
+        // Built by `tests/act_perri_golden.rs`.
+        .chain(PERRI_DEVICE_FIXTURES.iter().map(|s| s.to_string()))
         // Built by `images_golden`.
         .chain(images_golden::NAMES.iter().map(|s| s.to_string()))
         // Built by `perri_queue_golden`.

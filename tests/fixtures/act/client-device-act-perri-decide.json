@@ -1,0 +1,14 @@
+{
+  "type": "device_act_perri_decide",
+  "host": "kobe",
+  "decision_id": "AbCdEfGhIjKlMnOpQrStUv",
+  "card_digest": "cOwp0KDkfQSyam5gzGqVIp7A3orwTt3zaAbX_d3JQSc",
+  "review_digest": "SWV4VIsxEBis_-XeRCf_NlZd_KGk1OC5l_mtlmHkqYs",
+  "nonce": "n0Nc3-n0Nc3_n0Nc3-n0Nc",
+  "answer": "request_changes",
+  "proof": {
+    "action_id": "8e2d4c61-1a3b-4f5e-9c7d-6b0a2f4e8d13",
+    "created_at_ms": 1795000000000,
+    "sig": "MEQCIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gAiAhIiMkJSYnKCkqKywtLi8wMTIzNDU2Nzg5Ojs8PT4_QA"
+  }
+}

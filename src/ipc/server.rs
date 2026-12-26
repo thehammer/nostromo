@@ -591,6 +591,13 @@ impl Server {
         self.hub.decisions()
     }
 
+    /// Every frame the retained cache holds now: what a (re)connecting peer
+    /// may be replayed. A test seam (`tests/perri_device_privacy.rs`).
+    #[doc(hidden)]
+    pub fn retained_frames(&self) -> Vec<ServerMsg> {
+        self.retained.lock().unwrap().values().cloned().collect()
+    }
+
     /// The Mac's "Perri from devices" switch (off until configured).
     pub fn device_perri(&self) -> &Arc<super::device_perri::DevicePerriSwitch> {
         self.hub.perri()
@@ -3656,10 +3663,15 @@ pub(super) fn targeted_outbound(
     // connection's own targeted queue.
     let is_diag_result_for_device =
         trust == PeerTrust::Paired && matches!(msg, ServerMsg::ClientDiagnosticsResult { .. });
+    // A drafted review's text (or why not) for the one Act device that asked:
+    // the router put it here after its own Act, acceptance and host checks.
+    let is_review_text_for_device =
+        trust == PeerTrust::Paired && matches!(msg, ServerMsg::PerriReviewText { .. });
     if is_card_for_device
         || is_watch_pair_outcome
         || is_visual_for_device
         || is_diag_result_for_device
+        || is_review_text_for_device
     {
         Some(msg)
     } else {

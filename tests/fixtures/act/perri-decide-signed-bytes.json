@@ -1,0 +1,11 @@
+{
+  "action_id": "8e2d4c61-1a3b-4f5e-9c7d-6b0a2f4e8d13",
+  "body": "AbCdEfGhIjKlMnOpQrStUv\ncOwp0KDkfQSyam5gzGqVIp7A3orwTt3zaAbX_d3JQSc\nSWV4VIsxEBis_-XeRCf_NlZd_KGk1OC5l_mtlmHkqYs\nrequest_changes\nn0Nc3-n0Nc3_n0Nc3-n0Nc",
+  "body_sha256": "OC6C2MoHRsRtQXrnBAvFs-q19mTAemL_hRotrKdTZq8",
+  "bytes_b64": "bm9zdHJvbW8tYWN0LzEKcGVycmlfZGVjaWRlCmRldi1nb2xkZW4Ka29iZQpwZXJyaQo4ZTJkNGM2MS0xYTNiLTRmNWUtOWM3ZC02YjBhMmY0ZThkMTMKMTc5NTAwMDAwMDAwMApPQzZDMk1vSFJzUnRRWHJuQkF2RnMtcTE5bVRBZW1MX2hSb3RyS2RUWnE4",
+  "created_at_ms": 1795000000000,
+  "device_id": "dev-golden",
+  "host": "kobe",
+  "kind": "perri_decide",
+  "tag": "perri"
+}

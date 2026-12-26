@@ -1,0 +1,9 @@
+{
+  "type": "device_act_perri_start",
+  "host": "kobe",
+  "proof": {
+    "action_id": "3b9c1f20-7d4e-4a51-8b6c-2e0f9a1d3c45",
+    "created_at_ms": 1795000000000,
+    "sig": "MEQCIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gAiAhIiMkJSYnKCkqKywtLi8wMTIzNDU2Nzg5Ojs8PT4_QA"
+  }
+}
