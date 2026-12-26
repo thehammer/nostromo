@@ -84,8 +84,8 @@ final class DeviceAdminModelTvTests: XCTestCase {
     }
 
     private func profileFrame(device: String = "dev_tv", hosts: [(String, String, Bool)] = [("host-a", "names", true)],
-                              focuses: [(String, String, String)] = []) -> ServerMsg {
-        decoded(["type": "device_tv_profile_resp", "request_id": "x", "device": device,
+                              focuses: [(String, String, String)] = [], request: String = "x") -> ServerMsg {
+        decoded(["type": "device_tv_profile_resp", "request_id": request, "device": device,
                  "hosts": hosts.map { ["host": $0.0, "level": $0.1, "default": $0.2] },
                  "focuses": focuses.map { ["host": $0.0, "tag": $0.1, "level": $0.2] }])
     }
@@ -357,11 +357,10 @@ final class DeviceAdminModelTvTests: XCTestCase {
         XCTAssertNil(model.serverFingerprint)
     }
 
-    func testAPinnedUplinkFingerprintWinsOverThePairingFrames() {
+    func testOnlyThePinnedUplinkKeyIsTheServerFingerprint() {
         connect()
         model.beginPairing(gesture: human)
         model.handle(pairingFrame(fingerprint: "AAAA BBBB"))
-        XCTAssertEqual(model.serverFingerprint, "AAAA BBBB")
         model.handle(uplink(.pinned, fingerprint: "1111 2222"))
         XCTAssertEqual(model.serverFingerprint, "1111 2222")
     }
@@ -374,12 +373,382 @@ final class DeviceAdminModelTvTests: XCTestCase {
         XCTAssertNil(model.serverFingerprint)
     }
 
-    func testThePairingFramesFingerprintIsUsedWithoutAPinAndStaysAfterPairingEnds() {
+    func testAPairingFramesFingerprintIsNeverTheServerFingerprint() {
         connect()
         model.beginPairing(gesture: human)
         model.handle(pairingFrame(fingerprint: "AAAA BBBB"))
-        XCTAssertEqual(model.serverFingerprint, "AAAA BBBB")
+        XCTAssertNil(model.serverFingerprint)
         model.handle(.devicePairOutcome(DevicePairOutcomeWire(pairingId: "p1", outcome: .cancelled, name: nil)))
-        XCTAssertEqual(model.serverFingerprint, "AAAA BBBB")
+        XCTAssertNil(model.serverFingerprint)
+    }
+
+    func testTheFingerprintIsForgottenOnDisconnect() {
+        connect()
+        model.handle(uplink(.pinned, fingerprint: "1111 2222"))
+        model.connectionChanged(connected: false, devicesSupported: false)
+        XCTAssertNil(model.serverFingerprint)
+        connect()
+        XCTAssertNil(model.serverFingerprint, "the new daemon has not said yet")
+    }
+
+    func testWithNoKeyTheCopySaysItIsNotAvailableHereAndHowToReadIt() {
+        let line = DeviceAdminCopy.tvCheckKey(nil)
+        XCTAssertTrue(line.contains("Server key"), line)
+        XCTAssertTrue(line.contains("available on this Mac"), line)
+        XCTAssertTrue(line.contains("nostromo tls show"), line)
+    }
+
+    // MARK: Return never approves
+
+    /// An app source file without its whole-line comments, so a comment may name what is banned.
+    private func appSource(_ path: String) throws -> String {
+        let url = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Nostromo")
+            .appendingPathComponent(path)
+        return try String(contentsOf: url, encoding: .utf8)
+            .split(separator: "\n", omittingEmptySubsequences: false)
+            .filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("//") }
+            .joined(separator: "\n")
+    }
+
+    func testNoKeyPressCanApproveOrDenyFromTheTVSections() throws {
+        let source = try appSource("UI/DevicesTvSections.swift")
+        XCTAssertTrue(source.contains("Approve"), "the scan must have read the view")
+        for banned in [".onSubmit", ".keyboardShortcut(", ".onKeyPress", ".defaultAction", "onCommit"] {
+            XCTAssertFalse(source.contains(banned), "\(banned) would let a key press act on a TV request")
+        }
+    }
+
+    func testTheDevicesWindowHasNoDefaultButtonAndNoShortcutButCancel() throws {
+        let source = try appSource("UI/DevicesWindow.swift")
+        XCTAssertTrue(source.contains("TvWaitingSection"), "the scan must have read the window")
+        XCTAssertFalse(source.contains(".defaultAction"))
+        let shortcuts = source.components(separatedBy: ".keyboardShortcut(").count
+        let cancels = source.components(separatedBy: ".keyboardShortcut(.cancelAction)").count
+        XCTAssertEqual(shortcuts, cancels, "the only shortcut allowed in this window is Cancel")
+    }
+
+    // MARK: One decision per code
+
+    private func press(_ m: DeviceAdminModel, _ code: String, deny: Bool) {
+        if deny { m.denyTv(code: code, gesture: human) } else { m.approveTv(code: code, gesture: human) }
+    }
+
+    private func decisions(_ t: FakeTransport) -> [FakeTransport.Call] {
+        t.calls.filter {
+            switch $0 {
+            case .tvApprove, .tvDeny: return true
+            default: return false
+            }
+        }
+    }
+
+    private func requestId(_ call: FakeTransport.Call?) throws -> String {
+        switch try XCTUnwrap(call) {
+        case .tvRequests(let id): return id
+        case .tvApprove(let id, _), .tvDeny(let id, _): return id
+        case .tvProfile(let id, _): return id
+        case .tvSetLevel(let id, _, _, _, _): return id
+        }
+    }
+
+    /// A fresh connected model and its transport.
+    private func connected() -> (DeviceAdminModel, FakeTransport) {
+        let t = FakeTransport()
+        let m = makeModel(t)
+        connect(m, t)
+        return (m, t)
+    }
+
+    func testTwoQuickPressesSendOneRequestAndLeaveNoNotice() throws {
+        for deny in [false, true] {
+            let (m, t) = connected()
+            XCTAssertFalse(m.isTvDecisionPending(code: "123456"))
+            press(m, "123456", deny: deny)
+            XCTAssertTrue(m.isTvDecisionPending(code: "123456"))
+            press(m, "123456", deny: deny)
+            press(m, "123456", deny: !deny)
+            XCTAssertEqual(decisions(t).count, 1, "deny=\(deny): one request for one unanswered code")
+            m.handle(approveResp(try requestId(decisions(t).first), ok: true))
+            XCTAssertNil(m.tvNotice, "deny=\(deny)")
+        }
+    }
+
+    func testAnotherCodeStillSendsWhileOneIsUnanswered() {
+        let (m, t) = connected()
+        press(m, "123456", deny: false)
+        XCTAssertFalse(m.isTvDecisionPending(code: "654321"))
+        press(m, "654321", deny: false)
+        XCTAssertEqual(decisions(t).count, 2)
+    }
+
+    func testAPressThatSendsNothingLeavesNoCodePending() {
+        connect()
+        model.approveTv(code: "123456", gesture: notHuman)
+        XCTAssertFalse(model.isTvDecisionPending(code: "123456"))
+        model.approveTv(code: "12345", gesture: human)
+        XCTAssertFalse(model.isTvDecisionPending(code: "12345"))
+    }
+
+    func testAListThatArrivesBeforeTheAnswerDoesNotReleaseTheCode() {
+        let (m, t) = connected()
+        press(m, "123456", deny: false)
+        m.handle(requestsFrame([("p1", "Living Room")]))
+        press(m, "123456", deny: false)
+        XCTAssertTrue(m.isTvDecisionPending(code: "123456"))
+        XCTAssertEqual(decisions(t).count, 1)
+    }
+
+    func testAfterAnOkTheCodeStaysPendingUntilTheNextList() throws {
+        for deny in [false, true] {
+            let (m, t) = connected()
+            press(m, "123456", deny: deny)
+            m.handle(approveResp(try requestId(decisions(t).first), ok: true))
+            XCTAssertTrue(m.isTvDecisionPending(code: "123456"), "the row is still on screen (deny=\(deny))")
+            press(m, "123456", deny: deny)
+            XCTAssertEqual(decisions(t).count, 1, "deny=\(deny)")
+            m.handle(requestsFrame([]))
+            XCTAssertFalse(m.isTvDecisionPending(code: "123456"), "deny=\(deny)")
+        }
+    }
+
+    func testARefusalReleasesTheCode() throws {
+        for deny in [false, true] {
+            for reason in ["wrong_code", "not_found", "expired", "save_failed", "something_new"] {
+                let (m, t) = connected()
+                press(m, "123456", deny: deny)
+                m.handle(approveResp(try requestId(decisions(t).first), ok: false, error: reason))
+                XCTAssertFalse(m.isTvDecisionPending(code: "123456"), "\(reason) deny=\(deny)")
+                press(m, "123456", deny: deny)
+                XCTAssertEqual(decisions(t).count, 2, "\(reason) deny=\(deny): the person may try again")
+            }
+        }
+    }
+
+    func testAnAdminErrorForTheRequestReleasesTheCode() throws {
+        for deny in [false, true] {
+            for reason in ["devices_unavailable", "tv_on_primary"] {
+                let (m, t) = connected()
+                press(m, "123456", deny: deny)
+                let id = try requestId(decisions(t).first)
+                m.handle(.deviceAdminError(DeviceAdminErrorWire(requestId: id, reason: reason)))
+                XCTAssertFalse(m.isTvDecisionPending(code: "123456"), "\(reason) deny=\(deny)")
+                press(m, "123456", deny: deny)
+                XCTAssertEqual(decisions(t).count, 2, "\(reason) deny=\(deny)")
+            }
+        }
+    }
+
+    func testDisconnectingReleasesTheCode() {
+        for deny in [false, true] {
+            let (m, t) = connected()
+            press(m, "123456", deny: deny)
+            m.connectionChanged(connected: false, devicesSupported: false)
+            XCTAssertFalse(m.isTvDecisionPending(code: "123456"))
+            connect(m, t)
+            press(m, "123456", deny: deny)
+            XCTAssertEqual(decisions(t).count, 1, "connect() cleared the log; this is the new press")
+        }
+    }
+
+    func testALateOkClearsTheNoticeLeftByAnotherPress() throws {
+        for deny in [false, true] {
+            let (m, t) = connected()
+            press(m, "123456", deny: deny)
+            let first = try requestId(decisions(t).last)
+            press(m, "654321", deny: deny)
+            m.handle(approveResp(try requestId(decisions(t).last), ok: false, error: "wrong_code"))
+            XCTAssertEqual(m.tvNotice, wrongCode)
+            m.handle(approveResp(first, ok: true))
+            XCTAssertNil(m.tvNotice, "deny=\(deny)")
+        }
+    }
+
+    // MARK: When a request row's buttons work
+
+    private let t0 = Date(timeIntervalSince1970: 1_795_000_000)
+
+    private func controls(left: TimeInterval = 120, code: String = "123456", canAct: Bool = true,
+                          pending: Bool = false, fingerprint: String? = "AAAA BBBB",
+                          compared: Bool = false) -> TvRequestControls {
+        TvRequestControls(expiresAt: t0.addingTimeInterval(left), now: t0, code: code, canAct: canAct,
+                          pending: pending, fingerprint: fingerprint, compared: compared)
+    }
+
+    func testWithAKnownKeyAndSixDigitsBothButtonsWork() {
+        let c = controls()
+        XCTAssertFalse(c.expired)
+        XCTAssertFalse(c.asksKeyComparison)
+        XCTAssertTrue(c.canApprove)
+        XCTAssertTrue(c.canDeny)
+        XCTAssertTrue(controls(left: 1).canApprove, "a second left is not expired")
+    }
+
+    func testAnIncompleteCodeAPendingDecisionOrAMacThatMayNotActEnablesNeither() {
+        let cases = [("no code", controls(code: "")), ("five", controls(code: "12345")),
+                     ("seven", controls(code: "1234567")), ("pending", controls(pending: true)),
+                     ("may not act", controls(canAct: false))]
+        for (name, c) in cases {
+            XCTAssertFalse(c.canApprove, name)
+            XCTAssertFalse(c.canDeny, name)
+        }
+    }
+
+    func testWithNoKeyApproveWaitsForTheComparisonAndDenyDoesNot() {
+        let before = controls(fingerprint: nil, compared: false)
+        XCTAssertTrue(before.asksKeyComparison)
+        XCTAssertFalse(before.canApprove)
+        XCTAssertTrue(before.canDeny)
+        let after = controls(fingerprint: nil, compared: true)
+        XCTAssertTrue(after.asksKeyComparison, "the box stays on screen once ticked")
+        XCTAssertTrue(after.canApprove)
+    }
+
+    func testAnExpiredRequestNeverEnablesAnything() {
+        for left: TimeInterval in [0, -1, -3600] {
+            for fingerprint in ["AAAA BBBB", nil] as [String?] {
+                for compared in [false, true] {
+                    let c = controls(left: left, fingerprint: fingerprint, compared: compared)
+                    XCTAssertTrue(c.expired, "left=\(left)")
+                    XCTAssertFalse(c.canApprove, "left=\(left) compared=\(compared)")
+                    XCTAssertFalse(c.canDeny, "left=\(left) compared=\(compared)")
+                }
+            }
+        }
+    }
+
+    func testAnUnknownAdminLevelOrNoConnectionNeverEnablesApprove() {
+        connect(level: "something_new")
+        XCTAssertFalse(controls(canAct: model.canPair).canApprove)
+        model.connectionChanged(connected: false, devicesSupported: false)
+        XCTAssertFalse(controls(canAct: model.canPair).canApprove)
+    }
+
+    func testTheTimeLeftReadsExpiredOnceItHasRunOut() {
+        func text(_ left: TimeInterval) -> String {
+            DeviceAdminCopy.tvExpires(until: t0.addingTimeInterval(left), now: t0)
+        }
+        XCTAssertEqual(text(300), "expires in 5 min")
+        XCTAssertEqual(text(61), "expires in 2 min")
+        XCTAssertEqual(text(1), "expires in 1 min")
+        XCTAssertEqual(text(0), "Expired")
+        XCTAssertEqual(text(-90), "Expired")
+    }
+
+    // MARK: Where a TV's profile stands
+
+    func testAProfileIsLoadingUntilItArrives() throws {
+        connect()
+        XCTAssertEqual(model.tvProfileState(deviceId: "dev_tv"), .loading)
+        model.handle(profileFrame(device: "dev_tv"))
+        let profile = try XCTUnwrap(model.tvProfiles["dev_tv"])
+        XCTAssertEqual(model.tvProfileState(deviceId: "dev_tv"), .loaded(profile))
+        XCTAssertEqual(model.tvProfileState(deviceId: "dev_other"), .loading)
+    }
+
+    func testDisconnectedOrAnOlderDaemonIsNotConnectedNeverLoading() {
+        XCTAssertEqual(model.tvProfileState(deviceId: "dev_tv"), .notConnected, "before any connection")
+        model.connectionChanged(connected: true, devicesSupported: false)
+        XCTAssertEqual(model.tvProfileState(deviceId: "dev_tv"), .notConnected, "older daemon")
+        connect()
+        model.handle(profileFrame(device: "dev_tv"))
+        model.connectionChanged(connected: false, devicesSupported: false)
+        XCTAssertEqual(model.tvProfileState(deviceId: "dev_tv"), .notConnected)
+    }
+
+    func testAnUnreachableServerIsNotConnectedUnlessAProfileIsAlreadyHeld() throws {
+        connect()
+        model.handle(profileFrame(device: "dev_held"))
+        model.requestTvProfile(deviceId: "dev_tv")
+        let id = try requestId(transport.calls.last)
+        model.handle(.deviceAdminError(DeviceAdminErrorWire(requestId: id, reason: "server_unreachable")))
+        XCTAssertEqual(model.tvProfileState(deviceId: "dev_tv"), .notConnected)
+        let held = try XCTUnwrap(model.tvProfiles["dev_held"])
+        XCTAssertEqual(model.tvProfileState(deviceId: "dev_held"), .loaded(held))
+    }
+
+    func testASatelliteSaysTheTVIsSetOnThePrimaryAndSendsNoReRead() throws {
+        for reason in ["tv_on_primary", "tv_levels_on_primary"] {
+            for setting in [false, true] {
+                let what = "\(reason) setting=\(setting)"
+                let (m, t) = connected()
+                if setting {
+                    m.setTvLevel(deviceId: "dev_tv", host: "host-a", tag: nil, level: "names", gesture: human)
+                } else {
+                    m.requestTvProfile(deviceId: "dev_tv")
+                }
+                let id = try requestId(t.calls.last)
+                m.handle(.deviceAdminError(DeviceAdminErrorWire(requestId: id, reason: reason)))
+                XCTAssertEqual(m.tvProfileState(deviceId: "dev_tv"), .notPrimary, what)
+                XCTAssertEqual(t.calls.count, 1, "\(what): no re-read")
+                XCTAssertTrue(m.tvProfileNotices.isEmpty, what)
+                m.requestTvProfile(deviceId: "dev_tv")
+                XCTAssertEqual(m.tvProfileState(deviceId: "dev_tv"), .notPrimary, "\(what): never back to loading")
+
+                m.connectionChanged(connected: false, devicesSupported: false)
+                XCTAssertEqual(m.tvProfileState(deviceId: "dev_tv"), .notConnected, what)
+                connect(m, t)
+                XCTAssertEqual(m.tvProfileState(deviceId: "dev_tv"), .loading, "\(what): a new daemon is asked afresh")
+            }
+        }
+    }
+
+    // MARK: A level change that did not happen
+
+    /// A level change for `device` that the primary refused. Returns the id of the automatic re-read.
+    private func refuseLevel(device: String = "dev_a", reason: String = "unknown_device") throws -> String {
+        model.setTvLevel(deviceId: device, host: "host-a", tag: nil, level: "details", gesture: human)
+        let id = try requestId(transport.calls.last)
+        model.handle(.deviceAdminError(DeviceAdminErrorWire(requestId: id, reason: reason)))
+        let reread = try requestId(transport.calls.last)
+        XCTAssertEqual(transport.calls.last, .tvProfile(request: reread, device: device), "the profile is read again")
+        return reread
+    }
+
+    func testARefusedLevelChangeIsSaidForThatTVOnly() throws {
+        connect()
+        _ = try refuseLevel(device: "dev_a", reason: "unknown_device")
+        XCTAssertEqual(model.tvProfileNotices, ["dev_a": DeviceAdminCopy.tvLevelNotChanged])
+        _ = try refuseLevel(device: "dev_b", reason: "not_saved")
+        XCTAssertEqual(model.tvProfileNotices, ["dev_a": DeviceAdminCopy.tvLevelNotChanged,
+                                                "dev_b": DeviceAdminCopy.tvLevelNotSaved])
+    }
+
+    func testTheReReadsAnswerKeepsTheNoticeAndALaterReadClearsIt() throws {
+        connect()
+        let reread = try refuseLevel()
+        model.handle(profileFrame(device: "dev_a", request: reread))
+        XCTAssertNotNil(model.tvProfiles["dev_a"])
+        XCTAssertEqual(model.tvProfileNotices["dev_a"], DeviceAdminCopy.tvLevelNotChanged)
+        model.requestTvProfile(deviceId: "dev_a")
+        model.handle(profileFrame(device: "dev_a", request: try requestId(transport.calls.last)))
+        XCTAssertNil(model.tvProfileNotices["dev_a"])
+    }
+
+    func testALaterSetLevelAnswerClearsTheNotice() throws {
+        connect()
+        let reread = try refuseLevel()
+        model.handle(profileFrame(device: "dev_a", request: reread))
+        model.setTvLevel(deviceId: "dev_a", host: "host-a", tag: nil, level: "counts", gesture: human)
+        model.handle(profileFrame(device: "dev_a", request: try requestId(transport.calls.last)))
+        XCTAssertNil(model.tvProfileNotices["dev_a"])
+    }
+
+    func testAnotherTVsProfileLeavesTheNotice() throws {
+        connect()
+        let reread = try refuseLevel()
+        model.handle(profileFrame(device: "dev_a", request: reread))
+        model.requestTvProfile(deviceId: "dev_b")
+        model.handle(profileFrame(device: "dev_b", request: try requestId(transport.calls.last)))
+        XCTAssertEqual(model.tvProfileNotices["dev_a"], DeviceAdminCopy.tvLevelNotChanged)
+    }
+
+    func testLevelNoticesAreForgottenOnDisconnect() throws {
+        connect()
+        _ = try refuseLevel()
+        model.connectionChanged(connected: false, devicesSupported: false)
+        XCTAssertTrue(model.tvProfileNotices.isEmpty)
     }
 }

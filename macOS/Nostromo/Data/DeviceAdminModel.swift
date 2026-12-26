@@ -24,7 +24,8 @@ protocol DeviceAdminTransport: AnyObject {
     @discardableResult func deviceDecisionsGet(requestId: String) -> Bool
     /// Whether the connected daemon advertised `device_decisions_v1`.
     var supportsDeviceDecisions: Bool { get }
-    /// Apple TV verbs (primary only; a satellite's daemon answers `tv_on_primary`).
+    /// Apple TV verbs (primary only; a satellite's daemon answers `tv_on_primary` to the request verbs and
+    /// `tv_levels_on_primary` to the profile verbs).
     func deviceTvRequests(requestId: String)
     func deviceTvApprove(requestId: String, code: String)
     func deviceTvDeny(requestId: String, code: String)
@@ -287,12 +288,18 @@ enum DeviceAdminCopy {
     static let tvLevelNotChanged = "Not changed: the TV still shows what it showed before. Try again."
     static let tvLevelNotSaved = "The change is in effect now but couldn't be saved, so it is undone when the daemon restarts. Try again."
     static let tvFailed = "Couldn't finish that. Try again."
-    static let tvKeyFallback = "Check the TV shows the same Server key as `nostromo tls show` on this server."
+    static let tvKeyFallback = "The Server key isn't available on this Mac right now. Run `nostromo tls show` on this server "
+        + "and check the TV shows the same key."
+    static let tvKeyCompared = "I compared the key with the TV"
+    static let tvCodeHint = "Approve and Deny both need the code on the TV's screen."
+    static let tvApproveHint = "Compare the Server key before approving"
+    static let tvNotConnected = "Not connected"
+    static let tvLevelsOnPrimary = "Set Apple TV levels on the primary."
 
     static func tvRequestTitle(name: String) -> String { "Apple TV \u{201C}\(name)\u{201D}" }
     static func tvExpires(until expiresAt: Date, now: Date = Date()) -> String {
-        let minutes = max(0, Int((expiresAt.timeIntervalSince(now) / 60).rounded(.up)))
-        return "expires in \(minutes) min"
+        guard expiresAt > now else { return "Expired" }
+        return "expires in \(Int((expiresAt.timeIntervalSince(now) / 60).rounded(.up))) min"
     }
     static func tvCheckKey(_ fingerprint: String?) -> String {
         fingerprint.map { "Check the TV shows \(serverKey($0))" } ?? tvKeyFallback
@@ -433,6 +440,23 @@ struct DevicePairingInfo: Equatable, CustomStringConvertible, CustomDebugStringC
     var debugDescription: String { description }
 }
 
+/// What one Apple TV request row may do. A decision needs the six digits, an open request and none already
+/// on its way; approving also needs a Server key to compare with, or the person's word that they compared it.
+struct TvRequestControls: Equatable {
+    let expired: Bool
+    /// No key to show on this Mac: the row asks the person to say they compared it.
+    let asksKeyComparison: Bool
+    let canDeny: Bool
+    let canApprove: Bool
+
+    init(expiresAt: Date, now: Date, code: String, canAct: Bool, pending: Bool, fingerprint: String?, compared: Bool) {
+        expired = expiresAt <= now
+        asksKeyComparison = fingerprint == nil
+        canDeny = canAct && !expired && !pending && code.count == 6
+        canApprove = canDeny && (!asksKeyComparison || compared)
+    }
+}
+
 /// Device administration as the Mac app shows it: the device list, and the one pairing session the Pair
 /// window runs. Holds no wire detail; the daemon relays to the primary, and refusals arrive as frames.
 final class DeviceAdminModel: ObservableObject {
@@ -518,15 +542,20 @@ final class DeviceAdminModel: ObservableObject {
     @Published private(set) var tvRequests: [DeviceTvRequestWire] = []
     /// Each Apple TV's disclosure profile as the daemon last said, by device id.
     @Published private(set) var tvProfiles: [String: DeviceTvProfileWire] = [:]
-    /// The line under the TV approval field after a refusal; nil otherwise.
+    /// The line under the TV requests after a refusal; nil otherwise.
     @Published private(set) var tvNotice: String?
-    /// The last server key a `device_pairing` frame carried: the only standing source on a primary.
-    private var lastPairingFingerprint: String?
-    /// Why the last level change for an Apple TV did not happen; nil otherwise.
-    @Published private(set) var tvProfileNotice: String?
-    private var pendingTvApprovals = Set<String>()
+    /// Why the last level change for an Apple TV did not happen, by device id.
+    @Published private(set) var tvProfileNotices: [String: String] = [:]
+    /// The daemon said Apple TVs are handled on the primary, so this Mac is a satellite.
+    @Published private var tvNotPrimary = false
+    /// Approvals and denials sent and not yet answered: request id to code.
+    @Published private var pendingTvApprovals: [String: String] = [:]
+    /// Codes the daemon accepted whose rows are still on screen until the next list arrives.
+    @Published private var answeredTvCodes = Set<String>()
     /// Level changes sent and not yet answered: request id to the device whose profile to re-read on a refusal.
     private var pendingTvLevels: [String: String] = [:]
+    /// The re-reads asked for after a refusal: their answers leave the refusal on screen.
+    private var tvRefusalRereads = Set<String>()
 
     enum RaiseOutcome: Equatable { case lapsed, contested, badProofs }
 
@@ -542,6 +571,12 @@ final class DeviceAdminModel: ObservableObject {
     }
 
     enum ActivityLoad: Equatable { case notAsked, loaded, notAvailable, couldNotRead }
+
+    /// What the "What this TV shows" section can say about one TV.
+    enum TvProfileState: Equatable {
+        case notConnected, notPrimary, loading
+        case loaded(DeviceTvProfileWire)
+    }
 
     /// What a request id sent for an acceptance verb, the focus switch or the activity query stands for.
     private enum ActRequest {
@@ -643,6 +678,7 @@ final class DeviceAdminModel: ObservableObject {
         decisionsNotice = nil
         decisionsReadId = nil
         lastError = nil
+        tvNotPrimary = false
         pendingRevokes.removeAll()
         if !connected {
             level = nil
@@ -681,13 +717,15 @@ final class DeviceAdminModel: ObservableObject {
         focusNotices = [:]
         acceptNotice = nil
         activityLoad = .notAsked
+        uplinkSecurity = nil
         tvRequests = []
         tvProfiles = [:]
         tvNotice = nil
-        tvProfileNotice = nil
-        lastPairingFingerprint = nil
+        tvProfileNotices = [:]
         pendingTvApprovals.removeAll()
+        answeredTvCodes.removeAll()
         pendingTvLevels.removeAll()
+        tvRefusalRereads.removeAll()
         actRequests.removeAll()
         actRequestOrder.removeAll()
     }
@@ -1061,12 +1099,15 @@ final class DeviceAdminModel: ObservableObject {
             guard pendingRevokes.removeValue(forKey: w.requestId) != nil else { return }
             revokeStatus[w.deviceId] = w.wasConnected ? DeviceAdminCopy.wasConnected : DeviceAdminCopy.wasNotConnected
         case .deviceAdminError(let w): handleError(w)
-        case .deviceTvRequests(let w): tvRequests = w.requests
+        case .deviceTvRequests(let w):
+            tvRequests = w.requests
+            answeredTvCodes.removeAll()
         case .deviceTvRequestsChanged: requestTvRequests()
         case .deviceTvApproveResp(let w): handleTvApprove(w)
         case .deviceTvProfile(let w):
             tvProfiles[w.device] = w
-            if pendingTvLevels.removeValue(forKey: w.requestId) != nil { tvProfileNotice = nil }
+            pendingTvLevels[w.requestId] = nil
+            if tvRefusalRereads.remove(w.requestId) == nil { tvProfileNotices[w.device] = nil }
         case .deviceActAcceptances(let w):
             acceptances = w
             if let id = w.requestId, let request = actRequests.removeValue(forKey: id) {
@@ -1096,7 +1137,6 @@ final class DeviceAdminModel: ObservableObject {
     }
 
     private func handlePairing(_ w: DevicePairingWire) {
-        lastPairingFingerprint = w.serverFingerprint
         if cancelledPairRequests.remove(w.requestId) != nil {
             // The window closed before the code arrived: it must not stay open on the primary.
             transport?.devicePairCancel(requestId: makeId(), pairingId: w.pairingId)
@@ -1128,20 +1168,23 @@ final class DeviceAdminModel: ObservableObject {
     }
 
     private func handleError(_ w: DeviceAdminErrorWire) {
-        if w.reason == "tv_on_primary" {
-            // A satellite: Apple TVs are approved on the primary, so this window shows nothing for them.
+        if w.reason == "tv_on_primary" || w.reason == "tv_levels_on_primary" {
+            // A satellite: Apple TVs are approved, and their levels set, on the primary.
+            tvNotPrimary = true
             tvRequests = []
             tvNotice = nil
-            pendingTvApprovals.remove(w.requestId)
+            pendingTvApprovals[w.requestId] = nil
+            pendingTvLevels[w.requestId] = nil
             return
         }
-        if pendingTvApprovals.remove(w.requestId) != nil {
+        if pendingTvApprovals.removeValue(forKey: w.requestId) != nil {
             tvNotice = DeviceAdminCopy.tvFailed
             return
         }
         if let deviceId = pendingTvLevels.removeValue(forKey: w.requestId) {
-            tvProfileNotice = w.reason == "not_saved" ? DeviceAdminCopy.tvLevelNotSaved : DeviceAdminCopy.tvLevelNotChanged
-            requestTvProfile(deviceId: deviceId)
+            tvProfileNotices[deviceId] = w.reason == "not_saved"
+                ? DeviceAdminCopy.tvLevelNotSaved : DeviceAdminCopy.tvLevelNotChanged
+            if let reread = requestTvProfile(deviceId: deviceId) { tvRefusalRereads.insert(reread) }
             return
         }
         switch w.reason {
@@ -1243,13 +1286,11 @@ final class DeviceAdminModel: ObservableObject {
 
     // MARK: Apple TV
 
-    /// The server key to compare with the TV's screen: this Mac's pinned uplink key, else the last one a
-    /// pairing code carried. Nil when this Mac has seen neither.
+    /// The server key to compare with the TV's screen: only the key this Mac has pinned. A key that a pairing
+    /// code once carried may be out of date, so it is never offered here. Nil when there is no pin.
     var serverFingerprint: String? {
-        if let state = uplinkSecurity, state.uplinkSecurity == .pinned, let fingerprint = state.serverFingerprint {
-            return fingerprint
-        }
-        return lastPairingFingerprint
+        guard let state = uplinkSecurity, state.uplinkSecurity == .pinned else { return nil }
+        return state.serverFingerprint
     }
 
     func requestTvRequests() {
@@ -1257,9 +1298,28 @@ final class DeviceAdminModel: ObservableObject {
         transport?.deviceTvRequests(requestId: makeId())
     }
 
-    func requestTvProfile(deviceId: String) {
-        guard connected, devicesSupported else { return }
-        transport?.deviceTvProfile(requestId: makeId(), device: deviceId)
+    /// Returns the request id, nil when nothing was sent.
+    @discardableResult
+    func requestTvProfile(deviceId: String) -> String? {
+        guard connected, devicesSupported else { return nil }
+        let id = makeId()
+        transport?.deviceTvProfile(requestId: id, device: deviceId)
+        return id
+    }
+
+    func tvProfileState(deviceId: String) -> TvProfileState {
+        if tvNotPrimary { return .notPrimary }
+        if let profile = tvProfiles[deviceId] { return .loaded(profile) }
+        switch adminAvailability {
+        case .serverUnreachable, .daemonNotRunning: return .notConnected
+        case .available, .revokeOnly, .readOnly, .off: return .loading
+        }
+    }
+
+    /// Whether an approval or denial of `code` is on its way, or was accepted and its row has not gone yet.
+    /// A second press then would only be refused, under a successful answer.
+    func isTvDecisionPending(code: String) -> Bool {
+        answeredTvCodes.contains(code) || pendingTvApprovals.values.contains(code)
     }
 
     /// Approve the Apple TV whose screen shows `code`. Nothing is sent unless a person pressed the button
@@ -1297,14 +1357,16 @@ final class DeviceAdminModel: ObservableObject {
             tvNotice = DeviceAdminCopy.tvWrongCode
             return
         }
+        guard !isTvDecisionPending(code: code) else { return }
         let id = makeId()
-        pendingTvApprovals.insert(id)
+        pendingTvApprovals[id] = code
         send(id, code)
     }
 
     private func handleTvApprove(_ w: DeviceTvApproveRespWire) {
-        guard pendingTvApprovals.remove(w.requestId) != nil else { return }
+        guard let code = pendingTvApprovals.removeValue(forKey: w.requestId) else { return }
         if w.ok {
+            answeredTvCodes.insert(code)
             tvNotice = nil
             requestTvRequests()
             requestList()
