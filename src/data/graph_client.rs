@@ -31,6 +31,8 @@ const LOGIN_BASE: &str = "https://login.microsoftonline.com";
 /// Graph's minimum device-code polling interval.
 const MIN_DEVICE_POLL: std::time::Duration = std::time::Duration::from_secs(5);
 const SCOPES: &str = "Mail.Read Calendars.Read offline_access";
+/// Scopes of the separate, opt-in grant that lets Fred archive mail.
+pub const WRITE_SCOPES: &str = "Mail.ReadWrite Mail.Read Calendars.Read offline_access";
 
 // ── Deadlines ─────────────────────────────────────────────────────────────────
 // Every wait on the network or on a child process has one of these, so nothing
@@ -206,6 +208,221 @@ pub fn io_kind(e: &anyhow::Error) -> Option<std::io::ErrorKind> {
         .map(std::io::Error::kind)
 }
 
+// ── Write grant ──────────────────────────────────────────────────────────────
+// The second, opt-in sign-in. Nothing here touches the read token, its sign-in
+// prompt or its cache file: the caller stores the grant.
+
+/// A token within a minute of expiry counts as expired.
+fn expired(expires_at: DateTime<Utc>) -> bool {
+    Utc::now() >= expires_at - ChronoDuration::seconds(60)
+}
+
+/// Whether a space-separated scope list allows writing the user's own mail.
+/// `Mail.ReadWrite.Shared` does not.
+fn has_mail_read_write(scope: &str) -> bool {
+    scope.split_whitespace().any(|s| {
+        s.eq_ignore_ascii_case("Mail.ReadWrite")
+            || s.eq_ignore_ascii_case("https://graph.microsoft.com/Mail.ReadWrite")
+    })
+}
+
+/// An access token that may move mail. The write-consent code is the only
+/// intended producer; a token borrowed from the `m365` CLI must never be passed
+/// in (AC33).
+pub struct WriteToken {
+    // Only the move call reads it.
+    #[allow(dead_code)]
+    access_token: String,
+}
+
+impl WriteToken {
+    /// `None` unless `granted_scope` includes `Mail.ReadWrite`.
+    pub fn from_grant(access_token: String, granted_scope: &str) -> Option<WriteToken> {
+        has_mail_read_write(granted_scope).then_some(Self { access_token })
+    }
+}
+
+impl std::fmt::Debug for WriteToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WriteToken(<redacted>)")
+    }
+}
+
+/// The tokens of the write sign-in, with the scopes Microsoft granted.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct WriteGrant {
+    access_token: String,
+    refresh_token: Option<String>,
+    #[serde(with = "chrono::serde::ts_seconds")]
+    expires_at: DateTime<Utc>,
+    scope: String,
+}
+
+impl WriteGrant {
+    /// A token for moving mail, if this grant is unexpired and allows it.
+    pub fn write_token(&self) -> Option<WriteToken> {
+        if expired(self.expires_at) {
+            return None;
+        }
+        WriteToken::from_grant(self.access_token.clone(), &self.scope)
+    }
+
+    pub fn scope(&self) -> &str {
+        &self.scope
+    }
+
+    pub fn expires_at(&self) -> DateTime<Utc> {
+        self.expires_at
+    }
+}
+
+impl std::fmt::Debug for WriteGrant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WriteGrant")
+            .field("expires_at", &self.expires_at)
+            .field("scope", &self.scope)
+            .finish_non_exhaustive()
+    }
+}
+
+/// How a write sign-in ended.
+#[derive(Debug)]
+pub enum WriteSignInEnd {
+    Granted(WriteGrant),
+    Declined,
+    AdminApprovalRequired,
+    Expired,
+    Failed,
+}
+
+/// Why a write grant could not be refreshed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum WriteRefreshError {
+    /// Microsoft refused: the user has to sign in again.
+    #[error("Microsoft rejected the write sign-in")]
+    Rejected,
+    /// No usable answer; trying again later may work.
+    #[error("could not refresh the write sign-in")]
+    Unavailable,
+}
+
+/// A started write sign-in: show [`prompt`](Self::prompt), then
+/// [`wait`](Self::wait). Dropping the handle or the future cancels it.
+pub struct WriteSignIn {
+    client: GraphClient,
+    prompt: DeviceFlowPrompt,
+    device_code: String,
+    interval: std::time::Duration,
+}
+
+impl std::fmt::Debug for WriteSignIn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WriteSignIn").finish_non_exhaustive()
+    }
+}
+
+impl WriteSignIn {
+    pub fn prompt(&self) -> &DeviceFlowPrompt {
+        &self.prompt
+    }
+
+    /// Poll the token endpoint until the sign-in ends.
+    pub async fn wait(self) -> WriteSignInEnd {
+        let params = device_code_grant(&self.device_code);
+        loop {
+            tokio::time::sleep(self.interval).await;
+            if Utc::now() > self.prompt.expires_at {
+                return WriteSignInEnd::Expired;
+            }
+
+            // Network trouble, a 5xx, throttling or an unreadable answer: poll
+            // again until the deadline.
+            let resp = match self.client.post_token(&params).await {
+                Ok(r) if is_transient(r.status()) => {
+                    warn!(class = "http_transient", "write sign-in poll failed");
+                    continue;
+                }
+                Ok(r) => r.json::<TokenResponse>().await,
+                Err(e) => Err(e),
+            };
+            let resp = match resp {
+                Ok(v) => v,
+                Err(e) => {
+                    let e = anyhow::Error::from(e);
+                    warn!(class = failure_class(&e), "write sign-in poll failed");
+                    continue;
+                }
+            };
+
+            // The AADSTS codes are more specific than `error`: check them first.
+            let has_code = |code| resp.error_codes.contains(&code);
+            let error = resp.error.as_deref();
+            if has_code(90094) || has_code(90095) || error == Some("consent_required") {
+                return WriteSignInEnd::AdminApprovalRequired;
+            }
+            if has_code(65004) {
+                return WriteSignInEnd::Declined;
+            }
+            match error {
+                Some("authorization_declined" | "access_denied") => {
+                    return WriteSignInEnd::Declined
+                }
+                Some("expired_token") => return WriteSignInEnd::Expired,
+                Some("authorization_pending") => continue,
+                Some("slow_down") => {
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    continue;
+                }
+                Some(_) => {
+                    warn!(class = "oauth_error", "write sign-in failed");
+                    return WriteSignInEnd::Failed;
+                }
+                None => {}
+            }
+
+            if let Some(access_token) = resp.access_token {
+                let scope = resp.scope.unwrap_or_default();
+                if !has_mail_read_write(&scope) {
+                    warn!(class = "scope_missing", "write sign-in failed");
+                    return WriteSignInEnd::Failed;
+                }
+                return WriteSignInEnd::Granted(WriteGrant {
+                    access_token,
+                    refresh_token: resp.refresh_token,
+                    expires_at: expiry_in(resp.expires_in),
+                    scope,
+                });
+            }
+        }
+    }
+}
+
+// ── OAuth request fields ──────────────────────────────────────────────────────
+
+/// An answer worth asking again for, whatever its body says.
+fn is_transient(status: reqwest::StatusCode) -> bool {
+    status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+}
+
+fn expiry_in(expires_in: Option<u64>) -> DateTime<Utc> {
+    Utc::now() + ChronoDuration::seconds(expires_in.unwrap_or(3600) as i64)
+}
+
+fn device_code_grant(device_code: &str) -> [(&str, &str); 2] {
+    [
+        ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+        ("device_code", device_code),
+    ]
+}
+
+fn refresh_grant<'a>(refresh_token: &'a str, scope: &'a str) -> [(&'a str, &'a str); 3] {
+    [
+        ("grant_type", "refresh_token"),
+        ("refresh_token", refresh_token),
+        ("scope", scope),
+    ]
+}
+
 // ── Internal types ────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -218,7 +435,7 @@ struct TokenState {
 
 impl TokenState {
     fn is_expired(&self) -> bool {
-        Utc::now() >= self.expires_at - ChronoDuration::seconds(60)
+        expired(self.expires_at)
     }
 }
 
@@ -237,6 +454,9 @@ struct TokenResponse {
     refresh_token: Option<String>,
     expires_in: Option<u64>,
     error: Option<String>,
+    #[serde(default)]
+    error_codes: Vec<i64>,
+    scope: Option<String>,
 }
 
 // ── GraphClient ───────────────────────────────────────────────────────────────
@@ -415,6 +635,60 @@ impl GraphClient {
         // The poll task now owns the flag and clears it when the flow ends.
         claim.hand_to_poll_task();
         Ok(Some(prompt))
+    }
+
+    /// Start the opt-in sign-in that adds `Mail.ReadWrite`. The caller owns
+    /// the returned handle and its polling; nothing is spawned or stored.
+    pub async fn begin_write_sign_in(&self) -> Result<WriteSignIn> {
+        let (dc, prompt) = self.request_device_code(WRITE_SCOPES).await?;
+        Ok(WriteSignIn {
+            client: self.clone(),
+            prompt,
+            interval: self.poll_interval(dc.interval),
+            device_code: dc.device_code,
+        })
+    }
+
+    /// Refresh a write grant. The result keeps the old refresh token and scope
+    /// when the answer has none; a narrowed scope shows in
+    /// [`WriteGrant::write_token`].
+    pub async fn refresh_write_grant(
+        &self,
+        grant: &WriteGrant,
+    ) -> Result<WriteGrant, WriteRefreshError> {
+        let Some(refresh_token) = grant.refresh_token.as_deref() else {
+            return Err(WriteRefreshError::Rejected);
+        };
+        let unavailable = |e: reqwest::Error| {
+            let e = anyhow::Error::from(e);
+            warn!(class = failure_class(&e), "write grant refresh failed");
+            WriteRefreshError::Unavailable
+        };
+
+        let resp = self
+            .post_token(&refresh_grant(refresh_token, WRITE_SCOPES))
+            .await
+            .map_err(unavailable)?;
+        if is_transient(resp.status()) {
+            warn!(class = "http_transient", "write grant refresh failed");
+            return Err(WriteRefreshError::Unavailable);
+        }
+        let resp: TokenResponse = resp.json().await.map_err(unavailable)?;
+
+        if resp.error.is_some() {
+            warn!(class = "oauth_error", "write grant refresh rejected");
+            return Err(WriteRefreshError::Rejected);
+        }
+        let Some(access_token) = resp.access_token else {
+            warn!(class = "unexpected_response", "write grant refresh failed");
+            return Err(WriteRefreshError::Unavailable);
+        };
+        Ok(WriteGrant {
+            access_token,
+            refresh_token: resp.refresh_token.or_else(|| grant.refresh_token.clone()),
+            expires_at: expiry_in(resp.expires_in),
+            scope: resp.scope.unwrap_or_else(|| grant.scope.clone()),
+        })
     }
 
     async fn has_valid_token(&self) -> bool {
@@ -617,19 +891,8 @@ impl GraphClient {
     }
 
     async fn do_refresh(&self, refresh_token: &str) -> Result<TokenState> {
-        let url = format!("{}/{}/oauth2/v2.0/token", self.opts.login_base, self.tenant);
-        let params = [
-            ("client_id", self.client_id.as_str()),
-            ("grant_type", "refresh_token"),
-            ("refresh_token", refresh_token),
-            ("scope", SCOPES),
-        ];
-
         let resp: TokenResponse = self
-            .http
-            .post(&url)
-            .form(&params)
-            .send()
+            .post_token(&refresh_grant(refresh_token, SCOPES))
             .await
             .context("refresh token request")?
             .json()
@@ -643,22 +906,31 @@ impl GraphClient {
         let access_token = resp
             .access_token
             .ok_or_else(|| anyhow::anyhow!("no access_token in refresh response"))?;
-        let expires_in = resp.expires_in.unwrap_or(3600);
-        let expires_at = Utc::now() + ChronoDuration::seconds(expires_in as i64);
-
         Ok(TokenState {
             access_token,
             refresh_token: resp.refresh_token,
-            expires_at,
+            expires_at: expiry_in(resp.expires_in),
         })
     }
 
-    async fn start_device_flow(&self) -> Result<DeviceFlowPrompt> {
+    /// `POST .../token` with this client's id and the grant's own fields.
+    async fn post_token(&self, grant: &[(&str, &str)]) -> reqwest::Result<reqwest::Response> {
+        let url = format!("{}/{}/oauth2/v2.0/token", self.opts.login_base, self.tenant);
+        let mut params = vec![("client_id", self.client_id.as_str())];
+        params.extend_from_slice(grant);
+        self.http.post(&url).form(&params).send().await
+    }
+
+    /// Ask for a device code covering `scope`.
+    async fn request_device_code(
+        &self,
+        scope: &str,
+    ) -> Result<(DeviceCodeResponse, DeviceFlowPrompt)> {
         let url = format!(
             "{}/{}/oauth2/v2.0/devicecode",
             self.opts.login_base, self.tenant
         );
-        let params = [("client_id", self.client_id.as_str()), ("scope", SCOPES)];
+        let params = [("client_id", self.client_id.as_str()), ("scope", scope)];
 
         let dc: DeviceCodeResponse = self
             .http
@@ -680,6 +952,16 @@ impl GraphClient {
             account: None,
             provider: None,
         };
+        Ok((dc, prompt))
+    }
+
+    fn poll_interval(&self, seconds: u64) -> std::time::Duration {
+        std::time::Duration::from_secs(seconds).max(self.opts.min_device_poll)
+    }
+
+    async fn start_device_flow(&self) -> Result<DeviceFlowPrompt> {
+        let (dc, prompt) = self.request_device_code(SCOPES).await?;
+        let expires_at = prompt.expires_at;
 
         *self.pending_prompt.lock().await = Some(prompt.clone());
 
@@ -688,8 +970,7 @@ impl GraphClient {
         // Spawn background poll task.
         let client = self.clone();
         let device_code = dc.device_code.clone();
-        let poll_interval =
-            std::time::Duration::from_secs(dc.interval).max(self.opts.min_device_poll);
+        let poll_interval = self.poll_interval(dc.interval);
         tokio::spawn(async move {
             client
                 .poll_device_code(&device_code, poll_interval, expires_at)
@@ -705,12 +986,7 @@ impl GraphClient {
         interval: std::time::Duration,
         deadline: DateTime<Utc>,
     ) {
-        let url = format!("{}/{}/oauth2/v2.0/token", self.opts.login_base, self.tenant);
-        let params = [
-            ("client_id", self.client_id.as_str()),
-            ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
-            ("device_code", device_code),
-        ];
+        let params = device_code_grant(device_code);
 
         loop {
             tokio::time::sleep(interval).await;
@@ -719,7 +995,7 @@ impl GraphClient {
                 break;
             }
 
-            let resp: TokenResponse = match self.http.post(&url).form(&params).send().await {
+            let resp: TokenResponse = match self.post_token(&params).await {
                 // Azure answers "still pending" / "expired" with HTTP 400 and a
                 // JSON `error` body, so the body (not the status) decides.
                 Ok(r) => match r.json().await {
@@ -751,11 +1027,10 @@ impl GraphClient {
             }
 
             if let Some(access_token) = resp.access_token {
-                let expires_in = resp.expires_in.unwrap_or(3600);
                 let tok = TokenState {
                     access_token,
                     refresh_token: resp.refresh_token,
-                    expires_at: Utc::now() + ChronoDuration::seconds(expires_in as i64),
+                    expires_at: expiry_in(resp.expires_in),
                 };
 
                 match persist_token(&self.cache_path, &tok) {
