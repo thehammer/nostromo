@@ -137,7 +137,12 @@ The iOS setup above (record, agreements, API key, environment, tester, Distribut
    The iOS app's profile does not work: it has the same bundle id but another platform. The TV app has no
    extensions, so this is the only profile.
 3. **Environment.** In your shell profile: `export NOSTROMO_PROFILE_TV="<the tvOS profile's name>"`.
-4. **SDK.** The tvOS platform must be installed in Xcode (Settings, Components).
+4. **SDK.** The tvOS platform must be installed in Xcode (Settings, Components). `xcodebuild -showsdks` can list
+   the SDK before the platform component is downloaded, so install it even if the check passes.
+5. **Privacy manifest (not done yet).** The `NostromoTV` target ships no `PrivacyInfo.xcprivacy`, though the app uses
+   `UserDefaults`, a required-reason API: expect App Store Connect to reject the build (`ITMS-91053`) until a manifest
+   is in the target's Resources, as in the iOS app. The script does not check for it. A rejection that arrives after
+   the upload itself succeeded still leaves the upload recorded, so `--since-last` counts it as released.
 
 ### Each release
 
@@ -171,8 +176,7 @@ Builds expire after 90 days, as on iOS.
 
 ### If App Store Connect rejects a tvOS build
 
-* **Missing API declaration** (`ITMS-91053`): the TV target ships no `PrivacyInfo.xcprivacy`, though the app uses
-  `UserDefaults`. Add one to the target's Resources, as the iOS app has.
+* **Missing API declaration** (`ITMS-91053`): see the privacy manifest step above.
 * **Icon or Top Shelf image**: the images in `iOS/NostromoTV/Assets.xcassets` are placeholders (docs/tv-app.md).
 * A failed upload's output is in `iOS/build/testflight-tv/upload.log`; a later processing problem arrives by email.
 
