@@ -403,6 +403,15 @@ public final class TvPairedSession: ObservableObject {
         state = .paired(primaryName: found.credential.name)
     }
 
+    /// Where and as whom the wall polls: the primary's address, the token and the key it was pinned to.
+    /// nil when nothing usable is paired.
+    public func wallConnection() -> (server: TvServer, bearer: String, pin: ServerPin)? {
+        guard let credential = credentials.load(), let address = addresses.load(), let pin = credential.serverPin else {
+            return nil
+        }
+        return (TvServer(host: address.host, port: address.port), credential.token, pin)
+    }
+
     /// A request answered `401 revoked` or `401 unknown`: forget the pairing.
     public func report(_ error: TvApiError) {
         guard error == .revoked || error == .unknown else { return }

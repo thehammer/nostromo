@@ -1,3 +1,12 @@
+---
+node_id: sidebar-appearance
+title: "Make the focus sidebar a column-style slide-over, and let the operator tune frosted panes"
+grain: goal
+status: framing
+parent_id: null
+created: 2026-11-30
+updated: 2026-12-01
+---
 # Make the focus sidebar a column-style slide-over, and let the operator tune frosted panes
 
 Slug: `sidebar-appearance` (Mac app). Author: Ada, 2026-11-30. **Status:** agreed by the operator on 2026-12-01 (the four questions at the end are answered).

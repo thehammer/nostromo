@@ -2650,10 +2650,11 @@ class SwiftSourcesDoNotReadPathsTheirOwnGroupSkipsTests(unittest.TestCase):
         module = _mod()
         bidi_test = "Shared/NostromoKit/Tests/NostromoKitTests/ApprovalBidiTests.swift"
         tv_test = "Shared/NostromoKit/Tests/NostromoKitTests/TvOSSurfaceTests.swift"
+        tv_wall_test = "Shared/NostromoKit/Tests/NostromoKitTests/TvThemeContrastTests.swift"
         composer_test = "Shared/NostromoKit/Tests/NostromoKitTests/ComposerDraftIsolationTests.swift"
         for attr, readers in (
             ("_MAC_READS_FROM_IOS", {self.PANE_TEST}),
-            ("_KIT_READS_FROM_APPS", {self.KIT_TEST, bidi_test, tv_test, composer_test}),
+            ("_KIT_READS_FROM_APPS", {self.KIT_TEST, bidi_test, tv_test, tv_wall_test, composer_test}),
         ):
             original = getattr(module, attr)
             setattr(module, attr, frozenset())

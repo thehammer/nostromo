@@ -104,6 +104,14 @@
 		TV1000000000000000000012 /* PairingCodeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = TV1000000000000000000002 /* PairingCodeView.swift */; };
 		TV1000000000000000000013 /* NotPairedView.swift in Sources */ = {isa = PBXBuildFile; fileRef = TV1000000000000000000003 /* NotPairedView.swift */; };
 		TV1000000000000000000014 /* TvSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = TV1000000000000000000004 /* TvSettingsView.swift */; };
+		TV2000000000000000000101 /* TvTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = TV2000000000000000000001 /* TvTheme.swift */; };
+		TV2000000000000000000102 /* KeepAwake.swift in Sources */ = {isa = PBXBuildFile; fileRef = TV2000000000000000000002 /* KeepAwake.swift */; };
+		TV2000000000000000000103 /* SummaryBand.swift in Sources */ = {isa = PBXBuildFile; fileRef = TV2000000000000000000003 /* SummaryBand.swift */; };
+		TV2000000000000000000104 /* TileView.swift in Sources */ = {isa = PBXBuildFile; fileRef = TV2000000000000000000004 /* TileView.swift */; };
+		TV2000000000000000000105 /* HostColumn.swift in Sources */ = {isa = PBXBuildFile; fileRef = TV2000000000000000000005 /* HostColumn.swift */; };
+		TV2000000000000000000106 /* MotherBand.swift in Sources */ = {isa = PBXBuildFile; fileRef = TV2000000000000000000006 /* MotherBand.swift */; };
+		TV2000000000000000000107 /* WallView.swift in Sources */ = {isa = PBXBuildFile; fileRef = TV2000000000000000000007 /* WallView.swift */; };
+		TV2000000000000000000108 /* KeepAwakeToggle.swift in Sources */ = {isa = PBXBuildFile; fileRef = TV2000000000000000000008 /* KeepAwakeToggle.swift */; };
 		CD2000000000000000000003 /* DiagProbe.swift in Sources */ = {isa = PBXBuildFile; fileRef = CD2000000000000000000002 /* DiagProbe.swift */; };
 		CD2000000000000000000005 /* MainThreadWatchdog.swift in Sources */ = {isa = PBXBuildFile; fileRef = CD2000000000000000000004 /* MainThreadWatchdog.swift */; };
 		CD2000000000000000000007 /* PhoneStateSampler.swift in Sources */ = {isa = PBXBuildFile; fileRef = CD2000000000000000000006 /* PhoneStateSampler.swift */; };
@@ -249,6 +257,14 @@
 		TV1000000000000000000002 /* PairingCodeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PairingCodeView.swift; sourceTree = "<group>"; };
 		TV1000000000000000000003 /* NotPairedView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotPairedView.swift; sourceTree = "<group>"; };
 		TV1000000000000000000004 /* TvSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TvSettingsView.swift; sourceTree = "<group>"; };
+		TV2000000000000000000001 /* TvTheme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TvTheme.swift; sourceTree = "<group>"; };
+		TV2000000000000000000002 /* KeepAwake.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeepAwake.swift; sourceTree = "<group>"; };
+		TV2000000000000000000003 /* SummaryBand.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SummaryBand.swift; sourceTree = "<group>"; };
+		TV2000000000000000000004 /* TileView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TileView.swift; sourceTree = "<group>"; };
+		TV2000000000000000000005 /* HostColumn.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostColumn.swift; sourceTree = "<group>"; };
+		TV2000000000000000000006 /* MotherBand.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MotherBand.swift; sourceTree = "<group>"; };
+		TV2000000000000000000007 /* WallView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WallView.swift; sourceTree = "<group>"; };
+		TV2000000000000000000008 /* KeepAwakeToggle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeepAwakeToggle.swift; sourceTree = "<group>"; };
 		CD2000000000000000000002 /* DiagProbe.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DiagProbe.swift; sourceTree = "<group>"; };
 		CD2000000000000000000004 /* MainThreadWatchdog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MainThreadWatchdog.swift; sourceTree = "<group>"; };
 		CD2000000000000000000006 /* PhoneStateSampler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneStateSampler.swift; sourceTree = "<group>"; };
@@ -469,11 +485,35 @@
 			children = (
 				TV0000000000000000000001 /* NostromoTVApp.swift */,
 				TV1000000000000000000099 /* Pairing */,
+				TV1000000000000000000098 /* Wall */,
+				TV1000000000000000000097 /* Settings */,
 				TV0000000000000000000005 /* Assets.xcassets */,
 				TV0000000000000000000003 /* Info.plist */,
 				TV0000000000000000000004 /* NostromoTV.entitlements */,
 			);
 			path = NostromoTV;
+			sourceTree = "<group>";
+		};
+		TV1000000000000000000098 /* Wall */ = {
+			isa = PBXGroup;
+			children = (
+				TV2000000000000000000001 /* TvTheme.swift */,
+				TV2000000000000000000002 /* KeepAwake.swift */,
+				TV2000000000000000000003 /* SummaryBand.swift */,
+				TV2000000000000000000004 /* TileView.swift */,
+				TV2000000000000000000005 /* HostColumn.swift */,
+				TV2000000000000000000006 /* MotherBand.swift */,
+				TV2000000000000000000007 /* WallView.swift */,
+			);
+			path = Wall;
+			sourceTree = "<group>";
+		};
+		TV1000000000000000000097 /* Settings */ = {
+			isa = PBXGroup;
+			children = (
+				TV2000000000000000000008 /* KeepAwakeToggle.swift */,
+			);
+			path = Settings;
 			sourceTree = "<group>";
 		};
 		TV1000000000000000000099 /* Pairing */ = {
@@ -805,6 +845,14 @@
 				TV1000000000000000000012 /* PairingCodeView.swift in Sources */,
 				TV1000000000000000000013 /* NotPairedView.swift in Sources */,
 				TV1000000000000000000014 /* TvSettingsView.swift in Sources */,
+				TV2000000000000000000101 /* TvTheme.swift in Sources */,
+				TV2000000000000000000102 /* KeepAwake.swift in Sources */,
+				TV2000000000000000000103 /* SummaryBand.swift in Sources */,
+				TV2000000000000000000104 /* TileView.swift in Sources */,
+				TV2000000000000000000105 /* HostColumn.swift in Sources */,
+				TV2000000000000000000106 /* MotherBand.swift in Sources */,
+				TV2000000000000000000107 /* WallView.swift in Sources */,
+				TV2000000000000000000108 /* KeepAwakeToggle.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

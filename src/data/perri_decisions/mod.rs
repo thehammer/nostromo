@@ -182,6 +182,7 @@ wire_enum!(
         OutcomeUnknown => "outcome_unknown",
         TurnedOff => "turned_off",
         CiNotGreen => "ci_not_green",
+        IdentityChanged => "identity_changed",
     }
 );
 
@@ -214,6 +215,7 @@ wire_enum!(
         OutcomeUnknown => "outcome_unknown",
         TurnedOff => "turned_off",
         CiNotGreen => "ci_not_green",
+        IdentityChanged => "identity_changed",
     }
 );
 
@@ -230,6 +232,7 @@ impl From<NotPosted> for PrResult {
             NotPosted::OutcomeUnknown => PrResult::OutcomeUnknown,
             NotPosted::TurnedOff => PrResult::TurnedOff,
             NotPosted::CiNotGreen => PrResult::CiNotGreen,
+            NotPosted::IdentityChanged => PrResult::IdentityChanged,
             NotPosted::Unknown => PrResult::Unknown,
         }
     }

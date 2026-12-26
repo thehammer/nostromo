@@ -9,9 +9,13 @@
 //! are the one first-answer-wins point.
 //!
 //! At most [`MAX_RECORDS`] records; ended records are pruned [`PRUNE_AFTER_DAYS`]
-//! days after they ended. A record read back that does not validate is dropped;
-//! a file that does not parse starts the store empty (its bytes are kept as a
-//! backup). Nothing here logs a title, author, reasoning, draft or path.
+//! days after they ended, and only ended records ever make room: at the cap
+//! with nothing ended, a proposal is refused (`Full`). A record read back that
+//! does not validate is dropped (one warning with the counts), except one that
+//! was `posting`: it may have a POST behind it, so it is **quarantined** (kept
+//! in the file as it was, never reconciled or posted). A file that does not
+//! parse starts the store empty (its bytes are kept as a backup). Nothing here
+//! logs a title, author, reasoning, draft or path.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -24,10 +28,10 @@ use tokio::sync::{broadcast, mpsc::UnboundedSender, watch};
 
 use super::post::PostEvent;
 use super::{
-    answers_offered, auto_answer, is_valid_record, random_id, Answer, Answered, AnsweredBy,
-    AnsweredByKind, AutoSkip, BatchLabel, Confidence, DecisionKind, DecisionPr, DecisionState,
-    FindingCounts, NotPosted, PerriDecision, PerriDecisionWire, PostOutcome, PrResult,
-    Recommendation, ReviewDraft, StaleReason,
+    answers_offered, auto_answer, is_valid_record, random_id, valid_id, Answer, Answered,
+    AnsweredBy, AnsweredByKind, AutoSkip, BatchLabel, Confidence, DecisionKind, DecisionPr,
+    DecisionState, FindingCounts, NotPosted, PerriDecision, PerriDecisionWire, PostOutcome,
+    PrResult, Recommendation, ReviewDraft, StaleReason,
 };
 use crate::data::perri_queue::PrQueueItem;
 use crate::ipc::act::clock::ActClock;
@@ -161,6 +165,9 @@ pub enum ProposeError {
     Duplicate(String),
     /// The record does not validate.
     Invalid,
+    /// The store holds [`MAX_RECORDS`] records and none of them has ended:
+    /// nothing live is ever dropped to make room.
+    Full,
     SaveFailed,
 }
 
@@ -191,9 +198,9 @@ pub enum Finish {
         digests: Vec<String>,
         per_pr: Vec<(u64, PrResult)>,
     },
-    /// Not posted. `github_unreachable` and `rate_limited` with nothing posted
-    /// re-offer the decision (`open`, new nonce and `offered_at_ms`); every
-    /// other case is terminal.
+    /// Not posted. `github_unreachable`, `rate_limited` and `identity_changed`
+    /// with nothing posted re-offer the decision (`open`, new nonce and
+    /// `offered_at_ms`); every other case is terminal.
     NotPosted {
         reason: NotPosted,
         review_ids: Vec<u64>,
@@ -215,6 +222,9 @@ struct File {
     /// Each record is validated on its own, so one bad entry costs only itself.
     #[serde(default)]
     records: Vec<serde_json::Value>,
+    /// `posting` records that did not validate, kept exactly as read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    quarantined: Vec<serde_json::Value>,
 }
 
 type FollowerTx = UnboundedSender<ServerMsg>;
@@ -225,6 +235,8 @@ pub struct DecisionStore {
     /// This host's name: `by.name` for `github` and `auto`.
     host: String,
     records: Mutex<Vec<PerriDecision>>,
+    /// See [`File::quarantined`]: written back with every save.
+    quarantined: Vec<serde_json::Value>,
     clock: ActClock,
     fail_writes: AtomicBool,
     changed: watch::Sender<u64>,
@@ -233,13 +245,19 @@ pub struct DecisionStore {
 }
 
 impl DecisionStore {
-    fn build(path: Option<PathBuf>, host: String, records: Vec<PerriDecision>) -> Self {
+    fn build(
+        path: Option<PathBuf>,
+        host: String,
+        records: Vec<PerriDecision>,
+        quarantined: Vec<serde_json::Value>,
+    ) -> Self {
         let (changed, _) = watch::channel(0);
         let (events, _) = broadcast::channel(64);
         DecisionStore {
             path,
             host,
             records: Mutex::new(records),
+            quarantined,
             clock: ActClock::default(),
             fail_writes: AtomicBool::new(false),
             changed,
@@ -250,25 +268,51 @@ impl DecisionStore {
 
     /// A store that is never written to disk.
     pub fn in_memory(host: &str) -> Self {
-        Self::build(None, host.to_string(), Vec::new())
+        Self::build(None, host.to_string(), Vec::new(), Vec::new())
     }
 
     /// The store under `state_root`. A missing or corrupt file starts empty.
     pub fn open(state_root: &Path, host: &str) -> Self {
         let path = state_root.join(FILE_NAME);
         let (file, _) = load_json_checked::<File>(&path);
-        let mut records: Vec<PerriDecision> = file
-            .records
-            .into_iter()
-            .filter_map(|v| serde_json::from_value::<PerriDecision>(v).ok())
-            .filter(is_valid_record)
-            .collect();
-        // One record per id (the first wins), oldest first.
+        let mut quarantined = file.quarantined;
+        let mut records: Vec<PerriDecision> = Vec::with_capacity(file.records.len());
         let mut seen = std::collections::HashSet::new();
-        records.retain(|r| seen.insert(r.id.clone()));
+        let mut dropped = 0usize;
+        let mut newly_quarantined = 0usize;
+        for v in file.records {
+            let rec = serde_json::from_value::<PerriDecision>(v.clone())
+                .ok()
+                .filter(is_valid_record)
+                // One record per id: the first wins.
+                .filter(|r| seen.insert(r.id.clone()));
+            match rec {
+                Some(r) => records.push(r),
+                None => {
+                    dropped += 1;
+                    if v.get("state").and_then(|s| s.as_str()) == Some("posting") {
+                        newly_quarantined += 1;
+                        quarantined.push(v);
+                    }
+                }
+            }
+        }
+        if dropped > 0 {
+            tracing::warn!(
+                dropped,
+                quarantined = newly_quarantined,
+                "perri decisions: records that do not validate were dropped on load"
+            );
+        }
         records.sort_by_key(|r| r.created_at);
         prune(&mut records, Utc::now());
-        Self::build(Some(path), host.to_string(), records)
+        Self::build(Some(path), host.to_string(), records, quarantined)
+    }
+
+    /// How many records read back were `posting` but did not validate: kept
+    /// aside in the file (never dropped), never reconciled or posted.
+    pub fn quarantined_count(&self) -> usize {
+        self.quarantined.len()
     }
 
     /// This host's name.
@@ -298,6 +342,7 @@ impl DecisionStore {
                 .iter()
                 .filter_map(|r| serde_json::to_value(r).ok())
                 .collect(),
+            quarantined: self.quarantined.clone(),
         };
         write_private(path, &file)
     }
@@ -431,6 +476,20 @@ impl DecisionStore {
                     })
                 }) {
                     return Err(Err(ProposeError::Duplicate(existing.id.clone())));
+                }
+                // A quarantined `posting` record may have a POST behind it.
+                if let Some(q) = self
+                    .quarantined
+                    .iter()
+                    .find(|q| quarantined_covers(q, &new.prs))
+                {
+                    let id = q.get("id").and_then(|v| v.as_str()).filter(|s| valid_id(s));
+                    return Err(Err(ProposeError::Duplicate(
+                        id.unwrap_or_default().to_string(),
+                    )));
+                }
+                if records.len() >= MAX_RECORDS && !records.iter().any(|d| d.state.is_ended()) {
+                    return Err(Err(ProposeError::Full));
                 }
                 let mut id = random_id();
                 while records.iter().any(|d| d.id == id) {
@@ -690,7 +749,9 @@ impl DecisionStore {
                         };
                         let transient = matches!(
                             reason,
-                            NotPosted::GithubUnreachable | NotPosted::RateLimited
+                            NotPosted::GithubUnreachable
+                                | NotPosted::RateLimited
+                                | NotPosted::IdentityChanged
                         );
                         if transient && outcome.review_ids.is_empty() {
                             reoffer(d, stamp);
@@ -715,6 +776,24 @@ impl DecisionStore {
                     }
                 }
                 Ok(Ok(d.clone()))
+            },
+            || Err(TransitionError::SaveFailed),
+        )
+    }
+
+    /// The engine could not tell whether a POST reached GitHub: the decision
+    /// stays `posting` (never re-offered blindly) with `outcome` (its reason
+    /// and the reviews already posted) recorded until a reconcile read ends
+    /// it. From `posting` only.
+    pub fn hold_posting(&self, id: &str, outcome: PostOutcome) -> Result<(), TransitionError> {
+        self.apply(
+            |records| {
+                let d = find(records, id)?;
+                if d.state != DecisionState::Posting {
+                    return Err(Err(TransitionError::WrongState(d.state)));
+                }
+                d.outcome = Some(outcome);
+                Ok(Ok(()))
             },
             || Err(TransitionError::SaveFailed),
         )
@@ -854,6 +933,22 @@ fn end_on_github(d: &mut PerriDecision, host: &str, answer: Answer, now: DateTim
     d.ended_at = Some(now);
 }
 
+/// Does a quarantined record (raw JSON, read as far as it goes) cover one of
+/// `prs` at the same head?
+fn quarantined_covers(q: &serde_json::Value, prs: &[DecisionPr]) -> bool {
+    let Some(members) = q.get("prs").and_then(|v| v.as_array()) else {
+        return false;
+    };
+    members.iter().any(|m| {
+        let field = |k: &str| m.get(k).and_then(|v| v.as_str());
+        prs.iter().any(|p| {
+            m.get("number").and_then(|v| v.as_u64()) == Some(p.number)
+                && field("head_sha").is_some_and(|h| h.eq_ignore_ascii_case(&p.head_sha))
+                && field("repo").is_some_and(|r| r.eq_ignore_ascii_case(&p.repo))
+        })
+    })
+}
+
 /// Is this PR stale against the queue's actionable rows?
 fn stale_reason(p: &DecisionPr, items: &[PrQueueItem]) -> Option<StaleReason> {
     match items
@@ -870,12 +965,15 @@ fn stale_reason(p: &DecisionPr, items: &[PrQueueItem]) -> Option<StaleReason> {
 }
 
 /// Drop ended records [`PRUNE_AFTER_DAYS`] after they ended, then the oldest
-/// ended ones (then the oldest) beyond [`MAX_RECORDS`].
+/// ended ones beyond [`MAX_RECORDS`]. A record that has not ended (`open`,
+/// `posting`, `left`) is never dropped; `propose` refuses at the cap instead.
 fn prune(records: &mut Vec<PerriDecision>, now: DateTime<Utc>) {
     let cutoff = now - Duration::days(PRUNE_AFTER_DAYS);
     records.retain(|d| !d.state.is_ended() || d.ended_at.unwrap_or(d.created_at) >= cutoff);
     while records.len() > MAX_RECORDS {
-        let at = records.iter().position(|d| d.state.is_ended()).unwrap_or(0);
+        let Some(at) = records.iter().position(|d| d.state.is_ended()) else {
+            break;
+        };
         records.remove(at);
     }
 }
