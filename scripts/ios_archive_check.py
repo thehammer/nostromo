@@ -1,20 +1,23 @@
 #!/usr/bin/env python3
 """Checks behind scripts/testflight.sh and the CI archive step. Standard library only, no network.
 
-  ios_archive_check.py archive <X.xcarchive> [--commit <full sha>] [--build N] [--require-signed-identity]
+  ios_archive_check.py archive <X.xcarchive> [--tvos] [--commit <full sha>] [--build N] [--require-signed-identity]
       The archive's app and extension agree on version, both carry PrivacyInfo.xcprivacy, both
       declare ITSAppUsesNonExemptEncryption = NO. With --commit the app's NostromoBuildCommit is
       that commit and NostromoBuildDirty is 0; with --build both targets carry that build number.
+      With --tvos there is an app only (no extension) and no privacy manifest is asked for.
   ios_archive_check.py entitlements-file <path>   the committed entitlements file exists and carries aps-environment
   ios_archive_check.py entitlement          read an entitlements plist on stdin: aps-environment must be production
   ios_archive_check.py key-file <path> <key id>   the file exists, only its owner can read it (never reads it)
       and it keeps the name Apple gave it, AuthKey_<key id>.p8 (altool finds the key by that name)
-  ios_archive_check.py export-options <in> <out> export <cert> <app profile> <ext profile>   copy ExportOptions.plist, destination and manual signing set
-  ios_archive_check.py profile-installed <name>   an installed, unexpired provisioning profile has that name
-  ios_archive_check.py summary <X.xcarchive>   print `key=value` lines: version, build, commit
+  ios_archive_check.py export-options <in> <out> export <cert> <app profile> [<ext profile>]   copy ExportOptions.plist, destination and manual signing set
+  ios_archive_check.py profile-installed <name> [--tvos <ExportOptions.plist>]   an installed, unexpired provisioning
+      profile has that name; with --tvos it is also a tvOS profile for the app's bundle id under that plist's team
+  ios_archive_check.py summary <X.xcarchive> [--tvos]   print `key=value` lines: version, build, commit (not for tvOS)
   ios_archive_check.py disk-free <path> <min GB>   at least that much space is free where <path> would be written
-  ios_archive_check.py record <file> <commit> <build> <version>   write the last-upload record (atomically, 0600)
-  ios_archive_check.py record-read <file>   print the record as `key=value` lines; exit 1 when there is none
+  ios_archive_check.py record <file> <commit> <build> <version> [ios|tvos]   write that platform's entry in the
+      last-upload record (atomically, 0600), keeping the other's
+  ios_archive_check.py record-read <file> [ios|tvos]   print that entry as `key=value` lines; exit 1 when there is none
 
 Exit 0 when everything holds; otherwise 1 with one line per problem on stderr. None of these
 reads, prints or logs a key: `key-file` looks at the file's mode and name only, and its messages never
@@ -46,8 +49,9 @@ def _plist(path):
         return plistlib.load(fh)
 
 
-def _profile_installed(name):
-    """True when an installed .mobileprovision has this Name and has not expired. Reads names and dates only."""
+def _profile_installed(name, tvos_app_id=None):
+    """True when an installed .mobileprovision has this Name and has not expired (and, given tvos_app_id, is a
+    tvOS profile for that application identifier). Prints nothing from the profile."""
     import subprocess
     now = datetime.datetime.now(datetime.timezone.utc)
     for d in PROFILE_DIRS:
@@ -67,12 +71,17 @@ def _profile_installed(name):
             exp = info.get("ExpirationDate")
             if exp is not None and exp.tzinfo is None:
                 exp = exp.replace(tzinfo=datetime.timezone.utc)
-            if info.get("Name") == name and (exp is None or exp > now):
+            if info.get("Name") != name or (exp is not None and exp <= now):
+                continue
+            if tvos_app_id is None or (
+                "tvOS" in info.get("Platform", [])
+                and info.get("Entitlements", {}).get("application-identifier") == tvos_app_id
+            ):
                 return True
     return False
 
 
-def _bundles(archive):
+def _bundles(archive, tvos=False):
     apps_dir = os.path.join(archive, *APP.split("/"))
     apps = sorted(n for n in os.listdir(apps_dir) if n.endswith(".app")) if os.path.isdir(apps_dir) else []
     if len(apps) != 1:
@@ -80,18 +89,21 @@ def _bundles(archive):
     app = os.path.join(apps_dir, apps[0])
     plugins = os.path.join(app, "PlugIns")
     appexes = sorted(n for n in os.listdir(plugins) if n.endswith(".appex")) if os.path.isdir(plugins) else []
+    if tvos:
+        return app, None, [f"the TV app has no extension, found {len(appexes)} in PlugIns"] if appexes else []
     if len(appexes) != 1:
         return app, None, [f"expected exactly one .appex in PlugIns, found {len(appexes)}"]
     return app, os.path.join(plugins, appexes[0]), []
 
 
-def check_archive(archive, commit=None, build=None):
-    app, ext, problems = _bundles(archive)
+def check_archive(archive, commit=None, build=None, tvos=False):
+    app, ext, problems = _bundles(archive, tvos)
     if problems:
         return problems
     infos = {}
-    for label, bundle in (("app", app), ("extension", ext)):
-        if not os.path.isfile(os.path.join(bundle, MANIFEST)):
+    bundles = [("app", app)] if tvos else [("app", app), ("extension", ext)]
+    for label, bundle in bundles:
+        if not tvos and not os.path.isfile(os.path.join(bundle, MANIFEST)):
             problems.append(f"the {label} has no {MANIFEST} inside the archive")
         info_path = os.path.join(bundle, "Info.plist")
         if not os.path.isfile(info_path):
@@ -100,8 +112,11 @@ def check_archive(archive, commit=None, build=None):
         infos[label] = _plist(info_path)
         if infos[label].get("ITSAppUsesNonExemptEncryption") is not False:
             problems.append(f"the {label} does not declare ITSAppUsesNonExemptEncryption = NO")
-    if len(infos) == 2:
-        a, e = infos["app"], infos["extension"]
+    if len(infos) != len(bundles):
+        return problems
+    a = infos["app"]
+    if not tvos:
+        e = infos["extension"]
         if a.get("CFBundleShortVersionString") != e.get("CFBundleShortVersionString"):
             problems.append(
                 "version mismatch: app %r, extension %r (App Store validation rejects this)"
@@ -111,16 +126,16 @@ def check_archive(archive, commit=None, build=None):
             problems.append(
                 "build number mismatch: app %r, extension %r" % (a.get("CFBundleVersion"), e.get("CFBundleVersion"))
             )
-        if build is not None:
-            for label, info in infos.items():
-                if info.get("CFBundleVersion") != str(build):
-                    problems.append(f"the {label} has build number {info.get('CFBundleVersion')!r}, expected {build}")
-        if commit is not None:
-            got = str(a.get("NostromoBuildCommit", ""))
-            if got in ("", "unknown") or not commit.startswith(got):
-                problems.append(f"NostromoBuildCommit is {got!r}, not HEAD")
-            if str(a.get("NostromoBuildDirty", "")) != "0":
-                problems.append(f"NostromoBuildDirty is {a.get('NostromoBuildDirty')!r}, not 0")
+    if build is not None:
+        for label, info in infos.items():
+            if info.get("CFBundleVersion") != str(build):
+                problems.append(f"the {label} has build number {info.get('CFBundleVersion')!r}, expected {build}")
+    if commit is not None:
+        got = str(a.get("NostromoBuildCommit", ""))
+        if got in ("", "unknown") or not commit.startswith(got):
+            problems.append(f"NostromoBuildCommit is {got!r}, not HEAD")
+        if str(a.get("NostromoBuildDirty", "")) != "0":
+            problems.append(f"NostromoBuildDirty is {a.get('NostromoBuildDirty')!r}, not 0")
     return problems
 
 
@@ -184,10 +199,23 @@ def _make_private_dir(path):
         os.mkdir(d, 0o700)
 
 
-def write_record(path, commit, build, version):
+def _load_records(path):
+    """The record as {platform: entry}. A file written before there were platforms is one iOS entry."""
+    try:
+        with open(path) as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {"ios": data} if "commit" in data else data
+
+
+def write_record(path, commit, build, version, platform="ios"):
     directory = os.path.dirname(path)
     _make_private_dir(directory)
-    record = {
+    records = _load_records(path)
+    records[platform] = {
         "commit": commit,
         "build": build,
         "version": version,
@@ -196,7 +224,7 @@ def write_record(path, commit, build, version):
     fd, tmp = tempfile.mkstemp(prefix=".last-upload.", dir=directory)  # mkstemp creates it 0600
     try:
         with os.fdopen(fd, "w") as fh:
-            json.dump(record, fh)
+            json.dump(records, fh)
             fh.write("\n")
             fh.flush()
             os.fsync(fh.fileno())
@@ -207,12 +235,11 @@ def write_record(path, commit, build, version):
         raise
 
 
-def read_record(path):
+def read_record(path, platform="ios"):
     try:
-        with open(path) as fh:
-            record = json.load(fh)
+        record = _load_records(path)[platform]
         return [f"{k}={record[k]}" for k in ("commit", "build", "version", "time")], []
-    except (OSError, ValueError, KeyError, TypeError):
+    except (KeyError, TypeError):
         return [], ["there is no readable upload record"]
 
 
@@ -226,15 +253,18 @@ def main(argv):
         opts = {"--commit": None, "--build": None}
         path = None
         it = iter(rest)
+        tvos = False
         for a in it:
-            if a in opts:
+            if a == "--tvos":
+                tvos = True
+            elif a in opts:
                 opts[a] = next(it, None)
             else:
                 path = a
         if not path:
             print("usage: archive <X.xcarchive> [--commit SHA] [--build N]", file=sys.stderr)
             return 2
-        problems = check_archive(path, opts["--commit"], opts["--build"])
+        problems = check_archive(path, opts["--commit"], opts["--build"], tvos)
     elif cmd == "entitlement":
         problems = check_entitlement(sys.stdin.buffer.read(), push="--no-push" not in rest)
     elif cmd == "entitlements-file" and len(rest) == 1:
@@ -243,30 +273,33 @@ def main(argv):
         problems = check_key_file(rest[0], rest[1])
     elif cmd == "disk-free" and len(rest) == 2:
         problems = check_disk_free(rest[0], float(rest[1]))
-    elif cmd == "record" and len(rest) == 4:
+    elif cmd == "record" and len(rest) in (4, 5):
         write_record(*rest)
-    elif cmd == "record-read" and len(rest) == 1:
-        lines, problems = read_record(rest[0])
+    elif cmd == "record-read" and len(rest) in (1, 2):
+        lines, problems = read_record(*rest)
         if lines:
             print("\n".join(lines))
-    elif cmd == "export-options" and len(rest) == 6 and rest[2] == "export":
+    elif cmd == "export-options" and len(rest) in (5, 6) and rest[2] == "export":
         opts = _plist(rest[0])
         opts["destination"] = rest[2]
         opts["signingStyle"] = "manual"
         opts["signingCertificate"] = rest[3]
-        opts["provisioningProfiles"] = {APP_ID: rest[4], NSE_ID: rest[5]}
+        opts["provisioningProfiles"] = dict(zip((APP_ID, NSE_ID), rest[4:]))
         with open(rest[1], "wb") as fh:
             plistlib.dump(opts, fh)
-    elif cmd == "profile-installed" and len(rest) == 1:
-        if not _profile_installed(rest[0]):
+    elif cmd == "profile-installed" and (len(rest) == 1 or len(rest) == 3 and rest[1] == "--tvos"):
+        tvos_app_id = f"{_plist(rest[2])['teamID']}.{APP_ID}" if len(rest) == 3 else None
+        if not _profile_installed(rest[0], tvos_app_id):
             problems.append("no installed, unexpired provisioning profile with that name")
-    elif cmd == "summary" and len(rest) == 1:
-        app, _, problems = _bundles(rest[0])
+    elif cmd == "summary" and (len(rest) == 1 or rest[1:] == ["--tvos"]):
+        tvos = len(rest) == 2
+        app, _, problems = _bundles(rest[0], tvos)
         if not problems:
             info = _plist(os.path.join(app, "Info.plist"))
             print("version=%s" % info.get("CFBundleShortVersionString", "unknown"))
             print("build=%s" % info.get("CFBundleVersion", "unknown"))
-            print("commit=%s" % info.get("NostromoBuildCommit", "unknown"))
+            if not tvos:
+                print("commit=%s" % info.get("NostromoBuildCommit", "unknown"))
     else:
         print(__doc__, file=sys.stderr)
         return 2
