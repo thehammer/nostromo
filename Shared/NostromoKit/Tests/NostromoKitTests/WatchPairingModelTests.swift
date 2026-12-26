@@ -9,6 +9,9 @@
 //   * the typed path shows the primary's key first and sends NO code until the person confirms;
 //   * a code the phone sent that has already expired is dropped unsent;
 //   * "removed" deletes the credential;
+//   * a watch with no passcode cannot keep a credential: it says so, sends nothing and stores nothing;
+//   * a watch that is already paired ignores a code the phone sends;
+//   * a typed code is trimmed before it is sent;
 //   * the credential lives only in a this-device-only Keychain item and never prints its token.
 
 import XCTest
@@ -37,6 +40,8 @@ private final class MemoryWatchStore: WatchCredentialStoring {
     var credential: WatchCredential?
     private(set) var saves: [WatchCredential] = []
     private(set) var clears = 0
+    /// Whether the watch can keep a credential at all (a passcode is set).
+    var canStore = true
 
     init(_ credential: WatchCredential? = nil) { self.credential = credential }
 
@@ -217,6 +222,57 @@ final class WatchPairingModelTests: XCTestCase {
         assertNothingStored(rig)
     }
 
+    // MARK: - No passcode on the watch
+
+    func testAWatchWithoutAPasscodeSaysSoAndSendsAndStoresNothingWhenThePhoneSendsACode() async throws {
+        let rig = makeRig()
+        rig.store.canStore = false
+        answer(rig, status: 200, body: try goldenPairBody())
+
+        await rig.model.receivedPhonePairing(code: "483920", expiresAtMs: nowMs + 60_000)
+
+        XCTAssertEqual(rig.model.message, WatchPairingCopy.needsPasscode)
+        XCTAssertEqual(rig.model.state, .notPaired)
+        XCTAssertTrue(rig.relay.sent.isEmpty, "the code is not spent on a watch that cannot keep the credential")
+        assertNothingStored(rig)
+    }
+
+    func testAWatchWithoutAPasscodeDoesNotEvenReadThePrimarysKeyForATypedCode() async {
+        let rig = makeRig()
+        rig.store.canStore = false
+
+        await rig.model.checkServerKey()
+
+        XCTAssertEqual(rig.relay.probes, 0)
+        XCTAssertEqual(rig.model.state, .notPaired)
+        XCTAssertEqual(rig.model.message, WatchPairingCopy.needsPasscode)
+        XCTAssertTrue(rig.relay.sent.isEmpty)
+        assertNothingStored(rig)
+    }
+
+    func testTheNeedsPasscodeLineIsWordsAndReadsDifferentlyFromTheOthers() {
+        let others = [WatchPairingCopy.expired, WatchPairingCopy.wrongCode, WatchPairingCopy.tooManyTries,
+                      WatchPairingCopy.cantReachNostromo, WatchPairingCopy.phoneNotReachable,
+                      WatchPairingCopy.phoneNotReachableToPair, WatchPairingCopy.removed]
+        XCTAssertFalse(WatchPairingCopy.needsPasscode.isEmpty)
+        XCTAssertFalse(others.contains(WatchPairingCopy.needsPasscode))
+    }
+
+    // MARK: - Already paired
+
+    func testAWatchThatIsAlreadyPairedIgnoresACodeThePhoneSends() async throws {
+        let original = WatchCredential(deviceId: "dev_original", token: "ORIGINAL", primaryName: "Tokyo")
+        let rig = makeRig(stored: original)
+        answer(rig, status: 200, body: try goldenPairBody())
+
+        await rig.model.receivedPhonePairing(code: "483920", expiresAtMs: nowMs + 60_000)
+
+        XCTAssertTrue(rig.relay.sent.isEmpty, "a paired watch does not spend a second code")
+        XCTAssertEqual(rig.store.load(), original)
+        XCTAssertTrue(rig.store.saves.isEmpty)
+        XCTAssertEqual(rig.model.state, .paired(primaryName: "Tokyo"))
+    }
+
     // MARK: - The typed path
 
     func testTypingACodeShowsThePrimarysKeyAndSendsNoCodeUntilConfirmed() async throws {
@@ -234,6 +290,20 @@ final class WatchPairingModelTests: XCTestCase {
         XCTAssertEqual(rig.relay.sent, [WatchPairingModel.pairRequest(code: "483920")])
         XCTAssertEqual(rig.model.state, .paired(primaryName: "Tokyo"))
         XCTAssertEqual(rig.store.saves.count, 1)
+    }
+
+    func testATypedCodeIsTrimmedOfSpacesAndNewlinesBeforeItIsSent() async throws {
+        let rig = makeRig()
+        await rig.model.checkServerKey()
+        answer(rig, status: 200, body: try goldenPairBody())
+
+        await rig.model.confirmKeyAndPair(code: "  ABCD-1234 \n")
+
+        XCTAssertEqual(rig.relay.sent.count, 1)
+        let request = try XCTUnwrap(rig.relay.sent.first)
+        let body = try XCTUnwrap(JSONSerialization.jsonObject(with: request.body) as? [String: Any])
+        XCTAssertEqual(body["code"] as? String, "ABCD-1234")
+        XCTAssertEqual(rig.model.state, .paired(primaryName: "Tokyo"))
     }
 
     func testConfirmingWithoutHavingSeenTheKeyDoesNothing() async {

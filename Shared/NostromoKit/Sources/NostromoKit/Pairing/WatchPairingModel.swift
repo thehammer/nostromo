@@ -15,6 +15,7 @@
 // watch's passcode off deletes it (PRD), and it never syncs or reaches a backup.
 
 import Foundation
+import LocalAuthentication
 import Security
 
 /// The watch's side of WatchConnectivity. The real one wraps `WCSession`; tests use a fake.
@@ -42,9 +43,16 @@ public struct WatchCredential: Codable, Equatable, Sendable, CustomStringConvert
 }
 
 public protocol WatchCredentialStoring: AnyObject {
+    /// Whether `save` can keep a credential at all. Checked before a code is spent: the primary creates the
+    /// device when the code is redeemed, so a credential that can't be kept would leave it orphaned.
+    var canStore: Bool { get }
     func load() -> WatchCredential?
     func save(_ credential: WatchCredential) throws
     func clear()
+}
+
+extension WatchCredentialStoring {
+    public var canStore: Bool { true }
 }
 
 public enum WatchCredentialStoreError: Error, Equatable {
@@ -60,6 +68,11 @@ public final class KeychainWatchCredentialStore: WatchCredentialStoring {
 
     public init(accessGroup: String? = nil) {
         self.accessGroup = accessGroup
+    }
+
+    /// `WhenPasscodeSetThisDeviceOnly` items can't be added on a watch without a passcode.
+    public var canStore: Bool {
+        LAContext().canEvaluatePolicy(.deviceOwnerAuthentication, error: nil)
     }
 
     public func load() -> WatchCredential? {
@@ -117,6 +130,7 @@ public enum WatchPairingCopy {
     public static let paired = "Paired"
     public static let openOnPhone = "Open on iPhone"
     public static let compareKey = "Check this matches the server key on your Mac"
+    public static let needsPasscode = "Set a passcode on this Apple Watch to pair"
 }
 
 @MainActor
@@ -167,7 +181,8 @@ public final class WatchPairingModel: ObservableObject {
 
     /// The phone sent a code after "Add Apple Watch". A code past its expiry is dropped unsent.
     public func receivedPhonePairing(code: String, expiresAtMs: UInt64) async {
-        guard state != .redeeming else { return }
+        // Already paired: a stray code would mint a second device and orphan this one.
+        guard state != .redeeming, !isPaired else { return }
         guard nowMs() < expiresAtMs else {
             message = WatchPairingCopy.expired
             return
@@ -179,6 +194,10 @@ public final class WatchPairingModel: ObservableObject {
 
     /// Step 1: the primary's key, read by the phone, to compare with the Mac's. Sends no code.
     public func checkServerKey() async {
+        guard store.canStore else {
+            message = WatchPairingCopy.needsPasscode
+            return
+        }
         guard relay.isReachable else {
             message = WatchPairingCopy.phoneNotReachableToPair
             return
@@ -200,7 +219,7 @@ public final class WatchPairingModel: ObservableObject {
     /// Step 2, only once the key was shown: the code goes to the primary through the phone.
     public func confirmKeyAndPair(code: String) async {
         guard case .compareKey = state else { return }
-        await redeem(code: code, entry: .typed)
+        await redeem(code: code.trimmingCharacters(in: .whitespacesAndNewlines), entry: .typed)
     }
 
     public func cancel() {
@@ -237,7 +256,16 @@ public final class WatchPairingModel: ObservableObject {
         let primary: Primary
     }
 
+    private var isPaired: Bool {
+        if case .paired = state { return true }
+        return false
+    }
+
     private func redeem(code: String, entry: Entry) async {
+        guard store.canStore else {
+            refuse(WatchPairingCopy.needsPasscode)
+            return
+        }
         let phoneNotReachable = entry == .typed ? WatchPairingCopy.phoneNotReachableToPair
                                                 : WatchPairingCopy.phoneNotReachable
         guard relay.isReachable else {

@@ -23,8 +23,9 @@ import Security
 public protocol WatchCompanionLink: AnyObject {
     var isWatchPaired: Bool { get }
     var isWatchAppInstalled: Bool { get }
-    /// Sends the watch `{code, expires_at_ms}` (`WatchLinkMessage.pair`) and nothing else.
-    func sendPairing(code: String, expiresAtMs: UInt64)
+    /// Sends the watch `{code, expires_at_ms}` (`WatchLinkMessage.pair`) and nothing else. False: nothing was
+    /// handed to WatchConnectivity (the session is not active).
+    func sendPairing(code: String, expiresAtMs: UInt64) -> Bool
 }
 
 public enum CompanionPairingCopy {
@@ -49,6 +50,9 @@ public enum CompanionPairingCopy {
     }
 
     public static let notConnected = "Not connected to Nostromo. Try again."
+    /// The primary cancels a watch's code when this phone's connection drops.
+    public static let connectionLost = "Lost the connection to Nostromo. Keep Nostromo open until your watch finishes, and try again."
+    public static let watchNotReachable = "Couldn't reach your Apple Watch. Try again."
 }
 
 @MainActor
@@ -90,6 +94,11 @@ public final class CompanionPairingModel: ObservableObject {
         transport.framePublisher
             .receive(on: RunLoop.main)
             .sink { [weak self] frame in MainActor.assumeIsolated { self?.handle(frame) } }
+            .store(in: &cancellables)
+        transport.connectedPublisher
+            .removeDuplicates()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] up in MainActor.assumeIsolated { self?.connectionChanged(up) } }
             .store(in: &cancellables)
     }
 
@@ -161,8 +170,8 @@ public final class CompanionPairingModel: ObservableObject {
         case .deviceWatchPairing(let pairing):
             guard state == .requesting, pairing.requestId == pendingRequest else { return }
             pendingRequest = nil
-            link.sendPairing(code: pairing.code, expiresAtMs: pairing.expiresAtMs)
-            state = .sentToWatch
+            state = link.sendPairing(code: pairing.code, expiresAtMs: pairing.expiresAtMs)
+                ? .sentToWatch : .failed(CompanionPairingCopy.watchNotReachable)
         case .devicePairOutcome(let outcome):
             // Only once the watch has the code: an earlier request's `cancelled` comes before it.
             guard state == .sentToWatch, outcome.kind == nil || outcome.kind == "watch" else { return }
@@ -178,6 +187,14 @@ public final class CompanionPairingModel: ObservableObject {
         default:
             break
         }
+    }
+
+    /// The primary drops the request, and any code it minted, with this phone's connection: say so rather
+    /// than wait for an answer that cannot come.
+    private func connectionChanged(_ up: Bool) {
+        guard !up, state == .requesting || state == .sentToWatch else { return }
+        pendingRequest = nil
+        state = .failed(CompanionPairingCopy.connectionLost)
     }
 }
 #endif

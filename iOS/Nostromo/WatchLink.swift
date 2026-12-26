@@ -7,7 +7,8 @@
 //     (`sendMessage` when the watch is reachable, else `transferUserInfo`, cancelled at expiry);
 //   * the watch's relay envelope: checked against the Kit allow-list, sent to the primary with THIS
 //     phone's pinned session, and the exact status and body handed back (`WatchRelay.forward`);
-//   * the watch's server-key probe (typed-code fallback): the primary's key fingerprint, read here.
+//   * the watch's server-key probe (typed-code fallback): the primary's key fingerprint, read here, and
+//     answered only when it is the key this phone has pinned (the one the code will be sent to).
 //
 // It never signs for the watch, never lends this phone's credential, and keeps nothing: the watch's
 // credential passes through the reply and is forgotten. Nothing here logs.
@@ -43,8 +44,8 @@ final class WatchLink: NSObject, ObservableObject, WatchCompanionLink, WCSession
     var isWatchPaired: Bool { session.map { $0.activationState == .activated && $0.isPaired } ?? false }
     var isWatchAppInstalled: Bool { session.map { $0.activationState == .activated && $0.isWatchAppInstalled } ?? false }
 
-    func sendPairing(code: String, expiresAtMs: UInt64) {
-        guard let session, session.activationState == .activated else { return }
+    func sendPairing(code: String, expiresAtMs: UInt64) -> Bool {
+        guard let session, session.activationState == .activated else { return false }
         let message = WatchLinkMessage.pair(code: code, expiresAtMs: expiresAtMs)
         pendingTransfer?.cancel()
         pendingTransfer = nil
@@ -56,6 +57,7 @@ final class WatchLink: NSObject, ObservableObject, WatchCompanionLink, WCSession
         } else {
             queue(message, expiresAtMs: expiresAtMs)
         }
+        return true
     }
 
     private func queue(_ message: [String: Any], expiresAtMs: UInt64) {
@@ -82,8 +84,15 @@ final class WatchLink: NSObject, ObservableObject, WatchCompanionLink, WCSession
                 return
             }
             if WatchLinkMessage.isProbeRequest(message) {
-                let probed = await ServerKeyProbe().probe(host: target.server.host, port: target.server.port)
-                replyHandler(WatchLinkMessage.probeReply(fingerprint: try? probed.get().fingerprint))
+                // The code will go out pinned to this phone's stored key, so the key the watch compares must
+                // be that one: a probed key that differs (or no pin at all) answers nothing.
+                guard let pin = target.pin else {
+                    replyHandler(WatchLinkMessage.probeReply(fingerprint: nil))
+                    return
+                }
+                let probed = try? await ServerKeyProbe().probe(host: target.server.host, port: target.server.port).get()
+                replyHandler(WatchLinkMessage.probeReply(
+                    fingerprint: probed?.fingerprint == pin.fingerprint ? pin.fingerprint : nil))
                 return
             }
             replyHandler(await WatchRelay.forward(message: message, server: target.server, pin: target.pin,

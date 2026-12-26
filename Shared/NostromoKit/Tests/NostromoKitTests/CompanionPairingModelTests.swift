@@ -8,7 +8,9 @@
 //     (kind `pair_watch`, no host, no tag, the nonce as the body), under this phone's own key;
 //   * the code reaches the watch only for the request this phone made, and the watch is told exactly
 //     the code and its expiry;
-//   * the outcome of the pairing is said in words, and an outcome of an earlier request is ignored.
+//   * the outcome of the pairing is said in words, and an outcome of an earlier request is ignored;
+//   * a watch that cannot be handed the code is said so, not shown as "finish on your watch";
+//   * a connection lost while a request is out ends it in words and forgets that request.
 
 import XCTest
 import CryptoKit
@@ -17,10 +19,13 @@ import CryptoKit
 private final class FakeWatchCompanionLink: WatchCompanionLink {
     var isWatchPaired = true
     var isWatchAppInstalled = true
+    /// What `sendPairing` answers: true = handed to WatchConnectivity, false = nothing was sent.
+    var sendPairingResult = true
     private(set) var pairings: [(code: String, expiresAtMs: UInt64)] = []
 
-    func sendPairing(code: String, expiresAtMs: UInt64) {
+    func sendPairing(code: String, expiresAtMs: UInt64) -> Bool {
         pairings.append((code, expiresAtMs))
+        return sendPairingResult
     }
 }
 
@@ -54,6 +59,17 @@ final class CompanionPairingModelTests: XCTestCase {
             throw ActFixtureError.missing
         }
         return try Data(contentsOf: url)
+    }
+
+    private func actFixtureObject(_ file: String, from filePath: String = #filePath) throws -> [String: Any] {
+        var url = URL(fileURLWithPath: filePath)
+        for _ in 0..<5 { url.deleteLastPathComponent() }
+        url = url.appendingPathComponent("tests/fixtures/act", isDirectory: true).appendingPathComponent(file)
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            XCTFail("fixture not found at \(url.path)")
+            throw ActFixtureError.missing
+        }
+        return try actJSONObject(try Data(contentsOf: url))
     }
 
     private func sentFrames(_ setup: Setup) -> [[String: Any]] { setup.rig.transport.sends("device_act_pair_watch") }
@@ -161,21 +177,22 @@ final class CompanionPairingModelTests: XCTestCase {
         XCTAssertEqual(setup.model.state, .requesting)
     }
 
-    func testTheCanonicalBytesAreTheDaemonsLiteral() throws {
-        let id = "3f1c2a3e-8b4d-4e5f-9a6b-7c8d9e0f1a2b"
-        let hash = Data(SHA256.hash(data: Data(Self.nonce.utf8)))
-        let b64url = hash.base64EncodedString()
-            .replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_")
-            .replacingOccurrences(of: "=", with: "")
+    func testThePairWatchBodyHashAndSignedBytesAreTheDaemonsCommittedVector() throws {
+        let golden = try actFixtureObject("pair_watch_signed_bytes.json")
+        func string(_ key: String) throws -> String { try XCTUnwrap(golden[key] as? String, key) }
 
-        let bytes = try ActProof.actionBytes(kind: .pairWatch, deviceId: "dev_x", host: "", tag: "",
-                                             actionId: id, createdAtMs: 1_733_400_001_000,
-                                             body: ActProof.pairWatchBody(nonce: Self.nonce))
+        let body = ActProof.pairWatchBody(nonce: try string("nonce"))
+        let bytes = try ActProof.actionBytes(
+            kind: .pairWatch, deviceId: try string("device_id"), host: try string("host"), tag: try string("tag"),
+            actionId: try string("action_id"),
+            createdAtMs: try XCTUnwrap((golden["created_at_ms"] as? NSNumber)?.uint64Value), body: body)
 
-        XCTAssertEqual(ActKind.pairWatch.rawValue, "pair_watch")
-        XCTAssertEqual(ActProof.pairWatchBody(nonce: Self.nonce), Data(Self.nonce.utf8))
-        XCTAssertEqual(String(decoding: bytes, as: UTF8.self),
-                       "nostromo-act/1\npair_watch\ndev_x\n\n\n\(id)\n1733400001000\n\(b64url)")
+        XCTAssertEqual(ActKind.pairWatch.rawValue, try string("kind"))
+        XCTAssertEqual(String(decoding: body, as: UTF8.self), try string("body"))
+        XCTAssertEqual(ActProof.bodyHash(body), try string("body_sha256"))
+        let expected = try XCTUnwrap(actBase64urlDecode(try string("bytes_b64")))
+        XCTAssertEqual(String(decoding: bytes, as: UTF8.self), String(decoding: expected, as: UTF8.self))
+        XCTAssertEqual(bytes, expected)
     }
 
     func testTheFrameIsTheDaemonsGolden() throws {
@@ -312,5 +329,176 @@ final class CompanionPairingModelTests: XCTestCase {
         await actSettle()
 
         XCTAssertEqual(setup.model.state, .requesting)
+    }
+
+    // MARK: - A watch that cannot be handed the code
+
+    func testAWatchThatCannotBeHandedTheCodeIsSaidSoInsteadOfFinishOnYourWatch() async throws {
+        let setup = makeSetup()
+        setup.link.sendPairingResult = false
+        let id = try await addAndSend(setup)
+
+        setup.rig.transport.frames.send(try pairingFrame(answering: id))
+
+        await actEventually("failed: the watch is not reachable") {
+            setup.model.state == .failed(CompanionPairingCopy.watchNotReachable)
+        }
+        XCTAssertFalse(CompanionPairingCopy.watchNotReachable.isEmpty)
+        XCTAssertNotEqual(CompanionPairingCopy.watchNotReachable, CompanionPairingCopy.connectionLost)
+        XCTAssertFalse(setup.model.isBusy)
+    }
+
+    func testAWatchThatCannotBeHandedTheCodeCanBeResetToTheRow() async throws {
+        let setup = makeSetup()
+        setup.link.sendPairingResult = false
+        let id = try await addAndSend(setup)
+        setup.rig.transport.frames.send(try pairingFrame(answering: id))
+        await actEventually("failed") { setup.model.state == .failed(CompanionPairingCopy.watchNotReachable) }
+
+        setup.model.reset()
+
+        XCTAssertEqual(setup.model.state, .idle)
+    }
+
+    // MARK: - The connection goes down mid-request
+
+    private func connectionDown(_ setup: Setup) { setup.rig.transport.connectedSubject.send(false) }
+
+    func testALostConnectionWhileWaitingForTheCodeEndsTheRequestInWords() async throws {
+        let setup = makeSetup()
+        _ = try await addAndSend(setup)
+
+        connectionDown(setup)
+
+        await actEventually("failed: connection lost") {
+            setup.model.state == .failed(CompanionPairingCopy.connectionLost)
+        }
+        XCTAssertFalse(CompanionPairingCopy.connectionLost.isEmpty)
+        XCTAssertFalse(setup.model.isBusy)
+    }
+
+    func testALostConnectionAfterTheCodeWentToTheWatchEndsTheRequestInWords() async throws {
+        let setup = makeSetup()
+        let id = try await addAndSend(setup)
+        setup.rig.transport.frames.send(try pairingFrame(answering: id))
+        await actEventually("sent to the watch") { setup.model.state == .sentToWatch }
+
+        connectionDown(setup)
+
+        await actEventually("failed: connection lost") {
+            setup.model.state == .failed(CompanionPairingCopy.connectionLost)
+        }
+        XCTAssertFalse(setup.model.isBusy)
+    }
+
+    func testAfterALostConnectionTheCodeOfThatRequestIsNotPassedToTheWatch() async throws {
+        let setup = makeSetup()
+        let id = try await addAndSend(setup)
+        connectionDown(setup)
+        await actEventually("failed") { setup.model.state == .failed(CompanionPairingCopy.connectionLost) }
+
+        setup.rig.transport.frames.send(try pairingFrame(answering: id))
+        await actSettle()
+
+        XCTAssertTrue(setup.link.pairings.isEmpty, "the request was abandoned")
+        XCTAssertEqual(setup.model.state, .failed(CompanionPairingCopy.connectionLost))
+    }
+
+    func testTheCodeOfAnAbandonedRequestIsNotPassedOnWhileANewRequestIsOut() async throws {
+        let setup = makeSetup()
+        let oldId = try await addAndSend(setup)
+        connectionDown(setup)
+        await actEventually("failed") { setup.model.state == .failed(CompanionPairingCopy.connectionLost) }
+        setup.rig.transport.connectedSubject.send(true)
+        setup.model.reset()
+        await setup.model.addWatch()
+        await actEventually("the second pairing request is on the wire") { self.sentFrames(setup).count == 2 }
+        let newId = try actionId(try XCTUnwrap(sentFrames(setup).last))
+        XCTAssertNotEqual(oldId, newId)
+        XCTAssertEqual(setup.model.state, .requesting)
+
+        setup.rig.transport.frames.send(try pairingFrame(answering: oldId))
+        await actSettle()
+        XCTAssertTrue(setup.link.pairings.isEmpty, "the abandoned request's code is not for this one")
+        XCTAssertEqual(setup.model.state, .requesting)
+
+        setup.rig.transport.frames.send(try pairingFrame(answering: newId))
+        await actEventually("the new request's code reaches the watch") { setup.link.pairings.count == 1 }
+        XCTAssertEqual(setup.model.state, .sentToWatch)
+    }
+
+    func testAfterALostConnectionALaterOutcomeDoesNotChangeTheState() async throws {
+        let setup = makeSetup()
+        let id = try await addAndSend(setup)
+        setup.rig.transport.frames.send(try pairingFrame(answering: id))
+        await actEventually("sent to the watch") { setup.model.state == .sentToWatch }
+        connectionDown(setup)
+        await actEventually("failed") { setup.model.state == .failed(CompanionPairingCopy.connectionLost) }
+
+        setup.rig.transport.frames.send(outcomeFrame("paired", name: "Apple Watch"))
+        await actSettle()
+
+        XCTAssertEqual(setup.model.state, .failed(CompanionPairingCopy.connectionLost))
+    }
+
+    func testAfterALostConnectionResetGoesBackToTheRow() async throws {
+        let setup = makeSetup()
+        _ = try await addAndSend(setup)
+        connectionDown(setup)
+        await actEventually("failed") { setup.model.state == .failed(CompanionPairingCopy.connectionLost) }
+
+        setup.model.reset()
+
+        XCTAssertEqual(setup.model.state, .idle)
+    }
+
+    func testALostConnectionWhileIdleChangesNothing() async {
+        let setup = makeSetup()
+
+        connectionDown(setup)
+        await actSettle()
+
+        XCTAssertEqual(setup.model.state, .idle)
+    }
+
+    func testALostConnectionAfterTheWatchWasAddedChangesNothing() async throws {
+        let setup = makeSetup()
+        let id = try await addAndSend(setup)
+        setup.rig.transport.frames.send(try pairingFrame(answering: id))
+        await actEventually("sent to the watch") { setup.model.state == .sentToWatch }
+        setup.rig.transport.frames.send(outcomeFrame("paired", name: "Apple Watch"))
+        await actEventually("paired") { setup.model.state == .paired(name: "Apple Watch") }
+
+        connectionDown(setup)
+        await actSettle()
+
+        XCTAssertEqual(setup.model.state, .paired(name: "Apple Watch"))
+    }
+
+    func testALostConnectionAfterTheCodeExpiredChangesNothing() async throws {
+        let setup = makeSetup()
+        let id = try await addAndSend(setup)
+        setup.rig.transport.frames.send(try pairingFrame(answering: id))
+        await actEventually("sent to the watch") { setup.model.state == .sentToWatch }
+        setup.rig.transport.frames.send(outcomeFrame("expired"))
+        await actEventually("expired") { setup.model.state == .expired }
+
+        connectionDown(setup)
+        await actSettle()
+
+        XCTAssertEqual(setup.model.state, .expired)
+    }
+
+    func testALostConnectionDoesNotReplaceAFailureAlreadySaid() async throws {
+        let setup = makeSetup()
+        let id = try await addAndSend(setup)
+        setup.rig.transport.frames.send(actResultFrame(id, .refused, host: "", reason: .notAct))
+        let refusal = CompanionPairingCopy.failed(.notAct)
+        await actEventually("failed") { setup.model.state == .failed(refusal) }
+
+        connectionDown(setup)
+        await actSettle()
+
+        XCTAssertEqual(setup.model.state, .failed(refusal))
     }
 }
