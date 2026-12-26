@@ -862,6 +862,11 @@ pub struct Config {
     /// `[lambert]`: where the plan tree lives and how its framer runs. Every key
     /// is optional; see [`Config::lambert_root`] and [`Config::lambert_settings`].
     pub lambert: LambertConfig,
+
+    /// `[perri_run]`: Perri's headless queue review (`max_budget_usd`,
+    /// `max_minutes`, `model`). Kept raw, like `agents`, so a bad value can
+    /// never fail the load; see [`Config::perri_run_settings`].
+    pub perri_run: Option<toml::Value>,
 }
 
 /// `[lambert]` in `config.toml`. Every key is optional; an unset framer key
@@ -1029,6 +1034,7 @@ impl Default for Config {
             keep_awake: KeepAwakeConfig::default(),
             session_autostart: SessionAutostartConfig::default(),
             lambert: LambertConfig::default(),
+            perri_run: None,
         }
     }
 }
@@ -1359,6 +1365,12 @@ impl Config {
         self.fred_state
             .clone()
             .unwrap_or_else(|| home_dir().join(".claude").join("state").join("fred"))
+    }
+
+    /// `[perri_run]`, with a warning (naming the key, never the value) for each
+    /// value out of range, which keeps its default.
+    pub fn perri_run_settings(&self) -> (crate::perri_run::PerriRunConfig, Vec<String>) {
+        crate::perri_run::PerriRunConfig::from_toml(self.perri_run.as_ref())
     }
 
     /// Resolved perri state directory.

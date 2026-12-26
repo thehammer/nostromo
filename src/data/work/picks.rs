@@ -103,6 +103,8 @@ pub fn picks_restrictions() -> SessionRestrictions {
             .collect(),
         max_budget_usd: Some(PICKS_MAX_BUDGET_USD),
         model: None,
+        prompts_to_broker: false,
+        agent_definition: None,
     }
 }
 
@@ -1058,6 +1060,22 @@ impl ScratchDir {
             .map(Path::to_path_buf)
             .unwrap_or_else(std::env::temp_dir);
         let path = root.join(format!("{prefix}{}", uuid::Uuid::new_v4().simple()));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            builder.mode(0o700);
+        }
+        builder.create(&path)?;
+        Ok(Self(path))
+    }
+
+    /// `<root or $TMPDIR>/<name>`, mode 0700; fails if it already exists.
+    pub(crate) fn create_named(root: Option<&Path>, name: &str) -> std::io::Result<Self> {
+        let root = root
+            .map(Path::to_path_buf)
+            .unwrap_or_else(std::env::temp_dir);
+        let path = root.join(name);
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         {

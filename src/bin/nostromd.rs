@@ -490,6 +490,8 @@ async fn main() -> Result<()> {
     // an earlier run is reconciled from GitHub before the server takes a
     // connection (one read pass, bounded; what GitHub cannot answer for now
     // keeps being read in the background). Nothing is ever posted at start.
+    // The queue snapshots the run reads are forwarded once the queue is wired.
+    let (perri_run_queue_tx, perri_run_queue_rx) = tokio::sync::watch::channel(None);
     {
         let state_root = socket_path
             .parent()
@@ -519,7 +521,49 @@ async fn main() -> Result<()> {
         session_mgr
             .lock()
             .unwrap()
-            .configure_perri_decisions(engine);
+            .configure_perri_decisions(Arc::clone(&engine));
+
+        // ── Perri's headless queue review ("Runs") ──────────────────────────
+        // Built before the server takes a connection: a run an earlier daemon
+        // left queued or running is marked failed (`daemon_restarted`) here,
+        // and nothing restarts on its own.
+        let (run_config, run_warnings) = config.perri_run_settings();
+        for w in &run_warnings {
+            warn!("{w}");
+        }
+        info!(
+            max_budget_usd = run_config.max_budget_usd,
+            max_minutes = run_config.max_minutes,
+            model = if run_config.model.is_empty() { "(the agent's own)" } else { run_config.model.as_str() },
+            "[perri_run] in effect"
+        );
+        let denials = Arc::new(nostromo::perri_run::DenyCounter::default());
+        if let Some(broker) = session_mgr.lock().unwrap().approvals() {
+            broker.set_perri_run_denials(Arc::clone(&denials));
+        }
+        let home = dirs_next::home_dir();
+        let runner = nostromo::perri_run::PerriRunner::open(nostromo::perri_run::RunnerDeps {
+            host: Arc::new(nostromo::perri_run::SessionManagerRunHost::new(
+                Arc::clone(&session_mgr),
+                home.clone()
+                    .unwrap_or_default()
+                    .join(".claude")
+                    .join("agents")
+                    .join("perri.md"),
+            )),
+            preflight: Arc::new(nostromo::perri_run::SystemPreflight {
+                perri_enabled: enabled_agents.perri,
+                github_token_path: config.github_token_path.clone(),
+            }),
+            engine,
+            queue: perri_run_queue_rx,
+            state_root,
+            scratch_root: None,
+            projects_dir: home.map(|h| h.join(".claude").join("projects")),
+            config: run_config,
+            denials,
+        });
+        session_mgr.lock().unwrap().configure_perri_run(runner);
     }
 
     let server = Server::bind(
@@ -1151,6 +1195,18 @@ async fn main() -> Result<()> {
         huey_rx,
         mut parked,
     } = nostromo::agents::wire_agents(enabled_agents, &mut spawner);
+    // Perri's run reads the queue's published snapshots.
+    {
+        let mut rx = perri_queue_rx.clone();
+        tokio::spawn(async move {
+            loop {
+                let snap = rx.borrow_and_update().clone();
+                if perri_run_queue_tx.send(snap).is_err() || rx.changed().await.is_err() {
+                    return;
+                }
+            }
+        });
+    }
     // Fred's calendar monitor. Its watched-series set is the series the
     // subscriptions name (empty without subscriptions). The Stand-up tab's
     // reader takes a clone of `calendar_view_rx`; until then nothing reads it.
