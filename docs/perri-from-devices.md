@@ -90,7 +90,9 @@ removed or no longer personal.
 ```
 
 On the primary, the requester must hold Act now, the host must accept it, the host must be personal, and the read
-stays within the status-read rate. The read is then routed to the satellite.
+stays within the status-read rate. The read is then routed to the satellite. Every refusal is answered: `withheld`
+says why, or `host_unavailable` does when the host is not connected, is a work host, or the read is over the rate
+(`busy`).
 
 The satellite answers with the stored draft, **byte for byte**, only when:
 - the device passes `device_perri_gate`;
@@ -102,8 +104,10 @@ and nothing of it is sent.
 
 `perri_review_text` is `ServerClass::ActText`: `may_receive` is false for every trust, so no broadcast,
 subscription, replay, snapshot or uplink `Publish` can carry it. It moves only along the targeted reply to the
-requesting connection. There the primary checks Act and acceptance again; if either fails it drops the frame and
-counts it (`ReplyDrop::PerriText`). The primary never retains it.
+requesting connection (`targeted_outbound` in `src/ipc/server.rs` lets it through for a `Paired` peer; the general
+`outbound` never does). Before it is queued there, the primary checks again that the reply matches the request, that
+the host is personal, and that the device holds Act and is accepted. If any check fails it drops the frame, counts it
+(`ReplyDrop::PerriText`) and tells the device `not_accepted`. The primary never retains it.
 
 ### The digests
 
