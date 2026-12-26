@@ -109,6 +109,7 @@ enum DeviceKindCopy {
         case "iphone": return "iPhone"
         case "ipad": return "iPad"
         case "watch": return "Apple Watch"
+        case "appletv": return "Apple TV"
         default: return "Device"
         }
     }
@@ -378,6 +379,95 @@ struct DeviceApprovalsStateWire: Decodable, Equatable {
     /// Set by the client for a `device_decisions_state` frame, which has the same shape: it is never decoded.
     var forDecisions = false
     enum CodingKeys: String, CodingKey { case requestId = "request_id", enabled, error }
+}
+
+// MARK: - Apple TV (the primary's own Mac only; `docs/device-tv.md` T3, T7)
+
+/// An open Apple TV pairing request. The code is never listed: approving needs the one read off the TV.
+struct DeviceTvRequestWire: Decodable, Equatable, Identifiable {
+    let pairingId: String
+    let name: String
+    let expiresAtMs: Int64
+    var id: String { pairingId }
+    var expiresAt: Date { Date(timeIntervalSince1970: TimeInterval(expiresAtMs) / 1000) }
+    enum CodingKeys: String, CodingKey { case pairingId = "pairing_id", name, expiresAtMs = "expires_at_ms" }
+}
+
+struct DeviceTvRequestsWire: Decodable, Equatable {
+    let requestId: String
+    let requests: [DeviceTvRequestWire]
+    enum CodingKeys: String, CodingKey { case requestId = "request_id", requests }
+}
+
+/// The answer to an approve or deny. `error`: `not_found`, `expired`, `wrong_code`, `save_failed`.
+struct DeviceTvApproveRespWire: Decodable, Equatable {
+    let requestId: String
+    let ok: Bool
+    let deviceId: String?
+    let name: String?
+    let error: String?
+    enum CodingKeys: String, CodingKey { case requestId = "request_id", ok, deviceId = "device_id", name, error }
+}
+
+struct TvHostLevelWire: Decodable, Equatable {
+    let host: String
+    /// `hidden`, `counts`, `names` or `details`.
+    let level: String
+    let isDefault: Bool
+    enum CodingKeys: String, CodingKey { case host, level, isDefault = "default" }
+}
+
+struct TvFocusLevelWire: Decodable, Equatable {
+    let host: String
+    let tag: String
+    let level: String
+}
+
+/// An Apple TV's disclosure profile: the answer to `device_tv_profile` and `device_tv_set_level`.
+struct DeviceTvProfileWire: Decodable, Equatable {
+    let requestId: String
+    let device: String
+    let hosts: [TvHostLevelWire]
+    let focuses: [TvFocusLevelWire]
+    enum CodingKeys: String, CodingKey { case requestId = "request_id", device, hosts, focuses }
+}
+
+struct ClientDeviceTvRequests: Encodable {
+    let type_ = "device_tv_requests"
+    let requestId: String
+    enum CodingKeys: String, CodingKey { case type_ = "type", requestId = "request_id" }
+}
+
+struct ClientDeviceTvApprove: Encodable {
+    let type_ = "device_tv_approve"
+    let requestId: String
+    let code: String
+    enum CodingKeys: String, CodingKey { case type_ = "type", requestId = "request_id", code }
+}
+
+struct ClientDeviceTvDeny: Encodable {
+    let type_ = "device_tv_deny"
+    let requestId: String
+    let code: String
+    enum CodingKeys: String, CodingKey { case type_ = "type", requestId = "request_id", code }
+}
+
+struct ClientDeviceTvProfile: Encodable {
+    let type_ = "device_tv_profile"
+    let requestId: String
+    let device: String
+    enum CodingKeys: String, CodingKey { case type_ = "type", requestId = "request_id", device }
+}
+
+/// `tag` absent: the host's level; `level` absent: restore the host default (no tag) or clear the focus override.
+struct ClientDeviceTvSetLevel: Encodable {
+    let type_ = "device_tv_set_level"
+    let requestId: String
+    let device: String
+    let host: String
+    let tag: String?
+    let level: String?
+    enum CodingKeys: String, CodingKey { case type_ = "type", requestId = "request_id", device, host, tag, level }
 }
 
 // MARK: - Client verbs

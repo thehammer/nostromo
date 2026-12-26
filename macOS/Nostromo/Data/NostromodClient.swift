@@ -362,6 +362,10 @@ enum ServerMsg {
     case deviceRevoked(DeviceRevokedWire)
     case deviceAdminError(DeviceAdminErrorWire)
     case deviceAdminLevel(DeviceAdminLevelWire)
+    case deviceTvRequests(DeviceTvRequestsWire)
+    case deviceTvApproveResp(DeviceTvApproveRespWire)
+    case deviceTvRequestsChanged
+    case deviceTvProfile(DeviceTvProfileWire)
     case uplinkSecurityState(UplinkSecurityStateWire)
     // ── device actions (Act tier; this Mac's own daemon, operator app only) ──
     case deviceActAcceptances(DeviceActAcceptancesWire)
@@ -1485,6 +1489,32 @@ class NostromodClient {
     func deviceSetTier(requestId: String, device: String, tier: String) {
         guard daemonAdvertisesDevices else { return }
         send(ClientDeviceSetTier(requestId: requestId, device: device, tier: tier), type: "device_set_tier")
+    }
+
+    func deviceTvRequests(requestId: String) {
+        guard daemonAdvertisesDevices else { return }
+        send(ClientDeviceTvRequests(requestId: requestId), type: "device_tv_requests")
+    }
+
+    func deviceTvApprove(requestId: String, code: String) {
+        guard daemonAdvertisesDevices else { return }
+        send(ClientDeviceTvApprove(requestId: requestId, code: code), type: "device_tv_approve")
+    }
+
+    func deviceTvDeny(requestId: String, code: String) {
+        guard daemonAdvertisesDevices else { return }
+        send(ClientDeviceTvDeny(requestId: requestId, code: code), type: "device_tv_deny")
+    }
+
+    func deviceTvProfile(requestId: String, device: String) {
+        guard daemonAdvertisesDevices else { return }
+        send(ClientDeviceTvProfile(requestId: requestId, device: device), type: "device_tv_profile")
+    }
+
+    func deviceTvSetLevel(requestId: String, device: String, host: String, tag: String?, level: String?) {
+        guard daemonAdvertisesDevices else { return }
+        send(ClientDeviceTvSetLevel(requestId: requestId, device: device, host: host, tag: tag, level: level),
+             type: "device_tv_set_level")
     }
 
     /// The Act acceptance verbs: written only to a daemon that advertised `devices`, and only with this
@@ -3022,6 +3052,21 @@ class NostromodClient {
         case "device_admin_level":
             if let m = try? decoder.decode(DeviceAdminLevelWire.self, from: raw) { return .deviceAdminLevel(m) }
             log.error("failed to decode device_admin_level")
+
+        case "device_tv_requests_resp":
+            if let m = try? decoder.decode(DeviceTvRequestsWire.self, from: raw) { return .deviceTvRequests(m) }
+            log.error("failed to decode device_tv_requests_resp")
+
+        case "device_tv_approve_resp":
+            if let m = try? decoder.decode(DeviceTvApproveRespWire.self, from: raw) { return .deviceTvApproveResp(m) }
+            log.error("failed to decode device_tv_approve_resp")
+
+        case "device_tv_requests_changed":
+            return .deviceTvRequestsChanged
+
+        case "device_tv_profile_resp":
+            if let m = try? decoder.decode(DeviceTvProfileWire.self, from: raw) { return .deviceTvProfile(m) }
+            log.error("failed to decode device_tv_profile_resp")
 
         case "uplink_security_state":
             if let m = try? decoder.decode(UplinkSecurityStateWire.self, from: raw) { return .uplinkSecurityState(m) }

@@ -136,6 +136,7 @@ struct DevicesView: View {
 
     private var list: some View {
         List {
+            if !model.tvRequests.isEmpty { TvWaitingSection(model: model, gesture: gesture) }
             Section("Paired") {
                 if model.activeDevices.isEmpty { Text("No devices are paired.").foregroundColor(.secondary) }
                 ForEach(model.activeDevices) { device in
@@ -156,6 +157,7 @@ struct DevicesView: View {
                                 Text(status).font(.subheadline)
                             }
                             if device.canHoldAct { actStatusLine(for: device) }
+                            if device.kind == "appletv" { TvProfileDisclosure(model: model, device: device, gesture: gesture) }
                         }
                         Spacer()
                         if device.canHoldAct { actButton(for: device) }
