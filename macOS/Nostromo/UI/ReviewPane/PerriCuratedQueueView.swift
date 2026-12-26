@@ -13,6 +13,9 @@ struct PerriCuratedQueueView: View {
     var reviewing: ReviewingPR? = nil
     var isMarked: (PrListItemModel) -> Bool = { _ in false }
     var isPerriFocus: Bool = true
+    /// Perri's review card and decisions (`perri_decisions_v1`, `perri_run_v1`); nil outside the Perri focus. It
+    /// draws nothing until the daemon has advertised one of the two.
+    var perriDecisions: PerriDecisionsStore? = nil
     let onLoadPR: (String, Int) -> Void
     let openExternalURL: (URL) -> Void
 
@@ -35,7 +38,7 @@ struct PerriCuratedQueueView: View {
 
     init(content: PerriQueueContent, actions: PerriRowActions?, queue: PerriQueueActions,
          reviewing: ReviewingPR? = nil, isMarked: @escaping (PrListItemModel) -> Bool = { _ in false },
-         isPerriFocus: Bool = true,
+         isPerriFocus: Bool = true, perriDecisions: PerriDecisionsStore? = nil,
          onLoadPR: @escaping (String, Int) -> Void, openExternalURL: @escaping (URL) -> Void) {
         self.content = content
         self.actions = actions
@@ -43,6 +46,7 @@ struct PerriCuratedQueueView: View {
         self.reviewing = reviewing
         self.isMarked = isMarked
         self.isPerriFocus = isPerriFocus
+        self.perriDecisions = perriDecisions
         self.onLoadPR = onLoadPR
         self.openExternalURL = openExternalURL
         _groups = StateObject(wrappedValue: PerriGroupOpenModel(defaults: queue.defaults))
@@ -56,6 +60,12 @@ struct PerriCuratedQueueView: View {
         let now = queue.now(), zone = queue.zone()
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 0) {
+                if let perriDecisions {
+                    // The queue the run reviews: what needs the operator and what is ready to approve.
+                    PerriDecisionsSection(
+                        store: perriDecisions,
+                        queueWaiting: content.info.curation.counts.needsYou + content.info.curation.counts.bumpsReady)
+                }
                 if let importNotice { importBanner(importNotice) }
                 if let actionError { errorBanner(actionError) }
                 if let actions, let reviewing,

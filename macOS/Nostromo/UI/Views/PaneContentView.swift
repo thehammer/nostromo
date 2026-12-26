@@ -219,7 +219,9 @@ struct PaneContentView: View {
                             addressMarked: address?.marks(repo: item.repo, number: item.number) ?? false,
                             selected: selectedPR)
                     },
-                    isPerriFocus: isPerriFocus, onLoadPR: onLoadPR, openExternalURL: openExternalURL)
+                    isPerriFocus: isPerriFocus,
+                    perriDecisions: isPerriFocus ? AppStore.shared.perriDecisions : nil,
+                    onLoadPR: onLoadPR, openExternalURL: openExternalURL)
             case .loading:
                 loadingView
             case .error(let message):

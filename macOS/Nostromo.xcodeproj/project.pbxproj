@@ -1198,6 +1198,21 @@
 		EA000000000000000000T005 /* EnvAccessWireTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA000000000000000000F005 /* EnvAccessWireTests.swift */; };
 		EA000000000000000000T006 /* EnvAccessWordingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA000000000000000000F006 /* EnvAccessWordingTests.swift */; };
 		EA000000000000000000T007 /* EnvAccessSheetLayoutTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA000000000000000000F007 /* EnvAccessSheetLayoutTests.swift */; };
+		PD3000000000000000000200 /* PerriDecisionsWire.swift in Sources */ = {isa = PBXBuildFile; fileRef = PD3000000000000000000100 /* PerriDecisionsWire.swift */; };
+		PD3000000000000000000300 /* PerriDecisionsWire.swift in TestSources */ = {isa = PBXBuildFile; fileRef = PD3000000000000000000100 /* PerriDecisionsWire.swift */; };
+		PD3000000000000000000201 /* PerriDecisionsStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = PD3000000000000000000101 /* PerriDecisionsStore.swift */; };
+		PD3000000000000000000301 /* PerriDecisionsStore.swift in TestSources */ = {isa = PBXBuildFile; fileRef = PD3000000000000000000101 /* PerriDecisionsStore.swift */; };
+		PD3000000000000000000202 /* PerriCardModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = PD3000000000000000000102 /* PerriCardModels.swift */; };
+		PD3000000000000000000302 /* PerriCardModels.swift in TestSources */ = {isa = PBXBuildFile; fileRef = PD3000000000000000000102 /* PerriCardModels.swift */; };
+		PD3000000000000000000203 /* PerriReviewCardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = PD3000000000000000000103 /* PerriReviewCardView.swift */; };
+		PD3000000000000000000303 /* PerriReviewCardView.swift in TestSources */ = {isa = PBXBuildFile; fileRef = PD3000000000000000000103 /* PerriReviewCardView.swift */; };
+		PD3000000000000000000204 /* PerriDecisionCardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = PD3000000000000000000104 /* PerriDecisionCardView.swift */; };
+		PD3000000000000000000304 /* PerriDecisionCardView.swift in TestSources */ = {isa = PBXBuildFile; fileRef = PD3000000000000000000104 /* PerriDecisionCardView.swift */; };
+		PD3000000000000000000205 /* PerriDecisionsPaneView.swift in Sources */ = {isa = PBXBuildFile; fileRef = PD3000000000000000000105 /* PerriDecisionsPaneView.swift */; };
+		PD3000000000000000000305 /* PerriDecisionsPaneView.swift in TestSources */ = {isa = PBXBuildFile; fileRef = PD3000000000000000000105 /* PerriDecisionsPaneView.swift */; };
+		PD3000000000000000000400 /* PerriDecisionsWireTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = PD3000000000000000000150 /* PerriDecisionsWireTests.swift */; };
+		PD3000000000000000000401 /* PerriCardModelsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = PD3000000000000000000151 /* PerriCardModelsTests.swift */; };
+		PD3000000000000000000402 /* PerriCardGateTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = PD3000000000000000000152 /* PerriCardGateTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -2028,6 +2043,15 @@
 		EA000000000000000000F005 /* EnvAccessWireTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EnvAccessWireTests.swift; sourceTree = "<group>"; };
 		EA000000000000000000F006 /* EnvAccessWordingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EnvAccessWordingTests.swift; sourceTree = "<group>"; };
 		EA000000000000000000F007 /* EnvAccessSheetLayoutTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EnvAccessSheetLayoutTests.swift; sourceTree = "<group>"; };
+		PD3000000000000000000100 /* PerriDecisionsWire.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PerriDecisionsWire.swift; sourceTree = "<group>"; };
+		PD3000000000000000000101 /* PerriDecisionsStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PerriDecisionsStore.swift; sourceTree = "<group>"; };
+		PD3000000000000000000102 /* PerriCardModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PerriCardModels.swift; sourceTree = "<group>"; };
+		PD3000000000000000000103 /* PerriReviewCardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PerriReviewCardView.swift; sourceTree = "<group>"; };
+		PD3000000000000000000104 /* PerriDecisionCardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PerriDecisionCardView.swift; sourceTree = "<group>"; };
+		PD3000000000000000000105 /* PerriDecisionsPaneView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PerriDecisionsPaneView.swift; sourceTree = "<group>"; };
+		PD3000000000000000000150 /* PerriDecisionsWireTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PerriDecisionsWireTests.swift; sourceTree = "<group>"; };
+		PD3000000000000000000151 /* PerriCardModelsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PerriCardModelsTests.swift; sourceTree = "<group>"; };
+		PD3000000000000000000152 /* PerriCardGateTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PerriCardGateTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXCopyFilesBuildPhase section */
@@ -2171,6 +2195,8 @@
 				AA0000020000000000000002 /* NostromodClient.swift */,
 				BP0000000000000000000004 /* DeviceAdminModel.swift */,
 				BP0000000000000000000001 /* DeviceWire.swift */,
+				PD3000000000000000000100 /* PerriDecisionsWire.swift */,
+				PD3000000000000000000101 /* PerriDecisionsStore.swift */,
 				AA0000020000000000000003 /* FileWatchers.swift */,
 				AA0000020000000000000004 /* AppStore.swift */,
 				RR0000000000000000000001 /* PRDetailCache.swift */,
@@ -2375,6 +2401,7 @@
 				ZZ0000000000000000BA9000 /* Background */,
 				AA0000020000000000000021 /* Views */,
 				RP0000000000000000009999 /* ReviewPane */,
+				PD3000000000000000000900 /* Perri */,
 				ZZ0000000000000000TK9000 /* Tracker */,
 				CL0000000000000000000030 /* Login */,
 				SACBBB24FCEE9077F9DDF864 /* Access */,
@@ -2666,6 +2693,9 @@
 				RT0000000000000000000011 /* ReviewWebViewIntegrationTests.swift */,
 				RT0000000000000000000013 /* PerriRowControlsRenderTests.swift */,
 				Q40000000000000000000016 /* PerriQueuePaneTests.swift */,
+				PD3000000000000000000150 /* PerriDecisionsWireTests.swift */,
+				PD3000000000000000000151 /* PerriCardModelsTests.swift */,
+				PD3000000000000000000152 /* PerriCardGateTests.swift */,
 				Q40000000000000000000018 /* PerriQueueActionSheetTests.swift */,
 				Q40000000000000000000020 /* PerriQueueWordingMacTests.swift */,
 				RT000000000000000000064 /* GitHubSignedOut404HintTests.swift */,
@@ -3089,6 +3119,17 @@
 			path = EnvAccess;
 			sourceTree = "<group>";
 		};
+		PD3000000000000000000900 /* Perri */ = {
+			isa = PBXGroup;
+			children = (
+				PD3000000000000000000102 /* PerriCardModels.swift */,
+				PD3000000000000000000103 /* PerriReviewCardView.swift */,
+				PD3000000000000000000104 /* PerriDecisionCardView.swift */,
+				PD3000000000000000000105 /* PerriDecisionsPaneView.swift */,
+			);
+			path = Perri;
+			sourceTree = "<group>";
+		};
 /* End PBXGroup section */
 
 /* Begin PBXNativeTarget section */
@@ -3394,6 +3435,12 @@
 				AA0000020000000000000102 /* NostromodClient.swift in Sources */,
 				BP0000000000000000000005 /* DeviceAdminModel.swift in Sources */,
 				BP0000000000000000000002 /* DeviceWire.swift in Sources */,
+				PD3000000000000000000200 /* PerriDecisionsWire.swift in Sources */,
+				PD3000000000000000000201 /* PerriDecisionsStore.swift in Sources */,
+				PD3000000000000000000202 /* PerriCardModels.swift in Sources */,
+				PD3000000000000000000203 /* PerriReviewCardView.swift in Sources */,
+				PD3000000000000000000204 /* PerriDecisionCardView.swift in Sources */,
+				PD3000000000000000000205 /* PerriDecisionsPaneView.swift in Sources */,
 				AA0000020000000000000103 /* FileWatchers.swift in Sources */,
 				AA0000020000000000000104 /* AppStore.swift in Sources */,
 				AA0000020000000000000105 /* Theme.swift in Sources */,
@@ -3952,6 +3999,12 @@
 				DD00000000000000000000A2 /* NostromodClient.swift in TestSources */,
 				BP0000000000000000000006 /* DeviceAdminModel.swift in TestSources */,
 				BP0000000000000000000003 /* DeviceWire.swift in TestSources */,
+				PD3000000000000000000300 /* PerriDecisionsWire.swift in TestSources */,
+				PD3000000000000000000301 /* PerriDecisionsStore.swift in TestSources */,
+				PD3000000000000000000302 /* PerriCardModels.swift in TestSources */,
+				PD3000000000000000000303 /* PerriReviewCardView.swift in TestSources */,
+				PD3000000000000000000304 /* PerriDecisionCardView.swift in TestSources */,
+				PD3000000000000000000305 /* PerriDecisionsPaneView.swift in TestSources */,
 				LL0000000000000000000109 /* PaneContentDump.swift in TestSources */,
 				DD00000000000000000000A3 /* ChatModels.swift in TestSources */,
 				DD00000000000000000000A4 /* ChatSession.swift in TestSources */,
@@ -4080,6 +4133,9 @@
 				RT0000000000000000000012 /* ReviewWebViewIntegrationTests.swift in Sources */,
 				RT0000000000000000000014 /* PerriRowControlsRenderTests.swift in Sources */,
 				Q40000000000000000000017 /* PerriQueuePaneTests.swift in Sources */,
+				PD3000000000000000000400 /* PerriDecisionsWireTests.swift in Sources */,
+				PD3000000000000000000401 /* PerriCardModelsTests.swift in Sources */,
+				PD3000000000000000000402 /* PerriCardGateTests.swift in Sources */,
 				Q40000000000000000000019 /* PerriQueueActionSheetTests.swift in Sources */,
 				Q40000000000000000000021 /* PerriQueueWordingMacTests.swift in Sources */,
 				RT000000000000000000065 /* GitHubSignedOut404HintTests.swift in Sources */,
