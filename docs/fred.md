@@ -108,6 +108,16 @@ Every 10 seconds the daemon compares the wall clock with the monotonic clock
 source reports `catching_up` until its next completed read, and each is asked
 to read at once, past the debounce.
 
+## Ask Fred and archiving
+
+The Ask Fred prompt is a self-contained copy of the message's headers, subject
+and body; it carries no message id (`ClientMsg::FredSeed` is only `request_id`
+and `text`). Archiving the source message, or undoing that, therefore does not
+disrupt the focus, even though Graph gives the message a new id. The limit: the
+prompt is capped at `FredDetailPrompts.maxPromptBytes`, so a long body is cut,
+and the focus cannot fetch the rest by id, whether or not the message was
+archived.
+
 ## Wire
 
 All additions are optional on the wire, so an older app decodes a new frame and
