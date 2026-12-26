@@ -204,11 +204,18 @@ fn relative_pattern(pattern: &str) -> bool {
     untrimmed_free(pattern) && !pattern.starts_with(['/', '~']) && plain_path(Path::new(pattern))
 }
 
-/// No surrounding whitespace and no control character: what is checked is
-/// what the CLI opens, whether or not it trims (` /etc/passwd` is relative
-/// here, absolute once trimmed).
+/// No surrounding whitespace and no control or invisible format character:
+/// what is checked is what the CLI opens, whether or not it trims
+/// (` /etc/passwd` is relative here, absolute once trimmed; JavaScript's
+/// `trim` also strips U+FEFF, which Rust's does not).
 fn untrimmed_free(path: &str) -> bool {
-    path == path.trim() && !path.chars().any(char::is_control)
+    path == path.trim() && !path.chars().any(hidden)
+}
+
+/// A control character or an invisible format character (byte order mark,
+/// zero-width space and joiners, direction marks, word joiner).
+fn hidden(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{feff}' | '\u{200b}'..='\u{200f}' | '\u{2060}')
 }
 
 /// No `..`, no brace or bracket (`{a,..}` and `[.][.]` can become `..`), and
@@ -220,6 +227,7 @@ fn plain_path(path: &Path) -> bool {
         Component::Normal(name) => name.to_str().is_some_and(|n| {
             // `.. ` is `..` to anything that trims.
             n == n.trim()
+                && !n.chars().any(hidden)
                 && !n.contains(['{', '}', '[', ']'])
                 && (matches!(n, "*" | "**") || !n.chars().all(|ch| matches!(ch, '.' | '?' | '*')))
         }),

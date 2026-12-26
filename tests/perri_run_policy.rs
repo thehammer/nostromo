@@ -704,6 +704,16 @@ const READS_OUTSIDE_WHAT_THE_RUN_MAY_READ: &[(&str, &str, Want)] = &[
     ("Glob", r#"{"pattern":"*","path":"<scratch>/.. "}"#, PNA),
     ("Glob", r#"{"pattern":"*","path":".. "}"#, PNA),
     ("Read", r#"{"file_path":"<scratch>/ ../x"}"#, PNA),
+    // JavaScript's trim strips a byte order mark; invisible characters are refused.
+    ("Read", r#"{"file_path":"\ufeff/etc/passwd"}"#, PNA),
+    ("Read", r#"{"file_path":"\ufeff~/.aws/credentials"}"#, PNA),
+    ("Read", r#"{"file_path":"wt/\u200b../x"}"#, PNA),
+    ("Glob", r#"{"pattern":"*","path":"\ufeff/etc"}"#, PNA),
+    (
+        "Glob",
+        r#"{"pattern":"*","path":"<scratch>/..\ufeff"}"#,
+        PNA,
+    ),
     ("Read", r#"{"file_path":"<home>/.aws/credentials"}"#, PNA),
     ("Read", r#"{"file_path":"~/.aws/credentials"}"#, PNA),
     ("Read", r#"{"file_path":"<home>/.ssh/id_rsa"}"#, PNA),
