@@ -187,6 +187,10 @@ const ANSWER_SLOW: &str = "echo \"$kind\" >> \"$REC/invocations\"\nexec sleep 10
 
 /// What the CLI prints for a framing step that proposes two tasks under
 /// [`GOAL`].
+///
+/// The framer schema wraps the assessment in `{"assessment": ...}` so that
+/// `oneOf` is never at the top level of the JSON Schema (the API rejects it
+/// there). The canned response must match that wrapper.
 fn decomposition() -> Value {
     let task = |suffix: &str, touches: &str| {
         json!({
@@ -204,8 +208,10 @@ fn decomposition() -> Value {
         })
     };
     json!({
-        "kind": "decompose",
-        "children": [task("fresh", "src/fresh.rs"), task("fresher", "src/fresher.rs")],
+        "assessment": {
+            "kind": "decompose",
+            "children": [task("fresh", "src/fresh.rs"), task("fresher", "src/fresher.rs")],
+        }
     })
 }
 
