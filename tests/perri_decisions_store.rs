@@ -2012,3 +2012,26 @@ fn dropping_records_on_load_logs_one_warning_with_counts_and_no_ids_or_text() {
         );
     }
 }
+
+// A quarantined `posting` record may have a POST behind it: a new proposal for
+// the same PR at the same head is refused as a duplicate (its unreadable id is
+// not echoed), and a dropped `open` record blocks nothing.
+#[test]
+fn a_quarantined_posting_record_blocks_a_new_proposal_for_its_pr_and_head() {
+    let dir = tempfile::tempdir().unwrap();
+    let _bad = file_with_invalid_records(dir.path());
+    let store = DecisionStore::open(dir.path(), HOST);
+    assert_eq!(store.quarantined_count(), 1);
+
+    assert_eq!(
+        propose_open(&store, 21),
+        Err(ProposeError::Duplicate(String::new())),
+        "PR 21 at this head is behind the quarantined record"
+    );
+    let other_head = store.propose(single(Recommendation::Approve, pr(REPO, 21, &head('b'))));
+    assert!(other_head.is_ok(), "another head is not covered");
+    assert!(
+        propose_open(&store, 22).is_ok(),
+        "a dropped open record blocks nothing"
+    );
+}

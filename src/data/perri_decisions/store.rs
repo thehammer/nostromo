@@ -28,10 +28,10 @@ use tokio::sync::{broadcast, mpsc::UnboundedSender, watch};
 
 use super::post::PostEvent;
 use super::{
-    answers_offered, auto_answer, is_valid_record, random_id, Answer, Answered, AnsweredBy,
-    AnsweredByKind, AutoSkip, BatchLabel, Confidence, DecisionKind, DecisionPr, DecisionState,
-    FindingCounts, NotPosted, PerriDecision, PerriDecisionWire, PostOutcome, PrResult,
-    Recommendation, ReviewDraft, StaleReason,
+    answers_offered, auto_answer, is_valid_record, random_id, valid_id, Answer, Answered,
+    AnsweredBy, AnsweredByKind, AutoSkip, BatchLabel, Confidence, DecisionKind, DecisionPr,
+    DecisionState, FindingCounts, NotPosted, PerriDecision, PerriDecisionWire, PostOutcome,
+    PrResult, Recommendation, ReviewDraft, StaleReason,
 };
 use crate::data::perri_queue::PrQueueItem;
 use crate::ipc::act::clock::ActClock;
@@ -433,6 +433,17 @@ impl DecisionStore {
                 }) {
                     return Err(Err(ProposeError::Duplicate(existing.id.clone())));
                 }
+                // A quarantined `posting` record may have a POST behind it.
+                if let Some(q) = self
+                    .quarantined
+                    .iter()
+                    .find(|q| quarantined_covers(q, &new.prs))
+                {
+                    let id = q.get("id").and_then(|v| v.as_str()).filter(|s| valid_id(s));
+                    return Err(Err(ProposeError::Duplicate(
+                        id.unwrap_or_default().to_string(),
+                    )));
+                }
                 if records.len() >= MAX_RECORDS && !records.iter().any(|d| d.state.is_ended()) {
                     return Err(Err(ProposeError::Full));
                 }
@@ -651,19 +662,17 @@ impl DecisionStore {
     }
 
     /// The engine could not tell whether a POST reached GitHub: the decision
-    /// stays `posting` (never re-offered blindly) with `reason` recorded until
-    /// a reconcile read ends it. From `posting` only.
-    pub fn hold_posting(&self, id: &str, reason: NotPosted) -> Result<(), TransitionError> {
+    /// stays `posting` (never re-offered blindly) with `outcome` (its reason
+    /// and the reviews already posted) recorded until a reconcile read ends
+    /// it. From `posting` only.
+    pub fn hold_posting(&self, id: &str, outcome: PostOutcome) -> Result<(), TransitionError> {
         self.apply(
             |records| {
                 let d = find(records, id)?;
                 if d.state != DecisionState::Posting {
                     return Err(Err(TransitionError::WrongState(d.state)));
                 }
-                d.outcome = Some(PostOutcome {
-                    reason: Some(reason),
-                    ..PostOutcome::default()
-                });
+                d.outcome = Some(outcome);
                 Ok(Ok(()))
             },
             || Err(TransitionError::SaveFailed),
@@ -802,6 +811,22 @@ fn end_on_github(d: &mut PerriDecision, host: &str, answer: Answer, now: DateTim
         grant_id: None,
     });
     d.ended_at = Some(now);
+}
+
+/// Does a quarantined record (raw JSON, read as far as it goes) cover one of
+/// `prs` at the same head?
+fn quarantined_covers(q: &serde_json::Value, prs: &[DecisionPr]) -> bool {
+    let Some(members) = q.get("prs").and_then(|v| v.as_array()) else {
+        return false;
+    };
+    members.iter().any(|m| {
+        let field = |k: &str| m.get(k).and_then(|v| v.as_str());
+        prs.iter().any(|p| {
+            m.get("number").and_then(|v| v.as_u64()) == Some(p.number)
+                && field("head_sha").is_some_and(|h| h.eq_ignore_ascii_case(&p.head_sha))
+                && field("repo").is_some_and(|r| r.eq_ignore_ascii_case(&p.repo))
+        })
+    })
 }
 
 /// Is this PR stale against the queue's actionable rows?

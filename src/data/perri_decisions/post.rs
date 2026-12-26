@@ -44,7 +44,8 @@ use super::digest::review_digest;
 use super::store::{AnswerResult, AutoAnswerResult, DecisionStore, Finish};
 use super::{
     review_for, short, Answer, AnsweredBy, AnsweredByKind, AutoSkip, DecisionKind, DecisionPr,
-    DecisionState, NotPosted, PerriDecision, PostedReview, PrResult, ReviewEvent, Side,
+    DecisionState, NotPosted, PerriDecision, PostOutcome, PostedReview, PrResult, ReviewEvent,
+    Side,
 };
 use crate::data::authored_prs::snapshot::valid_repo;
 
@@ -54,6 +55,10 @@ pub const USER_AGENT: &str = "nostromd perri-decisions";
 const MAX_REVIEW_PAGES: u32 = 3;
 /// Check-run pages read (100 each); more check runs than that is not green.
 const MAX_CHECK_PAGES: u64 = 5;
+/// How long before a decision's `created_at` an own review still counts: this
+/// Mac's clock and GitHub's may disagree by seconds, and missing a review is
+/// the side that posts twice.
+const CLOCK_MARGIN_SECS: i64 = 60;
 /// How long a stated `Retry-After` is obeyed at most.
 const MAX_LIMIT_WAIT: Duration = Duration::from_secs(15 * 60);
 /// A limit with no `Retry-After`: wait a minute (GitHub's own advice).
@@ -516,7 +521,14 @@ impl Api {
             .json(body)
             .send()
             .await
-            .map_err(|_| PostError::Uncertain)?;
+            .map_err(|e| {
+                if e.is_connect() {
+                    // No connection, so nothing was sent.
+                    No(NotPosted::GithubUnreachable)
+                } else {
+                    PostError::Uncertain
+                }
+            })?;
         let status = resp.status().as_u16();
         match status {
             200..=299 => {
@@ -631,18 +643,17 @@ fn review_state_of(event: ReviewEvent) -> Option<&'static str> {
 }
 
 /// The operator's own reviews on `head` submitted since `since`, in GitHub's
-/// (chronological) order. GitHub stamps `submitted_at` in whole seconds, so
-/// `since` is taken to the start of its second: a review posted within a
-/// second of the decision counts (erring toward "already on GitHub", the side
-/// that never posts twice).
+/// (chronological) order. `since` is this Mac's clock and `submitted_at`
+/// GitHub's (whole seconds), so a review up to [`CLOCK_MARGIN_SECS`] before
+/// `since` counts too (erring toward "already on GitHub", the side that never
+/// posts twice).
 fn own_reviews_on_head<'a>(
     reviews: &'a [RawReview],
     me: &'a str,
     head: &'a str,
     since: DateTime<Utc>,
 ) -> impl Iterator<Item = &'a RawReview> {
-    use chrono::Timelike;
-    let since = since.with_nanosecond(0).unwrap_or(since);
+    let since = since - chrono::Duration::seconds(CLOCK_MARGIN_SECS);
     reviews.iter().filter(move |r| {
         r.user
             .as_ref()
@@ -690,6 +701,17 @@ fn posted_review(
         .filter(|r| r.state == want)
         .last()
         .map(|r| r.id)
+}
+
+/// The review ids and digests of the members that posted, in order.
+fn posted_so_far(members: &[Member]) -> (Vec<u64>, Vec<String>) {
+    members
+        .iter()
+        .filter_map(|m| match m {
+            Member::Posted { review_id, digest } => Some((*review_id, digest.clone())),
+            _ => None,
+        })
+        .unzip()
 }
 
 /// Why the operator's login could not be used for an attempt.
@@ -939,7 +961,7 @@ impl Engine {
                 return;
             }
             if m == Member::Unresolved {
-                self.hold_until_read(&d.id).await;
+                self.hold_until_read(&d.id, &members).await;
                 return;
             }
             turned_off = m == Member::AutoRefused(AutoSkip::TurnedOff);
@@ -1055,15 +1077,19 @@ impl Engine {
     }
 
     /// A POST whose outcome GitHub would not show: keep the decision `posting`
-    /// with the reason, and reconcile it (the read just made counts as the
-    /// first, so the next waits `reconcile_retry`).
-    async fn hold_until_read(&self, id: &str) {
+    /// with the reason and the reviews `done` already posted (a batch's earlier
+    /// members), and reconcile it (the read just made counts as the first, so
+    /// the next waits `reconcile_retry`).
+    async fn hold_until_read(&self, id: &str, done: &[Member]) {
         tracing::info!(decision = %id, code = "github_unreachable", "perri decision: outcome unknown, still posting");
-        if self
-            .store
-            .hold_posting(id, NotPosted::GithubUnreachable)
-            .is_err()
-        {
+        let (review_ids, digests) = posted_so_far(done);
+        let held = PostOutcome {
+            reason: Some(NotPosted::GithubUnreachable),
+            review_ids,
+            posted_digests: digests,
+            per_pr: Vec::new(),
+        };
+        if self.store.hold_posting(id, held).is_err() {
             tracing::warn!(decision = %id, "perri decision: outcome not recorded");
         }
         self.retry_reconcile(id, 1).await;
@@ -1078,13 +1104,7 @@ impl Engine {
         members: Vec<Member>,
     ) {
         let per_pr = batch_per_pr(d, members.iter().map(Member::result));
-        let (review_ids, digests): (Vec<u64>, Vec<String>) = members
-            .iter()
-            .filter_map(|m| match m {
-                Member::Posted { review_id, digest } => Some((*review_id, digest.clone())),
-                _ => None,
-            })
-            .unzip();
+        let (review_ids, digests) = posted_so_far(&members);
         // The answer GitHub shows: the members' common one, else unknown.
         let mut answers = members.iter().filter_map(|m| match m {
             Member::OnGithub(a) => Some(*a),
@@ -1249,13 +1269,15 @@ impl Engine {
             return;
         }
         let per_pr = batch_per_pr(&d, std::iter::repeat(PrResult::OutcomeUnknown));
+        // A held decision keeps the reviews it knows were posted.
+        let held = d.outcome.unwrap_or_default();
         tracing::info!(decision = %d.id, code = "outcome_unknown", "perri decision: not posted");
         let _ = self.store.finish(
             id,
             Finish::NotPosted {
                 reason: NotPosted::OutcomeUnknown,
-                review_ids: Vec::new(),
-                digests: Vec::new(),
+                review_ids: held.review_ids,
+                digests: held.posted_digests,
                 per_pr,
             },
         );
@@ -1265,7 +1287,9 @@ impl Engine {
     /// decision was created, **in the state the posted event gives** (a
     /// COMMENTED thread reply proves nothing), means it was posted. None found
     /// while GitHub was readable: `outcome_unknown` (terminal, never
-    /// re-posted). A login that changed reads as unreadable.
+    /// re-posted), except for a decision held after a failed POST with nothing
+    /// posted, which is re-offered (`github_unreachable`) as the first read
+    /// would have. A login that changed reads as unreadable.
     async fn reconcile_once(&self, id: &str) -> Reconciled {
         let Some(d) = self.store.get(id) else {
             return Reconciled::Known;
@@ -1297,11 +1321,24 @@ impl Engine {
             }
         }
         let digest = review.as_ref().map(review_digest);
-        let review_ids: Vec<u64> = found.iter().flatten().copied().collect();
-        let digests: Vec<String> = match &digest {
+        let mut review_ids: Vec<u64> = found.iter().flatten().copied().collect();
+        let mut digests: Vec<String> = match &digest {
             Some(dg) => review_ids.iter().map(|_| dg.clone()).collect(),
             None => Vec::new(),
         };
+        // Held after a failed POST: what it already knew was posted stays.
+        let held = d
+            .outcome
+            .as_ref()
+            .filter(|o| o.reason == Some(NotPosted::GithubUnreachable));
+        if let Some(h) = held {
+            for (rid, dg) in h.review_ids.iter().zip(&h.posted_digests) {
+                if !review_ids.contains(rid) {
+                    review_ids.push(*rid);
+                    digests.push(dg.clone());
+                }
+            }
+        }
         let per_pr = batch_per_pr(
             &d,
             found.iter().map(|f| {
@@ -1312,7 +1349,15 @@ impl Engine {
                 }
             }),
         );
-        let how = if found.iter().all(Option::is_some) {
+        let how = if held.is_some() && review_ids.is_empty() {
+            tracing::info!(decision = %d.id, code = "github_unreachable", "perri decision: not posted");
+            Finish::NotPosted {
+                reason: NotPosted::GithubUnreachable,
+                review_ids,
+                digests,
+                per_pr: batch_per_pr(&d, std::iter::repeat(PrResult::GithubUnreachable)),
+            }
+        } else if found.iter().all(Option::is_some) {
             tracing::info!(decision = %d.id, "perri decision: reconciled as posted");
             Finish::Posted {
                 review_ids,

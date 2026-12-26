@@ -2790,6 +2790,103 @@ async fn a_posting_decision_left_unreadable_after_a_5xx_is_reconciled_in_the_bac
     rig.fake.verify();
 }
 
+// A decision held after a 5xx whose background read finds GitHub readable and
+// no review is re-offered, as the first read would have done (not ended
+// `outcome_unknown`).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_decision_with_no_review_once_github_is_readable_is_reoffered() {
+    let mut rig = Rig::new().await;
+    rig.engine = engine_with_retry(&rig, Duration::from_millis(150), 12);
+    let h = head('a');
+    rig.fake.add_pr(REPO, 7, &h, "alice");
+    rig.fake.script_posts(vec![PostReply::Status(502, vec![])]);
+    rig.fake
+        .edit(REPO, 7, |p| p.reviews_status_after_post = Some(500));
+    let d = rig.propose(approve(pr(7, &h)));
+
+    rig.engine.answer(&d.id, Answer::Approve, mac(MAC_NAME));
+    wait_until("the unreadable outcome is recorded", || {
+        let now = rig.get(&d.id);
+        now.state != DecisionState::Posting || reason(&now).is_some()
+    })
+    .await;
+    assert_eq!(rig.get(&d.id).state, DecisionState::Posting);
+
+    rig.fake
+        .edit(REPO, 7, |p| p.reviews_status_after_post = None);
+    wait_until("the background reconcile ends the hold", || {
+        rig.get(&d.id).state != DecisionState::Posting
+    })
+    .await;
+    let after = rig.get(&d.id);
+    assert_reoffered(&d, &after);
+    assert_eq!(reason(&after), Some(NotPosted::GithubUnreachable));
+    assert_eq!(rig.fake.posts().len(), 1);
+    rig.settle().await;
+    rig.fake.verify();
+}
+
+// A batch held at member 2 keeps member 1's posted review: when GitHub never
+// becomes readable it ends `outcome_unknown` with that review id and digest,
+// not with an empty list.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_batch_that_gives_up_keeps_the_reviews_it_already_posted() {
+    let mut rig = Rig::new().await;
+    rig.engine = engine_with_retry(&rig, Duration::from_millis(50), 3);
+    rig.fake.add_pr(REPO, 1, &head('a'), "dependabot[bot]");
+    rig.fake.add_pr(REPO, 2, &head('b'), "dependabot[bot]");
+    rig.fake
+        .script_posts(vec![PostReply::Created, PostReply::Status(502, vec![])]);
+    rig.fake
+        .edit(REPO, 2, |p| p.reviews_status_after_post = Some(500));
+    let d = rig.propose(batch(vec![pr(1, &head('a')), pr(2, &head('b'))]));
+
+    rig.engine.answer(&d.id, Answer::Approve, mac(MAC_NAME));
+    rig.settle().await;
+
+    let after = rig.get(&d.id);
+    assert_eq!(after.state, DecisionState::NotPosted);
+    let o = after.outcome.unwrap();
+    assert_eq!(o.reason, Some(NotPosted::OutcomeUnknown));
+    assert_eq!(
+        o.review_ids,
+        rig.fake.created(),
+        "member 1's review is kept"
+    );
+    assert_eq!(
+        o.posted_digests,
+        vec![review_digest(&PostedReview::bare_approval())]
+    );
+    assert_eq!(rig.fake.posts().len(), 2, "never re-posted");
+    rig.fake.verify();
+}
+
+// GitHub's clock and this Mac's may disagree: an own review stamped a few
+// seconds before the decision was created still ends it before any POST, and
+// still proves a lost post.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_own_review_stamped_seconds_before_the_decision_still_counts() {
+    let rig = Rig::new().await;
+    let h = head('a');
+    rig.fake.add_pr(REPO, 7, &h, "alice");
+    let d = rig.propose(approve(pr(7, &h)));
+    rig.fake.add_review(
+        REPO,
+        7,
+        ME,
+        &h,
+        d.created_at - chrono::Duration::seconds(5),
+        "APPROVED",
+    );
+    rig.engine.answer(&d.id, Answer::Approve, mac(MAC_NAME));
+    rig.settle().await;
+    assert!(rig.fake.posts().is_empty(), "no second approval");
+    let after = rig.get(&d.id);
+    assert_eq!(after.state, DecisionState::AnsweredOnGithub);
+    assert_eq!(after.answered.unwrap().answer, Answer::Approve);
+    rig.fake.verify();
+}
+
 // Merged: a 404 on the POST was re-offered as `github_unreachable`.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_404_on_the_post_is_github_refused_and_terminal() {
