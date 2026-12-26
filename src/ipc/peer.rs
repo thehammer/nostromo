@@ -1626,26 +1626,17 @@ pub fn outbound(trust: PeerTrust, msg: ServerMsg, tags: &SensitiveTags) -> Optio
 /// Slack rows carry message text and sender names, which only the verified Mac
 /// app is sent (like `slack_state`); another local process keeps the mail and
 /// calendar rows and the counts. Mail rows are not touched here.
-pub fn without_slack_rows(msg: ServerMsg) -> ServerMsg {
-    match msg {
-        ServerMsg::FredState {
-            mailbox,
-            calendar,
-            needs_you: Some(mut needs_you),
-            sources,
-        } => {
-            needs_you
-                .rows
-                .retain(|r| r.source != crate::data::fred_needs_you::FredSourceKind::Slack);
-            ServerMsg::FredState {
-                mailbox,
-                calendar,
-                needs_you: Some(needs_you),
-                sources,
-            }
-        }
-        other => other,
+pub fn without_slack_rows(mut msg: ServerMsg) -> ServerMsg {
+    if let ServerMsg::FredState {
+        needs_you: Some(needs_you),
+        ..
+    } = &mut msg
+    {
+        needs_you
+            .rows
+            .retain(|r| r.source != crate::data::fred_needs_you::FredSourceKind::Slack);
     }
+    msg
 }
 
 /// A focus list frame without `cwd` and `keep_running` (the operator's app's
@@ -2809,23 +2800,25 @@ mod tests {
             join_url: None,
             dimmed: false,
         };
-        let frame = || ServerMsg::FredState {
-            mailbox: Default::default(),
-            calendar: Default::default(),
-            needs_you: Some(NeedsYouSnapshot {
-                rows: vec![
-                    row("mail:1", FredSourceKind::Mail, NeedsYouKind::UnreadMail),
-                    row("slack:1", FredSourceKind::Slack, NeedsYouKind::SlackDm),
-                    row(
-                        "meeting:1",
-                        FredSourceKind::Calendar,
-                        NeedsYouKind::MeetingSoon,
-                    ),
-                ],
-                count: 3,
-                ..Default::default()
-            }),
-            sources: Vec::new(),
+        let frame = || {
+            ServerMsg::fred_state(
+                Default::default(),
+                Default::default(),
+                Some(NeedsYouSnapshot {
+                    rows: vec![
+                        row("mail:1", FredSourceKind::Mail, NeedsYouKind::UnreadMail),
+                        row("slack:1", FredSourceKind::Slack, NeedsYouKind::SlackDm),
+                        row(
+                            "meeting:1",
+                            FredSourceKind::Calendar,
+                            NeedsYouKind::MeetingSoon,
+                        ),
+                    ],
+                    count: 3,
+                    ..Default::default()
+                }),
+                Vec::new(),
+            )
         };
         let ids = |m: ServerMsg| -> Vec<String> {
             match m {
@@ -2892,12 +2885,7 @@ mod tests {
             ServerMsg::TeriState {
                 todos: Default::default(),
             },
-            ServerMsg::FredState {
-                mailbox: Default::default(),
-                calendar: Default::default(),
-                needs_you: None,
-                sources: Vec::new(),
-            },
+            ServerMsg::fred_state(Default::default(), Default::default(), None, Vec::new()),
             ServerMsg::WorkSourceStatus { status },
             ServerMsg::WorkSnapshot {
                 source: WorkSource::Todos,
