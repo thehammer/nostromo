@@ -8,6 +8,13 @@ struct ModelCatalogState: Equatable {
     /// The last probe failed; these are the families an earlier one saw.
     var stale: Bool
     var fetchedAt: String?
+    /// Versions newer than their family's default, in the order sent. Each `alias` is a full name.
+    var newer: [ModelFamilyWire] = []
+
+    /// The row, family or newer version, that asking for `alias` selects.
+    func row(for alias: String) -> ModelFamilyWire? {
+        (families + newer).first { $0.alias == alias }
+    }
 }
 
 /// Per-agent defaults and what each agent declares.
@@ -88,9 +95,9 @@ final class ModelStore: ObservableObject {
             states[state.tag] = state
             noteLastRequest(of: state, previous: previous)
 
-        case .modelCatalog(let families, let stale, let fetchedAt):
+        case .modelCatalog(let families, let stale, let fetchedAt, let newer):
             catalog = ModelCatalogState(families: families.sorted { $0.rank < $1.rank },
-                                        stale: stale, fetchedAt: fetchedAt)
+                                        stale: stale, fetchedAt: fetchedAt, newer: newer)
 
         case .modelDefaults(let defaults, let declared):
             self.defaults = ModelDefaultsState(defaults: defaults, declared: declared)

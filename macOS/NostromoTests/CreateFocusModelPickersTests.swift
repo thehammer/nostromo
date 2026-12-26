@@ -306,6 +306,114 @@ final class CreateFocusModelPickersTests: XCTestCase {
         XCTAssertEqual(pickers.choice, CreateFocusModelPickers.Choice(model: "sonnet", effort: "low"))
     }
 
+    // MARK: Pickers: versions newer than the family's default
+
+    private func version(_ name: String, _ display: String, rank: Int, efforts: [String]) -> ModelFamilyWire {
+        ModelFamilyWire(alias: name, displayName: display, resolved: name, efforts: efforts, rank: rank)
+    }
+
+    /// The `ingestCatalog` families plus Sonnet 5.6 (low and xhigh only) and Opus 5.6.
+    private func ingestNewerCatalog() {
+        store.ingest(.modelCatalog(families: [
+            family("opus", rank: 3, efforts: Self.allLevels),
+            family("haiku", rank: 1, efforts: []),
+            family("sonnet", rank: 2, efforts: ["low", "medium", "high"]),
+        ], stale: false, fetchedAt: nil, newer: [
+            version("claude-sonnet-5-6", "Sonnet 5.6", rank: 2, efforts: ["low", "xhigh"]),
+            version("claude-opus-5-6", "Opus 5.6", rank: 3, efforts: Self.allLevels),
+        ]))
+    }
+
+    /// The `sonnet` alias has moved up to 5.6, so nothing is newer any more.
+    private func ingestCaughtUpCatalog() {
+        store.ingest(.modelCatalog(families: [
+            ModelFamilyWire(alias: "sonnet", displayName: "Sonnet", resolved: "claude-sonnet-5-6",
+                            efforts: Self.allLevels, rank: 2),
+        ], stale: false, fetchedAt: nil))
+    }
+
+    private func makeNewerPickers(agent: String,
+                                  defaults: [String: AgentModelDefaultWire] = [:],
+                                  declared: [String: String] = [:]) -> CreateFocusModelPickers {
+        ingestNewerCatalog()
+        ingestDefaults(defaults: defaults, declared: declared)
+        let pickers = CreateFocusModelPickers(store: store)
+        pickers.agentChanged(to: agent)
+        return pickers
+    }
+
+    private func enabledEfforts(_ pickers: CreateFocusModelPickers) -> [String] {
+        (pickers.effortPopup.menu?.items ?? []).filter(\.isEnabled).map(\.title)
+    }
+
+    func testModelPickerListsEachNewerVersionDirectlyUnderItsFamily() {
+        let pickers = makeNewerPickers(agent: "zed")
+        XCTAssertEqual(pickers.modelTitles, [
+            "CLI default", "Haiku",
+            "Sonnet", "Sonnet 5.6 \u{2014} newer than the default",
+            "Opus", "Opus 5.6 \u{2014} newer than the default",
+        ])
+    }
+
+    func testPickingANewerVersionIsTheChoiceByItsFullNameAndOffersItsOwnEfforts() {
+        let pickers = makeNewerPickers(agent: "zed")
+        pickers.userPickModel("claude-sonnet-5-6")
+        XCTAssertEqual(pickers.selectedModel, "claude-sonnet-5-6")
+        XCTAssertEqual(pickers.choice, CreateFocusModelPickers.Choice(model: "claude-sonnet-5-6", effort: nil))
+        XCTAssertEqual(enabledEfforts(pickers), ["Default", "low", "xhigh"])
+    }
+
+    func testAnEffortTheNewerVersionLacksFallsBackToDefault() {
+        let pickers = makeNewerPickers(agent: "zed")
+        pickers.userPickModel("opus")
+        pickers.userPickEffort("high")   // the `sonnet` default takes high; 5.6 here does not
+        pickers.userPickModel("claude-sonnet-5-6")
+        XCTAssertNil(pickers.selectedEffort)
+        XCTAssertEqual(pickers.choice, CreateFocusModelPickers.Choice(model: "claude-sonnet-5-6", effort: nil))
+    }
+
+    func testAnAgentDefaultOnANewerVersionSelectsThatRow() {
+        let pickers = makeNewerPickers(
+            agent: "claudia",
+            defaults: ["claudia": AgentModelDefaultWire(model: "claude-sonnet-5-6", effort: "xhigh")])
+        XCTAssertEqual(pickers.selectedModel, "claude-sonnet-5-6")
+        XCTAssertEqual(pickers.selectedEffort, "xhigh")
+        XCTAssertEqual(pickers.modelTitles.first, "Agent default (Sonnet 5.6)")
+        XCTAssertNil(pickers.choice, "untouched")
+    }
+
+    func testADeclaredModelOnANewerVersionSelectsThatRow() {
+        let pickers = makeNewerPickers(agent: "cody", declared: ["cody": "claude-opus-5-6"])
+        XCTAssertEqual(pickers.selectedModel, "claude-opus-5-6")
+        XCTAssertEqual(pickers.modelTitles.first, "Agent default (Opus 5.6)")
+    }
+
+    func testAnEffortAloneRidesOnTheAgentsNewerVersion() {
+        let pickers = makeNewerPickers(agent: "cody", declared: ["cody": "claude-sonnet-5-6"])
+        pickers.userPickEffort("low")
+        XCTAssertEqual(pickers.choice, CreateFocusModelPickers.Choice(model: "claude-sonnet-5-6", effort: "low"))
+    }
+
+    func testOnceTheAliasMovesUpTheAgentsVersionSelectsTheFamilyRow() {
+        let pickers = makeNewerPickers(agent: "cody", declared: ["cody": "claude-sonnet-5-6"])
+        ingestCaughtUpCatalog()
+        waitUntil("the picker never moved to the family row (\(String(describing: pickers.selectedModel)))") {
+            pickers.selectedModel == "sonnet"
+        }
+        XCTAssertEqual(pickers.selectedModel, "sonnet")
+        XCTAssertEqual(pickers.modelTitles, ["Agent default (Sonnet)", "Sonnet"])
+    }
+
+    func testOnceTheAliasMovesUpAPickedVersionSelectsTheFamilyRow() {
+        let pickers = makeNewerPickers(agent: "zed")
+        pickers.userPickModel("claude-sonnet-5-6")
+        ingestCaughtUpCatalog()
+        waitUntil("the picker never moved to the family row (\(String(describing: pickers.selectedModel)))") {
+            pickers.selectedModel == "sonnet"
+        }
+        XCTAssertEqual(pickers.selectedModel, "sonnet")
+    }
+
     // MARK: Sheet
 
     private func makeSheet(onCreate: @escaping (Focus) -> Void) -> CreateFocusSheet {
@@ -534,6 +642,19 @@ final class ModelDefaultsViewTests: XCTestCase {
             ModelDefaultRow(agent: "cody", summary: "Sonnet", hasDefault: true),
             ModelDefaultRow(agent: "perri", summary: "Sonnet (agent's own)", hasDefault: false),
         ])
+    }
+
+    func testAModelOnANewerVersionIsNamedByItsVersion() {
+        var withNewer = catalog
+        withNewer.newer = [ModelFamilyWire(alias: "claude-sonnet-5-6", displayName: "Sonnet 5.6",
+                                           resolved: "claude-sonnet-5-6", efforts: ["high"], rank: 2)]
+        let defaults = ModelDefaultsState(
+            defaults: ["claudia": AgentModelDefaultWire(model: "claude-sonnet-5-6", effort: "high"),
+                       "cody": AgentModelDefaultWire(model: "claude-sonnet-5-6")],
+            declared: ["perri": "claude-sonnet-5-6"])
+
+        XCTAssertEqual(ModelDefaultsView.rows(defaults: defaults, catalog: withNewer).map(\.summary),
+                       ["Sonnet 5.6 \u{00B7} high", "Sonnet 5.6", "Sonnet 5.6 (agent's own)"])
     }
 
     func testADefaultBeatsTheDeclaredModelInItsRow() {

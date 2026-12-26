@@ -27,8 +27,9 @@ final class ModelPresentationTests: XCTestCase {
         RecordedModelWire(model: model, effort: effort, source: source)
     }
 
-    private func chip(_ s: SessionModelStateWire?, connected: Bool = true) -> ModelPresentation.Chip? {
-        ModelPresentation.chip(state: s, isConnected: connected)
+    private func chip(_ s: SessionModelStateWire?, connected: Bool = true,
+                      catalog: ModelCatalogState? = nil) -> ModelPresentation.Chip? {
+        ModelPresentation.chip(state: s, isConnected: connected, catalog: catalog)
     }
 
     private func family(_ alias: String, rank: Int, efforts: [String], resolved: String? = nil) -> ModelFamilyWire {
@@ -760,6 +761,143 @@ final class ModelPresentationTests: XCTestCase {
         let empty = ModelCatalogState(families: [], stale: false, fetchedAt: nil)
         XCTAssertEqual(ModelPresentation.effortRows(state: state(recorded: recorded("opus")), catalog: empty).map(\.value), standard)
         XCTAssertEqual(ModelPresentation.effortLevels, ["low", "medium", "high", "xhigh", "max"])
+    }
+
+    // MARK: - Versions newer than the family's default
+
+    private func version(_ name: String, _ display: String, rank: Int, efforts: [String]) -> ModelFamilyWire {
+        ModelFamilyWire(alias: name, displayName: display, resolved: name, efforts: efforts, rank: rank)
+    }
+
+    /// The standard catalogue plus Sonnet 5.6 and Opus 5.6, listed but not yet any alias's default.
+    private func newerCatalog(sonnetEfforts: [String] = ["low", "medium", "high", "xhigh", "max"]) -> ModelCatalogState {
+        var c = catalog()
+        c.newer = [version("claude-sonnet-5-6", "Sonnet 5.6", rank: 2, efforts: sonnetEfforts),
+                   version("claude-opus-5-6", "Opus 5.6", rank: 3, efforts: Self.allLevels)]
+        return c
+    }
+
+    /// The `sonnet` alias has moved up to 5.6, so nothing is newer any more.
+    private func caughtUpCatalog() -> ModelCatalogState {
+        ModelCatalogState(families: [family("sonnet", rank: 2, efforts: Self.allLevels, resolved: "claude-sonnet-5-6")],
+                          stale: false, fetchedAt: nil)
+    }
+
+    private func running(_ model: String, family: String = "sonnet") -> SessionModelStateWire {
+        state(recorded: recorded(model), reported: ReportedModelWire(model: model, family: family), running: true)
+    }
+
+    private func checked(_ s: SessionModelStateWire?, _ c: ModelCatalogState) -> [String] {
+        ModelPresentation.modelRows(state: s, catalog: c).filter(\.isCurrent).map(\.alias)
+    }
+
+    func testEachNewerVersionIsListedDirectlyUnderItsFamily() {
+        let rows = ModelPresentation.modelRows(state: state(recorded: recorded("sonnet")), catalog: newerCatalog())
+        XCTAssertEqual(rows.map(\.alias),
+                       ["haiku", "sonnet", "claude-sonnet-5-6", "opus", "claude-opus-5-6", "fable"])
+        XCTAssertEqual(rows.map(\.title), ["Haiku", "Sonnet", "Sonnet 5.6", "Opus", "Opus 5.6", "Fable"])
+        XCTAssertEqual(rows.filter { $0.secondary == "newer than the default" }.map(\.alias),
+                       ["claude-sonnet-5-6", "claude-opus-5-6"])
+    }
+
+    func testSeveralNewerVersionsOfAFamilyKeepTheOrderSent() {
+        var c = catalog()
+        c.newer = [version("claude-opus-5-9", "Opus 5.9", rank: 3, efforts: Self.allLevels),
+                   version("claude-opus-5-10", "Opus 5.10", rank: 3, efforts: Self.allLevels)]
+        let rows = ModelPresentation.modelRows(state: state(), catalog: c)
+        XCTAssertEqual(rows.map(\.alias), ["haiku", "sonnet", "opus", "claude-opus-5-9", "claude-opus-5-10", "fable"])
+    }
+
+    func testANewerVersionOfAFamilyTheCatalogueLacksIsNotListed() {
+        var c = catalog()
+        c.newer = [version("claude-zeta-2-0", "Zeta 2.0", rank: 100, efforts: [])]
+        let rows = ModelPresentation.modelRows(state: state(), catalog: c)
+        XCTAssertEqual(rows.map(\.alias), ["haiku", "sonnet", "opus", "fable"])
+    }
+
+    func testAFocusOnANewerVersionChecksThatRowAndNotTheFamilys() {
+        let cases: [(String, SessionModelStateWire)] = [
+            ("running on it", running("claude-sonnet-5-6")),
+            ("stopped, recorded on it", state(recorded: recorded("claude-sonnet-5-6"))),
+            ("running, not yet reported", state(recorded: recorded("claude-sonnet-5-6"), running: true)),
+            ("asked for the alias, reports the newer version",
+             state(recorded: recorded("sonnet"),
+                   reported: ReportedModelWire(model: "claude-sonnet-5-6", family: "sonnet"), running: true)),
+        ]
+        for (what, s) in cases {
+            XCTAssertEqual(checked(s, newerCatalog()), ["claude-sonnet-5-6"], what)
+            XCTAssertEqual(ModelPresentation.currentAlias(state: s, catalog: newerCatalog()), "claude-sonnet-5-6", what)
+        }
+    }
+
+    func testAFocusRunningTheDefaultChecksTheFamilyEvenWhenTheNewerVersionWasAskedFor() {
+        let s = state(recorded: recorded("claude-sonnet-5-6"),
+                      reported: ReportedModelWire(model: "claude-sonnet-5-5", family: "sonnet"), running: true)
+        XCTAssertEqual(checked(s, newerCatalog()), ["sonnet"])
+        XCTAssertEqual(ModelPresentation.currentAlias(state: s, catalog: newerCatalog()), "sonnet")
+    }
+
+    func testOnceTheAliasMovesUpToTheVersionTheFamilyRowIsChecked() {
+        for s in [running("claude-sonnet-5-6"), state(recorded: recorded("claude-sonnet-5-6"))] {
+            XCTAssertEqual(checked(s, caughtUpCatalog()), ["sonnet"])
+            XCTAssertEqual(ModelPresentation.currentAlias(state: s, catalog: caughtUpCatalog()), "sonnet")
+        }
+    }
+
+    func testANewerRowsAccessibilityLabelSaysItIsNewerAndWhetherItIsSelected() {
+        let rows = ModelPresentation.modelRows(state: running("claude-sonnet-5-6"), catalog: newerCatalog())
+        XCTAssertEqual(rows.first { $0.alias == "claude-sonnet-5-6" }?.accessibilityLabel,
+                       "Sonnet 5.6, newer than the default, selected")
+        XCTAssertEqual(rows.first { $0.alias == "claude-opus-5-6" }?.accessibilityLabel,
+                       "Opus 5.6, newer than the default")
+        XCTAssertEqual(rows.first { $0.alias == "sonnet" }?.accessibilityLabel, "Sonnet, claude-sonnet-5-5")
+    }
+
+    func testTheChipShowsTheFamilyNameForAFocusOnANewerVersion() {
+        XCTAssertEqual(chip(running("claude-sonnet-5-6"))?.title, "Sonnet")
+        XCTAssertEqual(chip(state(recorded: recorded("claude-sonnet-5-6")))?.title, "Sonnet")
+    }
+
+    func testEffortRowsForANewerVersionFollowItsOwnLevelsNotTheFamilys() throws {
+        // The `sonnet` default stops at high; this 5.6 offers low and xhigh only.
+        let c = newerCatalog(sonnetEfforts: ["low", "xhigh"])
+        let reportedOnly = state(reported: ReportedModelWire(model: "claude-sonnet-5-6", family: "sonnet"), running: true)
+        let aliasRunningIt = state(recorded: recorded("sonnet"),
+                                   reported: ReportedModelWire(model: "claude-sonnet-5-6", family: "sonnet"), running: true)
+        for s in [running("claude-sonnet-5-6"), state(recorded: recorded("claude-sonnet-5-6")), reportedOnly,
+                  aliasRunningIt] {
+            let rows = effortRows(s, c)
+            XCTAssertEqual(rows.map(\.value), ["default", "low", "medium", "high", "xhigh", "max"])
+            XCTAssertEqual(rows.map(\.isEnabled), [true, true, false, false, true, false])
+            XCTAssertEqual(try XCTUnwrap(rows.first { $0.value == "medium" }).tooltip,
+                           "Sonnet doesn't support medium effort")
+        }
+    }
+
+    func testANewerVersionWithNoEffortSupportDisablesEveryLevel() {
+        let rows = effortRows(running("claude-sonnet-5-6"), newerCatalog(sonnetEfforts: []))
+        XCTAssertEqual(rows.map(\.isEnabled), [true, false, false, false, false, false])
+        XCTAssertEqual(rows.last?.tooltip, "Sonnet doesn't support effort levels")
+    }
+
+    func testAPendingMoveBetweenVersionsOfAFamilyNamesBothVersions() {
+        let toNewer = state(recorded: recorded("sonnet"),
+                            reported: ReportedModelWire(model: "claude-sonnet-5-5", family: "sonnet"),
+                            pending: PendingModelWire(model: "claude-sonnet-5-6"), phase: .waiting, running: true)
+        XCTAssertEqual(chip(toNewer, catalog: newerCatalog())?.title, "Sonnet 5.5 \u{2192} Sonnet 5.6")
+
+        let back = state(recorded: recorded("claude-sonnet-5-6"),
+                         reported: ReportedModelWire(model: "claude-sonnet-5-6", family: "sonnet"),
+                         pending: PendingModelWire(model: "sonnet"), phase: .waiting, running: true)
+        XCTAssertEqual(chip(back, catalog: newerCatalog())?.title, "Sonnet 5.6 \u{2192} Sonnet")
+    }
+
+    func testAPendingEffortAloneOnANewerVersionIsNotAModelChange() {
+        let s = state(recorded: recorded("claude-sonnet-5-6"),
+                      reported: ReportedModelWire(model: "claude-sonnet-5-6", family: "sonnet"),
+                      pending: PendingModelWire(model: "claude-sonnet-5-6", effort: "high"),
+                      phase: .waiting, running: true)
+        XCTAssertEqual(chip(s, catalog: newerCatalog())?.title, "Sonnet \u{2192} high")
     }
 
     // MARK: - failureMessage(status:code:message:)
