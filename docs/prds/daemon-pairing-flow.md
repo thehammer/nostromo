@@ -1,3 +1,13 @@
+---
+node_id: daemon-pairing-flow
+title: "Pair a phone or iPad with Nostromo, and take it back"
+grain: goal
+status: done
+parent_id: null
+plan_docs: [".claude/plans/ios-test-target.md", ".claude/plans/wire-focus-label-summary.md", docs/plans/backplane-sequencing.md]
+created: 2026-11-23
+updated: 2026-11-24
+---
 # PRD: Pair a phone or iPad with Nostromo, and take it back
 
 **Author:** Ada

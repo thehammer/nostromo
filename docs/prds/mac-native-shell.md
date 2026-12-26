@@ -1,3 +1,12 @@
+---
+node_id: mac-native-shell
+title: "Mac-Native Shell (Window Frame + Embedded Claude)"
+grain: goal
+status: framing
+parent_id: null
+created: 2026-06-02
+updated: 2026-06-02
+---
 # PRD: Mac-Native Shell (Window Frame + Embedded Claude)
 
 **Status:** Stub (Archie-authored placeholder; Ada to write).

@@ -1,3 +1,12 @@
+---
+node_id: a2ui-adoption
+title: "Show composed pane content as A2UI: trust, state, and the first slice"
+grain: goal
+status: framing
+parent_id: null
+created: 2026-11-30
+updated: 2026-12-01
+---
 # Show composed pane content as A2UI: trust, state, and the first slice
 
 **Status:** agreed by the operator, 2026-11-30 (the four original
