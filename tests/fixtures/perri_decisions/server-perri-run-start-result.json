@@ -1,0 +1,64 @@
+{
+  "already_running": {
+    "request_id": "req-5",
+    "result": {
+      "code": "already_running",
+      "run_id": "run-100000000000000000"
+    },
+    "type": "perri_run_start_result"
+  },
+  "failed_claude_unavailable": {
+    "request_id": "req-5",
+    "result": {
+      "code": "failed",
+      "reason": "claude_unavailable"
+    },
+    "type": "perri_run_start_result"
+  },
+  "failed_github_unreachable": {
+    "request_id": "req-5",
+    "result": {
+      "code": "failed",
+      "reason": "github_unreachable"
+    },
+    "type": "perri_run_start_result"
+  },
+  "failed_perri_disabled": {
+    "request_id": "req-5",
+    "result": {
+      "code": "failed",
+      "reason": "perri_disabled"
+    },
+    "type": "perri_run_start_result"
+  },
+  "failed_perri_stopped": {
+    "request_id": "req-5",
+    "result": {
+      "code": "failed",
+      "reason": "perri_stopped"
+    },
+    "type": "perri_run_start_result"
+  },
+  "not_operator_app": {
+    "request_id": "req-5",
+    "result": {
+      "code": "not_operator_app"
+    },
+    "type": "perri_run_start_result"
+  },
+  "save_failed": {
+    "request_id": "req-5",
+    "result": {
+      "code": "save_failed"
+    },
+    "type": "perri_run_start_result"
+  },
+  "started": {
+    "request_id": "req-5",
+    "result": {
+      "code": "started",
+      "run_id": "run-100000000000000000"
+    },
+    "type": "perri_run_start_result"
+  }
+}

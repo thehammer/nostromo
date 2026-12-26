@@ -444,3 +444,25 @@ extension FocusGroupingTests {
         }
     }
 }
+
+// MARK: - Perri's run session is a built-in focus (PD2)
+//
+// The daemon runs Perri's queue review in a hidden `perri-run` session. It must never show up as
+// a Session row of its own, and a Queue approval row raised by it is named "Perri", like her focus.
+
+extension FocusGroupingTests {
+
+    func testPerriRunIsABuiltInFocusWhateverItsAgentNameSays() {
+        XCTAssertTrue(isBuiltInFocus(tag: "perri-run", agentName: "perri"))
+        XCTAssertTrue(isBuiltInFocus(tag: "perri-run", agentName: "cody"))
+        XCTAssertTrue(isBuiltInFocus(tag: " PERRI-RUN ", agentName: ""))
+        // Only the exact tag: a user focus named like it is still a Session.
+        XCTAssertFalse(isBuiltInFocus(tag: "perri-run-2", agentName: "cody"))
+    }
+
+    func testPerriRunIsNamedPerri() {
+        XCTAssertEqual(builtInFocusName(tag: "perri-run"), "Perri")
+        XCTAssertEqual(builtInFocusName(tag: " Perri-Run "), "Perri")
+        XCTAssertNil(builtInFocusName(tag: "perri-run-2"))
+    }
+}

@@ -103,6 +103,9 @@ pub fn picks_restrictions() -> SessionRestrictions {
             .collect(),
         max_budget_usd: Some(PICKS_MAX_BUDGET_USD),
         model: None,
+        prompts_to_broker: false,
+        agent_definition: None,
+        env: Vec::new(),
     }
 }
 
@@ -998,7 +1001,14 @@ impl RunTranscripts {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        if derived_name.contains(&self.token) {
+        // The derived name spells every non-alphanumeric character as `-`
+        // (`transcript_dir_for`), so the token is compared spelled the same way.
+        let spelled: String = self
+            .token
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        if derived_name.contains(&spelled) {
             let _ = std::fs::remove_dir_all(&self.derived);
         }
         let prefix: String = derived_name.chars().take(SWEEP_PREFIX_CHARS).collect();
@@ -1058,6 +1068,22 @@ impl ScratchDir {
             .map(Path::to_path_buf)
             .unwrap_or_else(std::env::temp_dir);
         let path = root.join(format!("{prefix}{}", uuid::Uuid::new_v4().simple()));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            builder.mode(0o700);
+        }
+        builder.create(&path)?;
+        Ok(Self(path))
+    }
+
+    /// `<root or $TMPDIR>/<name>`, mode 0700; fails if it already exists.
+    pub(crate) fn create_named(root: Option<&Path>, name: &str) -> std::io::Result<Self> {
+        let root = root
+            .map(Path::to_path_buf)
+            .unwrap_or_else(std::env::temp_dir);
+        let path = root.join(name);
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         {

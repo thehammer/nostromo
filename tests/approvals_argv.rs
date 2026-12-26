@@ -18,6 +18,9 @@ fn restrictions() -> SessionRestrictions {
         allowed_tools: vec!["Read".into()],
         max_budget_usd: Some(2.0),
         model: None,
+        prompts_to_broker: false,
+        agent_definition: None,
+        env: Vec::new(),
     }
 }
 

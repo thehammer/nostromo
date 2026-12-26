@@ -1790,6 +1790,9 @@ fn restrictions() -> SessionRestrictions {
         allowed_tools: vec!["mcp__nostromo__sample_tool".into()],
         max_budget_usd: Some(1.5),
         model: Some("sonnet".into()),
+        prompts_to_broker: false,
+        agent_definition: None,
+        env: Vec::new(),
     }
 }
 

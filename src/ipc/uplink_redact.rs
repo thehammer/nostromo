@@ -832,6 +832,9 @@ pub fn redact_for_uplink_metadata(
         // Perri's review decisions never leave this Mac on the uplink.
         | ServerMsg::PerriDecisions { .. }
         | ServerMsg::PerriDecisionAnswerResult { .. }
+        // Perri's headless run never leaves this Mac on the uplink.
+        | ServerMsg::PerriRunStartResult { .. }
+        | ServerMsg::PerriRunState { .. }
         | ServerMsg::FocusDevicePresence { .. }
         | ServerMsg::FocusDeviceGates { .. }
         | ServerMsg::DeviceSharingResult { .. }

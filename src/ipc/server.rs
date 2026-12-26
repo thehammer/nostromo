@@ -1579,6 +1579,10 @@ where
             if session_mgr.lock().unwrap().perri_decisions().is_some() {
                 features.push(super::protocol::FEATURE_PERRI_DECISIONS.to_string());
             }
+            // Perri's headless run, when this daemon holds it.
+            if session_mgr.lock().unwrap().perri_run().is_some() {
+                features.push(super::protocol::FEATURE_PERRI_RUN.to_string());
+            }
         }
     }
     // The verified operator app is told it may manage device sharing.
@@ -2693,6 +2697,7 @@ where
                             | ClientMsg::DeviceApprovalsSet { operator_nonce: sent, .. }
                             | ClientMsg::DeviceDecisionsSet { operator_nonce: sent, .. }
                             | ClientMsg::PerriDecisionAnswer { operator_nonce: sent, .. }
+                            | ClientMsg::PerriRunStart { operator_nonce: sent, .. }
                             | ClientMsg::DeviceSharingGet { operator_nonce: sent }
                             | ClientMsg::DeviceSharingSet { operator_nonce: sent, .. }
                             | ClientMsg::SessionSharingSet { operator_nonce: sent, .. }
@@ -2802,6 +2807,19 @@ where
                             &targeted_tx,
                         ) {
                             let _ = targeted_tx.send(reply);
+                            continue;
+                        }
+                        if let Some(reply) = perri_run_reply(
+                            &msg,
+                            trust,
+                            answer_check.clone(),
+                            &session_mgr,
+                            &conn_key,
+                            &targeted_tx,
+                        ) {
+                            if let Some(reply) = reply {
+                                let _ = targeted_tx.send(reply);
+                            }
                             continue;
                         }
                         if let Some(reply) = hub.sharing().and_then(|s| {
@@ -5856,6 +5874,9 @@ fn handle_client_msg(
         | ClientMsg::DeviceDecisionsGet { .. }
         | ClientMsg::PerriDecisionsGet { .. }
         | ClientMsg::PerriDecisionAnswer { .. }
+        | ClientMsg::PerriRunStart { .. }
+        | ClientMsg::PerriRunStop { .. }
+        | ClientMsg::PerriRunGet { .. }
         | ClientMsg::DeviceSharingGet { .. }
         | ClientMsg::DeviceSharingSet { .. }
         | ClientMsg::SessionSharingSet { .. }
@@ -6806,6 +6827,96 @@ fn perri_decisions_reply(
                 "perri decision answered by the operator app"
             );
             Some(reply(result))
+        }
+        _ => None,
+    }
+}
+
+/// The answer to `PerriRunStart` / `PerriRunStop` / `PerriRunGet`, or `None`
+/// for any other message (and for a network peer, which the normal refusal
+/// path handles). `Some(None)`: handled, and the answer is sent later (a start
+/// answers once its preflight is done, within about 5 s).
+///
+/// Only the verified operator app may start (with the connection's nonce: a
+/// run spends money) or stop (a tightening: no nonce) a run, or read it;
+/// anyone else is answered `not_operator_app` (start) or a `run: null` state.
+/// The operator app that asked follows the run from then on.
+fn perri_run_reply(
+    msg: &ClientMsg,
+    trust: PeerTrust,
+    answer_check: Option<Result<(), String>>,
+    session_mgr: &Arc<Mutex<SessionManager>>,
+    conn_key: &str,
+    tx: &mpsc::UnboundedSender<ServerMsg>,
+) -> Option<Option<ServerMsg>> {
+    use crate::perri_run::{RunFailure, StartResult, StartedBy};
+    if !matches!(
+        msg,
+        ClientMsg::PerriRunStart { .. }
+            | ClientMsg::PerriRunStop { .. }
+            | ClientMsg::PerriRunGet { .. }
+    ) || trust.is_network()
+    {
+        return None;
+    }
+    let operator = trust == PeerTrust::OperatorApp;
+    let runner = session_mgr.lock().unwrap().perri_run().filter(|_| operator);
+    let empty = |request_id: &str| ServerMsg::PerriRunState {
+        request_id: Some(request_id.to_owned()),
+        run: None,
+    };
+    match msg {
+        ClientMsg::PerriRunStart { request_id, .. } => {
+            let reply = |result| ServerMsg::PerriRunStartResult {
+                request_id: request_id.clone(),
+                result,
+            };
+            if !operator || !matches!(answer_check, Some(Ok(()))) {
+                warn!(
+                    ?trust,
+                    "a perri run start was refused: not the verified operator app"
+                );
+                return Some(Some(reply(StartResult::NotOperatorApp)));
+            }
+            let Some(runner) = runner else {
+                return Some(Some(reply(StartResult::Failed {
+                    reason: RunFailure::PerriDisabled,
+                })));
+            };
+            runner.follow(conn_key, tx);
+            let tx = tx.clone();
+            let request_id = request_id.clone();
+            tokio::spawn(async move {
+                let by = StartedBy::mac(runner.host_name());
+                let result: StartResult = runner.start(by).await.into();
+                info!(
+                    result = result.code(),
+                    "perri run start asked by the operator app"
+                );
+                let _ = tx.send(ServerMsg::PerriRunStartResult { request_id, result });
+            });
+            Some(None)
+        }
+        ClientMsg::PerriRunStop { request_id } => {
+            let Some(runner) = runner else {
+                if !operator {
+                    warn!(
+                        ?trust,
+                        "a perri run stop was refused: not the verified operator app"
+                    );
+                }
+                return Some(Some(empty(request_id)));
+            };
+            runner.follow(conn_key, tx);
+            runner.stop();
+            Some(Some(runner.frame(Some(request_id.clone()))))
+        }
+        ClientMsg::PerriRunGet { request_id } => {
+            let Some(runner) = runner else {
+                return Some(Some(empty(request_id)));
+            };
+            runner.follow(conn_key, tx);
+            Some(Some(runner.frame(Some(request_id.clone()))))
         }
         _ => None,
     }
@@ -8685,6 +8796,8 @@ pub(super) fn message_matches_topics(msg: &ServerMsg, topics: &[Topic]) -> bool 
         | ServerMsg::DeviceDecisionsState { .. }
         | ServerMsg::PerriDecisions { .. }
         | ServerMsg::PerriDecisionAnswerResult { .. }
+        | ServerMsg::PerriRunStartResult { .. }
+        | ServerMsg::PerriRunState { .. }
         | ServerMsg::PairOffer { .. }
         | ServerMsg::Paired { .. }
         | ServerMsg::PairRefused { .. }

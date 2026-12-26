@@ -324,6 +324,37 @@ fn engine_of(state: &McpSharedState) -> Option<std::sync::Arc<Engine>> {
         .perri_decisions()
 }
 
+/// Perri's headless run, when the daemon holds it.
+pub(crate) fn runner_of(
+    state: &McpSharedState,
+) -> Option<std::sync::Arc<crate::perri_run::PerriRunner>> {
+    state
+        .daemon
+        .as_ref()?
+        .session_mgr
+        .lock()
+        .unwrap()
+        .perri_run()
+}
+
+/// Handle `perri.run_queue` (the dispatch already refused every caller but
+/// the run session; checked again here).
+pub fn run_queue(state: &McpSharedState, pty_id: Option<&str>) -> Value {
+    if pty_id != Some(PERRI_RUN_TAG) {
+        return err(
+            "not_allowed",
+            "only Perri's run session may read the run's queue",
+        );
+    }
+    let Some(runner) = runner_of(state) else {
+        return err("not_supported", "Perri's runs are not on in this daemon");
+    };
+    match runner.run_queue() {
+        Some(queue) => queue,
+        None => err("no_run", "no run is active"),
+    }
+}
+
 fn read_failure(e: ApiError) -> Value {
     match e {
         ApiError::RateLimited => err(
@@ -360,6 +391,27 @@ pub async fn propose_decision(state: &McpSharedState, args: &Value, pty_id: Opti
             "not_supported",
             "Perri's decisions are not on in this daemon",
         );
+    };
+
+    // In a daemon that runs Perri's headless review, a proposal belongs to the
+    // active run and names only PRs of its snapshot.
+    let ticket = match runner_of(state) {
+        None => None,
+        Some(runner) => {
+            let prs: Vec<(&str, u64)> = p.prs.iter().map(|n| (n.repo.as_str(), n.number)).collect();
+            match runner.ticket(&prs) {
+                Ok(ticket) => Some((runner, ticket)),
+                Err(crate::perri_run::ProposeGate::NoRun) => {
+                    return err("no_run", "no run is active, so nothing was recorded")
+                }
+                Err(crate::perri_run::ProposeGate::NotInRun) => {
+                    return err(
+                        "not_in_run",
+                        "a PR is not in this run's list (perri.run_queue)",
+                    )
+                }
+            }
+        }
     };
 
     // 3. Each PR is an actionable row of the daemon's queue; the facts on the
@@ -439,14 +491,14 @@ pub async fn propose_decision(state: &McpSharedState, args: &Value, pty_id: Opti
         .collect();
 
     // 6. Duplicates are refused under the store's lock.
-    match engine.store().propose(NewDecision {
-        run_id: None,
+    let result = engine.store().propose(NewDecision {
+        run_id: ticket.as_ref().map(|(_, t)| t.run_id.clone()),
         kind: p.kind,
         prs,
         recommendation: p.recommendation,
         confidence: p.confidence,
         checks_incomplete: p.checks_incomplete,
-        denied_commands: 0,
+        denied_commands: ticket.as_ref().map_or(0, |(_, t)| t.denied_commands),
         draft_secret,
         counts: p.counts,
         reasoning: if reasoning_redacted {
@@ -457,7 +509,11 @@ pub async fn propose_decision(state: &McpSharedState, args: &Value, pty_id: Opti
         reasoning_redacted,
         draft: p.draft,
         batch_label: p.batch_label,
-    }) {
+    });
+    if let (Ok(_), Some((runner, ticket))) = (&result, &ticket) {
+        runner.proposed(ticket);
+    }
+    match result {
         Ok(d) => json!({
             "ok": true,
             "decision_id": d.id,

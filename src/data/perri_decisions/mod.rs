@@ -30,9 +30,9 @@ use crate::data::authored_prs::snapshot::valid_repo;
 use crate::data::authored_prs::verdicts::is_full_sha;
 use crate::data::perri_queue::CiState;
 
-/// The MCP `pty_id` of the hidden Perri run session (job 2 adds the session).
-/// The only caller `perri.propose_decision` accepts.
-pub const PERRI_RUN_TAG: &str = "perri-run";
+/// The MCP `pty_id` of the hidden Perri run session (it lives with the run,
+/// [`crate::perri_run`]). The only caller `perri.propose_decision` accepts.
+pub use crate::perri_run::PERRI_RUN_TAG;
 
 /// The longest reasoning kept, in characters, after `plain_text`.
 pub const MAX_REASONING: usize = 280;

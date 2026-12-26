@@ -216,7 +216,7 @@ public enum FocusLabel {
 /// shows. Matches the daemon's `is_builtin_focus` (`src/ipc/peer.rs`): the tag is a built-in tag, or the
 /// bare agent name (text after the last `:`, trimmed) is a built-in agent, both case-insensitive.
 public func isBuiltInFocus(tag: String, agentName: String) -> Bool {
-    let tags: Set<String> = ["fred", "teri", "huey", "huey-run", "teri-picks", "mother", "perri"]
+    let tags: Set<String> = ["fred", "teri", "huey", "huey-run", "teri-picks", "mother", "perri", "perri-run"]
     let agents: Set<String> = ["fred", "teri", "huey", "mother", "perri"]
     let bare = agentName.split(separator: ":", omittingEmptySubsequences: false).last
         .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines).lowercased() } ?? ""
@@ -227,6 +227,6 @@ public func isBuiltInFocus(tag: String, agentName: String) -> Bool {
 /// carries a label for it. Keyed by the built-in tags of `isBuiltInFocus`; `nil` for anything else.
 public func builtInFocusName(tag: String) -> String? {
     let names = ["fred": "Fred", "teri": "Teri", "teri-picks": "Teri", "huey": "Huey", "huey-run": "Huey",
-                 "mother": "Mother", "perri": "Perri"]
+                 "mother": "Mother", "perri": "Perri", "perri-run": "Perri"]
     return names[tag.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()]
 }

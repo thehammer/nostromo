@@ -30,6 +30,9 @@ fn restrictions() -> SessionRestrictions {
         ],
         max_budget_usd: Some(1.5),
         model: None,
+        prompts_to_broker: false,
+        agent_definition: None,
+        env: Vec::new(),
     }
 }
 
