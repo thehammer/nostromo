@@ -435,12 +435,31 @@ impl Api {
         if !valid_repo(repo) {
             return Err(ApiError::NotFound);
         }
+        let runs = self.check_runs(repo, head).await?;
+        let combined: RawCombined = serde_json::from_value(
+            self.get(&format!("/repos/{repo}/commits/{head}/status?per_page=100"))
+                .await?,
+        )
+        .map_err(|_| ApiError::Malformed)?;
+        if combined
+            .total_count
+            .is_some_and(|t| t > combined.statuses.len() as u64)
+        {
+            return Err(ApiError::Truncated);
+        }
+        let runs_green = runs.iter().all(|r| {
+            r.status.as_deref() == Some("completed") && r.conclusion.as_deref() == Some("success")
+        });
+        let statuses_green = combined.statuses.iter().all(|s| s.state == "success");
+        Ok((!runs.is_empty() || !combined.statuses.is_empty()) && runs_green && statuses_green)
+    }
+
+    /// Every check run on `head`, across pages. `Truncated` when GitHub counts
+    /// more runs than [`MAX_CHECK_PAGES`] pages hold, or more than it gave.
+    async fn check_runs(&self, repo: &str, head: &str) -> Result<Vec<RawCheckRun>, ApiError> {
         let cap = MAX_CHECK_PAGES * 100;
         let mut runs: Vec<RawCheckRun> = Vec::new();
-        for page in 1.. {
-            if page > MAX_CHECK_PAGES {
-                return Err(ApiError::Truncated);
-            }
+        for page in 1..=MAX_CHECK_PAGES {
             let batch: RawCheckRuns = serde_json::from_value(
                 self.get(&format!(
                     "/repos/{repo}/commits/{head}/check-runs?per_page=100&page={page}"
@@ -458,29 +477,15 @@ impl Api {
                 None => full,
             };
             if !more {
-                break;
+                return Ok(runs);
             }
             if !full {
                 // GitHub counts more runs than it gave: some went unread.
                 return Err(ApiError::Truncated);
             }
         }
-        let combined: RawCombined = serde_json::from_value(
-            self.get(&format!("/repos/{repo}/commits/{head}/status?per_page=100"))
-                .await?,
-        )
-        .map_err(|_| ApiError::Malformed)?;
-        if combined
-            .total_count
-            .is_some_and(|t| t > combined.statuses.len() as u64)
-        {
-            return Err(ApiError::Truncated);
-        }
-        let runs_green = runs.iter().all(|r| {
-            r.status.as_deref() == Some("completed") && r.conclusion.as_deref() == Some("success")
-        });
-        let statuses_green = combined.statuses.iter().all(|s| s.state == "success");
-        Ok((!runs.is_empty() || !combined.statuses.is_empty()) && runs_green && statuses_green)
+        // Every page was full and the list goes on.
+        Err(ApiError::Truncated)
     }
 
     /// `POST /repos/{repo}/pulls/{n}/reviews`: the review id, or why not. Only

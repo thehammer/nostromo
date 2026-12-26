@@ -2530,7 +2530,9 @@ async fn a_lost_batch_outcome_records_only_the_members_with_a_matching_own_revie
 // The only-a-reply case is a guard the merged engine passed.
 #[tokio::test(flavor = "multi_thread")]
 async fn answered_on_github_reports_the_latest_own_approval_or_changes_request_else_unknown() {
-    let cases: Vec<(&str, Vec<(&str, i64)>, Answer)> = vec![
+    /// What the case is, the own reviews (state, seconds after the decision), the answer.
+    type Case = (&'static str, Vec<(&'static str, i64)>, Answer);
+    let cases: Vec<Case> = vec![
         (
             "a thread reply, then an approval",
             vec![("COMMENTED", 1), ("APPROVED", 2)],
