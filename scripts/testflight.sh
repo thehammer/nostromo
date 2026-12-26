@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
-# Archive the iOS app, verify the archive, export it and (unless --no-upload) upload it to
-# TestFlight. The operator runs this on his Mac; CI never does. docs/testflight.md has the setup.
+# Archive the iOS app (or, with --platform tvos, the Apple TV app), verify the archive, export it and
+# (unless --no-upload) upload it to TestFlight. The operator runs this on his Mac; CI never does. docs/testflight.md has the setup.
 #
-#   scripts/testflight.sh [--no-upload] [--allow-branch] [--dry-run]
+#   scripts/testflight.sh [--platform ios|tvos] [--no-upload] [--allow-branch] [--dry-run]
 #   scripts/testflight.sh --check [--allow-branch]   say whether a release can go now; runs no archive, export or upload
 #   scripts/testflight.sh --since-last   how many iOS/Shared commits on origin/main came after the last upload
 #   scripts/testflight.sh build-number   print the build number for HEAD and stop
-#   (make testflight-check and make testflight wrap the first two forms)
+#   (make testflight-check and make testflight wrap the first two forms; the -tv
+#   targets are the same for --platform tvos)
 #
+#   --platform      ios (default: iPhone and iPad) or tvos (Apple TV); applies to --check and --since-last too
 #   --no-upload     stop after the export and its checks; nothing is sent to Apple
 #   --allow-branch  allow a HEAD that is not origin/main (the tree must still be clean)
 #   --dry-run       print what would happen; run no archive, export or upload
@@ -22,6 +24,7 @@
 #   NOSTROMO_DIST_IDENTITY   the certificate's name, e.g. "Apple Distribution: Your Name (TEAMID)"
 #   NOSTROMO_PROFILE_APP     the App Store profile's name for the app (com.hammer.nostromo.ios)
 #   NOSTROMO_PROFILE_NSE     the App Store profile's name for the notification extension
+#   NOSTROMO_PROFILE_TV      --platform tvos only, instead of the two above: the tvOS App Store profile's name
 # Uploading
 # sends that .ipa with `xcrun altool --upload-app` (iTMSTransporter if this Xcode's altool cannot upload),
 # authenticating with an App Store Connect API key from the environment:
@@ -30,10 +33,10 @@
 # This script reads the key file's PATH only. It never reads, prints or logs the key, the key id or the
 # issuer id. Tracing stays off throughout: there is no tracing flag in this file, and it turns it off.
 # After a successful upload it records the commit, build number, marketing version and time (no
-# credential, no path) in ~/.nostromo/testflight/last-upload.json.
+# credential, no path), per platform, in ~/.nostromo/testflight/last-upload.json.
 #
 # Tests inject NOSTROMO_COMMIT_COUNT (the build number), NOSTROMO_REPO (the git checkout),
-# NOSTROMO_TESTFLIGHT_OUT (where the archive and export go) and NOSTROMO_TESTFLIGHT_MIN_FREE_GB
+# NOSTROMO_TESTFLIGHT_OUT (where the archive and export go; iOS/build/testflight, -tv for tvOS) and NOSTROMO_TESTFLIGHT_MIN_FREE_GB
 # (the free-disk floor of --check, default 10).
 
 set +x
@@ -41,7 +44,6 @@ set -u
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="${NOSTROMO_REPO:-$(cd "$HERE/.." && pwd)}"
-OUT="${NOSTROMO_TESTFLIGHT_OUT:-$REPO/iOS/build/testflight}"
 CHECK=(python3 -I "$HERE/ios_archive_check.py")
 RECORD="${HOME:-/nonexistent}/.nostromo/testflight/last-upload.json"
 MIN_FREE_GB="${NOSTROMO_TESTFLIGHT_MIN_FREE_GB:-10}"
@@ -119,7 +121,7 @@ run_check() {
     bad "key file not checked: ASC_KEY_ID and ASC_KEY_PATH are both needed"
   fi
 
-  for n in NOSTROMO_DIST_IDENTITY NOSTROMO_PROFILE_APP NOSTROMO_PROFILE_NSE; do
+  for n in NOSTROMO_DIST_IDENTITY "${profile_vars[@]}"; do
     if [ -n "${!n:-}" ]; then ok "$n is set"; else bad "$n is not set (see $DOCS)"; fi
   done
   if [ -n "${NOSTROMO_DIST_IDENTITY:-}" ]; then
@@ -129,15 +131,29 @@ run_check() {
       bad "no valid code-signing identity named as NOSTROMO_DIST_IDENTITY in the keychain (security find-identity -v -p codesigning)"
     fi
   fi
-  for n in NOSTROMO_PROFILE_APP NOSTROMO_PROFILE_NSE; do
+  # A tvOS profile must also be for tvOS and this bundle id: the iOS app's profile shares the id.
+  local profile_args=() kind=""
+  if [ "$platform" = tvos ]; then
+    profile_args=(--tvos "$HERE/ExportOptions.plist")
+    kind=" for the tvOS app"
+  fi
+  for n in "${profile_vars[@]}"; do
     if [ -n "${!n:-}" ]; then
-      if "${CHECK[@]}" profile-installed "${!n}" >/dev/null 2>&1; then
-        ok "$n: that provisioning profile is installed and not expired"
+      if "${CHECK[@]}" profile-installed "${!n}" ${profile_args[@]+"${profile_args[@]}"} >/dev/null 2>&1; then
+        ok "$n: that provisioning profile is installed and not expired$kind"
       else
-        bad "$n: no installed, unexpired provisioning profile has that name (double-click the downloaded .mobileprovision)"
+        bad "$n: no installed, unexpired provisioning profile$kind has that name (double-click the downloaded .mobileprovision)"
       fi
     fi
   done
+
+  if [ "$platform" = tvos ]; then
+    if xcodebuild -showsdks 2>/dev/null | grep -q -e '-sdk appletvos'; then
+      ok "the tvOS SDK is installed"
+    else
+      bad "xcodebuild -showsdks lists no appletvos SDK: add the tvOS platform in Xcode (Settings, Components)"
+    fi
+  fi
 
   if tool="$(upload_tool)"; then
     ok "upload tool: $tool"
@@ -158,21 +174,25 @@ run_check() {
 # --since-last: read-only, no network. Always succeeds.
 run_since_last() {
   local rec commit build version when n
-  if ! rec="$("${CHECK[@]}" record-read "$RECORD" 2>/dev/null)"; then
-    echo "no upload recorded yet (nothing at ~/.nostromo/testflight/last-upload.json): the first release has no baseline"
+  if ! rec="$("${CHECK[@]}" record-read "$RECORD" "$platform" 2>/dev/null)"; then
+    if [ "$platform" = tvos ]; then
+      echo "no tvOS upload recorded yet (none in ~/.nostromo/testflight/last-upload.json): the first tvOS release has no baseline"
+    else
+      echo "no upload recorded yet (nothing at ~/.nostromo/testflight/last-upload.json): the first release has no baseline"
+    fi
     return 0
   fi
   commit="$(sed -n 's/^commit=//p' <<<"$rec")" build="$(sed -n 's/^build=//p' <<<"$rec")"
   version="$(sed -n 's/^version=//p' <<<"$rec")" when="$(sed -n 's/^time=//p' <<<"$rec")"
-  echo "last upload: build $build, version $version, commit ${commit:0:12}, $when"
+  echo "last ${label}upload: build $build, version $version, commit ${commit:0:12}, $when"
   if ! git -C "$REPO" rev-parse --verify --quiet "${commit}^{commit}" >/dev/null 2>&1 \
      || ! git -C "$REPO" rev-parse --verify --quiet origin/main >/dev/null 2>&1; then
     echo "cannot compare: that commit or origin/main is not in this checkout (git fetch, then try again)"
     return 0
   fi
-  n="$(git -C "$REPO" rev-list --count "$commit..origin/main" -- iOS Shared 2>/dev/null)"
-  echo "$n commit(s) on origin/main since then touched iOS/ or Shared/ (the paths the iOS app is built from; as of the last fetch)"
-  git -C "$REPO" log --format='  %h %s' -n 10 "$commit..origin/main" -- iOS Shared 2>/dev/null
+  n="$(git -C "$REPO" rev-list --count "$commit..origin/main" -- "${source_paths[@]}" 2>/dev/null)"
+  echo "$n commit(s) on origin/main since then touched $source_names (the paths the $app_name is built from; as of the last fetch)"
+  git -C "$REPO" log --format='  %h %s' -n 10 "$commit..origin/main" -- "${source_paths[@]}" 2>/dev/null
   return 0
 }
 
@@ -181,17 +201,44 @@ if [ "${1:-}" = "build-number" ]; then
   exit 0
 fi
 
-upload=1 allow_branch=0 dry=0 check=0 since_last=0
-for arg in "$@"; do
-  case "$arg" in
+upload=1 allow_branch=0 dry=0 check=0 since_last=0 platform=ios
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --platform)
+      case "${2:-}" in
+        ios | tvos) platform="$2" ;;
+        *) die "--platform takes ios or tvos" ;;
+      esac
+      shift
+      ;;
     --no-upload) upload=0 ;;
     --allow-branch) allow_branch=1 ;;
     --dry-run) dry=1 ;;
     --check) check=1 ;;
     --since-last) since_last=1 ;;
-    *) die "unknown argument: $arg (see the header of scripts/testflight.sh)" ;;
+    *) die "unknown argument: $1 (see the header of scripts/testflight.sh)" ;;
   esac
+  shift
 done
+
+# What differs between the two apps. Each entry of `targets` is <Xcode target>:<variable naming its profile>.
+if [ "$platform" = tvos ]; then
+  label="tvOS " app_name="tvOS app" out_name=testflight-tv
+  scheme=NostromoTV destination='generic/platform=tvOS' upload_type=appletvos
+  targets=(NostromoTV:NOSTROMO_PROFILE_TV)
+  source_paths=(iOS/NostromoTV iOS/Nostromo.xcodeproj iOS/Version.xcconfig Shared)
+  source_names="iOS/NostromoTV, the Xcode project, iOS/Version.xcconfig or Shared/"
+  check_flags=(--tvos)
+else
+  label="" app_name="iOS app" out_name=testflight
+  scheme=Nostromo destination='generic/platform=iOS' upload_type=ios
+  targets=(Nostromo:NOSTROMO_PROFILE_APP NostromoNotificationService:NOSTROMO_PROFILE_NSE)
+  source_paths=(iOS Shared)
+  source_names="iOS/ or Shared/"
+  check_flags=()
+fi
+profile_vars=("${targets[@]#*:}")
+OUT="${NOSTROMO_TESTFLIGHT_OUT:-$REPO/iOS/build/$out_name}"
 
 if [ "$since_last" = 1 ]; then
   run_since_last
@@ -220,25 +267,30 @@ if [ "$upload" = 1 ]; then
 fi
 
 if [ "$dry" = 0 ]; then
-  : "${NOSTROMO_DIST_IDENTITY:?NOSTROMO_DIST_IDENTITY is not set (see docs/testflight.md)}"
-  : "${NOSTROMO_PROFILE_APP:?NOSTROMO_PROFILE_APP is not set (see docs/testflight.md)}"
-  : "${NOSTROMO_PROFILE_NSE:?NOSTROMO_PROFILE_NSE is not set (see docs/testflight.md)}"
+  for name in NOSTROMO_DIST_IDENTITY "${profile_vars[@]}"; do
+    [ -n "${!name:-}" ] || die "$name is not set (see $DOCS)"
+  done
 fi
 
 build="$(build_number)" || exit 1
-archive="$OUT/Nostromo.xcarchive"
+archive="$OUT/$scheme.xcarchive"
 export_dir="$OUT/export"
 project="$REPO/iOS/Nostromo.xcodeproj"
 
 # Each target picks its own profile: the specifier expands NOSTROMO_PROFILE_FOR_<target name> (set just below).
 team_id="$(python3 -I -c 'import plistlib,sys; print(plistlib.load(open(sys.argv[1], "rb")).get("teamID", ""))' "$HERE/ExportOptions.plist" 2>/dev/null)"
 [ -n "$team_id" ] || die "cannot read the team id from scripts/ExportOptions.plist"
-archive_cmd=(xcodebuild archive -project "$project" -scheme Nostromo -configuration Release
-  -destination 'generic/platform=iOS' -archivePath "$archive"
-  "CURRENT_PROJECT_VERSION=$build" CODE_SIGN_STYLE=Manual "CODE_SIGN_IDENTITY=${NOSTROMO_DIST_IDENTITY:-}"
-  "DEVELOPMENT_TEAM=$team_id" 'PROVISIONING_PROFILE_SPECIFIER=$(NOSTROMO_PROFILE_FOR_$(TARGET_NAME))'
-  "NOSTROMO_PROFILE_FOR_Nostromo=${NOSTROMO_PROFILE_APP:-}"
-  "NOSTROMO_PROFILE_FOR_NostromoNotificationService=${NOSTROMO_PROFILE_NSE:-}")
+# A signing variable as it goes on the xcodebuild line. A tvOS dry run shows its name, never its value.
+signing_value() {
+  if [ "$dry" = 1 ] && [ "$platform" = tvos ]; then echo "\$$1"; else echo "${!1:-}"; fi
+}
+archive_cmd=(xcodebuild archive -project "$project" -scheme "$scheme" -configuration Release
+  -destination "$destination" -archivePath "$archive"
+  "CURRENT_PROJECT_VERSION=$build" CODE_SIGN_STYLE=Manual "CODE_SIGN_IDENTITY=$(signing_value NOSTROMO_DIST_IDENTITY)"
+  "DEVELOPMENT_TEAM=$team_id" 'PROVISIONING_PROFILE_SPECIFIER=$(NOSTROMO_PROFILE_FOR_$(TARGET_NAME))')
+for target in "${targets[@]}"; do
+  archive_cmd+=("NOSTROMO_PROFILE_FOR_${target%%:*}=$(signing_value "${target#*:}")")
+done
 export_cmd=(xcodebuild -exportArchive -archivePath "$archive" -exportPath "$export_dir"
   -exportOptionsPlist "$OUT/ExportOptions.export.plist")
 
@@ -247,11 +299,21 @@ if [ "$dry" = 1 ]; then
   echo "commit:       $head_sha"
   echo "build number: $build"
   echo "1. ${archive_cmd[*]}"
-  echo "2. verify the archive: clean commit, matching versions, privacy manifests, encryption declaration"
-  echo "3. ${export_cmd[*]} (manual signing: the certificate and profiles named in NOSTROMO_DIST_IDENTITY, NOSTROMO_PROFILE_APP, NOSTROMO_PROFILE_NSE)"
-  echo "4. check aps-environment = production in the exported app"
+  signing_names="NOSTROMO_DIST_IDENTITY$(printf ', %s' "${profile_vars[@]}")"
+  if [ "$platform" = tvos ]; then
+    verify="build number, encryption declaration"
+    after_export="check the exported .ipa holds the app"
+    altool_type=" -t $upload_type"
+  else
+    verify="clean commit, matching versions, privacy manifests, encryption declaration"
+    after_export="check aps-environment = production in the exported app"
+    altool_type=""
+  fi
+  echo "2. verify the archive: $verify"
+  echo "3. ${export_cmd[*]} (manual signing: the certificate and profiles named in $signing_names)"
+  echo "4. $after_export"
   if [ "$upload" = 1 ]; then
-    echo "5. upload the exported .ipa with xcrun altool --upload-app (xcrun iTMSTransporter if this Xcode's altool cannot upload), authenticating with the App Store Connect API key from the environment; then record the upload in ~/.nostromo/testflight/last-upload.json"
+    echo "5. upload the exported .ipa with xcrun altool --upload-app$altool_type (xcrun iTMSTransporter if this Xcode's altool cannot upload), authenticating with the App Store Connect API key from the environment; then record the upload in ~/.nostromo/testflight/last-upload.json"
   else
     echo "5. no upload (--no-upload)"
   fi
@@ -269,9 +331,13 @@ mkdir -p "$OUT" || die "cannot create the output directory"
 
 "${archive_cmd[@]}" || die "the archive failed"
 
-"${CHECK[@]}" archive "$archive" --commit "$head_sha" --build "$build" || die "the archive failed verification; nothing was exported"
+# The TV target stamps no build commit: the clean-tree and HEAD guards above are what vouch for it.
+if [ "$platform" = tvos ]; then commit_check=(); else commit_check=(--commit "$head_sha"); fi
+"${CHECK[@]}" archive "$archive" ${check_flags[@]+"${check_flags[@]}"} ${commit_check[@]+"${commit_check[@]}"} --build "$build" || die "the archive failed verification; nothing was exported"
 
-"${CHECK[@]}" export-options "$HERE/ExportOptions.plist" "$OUT/ExportOptions.export.plist" export "$NOSTROMO_DIST_IDENTITY" "$NOSTROMO_PROFILE_APP" "$NOSTROMO_PROFILE_NSE" || die "cannot write the export options"
+profile_names=()
+for name in "${profile_vars[@]}"; do profile_names+=("${!name}"); done
+"${CHECK[@]}" export-options "$HERE/ExportOptions.plist" "$OUT/ExportOptions.export.plist" export "$NOSTROMO_DIST_IDENTITY" "${profile_names[@]}" || die "cannot write the export options"
 "${export_cmd[@]}" || die "the export failed"
 
 ipa="$(find "$export_dir" -maxdepth 1 -name '*.ipa' | head -n 1)"
@@ -281,13 +347,17 @@ mkdir -p "$unpacked"
 unzip -q "$ipa" -d "$unpacked" || die "cannot unpack the exported .ipa"
 app="$(find "$unpacked/Payload" -maxdepth 1 -name '*.app' | head -n 1)"
 [ -n "$app" ] || die "the exported .ipa holds no .app"
-codesign -d --entitlements :- "$app" 2>/dev/null | "${CHECK[@]}" entitlement || die "the exported app is not signed for the production push environment and the shared app group"
-# Re-check after the export that both bundles carry their entitlements (the extension too).
-appex="$(find "$app/PlugIns" -maxdepth 1 -name '*.appex' 2>/dev/null | head -n 1)"
-[ -n "$appex" ] || die "the exported app holds no notification extension"
-codesign -d --entitlements :- "$appex" 2>/dev/null | "${CHECK[@]}" entitlement --no-push || die "the exported notification extension lacks the shared app group entitlement"
+# The TV app has no push, app group or extension, so there is no entitlement to look for.
+if [ "$platform" = ios ]; then
+  codesign -d --entitlements :- "$app" 2>/dev/null | "${CHECK[@]}" entitlement || die "the exported app is not signed for the production push environment and the shared app group"
+  # Re-check after the export that both bundles carry their entitlements (the extension too).
+  appex="$(find "$app/PlugIns" -maxdepth 1 -name '*.appex' 2>/dev/null | head -n 1)"
+  [ -n "$appex" ] || die "the exported app holds no notification extension"
+  codesign -d --entitlements :- "$appex" 2>/dev/null | "${CHECK[@]}" entitlement --no-push || die "the exported notification extension lacks the shared app group entitlement"
+fi
 
-summary="$("${CHECK[@]}" summary "$archive")" || exit 1
+summary="$("${CHECK[@]}" summary "$archive" ${check_flags[@]+"${check_flags[@]}"})" || exit 1
+if [ "$platform" = tvos ]; then summary="$summary"$'\n'"commit=${head_sha:0:12}"; fi
 
 if [ "$upload" = 1 ]; then
   # altool finds the key as AuthKey_<key id>.p8 in API_PRIVATE_KEYS_DIR: set for that one command only.
@@ -296,7 +366,7 @@ if [ "$upload" = 1 ]; then
   keys_dir="$(dirname "$ASC_KEY_PATH")"
   fail="the upload failed; the output is in $OUT/upload.log (not printed here: it can echo credentials)"
   if [ "$tool" = altool ]; then
-    API_PRIVATE_KEYS_DIR="$keys_dir" xcrun altool --upload-app -f "$ipa" -t ios \
+    API_PRIVATE_KEYS_DIR="$keys_dir" xcrun altool --upload-app -f "$ipa" -t "$upload_type" \
       --apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER_ID" >"$OUT/upload.log" 2>&1 || die "$fail"
   else
     API_PRIVATE_KEYS_DIR="$keys_dir" xcrun iTMSTransporter -m upload -assetFile "$ipa" \
@@ -304,7 +374,7 @@ if [ "$upload" = 1 ]; then
   fi
   result="uploaded"
   marketing="$(sed -n 's/^version=//p' <<<"$summary")"
-  "${CHECK[@]}" record "$RECORD" "$head_sha" "$build" "$marketing" \
+  "${CHECK[@]}" record "$RECORD" "$head_sha" "$build" "$marketing" "$platform" \
     || echo "testflight: the upload succeeded but the upload record could not be written (--since-last will not see it)" >&2
 else
   result="exported only (--no-upload): $ipa"
