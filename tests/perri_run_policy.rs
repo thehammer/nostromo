@@ -383,6 +383,10 @@ const GIT_DENIED: &[(&str, Want)] = &[
     // A `--` that is a flag's value does not end the flags.
     ("gh pr list --search -- --repo evil.example/o/r", CNA),
     ("gh pr list -S -- -R evil.example/o/r", CNA),
+    // A `}` argument is an argument: dropping it would shift `--repo` into
+    // `--search`'s value.
+    ("gh pr list --search '}' --repo evil.example/o/r", CNA),
+    ("gh pr list -S '}' -R evil.example/o/r", CNA),
     // A glob in a gh or git argument could become another host or path.
     ("gh pr view 1 --repo o/r*", CNA),
     ("gh pr view https://github.com/o/r/pull/1?", CNA),
@@ -512,6 +516,7 @@ const ALLOWED: &[(&str, Want)] = &[
     ("cd <scratch>/wt", ALLOW),
     ("cd ./wt/pr1 && git log -1", ALLOW),
     ("cd .", ALLOW),
+    ("{ gh pr view 1; gh pr diff 1; }", ALLOW),
     ("gh pr view 1 -R o/r", ALLOW),
     ("gh pr view 1 --repo=o/r --json title", ALLOW),
     ("gh pr view https://github.com/o/r/pull/1", ALLOW),

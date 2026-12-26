@@ -185,9 +185,8 @@ fn command_allowed(raw: &str, cmd: &SimpleCommand, scratch: &Path) -> bool {
         if w.dynamic || not_plain(raw, w) {
             return false;
         }
-        if w.text == "}" {
-            continue;
-        }
+        // A `}` here is an argument (the shell closes a group only in a
+        // command's position, the one-word case above), so it is kept.
         if has_glob(raw, w) {
             globbed.push(w.text.as_str());
         }
