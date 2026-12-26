@@ -6445,6 +6445,25 @@ pub enum UplinkSecurity {
 }
 
 impl ServerMsg {
+    /// Build a new [`ServerMsg::FredState`] frame.
+    ///
+    /// Code that changes an existing frame must edit it in place and not rebuild
+    /// it through this constructor: fields the constructor does not take would
+    /// be lost.
+    pub fn fred_state(
+        mailbox: crate::data::fred_mailbox::MailboxSnapshot,
+        calendar: crate::data::fred_calendar::CalendarSnapshot,
+        needs_you: Option<crate::data::fred_needs_you::NeedsYouSnapshot>,
+        sources: Vec<crate::data::fred_needs_you::FredSourceStatus>,
+    ) -> ServerMsg {
+        ServerMsg::FredState {
+            mailbox,
+            calendar,
+            needs_you,
+            sources,
+        }
+    }
+
     /// The topic whose subscribers this frame goes to *and* whose updates are
     /// numbered and kept for replay (see [`crate::ipc::seq`]), or `None`.
     ///
@@ -8215,12 +8234,12 @@ mod tests {
         };
 
         // (a) Empty snapshots
-        round_trip_server(ServerMsg::FredState {
-            mailbox: MailboxSnapshot::default(),
-            calendar: CalendarSnapshot::default(),
-            needs_you: None,
-            sources: Vec::new(),
-        });
+        round_trip_server(ServerMsg::fred_state(
+            MailboxSnapshot::default(),
+            CalendarSnapshot::default(),
+            None,
+            Vec::new(),
+        ));
 
         // (b) Populated: one VIP unread MailboxItem + one is_now CalendarEvent +
         //     NextEvent + auth_prompt.
@@ -8267,22 +8286,17 @@ mod tests {
             generated_at: Some(chrono::Utc::now()),
             ..Default::default()
         };
-        round_trip_server(ServerMsg::FredState {
-            mailbox,
-            calendar,
-            needs_you: None,
-            sources: Vec::new(),
-        });
+        round_trip_server(ServerMsg::fred_state(mailbox, calendar, None, Vec::new()));
     }
 
     #[test]
     fn fred_state_type_tag_is_fred_state() {
-        let v = serde_json::to_value(ServerMsg::FredState {
-            mailbox: crate::data::fred_mailbox::MailboxSnapshot::default(),
-            calendar: crate::data::fred_calendar::CalendarSnapshot::default(),
-            needs_you: None,
-            sources: Vec::new(),
-        })
+        let v = serde_json::to_value(ServerMsg::fred_state(
+            crate::data::fred_mailbox::MailboxSnapshot::default(),
+            crate::data::fred_calendar::CalendarSnapshot::default(),
+            None,
+            Vec::new(),
+        ))
         .unwrap();
         assert_eq!(v["type"], "fred_state");
     }
