@@ -171,7 +171,7 @@ fn read_tool_allowed(tool: &str, input: &Value, scratch: &Path, home: Option<&Pa
         "Read" => field("file_path").is_some_and(|p| readable(p, scratch, home)),
         "Grep" => {
             field("path").is_none_or(|p| readable(p, scratch, home))
-                && field("glob").is_none_or(|g| relative_pattern(g))
+                && field("glob").is_none_or(relative_pattern)
         }
         "Glob" => {
             let Some(pattern) = field("pattern") else {

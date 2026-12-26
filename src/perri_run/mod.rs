@@ -1002,6 +1002,7 @@ fn stopped_reason(file: &RunFile, run_id: &str) -> RunFailure {
 /// lost, a turn end among them perhaps): `state` is the session's state now
 /// (`None`: no live session), `background` whether a background task was
 /// still running. `None`: keep listening.
+///
 /// An idle session with no background task has ended its turn (its result
 /// was among the lost events; its cost is not known here).
 pub fn signal_after_lag(
