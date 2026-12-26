@@ -47,8 +47,16 @@ fn newer_names(families: &[(&str, &str)], versions: &[&str]) -> Vec<String> {
         .collect()
 }
 
+/// What the case is about, the family rows, the pinned names, the names offered.
+type Case<'a> = (
+    &'a str,
+    &'a [(&'a str, &'a str)],
+    &'a [&'a str],
+    &'a [&'a str],
+);
+
 #[track_caller]
-fn check(cases: &[(&str, &[(&str, &str)], &[&str], &[&str])]) {
+fn check(cases: &[Case]) {
     for (what, families, versions, expected) in cases {
         assert_eq!(newer_names(families, versions), *expected, "{what}");
     }
