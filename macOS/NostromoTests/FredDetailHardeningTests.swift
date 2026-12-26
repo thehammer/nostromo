@@ -6,7 +6,8 @@ import AppKit
 //   A. the seeded prompt fences untrusted third-party text so it cannot pose as instructions,
 //   B. only validated Outlook web links are ever handed to the opener,
 //   D. the detail/seed actions are wired to the real `WorkStore` request plumbing,
-//   F. Return confirms the prompt only when an input method is not composing.
+//   F. Return confirms the prompt only when an input method is not composing,
+//   G. the Archive button follows `archiveAvailability`, is offered for mail only, and has no shortcut.
 //
 // Everything is host-less: no network, no NSWorkspace, no wall-clock waits. The store's
 // answers are delivered by hand with `resolve(requestId:with:)`.
@@ -845,5 +846,156 @@ final class FredDetailHardeningTests: XCTestCase {
         view.cancelOperation(nil)
         XCTAssertEqual(cancelled, 1)
         XCTAssertEqual(confirmed, 1)
+    }
+
+    // MARK: - G. Archive button
+
+    /// A detail view over fake actions that record what they were asked to do.
+    private final class ArchiveHarness {
+        var archived: [(id: String, control: NSView)] = []
+        var requested: [String] = []
+        var seeded: [String] = []
+        private(set) var view: FredDetailView!
+
+        /// `loads` is the detail the fake daemon answers with at once; nil means it never answers.
+        init(_ subject: FredDetailSubject, loads: WorkItemDetail? = nil) {
+            var actions = FredDetailActions(
+                requestDetail: { [unowned self] id, completion in
+                    requested.append(id)
+                    if let loads { completion(.success(loads)) }
+                },
+                seedFred: { [unowned self] text, _ in seeded.append(text) },
+                open: { _ in })
+            actions.archive = { [unowned self] id, control in archived.append((id, control)) }
+            view = FredDetailView(subject: subject, actions: actions)
+        }
+
+        /// The Archive button, which must be a direct subview of the detail view.
+        func button(file: StaticString = #filePath, line: UInt = #line) throws -> NSButton {
+            let matches = view.subviews.compactMap { $0 as? NSButton }
+                .filter { $0.accessibilityIdentifier() == "fred.detail.archive" }
+            XCTAssertEqual(matches.count, 1, "exactly one Archive button", file: file, line: line)
+            return try XCTUnwrap(matches.first, file: file, line: line)
+        }
+    }
+
+    private let everyAvailability: [FredArchiveAvailability] = [.notOffered, .available, .needsConsent, .disconnected]
+
+    private func mailSubject(id: String = "m-0") throws -> FredDetailSubject {
+        let data = try JSONSerialization.data(withJSONObject: ["id": id, "from": "Alice", "subject": "Numbers"])
+        return .mail(try JSONDecoder().decode(MailboxItem.self, from: data))
+    }
+
+    private func eventSubject() throws -> FredDetailSubject {
+        let data = try JSONSerialization.data(withJSONObject: ["id": "e-1", "title": "Standup"])
+        return .event(try JSONDecoder().decode(CalendarEvent.self, from: data))
+    }
+
+    func testArchiveIsNotOfferedUntilTheSurfaceSaysSo() throws {
+        let h = ArchiveHarness(try mailSubject())
+        XCTAssertEqual(h.view.archiveAvailability, .notOffered)
+        XCTAssertTrue(try h.button().isHidden)
+    }
+
+    func testArchiveButtonForAMessageFollowsTheAvailabilityInPlace() throws {
+        let h = ArchiveHarness(try mailSubject())
+        let button = try h.button()
+
+        h.view.archiveAvailability = .available
+        XCTAssertFalse(button.isHidden, "available: shown")
+        XCTAssertTrue(button.isEnabled, "available: enabled")
+        XCTAssertEqual(button.toolTip, "Archive (\u{2303}\u{2318}A)")
+
+        h.view.archiveAvailability = .needsConsent
+        XCTAssertFalse(button.isHidden, "needs consent: shown")
+        XCTAssertTrue(button.isEnabled, "needs consent: enabled, so a press can ask for permission")
+        XCTAssertEqual(button.toolTip, "Needs permission to change your mailbox")
+
+        h.view.archiveAvailability = .disconnected
+        XCTAssertFalse(button.isHidden, "disconnected: shown")
+        XCTAssertFalse(button.isEnabled, "disconnected: disabled")
+        XCTAssertEqual(button.toolTip, "Not connected to nostromd")
+
+        h.view.archiveAvailability = .available
+        XCTAssertTrue(button.isEnabled, "reconnecting enables it again")
+        XCTAssertEqual(button.toolTip, "Archive (\u{2303}\u{2318}A)")
+
+        h.view.archiveAvailability = .notOffered
+        XCTAssertTrue(button.isHidden, "not offered: hidden again")
+
+        XCTAssertTrue(try h.button() === button, "updated in place, not rebuilt")
+        XCTAssertEqual(h.requested, ["mail:m-0"], "availability changes do not reload the detail")
+    }
+
+    func testArchiveButtonIsHiddenForAnEventInEveryState() throws {
+        let loaded = try detail(title: "Standup", id: "event:e-1")
+        let h = ArchiveHarness(try eventSubject(), loads: loaded)
+        for availability in everyAvailability {
+            h.view.archiveAvailability = availability
+            h.view.layoutSubtreeIfNeeded()
+            XCTAssertTrue(try h.button().isHidden, "event, \(availability)")
+        }
+    }
+
+    func testPressingArchivePassesTheMessageIdAndTheButtonWithoutWaitingForTheDetail() throws {
+        for availability in [FredArchiveAvailability.available, .needsConsent] {
+            let h = ArchiveHarness(try mailSubject(id: "work:AAMkAD-1="))   // the detail never arrives
+            h.view.archiveAvailability = availability
+            let button = try h.button()
+            XCTAssertTrue(h.archived.isEmpty, "nothing is archived without a press")
+            button.performClick(nil)
+            XCTAssertEqual(h.archived.map(\.id), ["work:AAMkAD-1="], "\(availability): the message id, no mail: prefix")
+            XCTAssertTrue(h.archived.first?.control === button, "\(availability): the button itself is passed")
+        }
+    }
+
+    func testPressingADisconnectedArchiveButtonDoesNothing() throws {
+        let h = ArchiveHarness(try mailSubject())
+        h.view.archiveAvailability = .disconnected
+        try h.button().performClick(nil)
+        XCTAssertTrue(h.archived.isEmpty)
+    }
+
+    func testArchiveButtonHasNoKeyEquivalentInAnyState() throws {
+        let h = ArchiveHarness(try mailSubject(), loads: try detail(title: "Numbers"))
+        for availability in everyAvailability {
+            h.view.archiveAvailability = availability
+            XCTAssertEqual(try h.button().keyEquivalent, "", "\(availability)")
+        }
+    }
+
+    func testArchiveButtonSitsAfterOpenAndAskFredOnTheSameRow() throws {
+        let h = ArchiveHarness(try mailSubject(), loads: try detail(title: "Numbers", fields: [["From", "Alice"]]))
+        h.view.archiveAvailability = .available
+        h.view.needsLayout = true
+        h.view.layoutSubtreeIfNeeded()
+        let archive = try h.button()
+        let buttons = h.view.subviews.compactMap { $0 as? NSButton }
+        let open = try XCTUnwrap(buttons.first { $0.accessibilityIdentifier() == "fred.detail.open" })
+        let seed = try XCTUnwrap(buttons.first { $0.accessibilityIdentifier() == "fred.detail.seed" })
+        XCTAssertGreaterThan(archive.frame.width, 0)
+        XCTAssertEqual(archive.frame.midY, seed.frame.midY, accuracy: 2, "same row")
+        XCTAssertGreaterThanOrEqual(archive.frame.minX, seed.frame.maxX, "after Ask Fred")
+        XCTAssertGreaterThanOrEqual(seed.frame.minX, open.frame.maxX, "which stays after Open")
+    }
+
+    func testChangingAvailabilityKeepsTheLoadedDetailAndAPromptBeingEdited() throws {
+        let loaded = try detail(title: "Numbers", fields: [["From", "Alice"]], markdown: "Body text")
+        let h = ArchiveHarness(try mailSubject(), loads: loaded)
+        h.view.beginSeed()
+        XCTAssertTrue(h.view.isConfirming)
+        h.view.promptText = "my half-edited prompt"
+
+        for availability in everyAvailability + [.available] {
+            h.view.archiveAvailability = availability
+            h.view.layoutSubtreeIfNeeded()
+            XCTAssertTrue(h.view.isConfirming, "\(availability): still confirming")
+            XCTAssertEqual(h.view.promptText, "my half-edited prompt", "\(availability)")
+            XCTAssertEqual(h.view.displayedBody, "Body text", "\(availability)")
+            XCTAssertEqual(h.view.displayedFields.map(\.value), ["Alice"], "\(availability)")
+            XCTAssertTrue(h.view.seedButtonIsEnabled, "\(availability)")
+        }
+        XCTAssertEqual(h.requested, ["mail:m-0"], "the detail was requested once")
+        XCTAssertTrue(h.seeded.isEmpty, "nothing was sent to Fred")
     }
 }
