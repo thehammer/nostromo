@@ -272,6 +272,30 @@ built wall is dropped when any profile changes.
 Revoking from the Mac or CLI works as for any device; the TV's next request
 answers `401 revoked`.
 
+## T9. What the TV draws (TA3)
+
+The TV renders the answer it is given and never asks for more. The logic is `TvWallModel` (NostromoKit, `Tv/`),
+pure over (last answer, receipt time, now); the views in `iOS/NostromoTV/Wall/` are thin over it.
+
+- **Summary band:** one pill and one sentence from `summary` (`red` "2 need you now", `amber` "3 waiting on you",
+  `green` "All clear"), plus "Updated 9:47" and a chip per offline satellite ("host-d offline since 8:10").
+- **Staleness is the TV's own, from the receipt of the last answer** (an `unchanged` reply counts): under 30 s
+  normal; from 30 s the "Updated" time turns amber-grey; from 2 min the pill reads "Not connected since 9:42" in
+  grey and every dot, tile and the Mother line is grey (no red, amber, green or blue anywhere); the TV keeps
+  polling and recovers with the next answer. Before the first answer: "Connecting to <primary>…" and no tiles.
+  A `401` clears the wall first, then shows the no-longer-paired screen.
+- **Columns** in answer order. A host with tiles shows sections (Needs you now, Waiting on you, Working); one without
+  shows its counts in words ("1 blocked, 2 working"). Tiles are keyed by `id` and keep their place between polls; a
+  tile that changes section goes to the end of the new one. What does not fit becomes "+N more" (the answer's `more`
+  included). An offline satellite keeps a grey column and never counts or colours anything, whatever it sends.
+- **Mother band:** "2 running · 1 awaiting · 1 failed", and the jobs the primary named. The wire carries no progress
+  fraction, so none is drawn.
+- **Burn-in and keep-awake:** the layout drifts by up to 8 pt, a step every 4 minutes; after 30 minutes of green the
+  wall dims to "All clear · 9:47" and brightens on the next change; "Keep the TV awake" (default on) disables the idle
+  timer only while the wall is in front. The only thing stored besides the credential is that setting.
+- **Type and colour:** wall text at least 29 pt, the summary sentence at least 76 pt, every text pair at 3:1 or
+  better (`TvWallMetrics`, `TvPalette`, pinned by `TvThemeContrastTests`).
+
 ## Threat note
 
 LAN only. A stranger's TV that asks to pair gets a code nobody approves: a request

@@ -36,6 +36,13 @@ final class TvOSSurfaceTests: XCTestCase {
         "PerriQueueActions", "HostedChatActions", "DeviceActStore", "NotificationActions",
     ]
 
+    /// A written exception to `forbiddenOnTvOS`: the wall's keep-awake switch must reach the one system setting
+    /// that keeps the TV from sleeping. `UIApplication` is allowed in this one file, and only for that
+    /// (`test_keep_awake_uses_UIApplication_only_for_the_idle_timer`); every other token stays forbidden there.
+    private let tokenExceptions: [String: Set<String>] = [
+        "iOS/NostromoTV/Wall/KeepAwake.swift": ["UIApplication"],
+    ]
+
     /// The only `Client…(` constructions tvOS code may contain: the daemon's Apple TV list
     /// (`kind_allows` in src/ipc/peer.rs) plus the pairing messages. Everything else fails.
     private let allowedSenders: Set<String> = [
@@ -85,10 +92,20 @@ final class TvOSSurfaceTests: XCTestCase {
     func test_no_tvOS_visible_source_touches_forbidden_apis() throws {
         for (path, visible) in try tvOSVisibleSources() {
             let code = stripComments(visible)
-            for token in forbiddenOnTvOS where code.contains(token) {
+            for token in forbiddenOnTvOS where code.contains(token) && tokenExceptions[path]?.contains(token) != true {
                 XCTFail("\(path) is visible to tvOS but contains `\(token)`; guard the file with #if !os(tvOS)")
             }
         }
+    }
+
+    func test_keep_awake_uses_UIApplication_only_for_the_idle_timer() throws {
+        let sources = try tvOSVisibleSources()
+        let keepAwake = try XCTUnwrap(sources.first { $0.0 == "iOS/NostromoTV/Wall/KeepAwake.swift" }, "KeepAwake.swift is missing")
+        let code = stripComments(keepAwake.1)
+        XCTAssertEqual(code.components(separatedBy: "UIApplication").count - 1,
+                       code.components(separatedBy: "UIApplication.shared.isIdleTimerDisabled").count - 1,
+                       "every UIApplication use in KeepAwake.swift must be the idle timer")
+        XCTAssertTrue(code.contains("UIApplication.shared.isIdleTimerDisabled"))
     }
 
     func test_tvOS_visible_source_constructs_only_allowlisted_senders() throws {
