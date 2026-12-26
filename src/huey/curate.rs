@@ -118,6 +118,7 @@ pub fn huey_run_restrictions(model: &str, max_budget_usd: f64) -> SessionRestric
         model: Some(model.to_string()),
         prompts_to_broker: false,
         agent_definition: None,
+        env: Vec::new(),
     }
 }
 

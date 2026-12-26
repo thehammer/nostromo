@@ -105,6 +105,7 @@ pub fn picks_restrictions() -> SessionRestrictions {
         model: None,
         prompts_to_broker: false,
         agent_definition: None,
+        env: Vec::new(),
     }
 }
 
@@ -1000,7 +1001,14 @@ impl RunTranscripts {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        if derived_name.contains(&self.token) {
+        // The derived name spells every non-alphanumeric character as `-`
+        // (`transcript_dir_for`), so the token is compared spelled the same way.
+        let spelled: String = self
+            .token
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        if derived_name.contains(&spelled) {
             let _ = std::fs::remove_dir_all(&self.derived);
         }
         let prefix: String = derived_name.chars().take(SWEEP_PREFIX_CHARS).collect();

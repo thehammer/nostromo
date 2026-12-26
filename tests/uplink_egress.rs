@@ -1271,8 +1271,9 @@ fn every_server_msg_variant_is_named_in_the_uplink_redaction_match() {
         // `client_diagnostics_resp`: a phone's performance numbers, LocalOnly,
         // dropped too), then Perri's two review-decision frames
         // (`perri_decisions`, `perri_decision_answer_result`: LocalOnly,
-        // dropped too)
-        174,
+        // dropped too), then Perri's two run frames (`perri_run_state`,
+        // `perri_run_start_result`: LocalOnly, dropped too)
+        176,
         "ServerMsg gained or lost a variant: decide whether it may leave a work host, \
          add it to redact_for_uplink_metadata, then update this count"
     );

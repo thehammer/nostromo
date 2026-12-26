@@ -8,8 +8,8 @@
 //!
 //! A Bash command is allowed only when
 //!
-//! 1. it parses whole ([`crate::approvals::shell::parse`], line continuations
-//!    removed first), with no here-doc;
+//! 1. it parses whole ([`crate::approvals::shell::parse`], which joins line
+//!    continuations as the shell does), with no here-doc and no unquoted `#`;
 //! 2. it holds no `$`, backtick, `<(` or `>(` anywhere (not even quoted);
 //! 3. no output redirection writes anything but `/dev/null`;
 //! 4. **every** simple command (in every pipeline, list, group and subshell) is
@@ -123,9 +123,14 @@ pub fn decide_bash(command: &str, scratch: &Path) -> RunVerdict {
     if command.contains(['$', '`']) || command.contains("<(") || command.contains(">(") {
         return RunVerdict::Deny(DenyWhy::Expansion);
     }
-    let joined = command.replace("\\\n", "");
-    let parsed = shell::parse(&joined);
+    // The original text is parsed: the tokenizer joins line continuations the
+    // way the shell does (outside single quotes only). Rewriting the text first
+    // would not: `a \\<newline>b` is two commands to the shell.
+    let parsed = shell::parse(command);
+    // An unquoted `#` is a comment to the tokenizer in places the shell may not
+    // agree (`2>&1#`): refused, so nothing it skips can run.
     if parsed.unparsed
+        || unquoted(command).contains('#')
         || parsed.expanding_heredoc
         || !parsed.heredocs.is_empty()
         || parsed.commands.is_empty()
@@ -142,7 +147,7 @@ pub fn decide_bash(command: &str, scratch: &Path) -> RunVerdict {
     if parsed
         .commands
         .iter()
-        .all(|c| command_allowed(&joined, c, scratch))
+        .all(|c| command_allowed(command, c, scratch))
     {
         RunVerdict::Allow
     } else {
@@ -591,42 +596,36 @@ fn git_allowed(args: &[&str], scratch: &Path) -> bool {
             rest.iter().any(|a| *a == "--list" || *a == "-l")
                 && inert::flags_allowed(rest, &GIT_BRANCH_LIST)
         }
-        "fetch" => inert::flags_allowed(rest, &GIT_FETCH) && rest.iter().all(|a| github_only(a)),
-        "clone" => {
-            inert::flags_allowed(rest, &GIT_CLONE)
-                && rest.iter().all(|a| github_only(a))
-                && clone_target_inside(rest, scratch)
-        }
+        "fetch" => inert::flags_allowed(rest, &GIT_FETCH) && fetch_remote_allowed(rest),
+        "clone" => inert::flags_allowed(rest, &GIT_CLONE) && clone_allowed(rest, scratch),
         "worktree" => worktree_allowed(rest, scratch),
         _ => false,
     }
 }
 
-/// A fetch or clone argument that names a remote by URL names GitHub over
-/// HTTPS: no other host (a URL can carry data out), no `ext::` or other
-/// transport helper, no scp-style `host:path`. Remote names, refspecs
-/// (`pull/1/head:pr1`) and local paths pass.
-fn github_only(arg: &str) -> bool {
-    if arg.starts_with('-') {
-        return true; // a flag, checked by its table
-    }
-    if arg.contains("://") || arg.contains("::") || arg.contains('@') {
-        return arg.starts_with("https://github.com/");
-    }
-    // `host:path` (scp-like) has a `:` before any `/`; a refspec `a:b` has no
-    // dot in its first part, so only a dotted host before the colon is refused.
-    match arg.split_once(':') {
-        Some((before, _)) if !before.contains('/') && before.contains('.') => false,
-        _ => true,
+/// A repository named by URL is GitHub over HTTPS: no other host (a URL can
+/// carry data out), no transport helper (`ext::`), no `ssh://` or scp-style
+/// `host:path`. A local path (no `:`) is a repository on this Mac.
+fn source_allowed(source: &str) -> bool {
+    source.starts_with("https://github.com/") || !(source.contains(':') || source.contains('@'))
+}
+
+/// `git fetch [flags] [<remote> [<refspec>…]]`: the remote is a plain remote
+/// name (`origin`), a GitHub HTTPS URL or a local path; refspecs
+/// (`pull/1/head:pr1`) follow it.
+fn fetch_remote_allowed(rest: &[&str]) -> bool {
+    match values_removed(rest, &GIT_FETCH).first() {
+        None => true,
+        Some(remote) => source_allowed(remote),
     }
 }
 
-/// `git clone [flags] <url> [<dir>]`: the directory (when given) is inside scratch.
-fn clone_target_inside(rest: &[&str], scratch: &Path) -> bool {
-    let words = values_removed(rest, &GIT_CLONE);
-    match words.as_slice() {
-        [_url] => true,
-        [_url, dir] => inside(dir, scratch),
+/// `git clone [flags] <source> [<dir>]`: the source passes [`source_allowed`]
+/// and the directory (when given) is inside scratch.
+fn clone_allowed(rest: &[&str], scratch: &Path) -> bool {
+    match values_removed(rest, &GIT_CLONE).as_slice() {
+        [source] => source_allowed(source),
+        [source, dir] => source_allowed(source) && inside(dir, scratch),
         _ => false,
     }
 }

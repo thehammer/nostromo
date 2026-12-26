@@ -1792,6 +1792,7 @@ fn restrictions() -> SessionRestrictions {
         model: Some("sonnet".into()),
         prompts_to_broker: false,
         agent_definition: None,
+        env: Vec::new(),
     }
 }
 

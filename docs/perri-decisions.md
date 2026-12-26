@@ -199,6 +199,11 @@ The prompt (`src/perri_run/prompt.rs`, pinned by `tests/fixtures/perri_run/promp
   every other tool (`nostromo.ask_decision`, `nostromo.show`, `perri.load_pr`, `perri.record_verdict`, ...) is refused.
   Its MCP `instructions` are one line (`PERRI_RUN_NOTE`); every other caller's are unchanged.
 - `--max-budget-usd` and `--model` from `[perri_run]`.
+- Fixed git settings in the session's environment (`PERRI_RUN_GIT_ENV`, command-line scope, over any repository's
+  own config): `safe.bareRepository=explicit` (a bare repository inside a PR cannot supply config that runs a
+  program), `core.fsmonitor=false`, `core.hooksPath=/dev/null`, `core.symlinks=false` (a checkout in the scratch
+  directory makes no symlink out of it), `protocol.ext.allow=never`, `GIT_ALLOW_PROTOCOL=https:file`,
+  `GIT_TERMINAL_PROMPT=0`. The run policy refuses `env`, assignments and `$`, so the model cannot change them.
 - `perri-run` is a built-in focus (Rust `is_builtin_focus`, Swift `isBuiltInFocus`): never listed or attachable on a
   device; its transcript never leaves the Mac.
 
@@ -214,7 +219,7 @@ run's `denied_commands`.
 |---|---|
 | Any tool other than `Bash` | `tool_not_allowed` |
 | A `$`, backtick, `<(` or `>(` anywhere (quoted or not) | `expansion` |
-| Does not parse whole after line continuations are removed, or has a here-doc | `unparsed` |
+| Does not parse whole (line continuations are joined as the shell joins them), has a here-doc, or an unquoted `#` | `unparsed` |
 | An output redirection to anything but `/dev/null` | `redirect` |
 | Any simple command (in every pipeline, list, group, subshell) not on the table, not by bare name, with a flag not listed, an unquoted brace, or a word that starts with an unquoted glob | `command_not_allowed` |
 
@@ -225,7 +230,7 @@ The table (flags not listed are refused; long flags match exactly):
 | `gh pr view`, `diff`, `checks`, `list`; `gh run view`, `list`; `gh repo view`; `gh auth status` | read flags only (`--repo`, `--json`, `--jq`, ...; never `--web`, `--show-token`) |
 | `gh api <path>` | one path, not `graphql`, not a full URL; `-X`/`--method` only `GET` (any case, any form); `--paginate`, `--jq`/`-q`, `--cache`, `-H 'Accept: …'` only; never `-f`, `-F`, `--field`, `--raw-field`, `--input` |
 | `git log`, `show`, `diff`, `grep`, `status`, `rev-parse`, `ls-files`, `blame`, `cat-file`, `merge-base`, `branch --list` | the read flags of each (no `--output`, `--ext-diff`, `--textconv`, `--open-files-in-pager`); global options only `-C <dir>`, `--no-pager` |
-| `git fetch`, `git clone`, `git worktree add/remove/list` | every path argument and the `-C` directory inside the scratch directory; no `::` transport; no `--upload-pack`, `--template`, `-c` |
+| `git fetch`, `git clone`, `git worktree add/remove/list` | every path argument and the `-C` directory inside the scratch directory; the repository is a remote name, a local path or `https://github.com/…` (no other host, no `ssh`, scp-style or `ext::` source); no `--upload-pack`, `--template`, `-c` |
 | `jq`, `rg`, `grep`, `cat`, `head`, `tail`, `wc`, `sort`, `uniq` (one input), `cut`, `tr`, `ls`, `diff`, `date` (not `-s`), `echo`, `printf` (no options), `basename`, `dirname`, `test`, `true` | the reviewed flags of each (`rg` never `--pre`; `sort` never `-o`) |
 | `cd` | into the scratch directory only |
 | `sed` | `-n` with a print-only script (`10,20p`, `/re/p`); never `-i`, `w`, `e` |
@@ -237,8 +242,8 @@ rerun|cancel`, `gh workflow`, `gh issue`, `gh release`, `gh alias`, `gh extensio
 
 **Limits.** It is a tokenizer allowlist: best effort like every such rule, deny by default, never a reason to
 pre-approve Bash. A command it wrongly allows can only read, if it matches the table. A relative path counts as inside
-the scratch directory because the session starts there and `cd` cannot leave it; a symlink inside a cloned repository
-could still point elsewhere (a local write, never a GitHub one). The operator's answer is still the gate for posting:
+the scratch directory because the session starts there and `cd` cannot leave it, and checkouts make no symlinks
+(`core.symlinks=false`). The operator's answer is still the gate for posting:
 the run cannot post (no write tools, the MCP fence, this policy), and its drafts are posted only after a person's
 answer that shows them.
 

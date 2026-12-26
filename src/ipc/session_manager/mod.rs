@@ -485,6 +485,10 @@ pub struct SessionRestrictions {
     /// resolves without loading the user's settings, plugins or agents
     /// (`--setting-sources project` stays).
     pub agent_definition: Option<String>,
+    /// Environment the session's process (and every command it runs) gets,
+    /// over the daemon's. The model cannot change it (Perri's run policy
+    /// refuses `env`, assignments and `$`).
+    pub env: Vec<(String, String)>,
 }
 
 // ── managed session ───────────────────────────────────────────────────────────
@@ -1778,6 +1782,11 @@ impl SessionManager {
             cmd.current_dir(dir);
         }
         augment_path(&mut cmd);
+        if let Some(r) = self.restrictions.get(&tag) {
+            for (k, v) in &r.env {
+                cmd.env(k, v);
+            }
+        }
 
         cmd.env(MARKER_ENV, self.ledger.marker());
         // Every agent session carries its focus tag, so the tunnel watcher can
@@ -5439,6 +5448,7 @@ mod tests {
             model: None,
             prompts_to_broker: false,
             agent_definition: None,
+            env: Vec::new(),
         }
     }
 
@@ -9885,6 +9895,7 @@ mod orphan_tests {
                 model: None,
                 prompts_to_broker: false,
                 agent_definition: None,
+                env: Vec::new(),
             },
         );
         let ready = dir.path().join("ready");

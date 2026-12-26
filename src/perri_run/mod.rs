@@ -176,8 +176,34 @@ pub fn perri_run_restrictions(cfg: &PerriRunConfig) -> SessionRestrictions {
         model: (!cfg.model.is_empty()).then(|| cfg.model.clone()),
         prompts_to_broker: true,
         agent_definition: None,
+        env: PERRI_RUN_GIT_ENV
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
     }
 }
+
+/// The git settings every command of the run session runs under, at the
+/// highest precedence (`GIT_CONFIG_*` is command-line scope, over any
+/// repository's own config). A PR's content cannot bring config that runs a
+/// program: an embedded bare repository is refused, no fsmonitor, no hooks;
+/// a checkout makes no symlinks (a path inside the scratch directory stays
+/// inside); only HTTPS and local transports; git never prompts.
+pub const PERRI_RUN_GIT_ENV: [(&str, &str); 13] = [
+    ("GIT_CONFIG_COUNT", "5"),
+    ("GIT_CONFIG_KEY_0", "safe.bareRepository"),
+    ("GIT_CONFIG_VALUE_0", "explicit"),
+    ("GIT_CONFIG_KEY_1", "core.fsmonitor"),
+    ("GIT_CONFIG_VALUE_1", "false"),
+    ("GIT_CONFIG_KEY_2", "core.hooksPath"),
+    ("GIT_CONFIG_VALUE_2", "/dev/null"),
+    ("GIT_CONFIG_KEY_3", "core.symlinks"),
+    ("GIT_CONFIG_VALUE_3", "false"),
+    ("GIT_CONFIG_KEY_4", "protocol.ext.allow"),
+    ("GIT_CONFIG_VALUE_4", "never"),
+    ("GIT_ALLOW_PROTOCOL", "https:file"),
+    ("GIT_TERMINAL_PROMPT", "0"),
+];
 
 // ── the operator verbs' results ──────────────────────────────────────────────
 
