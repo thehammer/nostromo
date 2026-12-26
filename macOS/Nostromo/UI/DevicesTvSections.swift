@@ -74,12 +74,17 @@ struct TvProfileDisclosure: View {
                     if !profile.focuses.isEmpty { Text("Focus overrides").font(.subheadline).foregroundColor(.secondary) }
                     ForEach(profile.focuses, id: \.key) { focus in focusRow(focus) }
                     addFocus(hosts: profile.hosts.map(\.host))
+                    if let notice = model.tvProfileNotice {
+                        Text(notice).font(.footnote).foregroundColor(.red)
+                    }
                 }
             } else {
                 Text("Loading\u{2026}").foregroundColor(.secondary)
             }
         }
         .onChange(of: expanded) { _, open in if open { model.requestTvProfile(deviceId: device.id) } }
+        // After a reconnect the profile was forgotten: ask again while the section is open.
+        .onChange(of: model.connected) { _, up in if up && expanded { model.requestTvProfile(deviceId: device.id) } }
     }
 
     private func levelPicker(_ level: String, set: @escaping (String) -> Void) -> some View {

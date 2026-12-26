@@ -284,6 +284,7 @@ enum DeviceAdminCopy {
     static let tvWrongCode = "That code doesn't match. Check the TV."
     static let tvGone = "That request is gone. It may have expired or been closed."
     static let tvSaveFailed = "The code was right but the Apple TV couldn't be saved. Try again."
+    static let tvLevelNotChanged = "Not changed: the TV still shows what it showed before. Try again."
     static let tvFailed = "Couldn't finish that. Try again."
     static let tvKeyFallback = "Check the TV shows the same Server key as `nostromo tls show` on this server."
 
@@ -520,7 +521,11 @@ final class DeviceAdminModel: ObservableObject {
     @Published private(set) var tvNotice: String?
     /// The last server key a `device_pairing` frame carried: the only standing source on a primary.
     private var lastPairingFingerprint: String?
+    /// Why the last level change for an Apple TV did not happen; nil otherwise.
+    @Published private(set) var tvProfileNotice: String?
     private var pendingTvApprovals = Set<String>()
+    /// Level changes sent and not yet answered: request id to the device whose profile to re-read on a refusal.
+    private var pendingTvLevels: [String: String] = [:]
 
     enum RaiseOutcome: Equatable { case lapsed, contested, badProofs }
 
@@ -676,8 +681,12 @@ final class DeviceAdminModel: ObservableObject {
         acceptNotice = nil
         activityLoad = .notAsked
         tvRequests = []
+        tvProfiles = [:]
         tvNotice = nil
+        tvProfileNotice = nil
+        lastPairingFingerprint = nil
         pendingTvApprovals.removeAll()
+        pendingTvLevels.removeAll()
         actRequests.removeAll()
         actRequestOrder.removeAll()
     }
@@ -1054,7 +1063,9 @@ final class DeviceAdminModel: ObservableObject {
         case .deviceTvRequests(let w): tvRequests = w.requests
         case .deviceTvRequestsChanged: requestTvRequests()
         case .deviceTvApproveResp(let w): handleTvApprove(w)
-        case .deviceTvProfile(let w): tvProfiles[w.device] = w
+        case .deviceTvProfile(let w):
+            tvProfiles[w.device] = w
+            if pendingTvLevels.removeValue(forKey: w.requestId) != nil { tvProfileNotice = nil }
         case .deviceActAcceptances(let w):
             acceptances = w
             if let id = w.requestId, let request = actRequests.removeValue(forKey: id) {
@@ -1084,7 +1095,7 @@ final class DeviceAdminModel: ObservableObject {
     }
 
     private func handlePairing(_ w: DevicePairingWire) {
-        if let fingerprint = w.serverFingerprint { lastPairingFingerprint = fingerprint }
+        lastPairingFingerprint = w.serverFingerprint
         if cancelledPairRequests.remove(w.requestId) != nil {
             // The window closed before the code arrived: it must not stay open on the primary.
             transport?.devicePairCancel(requestId: makeId(), pairingId: w.pairingId)
@@ -1125,6 +1136,11 @@ final class DeviceAdminModel: ObservableObject {
         }
         if pendingTvApprovals.remove(w.requestId) != nil {
             tvNotice = DeviceAdminCopy.tvFailed
+            return
+        }
+        if let deviceId = pendingTvLevels.removeValue(forKey: w.requestId) {
+            tvProfileNotice = DeviceAdminCopy.tvLevelNotChanged
+            requestTvProfile(deviceId: deviceId)
             return
         }
         switch w.reason {
@@ -1264,7 +1280,9 @@ final class DeviceAdminModel: ObservableObject {
         }
         guard canPair else { return }
         gestureNotice = nil
-        transport?.deviceTvSetLevel(requestId: makeId(), device: deviceId, host: host, tag: tag, level: level)
+        let id = makeId()
+        pendingTvLevels[id] = deviceId
+        transport?.deviceTvSetLevel(requestId: id, device: deviceId, host: host, tag: tag, level: level)
     }
 
     private func sendTvDecision(code: String, gesture: HumanGestureVerdict, send: (String, String) -> Void) {
