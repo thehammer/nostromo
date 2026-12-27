@@ -263,7 +263,10 @@ final class FredSurfaceView: NSView {
 
     /// Re-renders on assignment.
     var model: FredSurfaceModel {
-        didSet { render() }
+        didSet {
+            render()
+            updateArchiveNotice()   // the sign-in button depends on the mailbox
+        }
     }
 
     /// Subscriptions that feed `model`; owned here so they live exactly as long
@@ -329,6 +332,10 @@ final class FredSurfaceView: NSView {
     /// This window's identity in the shared `FredArchiveStore` (one surface per window).
     let archiveWindowId = UUID().uuidString
     private let archive: FredArchiveStore?
+    /// Asks for permission to change the mailbox (the Microsoft sign-in for the write grant).
+    var onArchiveNeedsConsent: (() -> Void)? {
+        didSet { updateArchiveNotice() }
+    }
     private var archiveSubscriptions = Set<AnyCancellable>()
     private let noticeView = FredArchiveNoticeView()
     private let noticeHost = FredArchiveNoticeHost()
@@ -384,6 +391,7 @@ final class FredSurfaceView: NSView {
         slackTab.onRetry = { [weak self] in self?.pressRetry(.slack) }
         slackTab.onSeedResult = { [weak self] failure in self?.showSeedResult(failure) }
         buildHierarchy()
+        noticeView.onAction = { [weak self] in self?.performNoticeAction() }
         observeArchive()
         render()
     }
@@ -536,12 +544,51 @@ final class FredSurfaceView: NSView {
 
     private func updateArchiveNotice() {
         if let notice = archiveNotice {
-            noticeView.show(text: notice.text)
+            noticeView.show(text: notice.text, actionTitle: noticeActionTitle(for: notice))
         } else {
             scrolledNotice = nil
         }
         noticeHost.isHidden = archiveNotice == nil
         needsLayout = true
+    }
+
+    /// Whether the Inbox pane (on the Mail tab) is showing the sign-in prompt.
+    private var inboxShowsSignIn: Bool {
+        guard model.mailbox?.state == .unauthenticated, let prompt = model.mailbox?.authPrompt else { return false }
+        return prompt.isBrowserSignIn || prompt.isDeviceCodeSignIn
+    }
+
+    /// The notice's button title, or nil when there is nothing for a button to do.
+    private func noticeActionTitle(for notice: FredArchiveNotice) -> String? {
+        switch notice.action {
+        case .grantPermission:
+            return onArchiveNeedsConsent == nil ? nil : FredArchiveWording.grantPermissionButton
+        case .signIn:
+            return inboxShowsSignIn || onArchiveNeedsConsent != nil ? FredArchiveWording.signInButton : nil
+        case .openInOutlook:
+            guard detailActions != nil, FredWebLink.url(from: notice.webLink) != nil else { return nil }
+            return FredArchiveWording.openInOutlookButton
+        case nil:
+            return nil
+        }
+    }
+
+    private func performNoticeAction() {
+        guard let notice = archiveNotice else { return }
+        switch notice.action {
+        case .grantPermission:
+            onArchiveNeedsConsent?()
+        case .signIn:
+            if !inboxShowsSignIn {
+                onArchiveNeedsConsent?()
+            } else if model.usesNeedsYouLayout {
+                selectTab(.mail)
+            }
+        case .openInOutlook:
+            if let url = FredWebLink.url(from: notice.webLink) { detailActions?.open(url) }
+        case nil:
+            break
+        }
     }
 
     /// Put the notice under its row, or at the bottom of the left pane area, and size that row to match.
@@ -1303,7 +1350,8 @@ final class FredArchiveNoticeView: NSView {
     private static let buttonHeight: CGFloat = 20
 
     private let label = NSTextField(wrappingLabelWithString: "")
-    private let button = NSButton(title: "", target: nil, action: nil)
+    private let button = FredNoticeButton(title: "", target: nil, action: nil)
+    var onAction: (() -> Void)?
 
     init() {
         super.init(frame: .zero)
@@ -1319,11 +1367,15 @@ final class FredArchiveNoticeView: NSView {
 
         button.isBordered = false   // a system bezel dims in a window that isn't key
         button.isHidden = true
+        button.target = self
+        button.action = #selector(pressed)
         button.setAccessibilityIdentifier("fred.archive.notice.action")
         addSubview(button)
     }
 
     required init?(coder: NSCoder) { fatalError("FredArchiveNoticeView is built in code") }
+
+    @objc private func pressed() { onAction?() }
 
     /// `actionTitle` nil: no button.
     func show(text: String, actionTitle: String? = nil) {
@@ -1334,6 +1386,7 @@ final class FredArchiveNoticeView: NSView {
             .foregroundColor: Self.ink,
             .underlineStyle: NSUnderlineStyle.single.rawValue,
         ])
+        button.setAccessibilityLabel(actionTitle)
         needsLayout = true
     }
 
@@ -1358,6 +1411,12 @@ final class FredArchiveNoticeView: NSView {
         button.frame = NSRect(x: Self.inset.width, y: label.frame.maxY,
                               width: button.frame.width, height: Self.buttonHeight)
     }
+}
+
+/// In the key view loop even when Full Keyboard Access is off. It never asks for focus itself.
+private final class FredNoticeButton: NSButton {
+    override var canBecomeKeyView: Bool { !isHiddenOrHasHiddenAncestor && isEnabled }
+    override var acceptsFirstResponder: Bool { isEnabled }
 }
 
 /// Clips the notice to the area it is drawn in, and lets clicks outside the notice through.
