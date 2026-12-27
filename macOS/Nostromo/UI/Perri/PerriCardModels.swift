@@ -399,6 +399,7 @@ struct PerriDecisionCardModel: Equatable {
             return "Already \(what) \(who(by))"
         case .saveFailed, .notOperatorApp: return "Could not post: try again"
         case .notSent: return "Not sent: try again"
+        case .changedSinceShown: return "This review changed. Look at it again before posting."
         case .notOffered: return "Not posted: that answer is no longer offered"
         case .stale: return "Not posted: changed since Perri read it"
         case .notOpen: return "Not posted: this decision is no longer open"

@@ -116,13 +116,20 @@ final class PerriDecisionsStore: ObservableObject {
     /// Asks the daemon to post the review `answer` implies. Only for a person's gesture, and never `leave`
     /// (that is the device's "answer it at the Mac") or an answer this app does not know. Nothing while an
     /// answer to this decision is still being sent.
-    func answer(decisionId: String, answer: PerriAnswer, gesture: SharingGesture?) {
+    ///
+    /// `shown` is the decision as the person saw it. The request names it by id only, and a new list can arrive
+    /// before the pane has redrawn, so nothing is sent unless the store still holds exactly that value.
+    func answer(_ shown: PerriDecisionWire, answer: PerriAnswer, gesture: SharingGesture?) {
+        let decisionId = shown.id
         guard gesture != nil, answer == .approve || answer == .requestChanges, !isSending(decisionId) else { return }
+        guard decisions.first(where: { $0.id == decisionId }) == shown else {
+            lastResults[decisionId] = .changedSinceShown
+            return
+        }
         lastResults[decisionId] = nil
         let requestId = makeId()
         if transport?.perriDecisionAnswer(requestId: requestId, decisionId: decisionId, answer: answer) == true {
-            let offered = decisions.first { $0.id == decisionId }?.offeredAtMs
-            sending[decisionId] = PendingAnswer(requestId: requestId, offeredAtMs: offered)
+            sending[decisionId] = PendingAnswer(requestId: requestId, offeredAtMs: shown.offeredAtMs)
         } else {
             lastResults[decisionId] = .notSent
         }

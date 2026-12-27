@@ -789,6 +789,7 @@ final class PerriDecisionCardModelTests: XCTestCase {
     func testEveryRefusalAndAFailedSendHasItsOwnLineOnAnOpenOrLeftDecision() {
         let cases: [(PerriAnswerResult, String)] = [
             (.notSent, "Not sent: try again"),
+            (.changedSinceShown, "This review changed. Look at it again before posting."),
             (.notOffered, "Not posted: that answer is no longer offered"),
             (.stale, "Not posted: changed since Perri read it"),
             (.notOpen, "Not posted: this decision is no longer open"),

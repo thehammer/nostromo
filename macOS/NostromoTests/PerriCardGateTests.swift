@@ -19,6 +19,8 @@ import AppKit
 //   6. An answer in flight shows as "Sending…" with no buttons; a send that failed and every refusal is visible.
 //   7. Not connected and not verified as the operator are said, never silently hidden.
 //   8. The pane keeps each decision's confirmation to itself and closes one whose decision changed.
+//   9. Only what was shown is answered: if the store no longer holds the decision exactly as the card shows it (the
+//      list arrives before the pane rebuilds), Post sends nothing and the card says to look again.
 //
 // Harness notes. As in `DevicesSettingsSwitchTests`: a rig hosts the view in an offscreen window; a person is
 // `button.whileHandling(<mouse event>) { button.performClick(nil) }` (`DSS.humanClick`), an Accessibility press is
@@ -98,6 +100,26 @@ private func batchWire(_ id: String = "batch", count: Int = 3) -> PerriDecisionW
     }
     return decisionWire(id, kind: .batch, prs: members, recommendation: .approve, answers: [.approve, .leave])
 }
+
+/// One PR with a draft: each argument is one thing a later list can change under a card that is on screen.
+private func reviewWire(headSha: String = "aaaaaaa", body: String = "Please add a test.",
+                        recommendation: PerriRecommendation = .requestChanges) -> PerriDecisionWire {
+    let pr = PerriDecisionPrWire(repo: "sample-org/sample-app", number: 6463, headSha: headSha,
+                                 title: "Fix referral status filter", author: "sample-author")
+    return decisionWire("d1", prs: [pr], recommendation: recommendation,
+                        draft: PerriDraftWire(event: .requestChanges, body: body))
+}
+
+/// A batch with one member per head.
+private func headedBatch(_ heads: [String]) -> PerriDecisionWire {
+    let members = heads.indices.map { i in
+        PerriDecisionPrWire(repo: "sample-org/sample-app", number: 7000 + i, headSha: heads[i],
+                            title: "Bump package \(i)", author: "bot")
+    }
+    return decisionWire("batch", kind: .batch, prs: members, recommendation: .approve, answers: [.approve, .leave])
+}
+
+private let changedLine = "This review changed. Look at it again before posting."
 
 private func listFrame(_ decisions: [PerriDecisionWire]) -> ServerMsg {
     .perriDecisions(PerriDecisionsFrame(decisions: decisions))
@@ -286,7 +308,7 @@ final class PerriDecisionsStoreTests: XCTestCase {
         connect()
         store.handle(listFrame([decisionWire("d1")]))
         transport.clear()
-        store.answer(decisionId: "d1", answer: .approve, gesture: .click)
+        store.answer(decisionWire("d1"), answer: .approve, gesture: .click)
         XCTAssertEqual(transport.answers.count, 1)
         XCTAssertEqual(transport.answers.first?.decision, "d1")
         XCTAssertEqual(transport.answers.first?.answer, .approve)
@@ -297,8 +319,8 @@ final class PerriDecisionsStoreTests: XCTestCase {
         connect()
         store.handle(listFrame([decisionWire("d1")]))
         transport.clear()
-        store.answer(decisionId: "d1", answer: .approve, gesture: nil)
-        store.answer(decisionId: "d1", answer: .requestChanges, gesture: nil)
+        store.answer(decisionWire("d1"), answer: .approve, gesture: nil)
+        store.answer(decisionWire("d1"), answer: .requestChanges, gesture: nil)
         XCTAssertTrue(transport.sentNothing)
     }
 
@@ -307,8 +329,8 @@ final class PerriDecisionsStoreTests: XCTestCase {
         store.handle(listFrame([decisionWire("d1")]))
         transport.clear()
         for gesture in [SharingGesture.click, .key, .voiceover] {
-            store.answer(decisionId: "d1", answer: .leave, gesture: gesture)
-            store.answer(decisionId: "d1", answer: .unknown, gesture: gesture)
+            store.answer(decisionWire("d1"), answer: .leave, gesture: gesture)
+            store.answer(decisionWire("d1"), answer: .unknown, gesture: gesture)
         }
         XCTAssertTrue(transport.sentNothing)
     }
@@ -316,7 +338,7 @@ final class PerriDecisionsStoreTests: XCTestCase {
     func testAnAnswerResultLandsAgainstItsDecision() {
         connect()
         store.handle(listFrame([decisionWire("d1"), decisionWire("d2")]))
-        store.answer(decisionId: "d1", answer: .approve, gesture: .click)
+        store.answer(decisionWire("d1"), answer: .approve, gesture: .click)
         let lost = PerriAnswerResult.answeredElsewhere(by: phoneActor, answer: .requestChanges)
         store.handle(answerResultFrame(transport.answers[0].request, "d1", lost))
         XCTAssertEqual(store.lastResults["d1"], lost)
@@ -326,7 +348,7 @@ final class PerriDecisionsStoreTests: XCTestCase {
     func testAResultStaysWhileTheDecisionIsStillOpenOrLeft() {
         connect()
         store.handle(listFrame([decisionWire("d1")]))
-        store.answer(decisionId: "d1", answer: .approve, gesture: .click)
+        store.answer(decisionWire("d1"), answer: .approve, gesture: .click)
         store.handle(answerResultFrame(transport.answers[0].request, "d1", .saveFailed))
 
         store.handle(listFrame([decisionWire("d1", state: .open)]))
@@ -342,7 +364,7 @@ final class PerriDecisionsStoreTests: XCTestCase {
             let s = PerriDecisionsStore(transport: t, makeId: { "r" })
             s.connectionChanged(connected: true, decisionsSupported: true, runSupported: true)
             s.handle(listFrame([decisionWire("d1")]))
-            s.answer(decisionId: "d1", answer: .approve, gesture: .click)
+            s.answer(decisionWire("d1"), answer: .approve, gesture: .click)
             s.handle(answerResultFrame(t.answers[0].request, "d1", .answeredElsewhere(by: phoneActor, answer: .approve)))
             XCTAssertNotNil(s.lastResults["d1"], "harness")
 
@@ -354,13 +376,54 @@ final class PerriDecisionsStoreTests: XCTestCase {
     func testANewAnswerAttemptClearsThePreviousResult() {
         connect()
         store.handle(listFrame([decisionWire("d1")]))
-        store.answer(decisionId: "d1", answer: .approve, gesture: .click)
+        store.answer(decisionWire("d1"), answer: .approve, gesture: .click)
         store.handle(answerResultFrame(transport.answers[0].request, "d1", .saveFailed))
         XCTAssertEqual(store.lastResults["d1"], .saveFailed, "harness")
 
-        store.answer(decisionId: "d1", answer: .approve, gesture: .click)
+        store.answer(decisionWire("d1"), answer: .approve, gesture: .click)
         XCTAssertNil(store.lastResults["d1"])
         XCTAssertEqual(transport.answers.count, 2)
+    }
+
+    // MARK: Only what was shown is answered
+
+    func testAnAnswerToAReviewThatIsNoLongerWhatWasShownIsRefused() {
+        let shown = reviewWire()
+        let later: [(String, [PerriDecisionWire])] = [
+            ("another draft", [reviewWire(body: "Rewritten since.")]),
+            ("another verdict", [reviewWire(recommendation: .approve)]),
+            ("another head", [reviewWire(headSha: "bbbbbbb")]),
+            ("gone", []),
+        ]
+        for (what, list) in later {
+            let t = PerriFakeTransport()
+            let s = PerriDecisionsStore(transport: t, makeId: { "r" })
+            s.connectionChanged(connected: true, decisionsSupported: true, runSupported: true)
+            s.handle(listFrame([shown]))
+            s.handle(listFrame(list))
+            t.clear()
+
+            s.answer(shown, answer: .approve, gesture: .click)
+
+            XCTAssertTrue(t.sentNothing, what)
+            XCTAssertFalse(s.isSending("d1"), what)
+            XCTAssertEqual(s.lastResults["d1"], .changedSinceShown, what)
+        }
+    }
+
+    func testAfterThatRefusalTheNewlyShownReviewCanBeAnswered() {
+        let newer = reviewWire(body: "Rewritten since.")
+        connect()
+        store.handle(listFrame([reviewWire()]))
+        store.handle(listFrame([newer]))
+        transport.clear()
+        store.answer(reviewWire(), answer: .requestChanges, gesture: .click)
+        XCTAssertEqual(store.lastResults["d1"], .changedSinceShown, "harness")
+
+        store.answer(newer, answer: .requestChanges, gesture: .click)
+        XCTAssertEqual(transport.answers.map(\.decision), ["d1"])
+        XCTAssertTrue(store.isSending("d1"))
+        XCTAssertNil(store.lastResults["d1"])
     }
 
     // MARK: A send that did not go
@@ -376,14 +439,14 @@ final class PerriDecisionsStoreTests: XCTestCase {
         connect()
         store.handle(listFrame([decisionWire("d1"), decisionWire("d2")]))
         transport.accepts = false
-        store.answer(decisionId: "d1", answer: .approve, gesture: .click)
+        store.answer(decisionWire("d1"), answer: .approve, gesture: .click)
         XCTAssertFalse(store.isSending("d1"))
         XCTAssertEqual(store.lastResults["d1"], .notSent)
         XCTAssertNil(store.lastResults["d2"])
 
         transport.accepts = true
         transport.clear()
-        store.answer(decisionId: "d1", answer: .approve, gesture: .click)
+        store.answer(decisionWire("d1"), answer: .approve, gesture: .click)
         XCTAssertEqual(transport.answers.count, 1)
         XCTAssertTrue(store.isSending("d1"))
         XCTAssertNil(store.lastResults["d1"])
@@ -396,15 +459,15 @@ final class PerriDecisionsStoreTests: XCTestCase {
         connect()
         store.handle(listFrame([decisionWire("d1"), decisionWire("d2")]))
         transport.clear()
-        store.answer(decisionId: "d1", answer: .approve, gesture: .click)
+        store.answer(decisionWire("d1"), answer: .approve, gesture: .click)
         return transport.answers.first?.request ?? ""
     }
 
     func testASecondAnswerWhileOneIsBeingSentSendsNothing() {
         _ = answerD1()
         XCTAssertTrue(store.isSending("d1"))
-        store.answer(decisionId: "d1", answer: .approve, gesture: .click)
-        store.answer(decisionId: "d1", answer: .requestChanges, gesture: .key)
+        store.answer(decisionWire("d1"), answer: .approve, gesture: .click)
+        store.answer(decisionWire("d1"), answer: .requestChanges, gesture: .key)
         XCTAssertEqual(transport.answers.count, 1)
         XCTAssertTrue(store.isSending("d1"))
     }
@@ -412,14 +475,14 @@ final class PerriDecisionsStoreTests: XCTestCase {
     func testSendingOneDecisionDoesNotHoldUpAnother() {
         _ = answerD1()
         XCTAssertFalse(store.isSending("d2"))
-        store.answer(decisionId: "d2", answer: .approve, gesture: .click)
+        store.answer(decisionWire("d2"), answer: .approve, gesture: .click)
         XCTAssertEqual(transport.answers.map(\.decision), ["d1", "d2"])
     }
 
     func testAnAnswerNoPersonMadeIsNotSending() {
         connect()
         store.handle(listFrame([decisionWire("d1")]))
-        store.answer(decisionId: "d1", answer: .approve, gesture: nil)
+        store.answer(decisionWire("d1"), answer: .approve, gesture: nil)
         XCTAssertFalse(store.isSending("d1"))
     }
 
@@ -434,7 +497,7 @@ final class PerriDecisionsStoreTests: XCTestCase {
             let s = PerriDecisionsStore(transport: t, makeId: { counter += 1; return "r\(counter)" })
             s.connectionChanged(connected: true, decisionsSupported: true, runSupported: true)
             s.handle(listFrame([decisionWire("d1")]))
-            s.answer(decisionId: "d1", answer: .approve, gesture: .click)
+            s.answer(decisionWire("d1"), answer: .approve, gesture: .click)
             XCTAssertTrue(s.isSending("d1"), "harness: \(refusal)")
 
             s.handle(answerResultFrame(t.answers[0].request, "d1", refusal))
@@ -448,7 +511,7 @@ final class PerriDecisionsStoreTests: XCTestCase {
         let request = answerD1()
         store.handle(answerResultFrame(request, "d1", .accepted))
         XCTAssertTrue(store.isSending("d1"))
-        store.answer(decisionId: "d1", answer: .approve, gesture: .click)
+        store.answer(decisionWire("d1"), answer: .approve, gesture: .click)
         XCTAssertEqual(transport.answers.count, 1)
     }
 
@@ -456,7 +519,7 @@ final class PerriDecisionsStoreTests: XCTestCase {
         _ = answerD1()
         store.handle(answerResultFrame("some-other-request", "d1", .stale))
         XCTAssertTrue(store.isSending("d1"))
-        store.answer(decisionId: "d1", answer: .approve, gesture: .click)
+        store.answer(decisionWire("d1"), answer: .approve, gesture: .click)
         XCTAssertEqual(transport.answers.count, 1)
     }
 
@@ -481,7 +544,7 @@ final class PerriDecisionsStoreTests: XCTestCase {
             let s = PerriDecisionsStore(transport: t, makeId: { "r" })
             s.connectionChanged(connected: true, decisionsSupported: true, runSupported: true)
             s.handle(listFrame([decisionWire("d1")]))
-            s.answer(decisionId: "d1", answer: .approve, gesture: .click)
+            s.answer(decisionWire("d1"), answer: .approve, gesture: .click)
             XCTAssertTrue(s.isSending("d1"), "harness: \(what)")
 
             s.handle(listFrame(list))
@@ -556,7 +619,7 @@ final class PerriDecisionsStoreTests: XCTestCase {
         store.handle(runFrame(runWire(.running)))
         store.startReview(gesture: .click)
         store.handle(startResultFrame(transport.starts[0], .saveFailed))
-        store.answer(decisionId: "d1", answer: .approve, gesture: .click)
+        store.answer(decisionWire("d1"), answer: .approve, gesture: .click)
         store.handle(answerResultFrame(transport.answers[0].request, "d1", .saveFailed))
         XCTAssertFalse(store.decisions.isEmpty, "harness")
         XCTAssertNotNil(store.run, "harness")
@@ -1526,6 +1589,14 @@ final class PerriDecisionsPaneGateTests: MouseQueueTestCase {
         DSS.pump()
     }
 
+    /// A person's click on `post` whose action runs at once: no highlight and no run-loop turn, so the pane cannot
+    /// rebuild between a list the store has just taken and the action.
+    private func pressAtOnce(_ post: PersonPressButton, _ rig: Rig) {
+        post.whileHandling(DSS.click(in: rig.window, clock: rig.clock)) {
+            _ = post.sendAction(post.action, to: post.target)
+        }
+    }
+
     func testThereIsACardPerDecisionInTheOrderShown() {
         let rig = makeRig([decisionOn("done", 100, state: .posted, answers: []), a, b])
         XCTAssertEqual(rig.pane.decisionCards.map(\.decision.id), ["a", "b", "done"])
@@ -1592,6 +1663,77 @@ final class PerriDecisionsPaneGateTests: MouseQueueTestCase {
         press(postB, rig)
         XCTAssertEqual(rig.transport.answers.map(\.decision), ["a", "b"])
         XCTAssertEqual(rig.transport.answers.map(\.answer), [.requestChanges, .approve])
+    }
+
+    // MARK: Post answers only what is on screen
+
+    func testPostOnAReviewThatChangedBeforeTheCardWasRebuiltSendsNothingAndSaysSo() throws {
+        let rig = makeRig([reviewWire(), b])
+        let post = try openConfirmation(rig, "d1")
+        let shown = try card(rig, "d1")
+        rig.clock.passArmDelay()
+
+        rig.store.handle(listFrame([reviewWire(body: "Rewritten since."), b]))
+        XCTAssertTrue(try card(rig, "d1") === shown, "harness: the pane has not rebuilt yet")
+        XCTAssertTrue(shown.postButton === post, "harness: the confirmation is still on screen")
+        pressAtOnce(post, rig)
+
+        XCTAssertTrue(rig.transport.sentNothing, "the operator never saw this review")
+        XCTAssertNil(shown.postButton)
+        XCTAssertNil(shown.confirmationLabel)
+        XCTAssertEqual(shown.statusLabel.stringValue, changedLine)
+        XCTAssertFalse(shown.statusLabel.isHidden)
+
+        DSS.pump()
+        let now = try card(rig, "d1")
+        XCTAssertTrue(now.draftTextView.string.contains("Rewritten since."), now.draftTextView.string)
+        XCTAssertEqual(now.statusLabel.stringValue, changedLine)
+        XCTAssertFalse(now.statusLabel.isHidden)
+        XCTAssertNil(now.postButton, "it has to be asked again")
+
+        press(try openConfirmation(rig, "d1"), rig)
+        XCTAssertEqual(rig.transport.answers.map(\.decision), ["d1"], "what is now shown can be posted")
+    }
+
+    func testPostOnAnUnchangedReviewSendsEvenIfAListHasJustArrived() throws {
+        let lists: [(String, [PerriDecisionWire])] = [
+            ("the same list again", [reviewWire(), b]),
+            ("another decision changed", [reviewWire(), decisionOn("b", 102, reasoning: "Read again.")]),
+            ("another decision gone", [reviewWire()]),
+        ]
+        for (what, list) in lists {
+            let rig = makeRig([reviewWire(), b])
+            let post = try openConfirmation(rig, "d1")
+            rig.clock.passArmDelay()
+            rig.store.handle(listFrame(list))
+            pressAtOnce(post, rig)
+
+            XCTAssertEqual(rig.transport.answers.map(\.decision), ["d1"], what)
+            XCTAssertEqual(try card(rig, "d1").statusLabel.stringValue, "Sending\u{2026}", what)
+        }
+    }
+
+    func testPostForABatchSendsNothingIfAnyOneMemberChanged() throws {
+        let heads = ["aaaaaaa", "bbbbbbb", "ccccccc"]
+        for changed in heads.indices {
+            var moved = heads
+            moved[changed] = "ddddddd"
+            let rig = makeRig([headedBatch(heads)])
+            let post = try openConfirmation(rig, "batch")
+            rig.clock.passArmDelay()
+            rig.store.handle(listFrame([headedBatch(moved)]))
+            pressAtOnce(post, rig)
+
+            XCTAssertTrue(rig.transport.sentNothing, "member \(changed)")
+            XCTAssertEqual(try card(rig, "batch").statusLabel.stringValue, changedLine, "member \(changed)")
+        }
+
+        let rig = makeRig([headedBatch(heads)])
+        let post = try openConfirmation(rig, "batch")
+        rig.clock.passArmDelay()
+        rig.store.handle(listFrame([headedBatch(heads)]))
+        pressAtOnce(post, rig)
+        XCTAssertEqual(rig.transport.answers.map(\.decision), ["batch"], "an unchanged batch posts")
     }
 
     // MARK: Sending and its replies

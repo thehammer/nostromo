@@ -61,7 +61,7 @@ struct PerriCuratedQueueView: View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 0) {
                 if let perriDecisions {
-                    // The queue the run reviews: what needs the operator and what is ready to approve.
+                    // The queue the run reviews: what needs the operator and what is ready for a decision.
                     PerriDecisionsSection(
                         store: perriDecisions,
                         queueWaiting: content.info.curation.counts.needsYou + content.info.curation.counts.bumpsReady)

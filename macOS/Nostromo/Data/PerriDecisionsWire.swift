@@ -375,6 +375,8 @@ enum PerriAnswerResult: Equatable {
     case unknown
     /// This app's own, never on the wire: the answer did not reach the daemon.
     case notSent
+    /// This app's own: the decision was no longer the one shown, so the answer was not sent.
+    case changedSinceShown
 }
 
 struct PerriDecisionAnswerResultWire: Decodable, Equatable {

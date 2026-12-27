@@ -213,7 +213,7 @@ final class PerriDecisionCardView: NSStackView {
         // something else) does nothing.
         guard sender === postButton, let answer = confirming else { return }
         guard let gesture = gate.permitConfirmation(button: sender, shownAt: confirmationShownAt) else { return }
-        store.answer(decisionId: decision.id, answer: answer, gesture: gesture)
+        store.answer(decision, answer: answer, gesture: gesture)
         // Now, not on the pane's next rebuild: no button may be left to press while this one is on its way.
         lastResult = store.lastResults[decision.id]
         isSending = store.isSending(decision.id)
