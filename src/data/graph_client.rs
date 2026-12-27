@@ -868,6 +868,12 @@ impl GraphClient {
             .await
     }
 
+    /// Whether this process refuses every move itself: the
+    /// [`MoveError::Forbidden`] then says nothing about Microsoft's permission.
+    pub fn refuses_moves_locally(&self) -> bool {
+        !may_move_mail(InstanceFacts::from_process().qa_flag, &self.opts.graph_base)
+    }
+
     /// [`move_message`](Self::move_message) with the QA flag passed in.
     async fn move_message_as(
         &self,

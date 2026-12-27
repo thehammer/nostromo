@@ -233,7 +233,8 @@ impl ArchiveLedger {
         self.lock().get(native_id).cloned()
     }
 
-    /// `Pending` -> `Archived` under `new_id`. False if there is no pending entry.
+    /// `Pending` -> `Archived` under `new_id`, here and in the overlay. False if
+    /// there is no pending entry.
     pub fn archived(&self, native_id: &str, new_id: &str) -> bool {
         let mut entries = self.lock();
         let Some(entry) = entries
@@ -245,6 +246,8 @@ impl ArchiveLedger {
         entry.phase = LedgerPhase::Archived;
         entry.new_id = Some(new_id.to_owned());
         entry.finished_at = Some(Instant::now());
+        self.overlay
+            .archived(native_id, new_id, std::time::Instant::now());
         self.publish(&entries);
         true
     }
@@ -410,7 +413,6 @@ fn build(deps: ArchiveDeps) -> ArchiveHandle {
             permits: Semaphore::new(deps.timing.max_moves),
             config: deps.config,
             tokens: deps.tokens,
-            overlay: deps.overlay,
             statusline: deps.statusline,
             activity_log: deps.activity_log,
             timing: deps.timing,
@@ -423,7 +425,6 @@ struct Inner {
     config: Config,
     client: OnceCell<GraphClient>,
     tokens: Arc<dyn WriteTokens>,
-    overlay: ArchiveOverlay,
     statusline: StatuslineRefresher,
     activity_log: PathBuf,
     timing: ArchiveTiming,
@@ -574,8 +575,6 @@ impl Inner {
         match self.send_move(&native, deadline).await {
             Ok(new_id) => {
                 self.ledger.archived(&native, &new_id);
-                self.overlay
-                    .archived(&native, &new_id, std::time::Instant::now());
                 self.expire_later();
                 self.audit(
                     ArchiveAction::Archive,
@@ -590,7 +589,13 @@ impl Inner {
                 let (reason, outcome) = failure.classify();
                 // Never the error's text: it can carry a URL or response body.
                 warn!(?outcome, "archive move failed");
-                if matches!(failure, Failure::Move(MoveError::Forbidden)) {
+                // A QA daemon's own refusal must not cost the user the grant.
+                if matches!(failure, Failure::Move(MoveError::Forbidden))
+                    && self
+                        .client
+                        .get()
+                        .is_some_and(|c| !c.refuses_moves_locally())
+                {
                     self.tokens.permission_lost();
                 }
                 self.ledger.failed(&native);
