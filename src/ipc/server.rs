@@ -71,6 +71,7 @@ use crate::approvals::broker::ApprovalBroker;
 use crate::approvals::wire::{AnswerRefusal, RefusalChannel};
 use crate::data::authored_prs::merge::MergeDone;
 use crate::data::authored_prs::wire::AuthoredPrResult;
+use crate::data::fred_write_consent::{fred_write_consent_service, FredArchiveConsentAction};
 use crate::data::work::{
     fred_detail_service, work_service, SendOutcome, SendRequest, SourceState, WorkError, WorkResult,
 };
@@ -2709,6 +2710,7 @@ where
                             | ClientMsg::SlackMarkRead { operator_nonce: sent, .. }
                             | ClientMsg::FredArchive { operator_nonce: sent, .. }
                             | ClientMsg::FredUndoArchive { operator_nonce: sent, .. }
+                            | ClientMsg::FredArchiveConsent { operator_nonce: sent, .. }
                             | ClientMsg::SlackSignIn { operator_nonce: sent, .. }
                             | ClientMsg::SlackSignOut { operator_nonce: sent, .. }
                                 if trust == PeerTrust::OperatorApp =>
@@ -5061,6 +5063,30 @@ fn handle_client_msg(
             }
         }
 
+        // Turning archive permission on or off: the operator app's alone. No
+        // success reply; the new state reaches every window in `FredState`.
+        ClientMsg::FredArchiveConsent { action, .. } => {
+            let refuse = |message: &str| {
+                let _ = targeted_tx.send(ServerMsg::Error {
+                    message: message.to_owned(),
+                });
+            };
+            if trust != PeerTrust::OperatorApp || !matches!(answer_check, Some(Ok(()))) {
+                refuse("only the Nostromo app can change archive permission");
+                return;
+            }
+            let Some(service) = fred_write_consent_service() else {
+                refuse("archive permission is not available on this daemon");
+                return;
+            };
+            tokio::spawn(async move {
+                match action {
+                    FredArchiveConsentAction::Enable => service.enable().await,
+                    FredArchiveConsentAction::TurnOff => service.turn_off(),
+                }
+            });
+        }
+
         ClientMsg::WorkRefresh {
             source,
             fred,
@@ -5996,16 +6022,6 @@ fn handle_client_msg(
 
         // These are already handled during handshake; ignore duplicates.
         ClientMsg::Hello { .. } | ClientMsg::Subscribe { .. } => {}
-
-        // TEMPORARY: lets `ClientMsg::FredArchiveConsent` be added before its
-        // handler exists. The handler's task removes this arm so the compiler
-        // checks every variant again.
-        #[allow(unreachable_patterns)]
-        _ => {
-            let _ = targeted_tx.send(ServerMsg::Error {
-                message: "request not supported by this daemon".to_owned(),
-            });
-        }
     }
 }
 
