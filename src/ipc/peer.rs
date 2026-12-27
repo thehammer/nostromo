@@ -1087,6 +1087,7 @@ pub fn classify_server_msg(msg: &ServerMsg) -> ServerClass<'_> {
         | ServerMsg::SlackState { .. }
         | ServerMsg::SlackConversation { .. }
         | ServerMsg::SlackResult { .. }
+        | ServerMsg::FredArchiveResult { .. }
         | ServerMsg::WorkSourceStatus { .. }
         | ServerMsg::WorkSnapshot { .. }
         | ServerMsg::TeriPicks { .. }
@@ -2922,6 +2923,33 @@ mod tests {
             let tags = SensitiveTags::in_memory();
             assert!(!may_receive(PeerTrust::Tcp, msg, &tags), "{msg:?}");
             assert!(may_receive(PeerTrust::LocalOther, msg, &tags), "{msg:?}");
+        }
+    }
+
+    #[test]
+    fn a_network_peer_may_not_receive_a_fred_archive_result() {
+        use crate::ipc::fred_archive_verbs::{FredArchiveOp, FredArchiveReason};
+
+        let tags = SensitiveTags::in_memory();
+        for (ok, reason) in [
+            (true, None),
+            (false, Some(FredArchiveReason::NotOperatorApp)),
+        ] {
+            let msg = ServerMsg::FredArchiveResult {
+                request_id: "r".into(),
+                op: FredArchiveOp::Archive,
+                ok,
+                reason,
+                message_id: Some("m1".into()),
+            };
+            assert!(is_sensitive_server_msg(&msg).is_sensitive(), "{msg:?}");
+            for trust in [PeerTrust::Tcp, PeerTrust::Paired, PeerTrust::Routed] {
+                assert!(!may_receive(trust, &msg, &tags), "{trust:?} {msg:?}");
+            }
+            // The requester's own reply still arrives, a refusal included.
+            for trust in [PeerTrust::OperatorApp, PeerTrust::LocalOther] {
+                assert!(may_receive(trust, &msg, &tags), "{trust:?} {msg:?}");
+            }
         }
     }
 

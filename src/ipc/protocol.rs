@@ -5163,6 +5163,18 @@ pub enum ServerMsg {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         scopes: Vec<String>,
     },
+    /// Targeted answer to a Fred archive or undo request; never broadcast,
+    /// never retained.
+    FredArchiveResult {
+        request_id: String,
+        op: crate::ipc::fred_archive_verbs::FredArchiveOp,
+        ok: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<crate::ipc::fred_archive_verbs::FredArchiveReason>,
+        /// Absent when the request named no valid id.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message_id: Option<String>,
+    },
     /// Sent once to a network (TCP) peer after it subscribes: these topics are
     /// deliberately not delivered over this transport.
     Withheld {
@@ -6531,6 +6543,50 @@ mod tests {
         let back: ServerMsg = serde_json::from_str(&json).unwrap();
         let json2 = serde_json::to_string(&back).unwrap();
         assert_eq!(json, json2, "server msg round trip mismatch: {json}");
+    }
+
+    #[test]
+    fn fred_archive_result_round_trips_and_omits_what_it_does_not_have() {
+        use crate::ipc::fred_archive_verbs::{FredArchiveOp, FredArchiveReason};
+
+        let refused = ServerMsg::FredArchiveResult {
+            request_id: "r1".into(),
+            op: FredArchiveOp::Undo,
+            ok: false,
+            reason: Some(FredArchiveReason::NotInInbox),
+            message_id: Some("m1".into()),
+        };
+        assert_eq!(
+            serde_json::to_value(&refused).unwrap(),
+            serde_json::json!({
+                "type": "fred_archive_result",
+                "request_id": "r1",
+                "op": "undo",
+                "ok": false,
+                "reason": "not_in_inbox",
+                "message_id": "m1",
+            })
+        );
+        round_trip_server(refused);
+
+        // No reason, and no valid id named: both keys are absent, not null.
+        let bare = ServerMsg::FredArchiveResult {
+            request_id: "r2".into(),
+            op: FredArchiveOp::Archive,
+            ok: true,
+            reason: None,
+            message_id: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&bare).unwrap(),
+            serde_json::json!({
+                "type": "fred_archive_result",
+                "request_id": "r2",
+                "op": "archive",
+                "ok": true,
+            })
+        );
+        round_trip_server(bare);
     }
 
     #[test]
