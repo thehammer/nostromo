@@ -366,7 +366,10 @@ Code: `macOS/Nostromo/Data/PerriDecisionsWire.swift` (the wire, unknown words re
   <repo> #<n>?", or "Approve <repo> #<n> against Perri's recommendation?"); its **Post** acts for a single click after the
   confirmation has been on screen 0.6 s, through the same gate. The request carries the connection's operator nonce.
   After Post the card reads "Sending…", with no buttons, until the daemon refuses or its list shows the decision
-  moved. A send that fails, or a refusal, is said on the card.
+  moved. A send that fails, or a refusal, is said on the card. Post sends only if the store still holds exactly the
+  decision the card shows (the request carries the id alone, and a new list can arrive before the card is redrawn);
+  otherwise nothing is sent, the confirmation closes and the card reads "This review changed. Look at it again before
+  posting."
   The card then shows the daemon's word, never its own click: "Posting…", then "Approved on this Mac · 7:42 am",
   "Approved from <device> · 7:42 am" (job 4 needs no Mac change), "Approved by auto mode · 7:42 am" with an "Auto" tag,
   "Answered on GitHub", or why it was not posted. A click that loses the race reads "Already approved from <who>".
