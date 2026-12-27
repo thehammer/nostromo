@@ -174,6 +174,12 @@ struct KeepAwakeSetFrame: Encodable {
 
 // MARK: - ServerMsg (inbound)
 
+/// What the daemon reports about permission to archive Fred mail.
+enum FredArchiveUpdate {
+    case state(capability: FredArchiveCapability, prompt: DeviceFlowPrompt?)
+    case grantRefused
+}
+
 enum ServerMsg {
     case welcome(protocolVersion: Int, daemonPid: Int, enabledAgents: EnabledAgents = .all)
     case activity(ActivityEvent)
@@ -971,6 +977,9 @@ class NostromodClient {
 
     /// Publishes decoded server messages on the main queue.
     let messages = PassthroughSubject<ServerMsg, Never>()
+
+    /// Publishes changes to the Fred archive permission on the main queue.
+    let fredArchiveUpdates = PassthroughSubject<FredArchiveUpdate, Never>()
 
     /// Current connection state: true once the daemon's `welcome` for this connection has been
     /// handled and the topic subscribes it calls for are sent (so spawn/attach, which follow
@@ -2530,6 +2539,10 @@ class NostromodClient {
         log.debug("← \(type_, privacy: .public) (\(data.count, privacy: .public) bytes)")
         DispatchQueue.main.async { [weak self] in
             self?.messages.send(msg)
+            // No daemon sends a write capability yet, so report the value that hides the controls.
+            if case .fredState = msg {
+                self?.fredArchiveUpdates.send(.state(capability: .unsupported, prompt: nil))
+            }
         }
     }
 
