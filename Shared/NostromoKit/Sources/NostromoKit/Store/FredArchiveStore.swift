@@ -27,7 +27,7 @@ public enum FredArchiveOrigin {
     case swipe, menu, keyboard, detail, accessibility
 }
 
-public enum FredArchiveAvailability {
+public enum FredArchiveStoreAvailability {
     case ready, needsConsent, disconnected
 }
 
@@ -117,7 +117,7 @@ public final class FredArchiveStore: ObservableObject {
         let deadline: Date
     }
 
-    public private(set) var availability: FredArchiveAvailability = .disconnected
+    public private(set) var availability: FredArchiveStoreAvailability = .disconnected
     public var onAnnouncement: ((_ text: String, _ windowId: String) -> Void)?
     /// An unanswered archive was lost to a disconnect: put its row back.
     public var onLost: ((_ messageId: String) -> Void)?
@@ -164,7 +164,7 @@ public final class FredArchiveStore: ObservableObject {
 
     // MARK: Actions
 
-    public func setAvailability(_ new: FredArchiveAvailability) {
+    public func setAvailability(_ new: FredArchiveStoreAvailability) {
         guard new != availability else { return }
         objectWillChange.send()
         availability = new
