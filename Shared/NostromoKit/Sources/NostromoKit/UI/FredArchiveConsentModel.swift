@@ -113,7 +113,7 @@ public struct FredArchiveConsentModel {
 }
 
 /// User-facing words for the consent flow.
-public enum FredArchiveWording {
+extension FredArchiveWording {
     public static let whatChanges = "Today Nostromo can read your mail and calendar and can't change anything. If you grant permission, it can move a single message from your Inbox to your Archive folder, and back within 5 seconds, when you ask it to with a gesture in the Mac app. Nothing else."
 
     public static let grantPermission = "Grant permission"
