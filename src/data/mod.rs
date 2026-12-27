@@ -21,6 +21,7 @@ pub mod fred_refresh;
 pub mod fred_statusline;
 pub mod fred_supervisor;
 pub mod fred_wake;
+pub mod fred_write_consent;
 pub mod github_client;
 pub mod google_calendar;
 pub mod google_client;

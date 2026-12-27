@@ -394,6 +394,10 @@ impl WriteGrant {
         &self.scope
     }
 
+    pub fn has_refresh_token(&self) -> bool {
+        self.refresh_token.is_some()
+    }
+
     pub fn expires_at(&self) -> DateTime<Utc> {
         self.expires_at
     }
