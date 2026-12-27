@@ -543,12 +543,7 @@ fn fred_state_with_slack() -> ServerMsg {
         &Freshness::default(),
         &Utc,
     );
-    ServerMsg::FredState {
-        mailbox,
-        calendar,
-        needs_you: Some(list),
-        sources,
-    }
+    ServerMsg::fred_state(mailbox, calendar, Some(list), sources)
 }
 
 // ── Golden files ──────────────────────────────────────────────────────────────

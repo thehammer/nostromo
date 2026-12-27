@@ -1559,10 +1559,10 @@ fn planted_fred_state() -> ServerMsg {
         join_url: None,
         dimmed: false,
     };
-    ServerMsg::FredState {
-        mailbox: Default::default(),
-        calendar: Default::default(),
-        needs_you: Some(NeedsYouSnapshot {
+    ServerMsg::fred_state(
+        Default::default(),
+        Default::default(),
+        Some(NeedsYouSnapshot {
             rows: vec![
                 row(
                     "mail:m1",
@@ -1590,8 +1590,8 @@ fn planted_fred_state() -> ServerMsg {
             summary: NeedsYouSummary::HasItems,
             worst: None,
         }),
-        sources: Vec::new(),
-    }
+        Vec::new(),
+    )
 }
 
 fn row_ids(m: &ServerMsg) -> Vec<String> {
