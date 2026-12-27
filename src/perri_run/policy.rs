@@ -50,7 +50,7 @@ pub const POLICY_WINDOW: &str = "perri-run-policy";
 /// Why the policy refused a request (a closed code, safe to log).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DenyWhy {
-    /// A tool other than Bash reached the broker.
+    /// A tool other than Bash, `Read`, `Grep` or `Glob` reached the broker.
     ToolNotAllowed,
     /// The command did not parse whole (or had a here-doc).
     Unparsed,
@@ -143,6 +143,11 @@ pub fn decide(tool_name: &str, input: &Value, scratch: &Path) -> RunVerdict {
     decide_for_home(tool_name, input, scratch, dirs_next::home_dir().as_deref())
 }
 
+/// Decide one Bash command line (this process's home directory).
+pub fn decide_bash(command: &str, scratch: &Path) -> RunVerdict {
+    decide("Bash", &serde_json::json!({ "command": command }), scratch)
+}
+
 /// [`decide`] with the home directory given (`~` in a path, and the review
 /// rules and transcripts under it).
 pub fn decide_for_home(
@@ -219,11 +224,6 @@ fn in_scope(readable: bool) -> Checked {
     readable.then_some(()).ok_or(DenyWhy::PathNotAllowed)
 }
 
-/// Decide one Bash command line (this process's home directory).
-pub fn decide_bash(command: &str, scratch: &Path) -> RunVerdict {
-    decide("Bash", &serde_json::json!({ "command": command }), scratch)
-}
-
 /// The most directories one command line's `cd`s may leave it in.
 const MAX_BASES: usize = 16;
 
@@ -237,10 +237,11 @@ fn bash_allowed(command: &str, scope: Scope) -> Checked {
     // way the shell does (outside single quotes only). Rewriting the text first
     // would not: `a \\<newline>b` is two commands to the shell.
     let parsed = shell::parse(command);
+    let bare = unquoted(command);
     // An unquoted `#` is a comment to the tokenizer in places the shell may not
     // agree (`2>&1#`): refused, so nothing it skips can run.
     if parsed.unparsed
-        || unquoted(command).contains('#')
+        || bare.contains('#')
         || parsed.expanding_heredoc
         || !parsed.heredocs.is_empty()
         || parsed.commands.is_empty()
@@ -258,7 +259,7 @@ fn bash_allowed(command: &str, scope: Scope) -> Checked {
     }
     // Unquoted parentheses: a subshell to bash, a glob qualifier (which can
     // run a command) or `=( )` to zsh. A review needs none of them.
-    on_table(!unquoted(command).contains(['(', ')']))?;
+    on_table(!bare.contains(['(', ')']) && !has_numeric_glob(&bare))?;
     // Every directory the shell could be in: a `cd` may fail, be skipped or run
     // in a pipeline's subshell, so the ones before it stay possible.
     let mut bases = vec![scope.scratch.to_path_buf()];
@@ -270,6 +271,15 @@ fn bash_allowed(command: &str, scope: Scope) -> Checked {
         in_scope(scope.operand_may_be_read(&file, &bases))?;
     }
     Ok(())
+}
+
+/// `<1-9>`, `<->`: a glob to zsh, two redirections to the tokenizer (`< 1-9 >`).
+fn has_numeric_glob(bare: &str) -> bool {
+    bare.split('<').skip(1).any(|rest| {
+        rest.split_once('>').is_some_and(|(range, _)| {
+            range.contains('-') && range.chars().all(|c| c.is_ascii_digit() || c == '-')
+        })
+    })
 }
 
 /// One command of the table, as its entry judges it.
@@ -446,7 +456,10 @@ fn program_allowed(name: &str, call: Call) -> Checked {
     match name {
         "gh" => on_table(gh_allowed(args)),
         "git" => git_allowed(call),
-        "jq" => reads(call, &JQ, &[], Some(&[])),
+        "jq" => {
+            on_table(!args.iter().any(|a| loads_jq_module(a)))?;
+            reads(call, &JQ, &[], Some(&[]))
+        }
         // Never following symlinks (`-L`).
         "rg" => {
             on_table(!uses(args, &inert::RG, &["L", "follow"]))?;
@@ -465,7 +478,8 @@ fn program_allowed(name: &str, call: Call) -> Checked {
         "sort" => reads(call, &inert::SORT, &["t", "k"], None),
         // `uniq in out` writes `out`.
         "uniq" => {
-            on_table(positionals(args, &inert::UNIQ) <= 1)?;
+            on_table(!flag_after_operand(args, &inert::UNIQ))?;
+            on_table(positionals(args, &inert::UNIQ).len() <= 1)?;
             reads(call, &inert::UNIQ, &[], None)
         }
         "cut" => reads(call, &CUT, &["d", "delimiter", "output-delimiter"], None),
@@ -577,7 +591,8 @@ fn uses(args: &[&str], spec: &Flags, flags: &[&str]) -> bool {
 /// `text` flag and, when the program takes a pattern first (`pattern`: the
 /// flags that give it another way), that pattern. A word the shell expands is
 /// always a file, and so is every word after it: the shell may have made it
-/// several words, or none.
+/// several words, or none. BSD `cut` and `uniq` read no flag after the first
+/// operand, so from there on the value of a flag is a file as well.
 fn reads(call: Call, spec: &Flags, text: &[&str], pattern: Option<&[&str]>) -> Checked {
     on_table(inert::flags_allowed(call.args, spec))?;
     let text = |flag: &str| text.contains(&flag) || matches!(flag, "arg" | "argjson");
@@ -597,21 +612,41 @@ fn reads(call: Call, spec: &Flags, text: &[&str], pattern: Option<&[&str]>) -> C
             .all(|p| !matches!(p, Piece::Flag(f) if !known(f))),
     )?;
     let mut pattern_due = pattern.is_some_and(|flags| !uses(call.args, spec, flags));
-    let mut expanded = false;
+    let (mut expanded, mut operand_seen) = (false, false);
     in_scope(pieces(call.args, spec).into_iter().all(|piece| {
         let (at, is_text) = match piece {
             Piece::Flag(_) => return true,
-            Piece::Value(flag, at) => (at, text(flag)),
-            Piece::Word(at) => (at, std::mem::take(&mut pattern_due)),
+            Piece::Value(flag, at) => (at, text(flag) && !operand_seen),
+            Piece::Word(at) => {
+                operand_seen = true;
+                (at, std::mem::take(&mut pattern_due))
+            }
         };
         expanded |= call.operands[at].globbed;
         (is_text && !expanded) || call.may_read(at)
     }))
 }
 
-/// Words that are not flags (or flag values) under `spec`.
-fn positionals(args: &[&str], spec: &Flags) -> usize {
-    values_removed(args, spec).len()
+/// Is a flag given after the first word that is not one? BSD `uniq` and `sed`
+/// read it as a file.
+fn flag_after_operand(args: &[&str], spec: &Flags) -> bool {
+    pieces(args, spec)
+        .iter()
+        .skip_while(|p| !matches!(p, Piece::Word(_)))
+        .any(|p| !matches!(p, Piece::Word(_)))
+}
+
+/// A jq program with an `include` or `import` directive: it reads a module from
+/// any directory (`include "m" {search: "/dir"}`). `.include` and `"include"` are
+/// a key.
+fn loads_jq_module(program: &str) -> bool {
+    ["include", "import"].iter().any(|word| {
+        program.match_indices(word).any(|(at, _)| {
+            let name = |c: char| c.is_ascii_alphanumeric() || c == '_';
+            !program[..at].ends_with(|c| name(c) || matches!(c, '.' | '"'))
+                && !program[at + word.len()..].starts_with(name)
+        })
+    })
 }
 
 // ── gh ────────────────────────────────────────────────────────────────────────
@@ -704,7 +739,7 @@ fn gh_allowed(args: &[&str]) -> bool {
         ("run", "list") => read(&GH_RUN_LIST),
         ("repo", "view") => {
             read(&GH_REPO_VIEW)
-                && values_removed(rest, &GH_REPO_VIEW)
+                && positionals(rest, &GH_REPO_VIEW)
                     .iter()
                     .all(|r| gh_repo_ok(r))
         }
@@ -719,7 +754,7 @@ fn gh_allowed(args: &[&str]) -> bool {
 /// another host: `--repo evil.example/o/r` would send the request (and
 /// whatever the model put in it) to another host.
 fn gh_targets_github(rest: &[&str], spec: &Flags) -> bool {
-    // The same walk as `values_removed`: a value is consumed with its flag,
+    // The same walk as `positionals`: a value is consumed with its flag,
     // so a `--` that is a value (`--search --`) does not end the flags.
     let mut i = 0;
     while i < rest.len() {
@@ -759,7 +794,7 @@ fn gh_targets_github(rest: &[&str], spec: &Flags) -> bool {
             return false;
         }
     }
-    values_removed(rest, spec)
+    positionals(rest, spec)
         .iter()
         .all(|p| !p.contains("://") || p.starts_with("https://github.com/"))
 }
@@ -881,8 +916,9 @@ const GIT_LS_FILES: Flags = Flags {
 };
 
 const GIT_BLAME: Flags = Flags {
-    short: "wsetlfnc",
-    short_value: "LMC",
+    // `-M` and `-C` take a value only attached.
+    short: "wsetlfncMC",
+    short_value: "L",
     long: &[
         "porcelain",
         "line-porcelain",
@@ -1016,7 +1052,18 @@ fn git_allowed(call: Call) -> Checked {
         ..call.skip(i + 1)
     };
     let rest = call.args;
-    let flags = |spec: &Flags| on_table(inert::flags_allowed(rest, spec));
+    // git decides for itself which flags take a separate word (`-U` does not, and
+    // `--diff-filter` takes even a `--`), so a value or an operand that looks like
+    // a flag could be one (`git log -U --output=<file>`): none may.
+    let flags = |spec: &Flags| {
+        on_table(
+            inert::flags_allowed(rest, spec)
+                && pieces(rest, spec).iter().all(|p| match p {
+                    Piece::Flag(_) => true,
+                    Piece::Value(_, at) | Piece::Word(at) => !rest[*at].starts_with('-'),
+                }),
+        )
+    };
     if matches!(*sub, "fetch" | "clone" | "worktree") {
         on_table(dirs_inside)?;
     } else {
@@ -1025,8 +1072,14 @@ fn git_allowed(call: Call) -> Checked {
     match *sub {
         // These two read plain files when there is no repository, or when a path
         // is outside it. The others read the repository only.
-        "diff" => reads(call, &inert::GIT_HISTORY, &["S", "G"], None),
-        "grep" => reads(call, &inert::GIT_GREP, &["e"], Some(&["e"])),
+        "diff" => {
+            flags(&inert::GIT_HISTORY)?;
+            reads(call, &inert::GIT_HISTORY, &["S", "G"], None)
+        }
+        "grep" => {
+            flags(&inert::GIT_GREP)?;
+            reads(call, &inert::GIT_GREP, &["e"], Some(&["e"]))
+        }
         "log" | "show" => flags(&inert::GIT_HISTORY),
         "status" => flags(&GIT_STATUS),
         "rev-parse" => flags(&GIT_REV_PARSE),
@@ -1063,7 +1116,7 @@ fn on_github(source: &str) -> bool {
 /// `git fetch [flags] [<remote> [<refspec>…]]`: the remote is a plain remote
 /// name (`origin`) or a GitHub HTTPS URL; refspecs (`pull/1/head:pr1`) follow it.
 fn fetch_remote_allowed(call: Call) -> bool {
-    match values_removed(call.args, &GIT_FETCH).first() {
+    match positionals(call.args, &GIT_FETCH).first() {
         None => true,
         // git takes a name that is no remote for a path, so it is judged as one too.
         Some(remote) => {
@@ -1080,7 +1133,7 @@ fn fetch_remote_allowed(call: Call) -> bool {
 /// `git clone [flags] <GitHub URL> [<dir>]`: the directory (when none is given,
 /// the one git names after the repository) is inside the scratch directory.
 fn clone_allowed(call: Call) -> bool {
-    let (source, dir) = match values_removed(call.args, &GIT_CLONE).as_slice() {
+    let (source, dir) = match positionals(call.args, &GIT_CLONE).as_slice() {
         [source] => {
             let name = source.trim_end_matches('/').rsplit('/').next();
             let name = name.unwrap_or_default();
@@ -1100,19 +1153,19 @@ fn worktree_allowed(call: Call) -> bool {
     match *verb {
         "list" => {
             inert::flags_allowed(args, &GIT_WORKTREE_LIST)
-                && positionals(args, &GIT_WORKTREE_LIST) == 0
+                && positionals(args, &GIT_WORKTREE_LIST).is_empty()
         }
         "add" => {
             inert::flags_allowed(args, &GIT_WORKTREE_ADD)
                 && matches!(
-                    values_removed(args, &GIT_WORKTREE_ADD).as_slice(),
+                    positionals(args, &GIT_WORKTREE_ADD).as_slice(),
                     [path] | [path, _] if inside(path)
                 )
         }
         "remove" => {
             inert::flags_allowed(args, &GIT_WORKTREE_REMOVE)
                 && matches!(
-                    values_removed(args, &GIT_WORKTREE_REMOVE).as_slice(),
+                    positionals(args, &GIT_WORKTREE_REMOVE).as_slice(),
                     [path] if inside(path)
                 )
         }
@@ -1120,9 +1173,9 @@ fn worktree_allowed(call: Call) -> bool {
     }
 }
 
-/// The non-flag words of `args` under `spec` (flag values dropped), as
+/// The words of `args` that are neither flags nor flag values under `spec`, as
 /// [`inert::flags_allowed`] reads them.
-fn values_removed<'a>(args: &[&'a str], spec: &Flags) -> Vec<&'a str> {
+fn positionals<'a>(args: &[&'a str], spec: &Flags) -> Vec<&'a str> {
     pieces(args, spec)
         .into_iter()
         .filter_map(|p| match p {
@@ -1153,6 +1206,8 @@ fn sed_allowed(call: Call) -> Checked {
         let (at, a) = (i, args[i]);
         i += 1;
         match a {
+            // BSD sed reads a flag after the first word as a file.
+            _ if a.starts_with('-') && !words.is_empty() => return Err(DenyWhy::CommandNotAllowed),
             "-n" | "--quiet" | "--silent" => quiet = true,
             "-E" | "-r" => {}
             "-e" => {

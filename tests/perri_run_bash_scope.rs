@@ -252,6 +252,28 @@ const DENIED_FORMS: &[(&str, Want)] = &[
     // `--arg` takes the `--`, so what follows it is still a flag.
     ("jq --arg a -- -f /etc/passwd", ANY),
     ("jq --arg a -- --rawfile b /etc/passwd .", ANY),
+    // BSD `cut` and `uniq` read no flag after the first operand: these are files.
+    ("cut -f1 f -d /etc/passwd", ANY),
+    ("cut -c1-500 f -d ~/.aws/credentials", ANY),
+    ("sort f -t /etc/passwd", ANY),
+    ("uniq f -c", ANY),
+    ("sed -n 1p f -e /etc/p", ANY),
+    // git takes no separate value for these, so the next word is a flag to it.
+    ("git log -U --output=/tmp/x", ANY),
+    ("git show -U --output=/tmp/x", ANY),
+    ("git diff -U --output=/tmp/x", ANY),
+    ("git blame -C --contents /etc/passwd f", ANY),
+    ("git blame -M --contents /etc/passwd f", ANY),
+    // And one here for these, the `--` perhaps, so what follows is a flag still.
+    ("git diff --diff-filter -- --output=/tmp/x f f.json", ANY),
+    ("git diff --stat-width -- --output=/tmp/x f f.json", ANY),
+    // A jq module is read from any directory.
+    ("jq -n 'include \"m\" {search:\"/srv\"}; .'", ANY),
+    ("jq 'import \"m\" as m; .' f.json", ANY),
+    ("jq 'module {}; include \"m\"; .' f.json", ANY),
+    // A numeric glob to zsh, two redirections to the tokenizer.
+    ("cat ./f<1-9> /dev/null", ANY),
+    ("uniq ./a<-> /dev/null", ANY),
     // Whether a file exists, and when it changed.
     ("test -f /etc/passwd", ANY),
     ("test -f ~/.aws/credentials && echo yes", ANY),
@@ -338,11 +360,15 @@ const NOT_REFUSED: &[(&str, Want)] = &[
     ("sed -n '1,20p' f", ALLOW),
     ("jq '.[].path' f.json", ALLOW),
     ("jq '..' f.json", ALLOW),
+    ("jq '.include, .[\"import\"], .importance' f.json", ALLOW),
     ("jq -r '.a[\"/etc\"]' f.json", ALLOW),
     // `--arg` takes two words; the filter comes after both.
     ("jq --arg p /x '.. | .path?' f.json", ALLOW),
     ("test -f src/x.rs && echo yes", ALLOW),
     ("test a = b", ALLOW),
+    ("cut -d - -f1 f", ALLOW),
+    ("git log -U5 -1", ALLOW),
+    ("git blame -C -C src/x.rs", ALLOW),
     ("cut -d / -f1 f", ALLOW),
     ("sort -t / -k2 f", ALLOW),
     ("cat f | tr '/' '_'", ALLOW),
