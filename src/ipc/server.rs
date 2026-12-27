@@ -76,6 +76,7 @@ use crate::data::work::{
 };
 use crate::ipc::device_read::{conversation_read_tag, device_read_decision, ReadHost, ReadRefusal};
 use crate::ipc::device_sharing::{MarkCode, MarkReason};
+use crate::ipc::fred_archive_verbs::{self, FredArchiveOp, FredArchiveRequest};
 use crate::terminal::{
     self, access, audit::RefusalChannel as TerminalRefusalChannel, OperatorCap, TerminalManager,
 };
@@ -2551,6 +2552,7 @@ where
                         // its handshake, topics, `Ping` and the device-admin verbs is
                         // refused here, before any other gate and never routed.
                         if matches!(trust, PeerTrust::Satellite { .. }) && !satellite_allowed(&msg) {
+                            audit_fred_archive_refusal(&msg, trust);
                             refuse_over_network(&msg, &targeted_tx);
                             continue;
                         }
@@ -2669,6 +2671,7 @@ where
                                 .zip(hub.get())
                                 .and_then(|(id, h)| h.registry().kind_of(id));
                             if read_only_kind.is_some_and(|k| !crate::ipc::peer::kind_allows(k, &msg)) {
+                                audit_fred_archive_refusal(&msg, trust);
                                 let _ = targeted_tx.send(network_refusal_reply(&msg));
                                 continue;
                             }
@@ -2704,6 +2707,8 @@ where
                             | ClientMsg::DeviceActivityQuery { operator_nonce: sent, .. }
                             | ClientMsg::SlackConversationRequest { operator_nonce: sent, .. }
                             | ClientMsg::SlackMarkRead { operator_nonce: sent, .. }
+                            | ClientMsg::FredArchive { operator_nonce: sent, .. }
+                            | ClientMsg::FredUndoArchive { operator_nonce: sent, .. }
                             | ClientMsg::SlackSignIn { operator_nonce: sent, .. }
                             | ClientMsg::SlackSignOut { operator_nonce: sent, .. }
                                 if trust == PeerTrust::OperatorApp =>
@@ -3692,6 +3697,7 @@ fn handle_client_msg(
     if trust.is_network() && refuse_for_network(&msg, sensitive) {
         log_network_model_refusal(&msg, session_mgr, sensitive);
         log_network_task_refusal(&msg, session_mgr, sensitive);
+        audit_fred_archive_refusal(&msg, trust);
         if matches!(msg, ClientMsg::MotherNoticeSettingsSet { .. }) {
             let engine = session_mgr.lock().unwrap().notice_engine();
             if let Some(engine) = engine {
@@ -5046,6 +5052,13 @@ fn handle_client_msg(
         | ClientMsg::SlackSignIn { .. }
         | ClientMsg::SlackSignOut { .. } => {
             crate::ipc::slack_verbs::handle(msg, trust, answer_check, targeted_tx.clone());
+        }
+
+        // Archive and undo: gated and audited inside the handler.
+        ClientMsg::FredArchive { .. } | ClientMsg::FredUndoArchive { .. } => {
+            if let Some(request) = fred_archive_request(&msg) {
+                fred_archive_verbs::handle(request, trust, answer_check, targeted_tx.clone());
+            }
         }
 
         ClientMsg::WorkRefresh {
@@ -7788,6 +7801,44 @@ fn log_page_frame(
     }
 }
 
+/// The archive handler's view of an archive or undo frame.
+fn fred_archive_request(msg: &ClientMsg) -> Option<FredArchiveRequest> {
+    let (op, request_id, message_id, client_time_ms) = match msg {
+        ClientMsg::FredArchive {
+            request_id,
+            message_id,
+            committed_at_ms,
+            ..
+        } => (
+            FredArchiveOp::Archive,
+            request_id,
+            message_id,
+            committed_at_ms,
+        ),
+        ClientMsg::FredUndoArchive {
+            request_id,
+            message_id,
+            requested_at_ms,
+            ..
+        } => (FredArchiveOp::Undo, request_id, message_id, requested_at_ms),
+        _ => return None,
+    };
+    Some(FredArchiveRequest {
+        op,
+        request_id: request_id.clone(),
+        message_id: message_id.clone(),
+        client_time_ms: *client_time_ms,
+    })
+}
+
+/// Audit a network peer's refused archive or undo; other frames leave nothing.
+/// Each path that refuses a network peer calls this once.
+fn audit_fred_archive_refusal(msg: &ClientMsg, trust: PeerTrust) {
+    if let Some(request) = fred_archive_request(msg) {
+        fred_archive_verbs::audit_network_refusal(&request, trust);
+    }
+}
+
 /// Answer a refused request from a network peer with
 /// `requires_secure_connection`, in the targeted frame that matches the
 /// request (or a plain `Error` for requests that have no result frame).
@@ -7933,6 +7984,9 @@ fn end_unreadable_attaches(
 
 /// The frame `refuse_over_network` sends for `msg`.
 fn network_refusal_reply(msg: &ClientMsg) -> ServerMsg {
+    if let Some(request) = fred_archive_request(msg) {
+        return fred_archive_verbs::not_operator_app_result(&request);
+    }
     let refusal = WorkError::requires_secure_connection();
     match msg {
         ClientMsg::WorkDetailRequest { request_id, .. } => ServerMsg::WorkDetail {
