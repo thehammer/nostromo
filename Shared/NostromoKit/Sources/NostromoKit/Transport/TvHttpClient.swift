@@ -32,8 +32,12 @@ public struct TvRequest: Equatable, Sendable {
     /// nil on the two pairing routes.
     public let bearer: String?
     public let pin: TvPinMode
-    public init(server: TvServer, path: String, body: Data, bearer: String?, pin: TvPinMode) {
+    /// Extra headers, set as given (the watch's relayed request; empty for the TV's own).
+    public let headers: [String: String]
+    public init(server: TvServer, path: String, body: Data, bearer: String?, pin: TvPinMode,
+                headers: [String: String] = [:]) {
         self.server = server; self.path = path; self.body = body; self.bearer = bearer; self.pin = pin
+        self.headers = headers
     }
 }
 
@@ -42,10 +46,14 @@ public struct TvResponse: Equatable, Sendable {
     public let body: Data
     /// `Retry-After`, in seconds.
     public let retryAfter: Int?
+    /// `Content-Type`, as sent.
+    public let contentType: String?
     /// The key taken on first contact (`.captureFirstUse` only).
     public let capturedPin: ServerPin?
-    public init(status: Int, body: Data, retryAfter: Int? = nil, capturedPin: ServerPin? = nil) {
-        self.status = status; self.body = body; self.retryAfter = retryAfter; self.capturedPin = capturedPin
+    public init(status: Int, body: Data, retryAfter: Int? = nil, contentType: String? = nil,
+                capturedPin: ServerPin? = nil) {
+        self.status = status; self.body = body; self.retryAfter = retryAfter
+        self.contentType = contentType; self.capturedPin = capturedPin
     }
 }
 
@@ -145,6 +153,7 @@ public struct TvURLSessionTransport: TvTransport {
         urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
         urlRequest.setValue("close", forHTTPHeaderField: "Connection")
         if let bearer = request.bearer { urlRequest.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization") }
+        for (name, value) in request.headers { urlRequest.setValue(value, forHTTPHeaderField: name) }
         return urlRequest
     }
 
@@ -191,6 +200,7 @@ public struct TvURLSessionTransport: TvTransport {
         guard let http = result.1 as? HTTPURLResponse, result.2 == nil else { throw TvTransportError.unreachable }
         let retryAfter = http.value(forHTTPHeaderField: "Retry-After").flatMap { Int($0.trimmingCharacters(in: .whitespaces)) }
         return TvResponse(status: http.statusCode, body: result.0 ?? Data(), retryAfter: retryAfter,
+                          contentType: http.value(forHTTPHeaderField: "Content-Type"),
                           capturedPin: capture?.capturedPin)
     }
 }

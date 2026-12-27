@@ -1,12 +1,16 @@
 // NostromoKit — WatchRelayTests.swift
 //
-// The Apple Watch pairs THROUGH the iPhone: the watch never opens a network connection. What these guard:
+// The Apple Watch pairs and reads THROUGH the iPhone: the watch never opens a network connection. What these guard:
 //   * the WatchConnectivity envelope of a relayed request, its reply and its failure round-trip;
-//   * the phone relays exactly one request, `POST /v1/watch/pair`, and refuses everything else (another
-//     path, another method, an Authorization header or any header outside Content-Type/Accept, a body
-//     over 4096 bytes, an answer over 16384 bytes, a dictionary that is not an envelope);
-//   * `forward` sends one pinned, bearer-less request with the watch's body untouched, answers with the
-//     primary's exact status and body, and never touches the network for a refused or unpaired envelope;
+//   * the phone relays exactly two requests, `POST /v1/watch/pair` and `POST /v1/watch/snapshot`, and
+//     refuses everything else (another path, another method, a header outside Content-Type/Accept,
+//     `Authorization` anywhere but the snapshot, one header name twice in two casings, a body over 64 KiB,
+//     an answer over 1 MiB, a dictionary that is not an envelope);
+//   * `forward` sends one pinned request with the watch's headers and body untouched and no credential of
+//     the phone's own, answers with the primary's exact status and body (plus Retry-After and
+//     Content-Type), and never touches the network for a refused or unpaired envelope;
+//   * the only thing the phone holds on to is the latest successful snapshot body, as the application
+//     context, cleared when the watch is revoked (`contextUpdate`);
 //   * the other two watch messages (the pairing code from the phone, the server-key probe) carry nothing
 //     else: no token, no proof, no pin, no addresses.
 
@@ -24,6 +28,23 @@ final class WatchRelayTests: XCTestCase {
                              method: String = "POST",
                              path: String = "/v1/watch/pair") -> WatchRelayRequest {
         WatchRelayRequest(method: method, path: path, headers: headers, body: body)
+    }
+
+    private func snapshotRequest(body: Data = Data("{}".utf8),
+                                 headers: [String: String] = ["Authorization": "Bearer watch-token",
+                                                              "Content-Type": "application/json",
+                                                              "Accept": "application/json"],
+                                 method: String = "POST") -> WatchRelayRequest {
+        WatchRelayRequest(method: method, path: "/v1/watch/snapshot", headers: headers, body: body)
+    }
+
+    private func assertRefusedForAHeader(_ request: WatchRelayRequest,
+                                         file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertThrowsError(try WatchRelay.validate(request), file: file, line: line) { error in
+            guard case .header? = error as? WatchRelayRefusal else {
+                return XCTFail("expected a header refusal, got \(error)", file: file, line: line)
+            }
+        }
     }
 
     private func goldenPairResponse(from filePath: String = #filePath) throws -> Data {
@@ -95,8 +116,9 @@ final class WatchRelayTests: XCTestCase {
     }
 
     func testAnyOtherPathIsRefused() {
-        for path in ["/v1/watch/snapshot", "/v1/watch/act", "/v1/watch/pair/x", "/v1/watch/PAIR",
-                     "/v1/watch/pair/", "/v1/watch/pair?x=1", "/v1/devices", ""] {
+        for path in ["/v1/watch/act", "/v1/watch/attach", "/v1/watch/pair/x", "/v1/watch/PAIR",
+                     "/v1/watch/pair/", "/v1/watch/pair?x=1", "/v1/watch/snapshot/",
+                     "/v1/watch/snapshot?x=1", "/v1/watch/SNAPSHOT", "/v1/devices", ""] {
             assertRefused(pairRequest(path: path), .path)
         }
     }
@@ -120,22 +142,63 @@ final class WatchRelayTests: XCTestCase {
         }
     }
 
-    func testARequestBodyOver4096BytesIsRefusedAndExactly4096IsNot() {
-        assertRefused(pairRequest(body: Data(count: 4097)), .bodyTooLarge)
-        XCTAssertNoThrow(try WatchRelay.validate(pairRequest(body: Data(count: 4096))))
+    func testARequestBodyOver64KiBIsRefusedAndExactly64KiBIsNot() {
+        XCTAssertEqual(WatchRelay.maxRequestBody, 65_536)
+        for request in [pairRequest(body: Data(count: 65_537)), snapshotRequest(body: Data(count: 65_537))] {
+            assertRefused(request, .bodyTooLarge)
+        }
+        XCTAssertNoThrow(try WatchRelay.validate(pairRequest(body: Data(count: 65_536))))
+        XCTAssertNoThrow(try WatchRelay.validate(snapshotRequest(body: Data(count: 65_536))))
     }
 
-    func testAnAnswerBodyOver16384BytesIsRefusedAndExactly16384IsNot() {
+    func testAnAnswerBodyOver1MiBIsRefusedAndExactly1MiBIsNot() {
+        XCTAssertEqual(WatchRelay.maxResponseBody, 1_048_576)
         XCTAssertThrowsError(try WatchRelay.validate(WatchRelayResponse(status: 200,
-                                                                        body: Data(count: 16385)))) { error in
+                                                                        body: Data(count: 1_048_577)))) { error in
             XCTAssertEqual(error as? WatchRelayRefusal, .responseTooLarge)
         }
-        XCTAssertNoThrow(try WatchRelay.validate(WatchRelayResponse(status: 200, body: Data(count: 16384))))
+        XCTAssertNoThrow(try WatchRelay.validate(WatchRelayResponse(status: 200, body: Data(count: 1_048_576))))
+    }
+
+    // MARK: - The snapshot request
+
+    func testTheSnapshotRequestIsAllowedWithItsAuthorizationInAnyCasing() {
+        XCTAssertEqual(WatchRelay.snapshotPath, "/v1/watch/snapshot")
+        XCTAssertNoThrow(try WatchRelay.validate(snapshotRequest()))
+        XCTAssertNoThrow(try WatchRelay.validate(snapshotRequest(headers: ["authorization": "Bearer t",
+                                                                           "CONTENT-TYPE": "application/json",
+                                                                           "accept": "application/json"])))
+    }
+
+    func testTheSnapshotRequestMayCarryNoOtherHeader() {
+        for name in ["Origin", "Cookie", "X-Foo", "Proxy-Authorization"] {
+            assertRefused(snapshotRequest(headers: ["Authorization": "Bearer t", name: "v"]), .header(name))
+        }
+    }
+
+    func testTheSnapshotRequestIsPostOnly() {
+        for method in ["GET", "post", "DELETE"] {
+            assertRefused(snapshotRequest(method: method), .method)
+        }
+    }
+
+    func testOneHeaderNameTwiceInDifferentCasingIsRefused() {
+        assertRefusedForAHeader(snapshotRequest(headers: ["Authorization": "Bearer a",
+                                                          "authorization": "Bearer b"]))
+        assertRefusedForAHeader(snapshotRequest(headers: ["Content-Type": "application/json",
+                                                          "content-type": "text/plain"]))
+        assertRefusedForAHeader(pairRequest(headers: ["Accept": "application/json", "ACCEPT": "*/*"]))
+    }
+
+    func testASnapshotRequestSurvivesTheWatchConnectivityEnvelope() throws {
+        let request = snapshotRequest()
+
+        XCTAssertEqual(try WatchRelay.request(from: WatchRelay.message(for: request)), request)
     }
 
     func testAnEnvelopeIsNotBuiltForARefusedRequest() {
         XCTAssertThrowsError(try WatchRelay.message(for: pairRequest(path: "/v1/watch/act")))
-        XCTAssertThrowsError(try WatchRelay.reply(WatchRelayResponse(status: 200, body: Data(count: 16385))))
+        XCTAssertThrowsError(try WatchRelay.reply(WatchRelayResponse(status: 200, body: Data(count: 1_048_577))))
     }
 
     func testADictionaryThatIsNotAnEnvelopeIsMalformed() {
@@ -178,6 +241,7 @@ final class WatchRelayTests: XCTestCase {
         XCTAssertEqual(sent.path, "/v1/watch/pair")
         XCTAssertEqual(sent.server, server)
         XCTAssertNil(sent.bearer)
+        XCTAssertEqual(sent.headers, request.headers, "the watch's headers and nothing of the phone's")
         XCTAssertEqual(sent.pin, .pinned(pin))
         XCTAssertEqual(sent.body, request.body, "byte for byte what the watch sent")
         XCTAssertEqual(WatchRelay.outcome(fromReply: reply),
@@ -255,12 +319,152 @@ final class WatchRelayTests: XCTestCase {
     }
 
     func testAnAnswerOverTheCapIsNotRelayedToTheWatch() async throws {
-        let transport = FakeTvTransport([.respond(TvResponse(status: 200, body: Data(count: 16385)))])
+        let transport = FakeTvTransport([.respond(TvResponse(status: 200, body: Data(count: 1_048_577)))])
 
         let reply = await WatchRelay.forward(message: try WatchRelay.message(for: pairRequest()),
                                              server: server, pin: pin, transport: transport)
 
         XCTAssertEqual(WatchRelay.outcome(fromReply: reply), .failure(.refused))
+    }
+
+    // MARK: - Forwarding the snapshot
+
+    private func forwardSnapshot(_ response: TvResponse) async throws
+        -> (message: [String: Any], reply: [String: Any]) {
+        let message = try WatchRelay.message(for: snapshotRequest())
+        let reply = await WatchRelay.forward(message: message, server: server, pin: pin,
+                                             transport: FakeTvTransport([.respond(response)]))
+        return (message, reply)
+    }
+
+    func testTheSnapshotIsForwardedPinnedWithTheWatchsAuthorizationVerbatimAndBytesUnchangedBothWays() async throws {
+        let golden = try goldenWatchSnapshot()
+        // Spacing and key order a re-encoder would not keep.
+        let request = snapshotRequest(body: Data("{ \"z\":1,  \"a\":2 }\n".utf8),
+                                      headers: ["authorization": "Bearer  Wa+tch/T0ken=",
+                                                "Content-Type": "application/json",
+                                                "Accept": "application/json"])
+        let transport = FakeTvTransport([.respond(TvResponse(status: 200, body: golden,
+                                                             contentType: "application/json"))])
+
+        let reply = await WatchRelay.forward(message: try WatchRelay.message(for: request), server: server,
+                                             pin: pin, transport: transport)
+
+        XCTAssertEqual(transport.requests.count, 1)
+        let sent = try XCTUnwrap(transport.requests.first)
+        XCTAssertEqual(sent.path, "/v1/watch/snapshot")
+        XCTAssertEqual(sent.server, server)
+        XCTAssertEqual(sent.pin, .pinned(pin))
+        XCTAssertNil(sent.bearer, "the phone never adds its own credential")
+        XCTAssertEqual(sent.headers, request.headers)
+        XCTAssertEqual(sent.body, request.body)
+        XCTAssertEqual(WatchRelay.outcome(fromReply: reply),
+                       .success(WatchRelayResponse(status: 200, headers: ["Content-Type": "application/json"],
+                                                   body: golden)))
+    }
+
+    func testTheReplyCarriesOnlyRetryAfterAndContentTypeAsHeaders() async throws {
+        let body = Data(#"{"error":"rate_limited"}"#.utf8)
+
+        let (_, reply) = try await forwardSnapshot(TvResponse(status: 429, body: body, retryAfter: 12,
+                                                              contentType: "application/json"))
+
+        XCTAssertEqual(WatchRelay.outcome(fromReply: reply),
+                       .success(WatchRelayResponse(status: 429,
+                                                   headers: ["Retry-After": "12",
+                                                             "Content-Type": "application/json"],
+                                                   body: body)))
+    }
+
+    func testAnAnswerOfExactly1MiBIsRelayed() async throws {
+        let body = Data(repeating: 0x61, count: 1_048_576)
+
+        let (_, reply) = try await forwardSnapshot(TvResponse(status: 200, body: body))
+
+        XCTAssertEqual(WatchRelay.outcome(fromReply: reply), .success(WatchRelayResponse(status: 200, body: body)))
+    }
+
+    func testTheRealTransportPutsTheForwardedHeadersOnTheWireVerbatim() throws {
+        let request = TvRequest(server: server, path: "/v1/watch/snapshot", body: Data("{}".utf8), bearer: nil,
+                                pin: .pinned(pin),
+                                headers: ["Authorization": "Bearer  Wa+tch/T0ken=", "Accept": "application/json",
+                                          "Content-Type": "application/json"])
+
+        let urlRequest = try XCTUnwrap(TvURLSessionTransport.makeRequest(request))
+
+        XCTAssertEqual(urlRequest.value(forHTTPHeaderField: "Authorization"), "Bearer  Wa+tch/T0ken=")
+        XCTAssertEqual(urlRequest.value(forHTTPHeaderField: "Accept"), "application/json")
+        XCTAssertEqual(urlRequest.value(forHTTPHeaderField: "Content-Type"), "application/json")
+        XCTAssertNil(urlRequest.value(forHTTPHeaderField: "Origin"))
+        XCTAssertEqual(urlRequest.httpBody, Data("{}".utf8))
+    }
+
+    // MARK: - What the phone keeps (the application context)
+
+    func testASuccessfulSnapshotBecomesTheApplicationContextByteForByte() async throws {
+        let golden = try goldenWatchSnapshot()
+        let (message, reply) = try await forwardSnapshot(TvResponse(status: 200, body: golden,
+                                                                    contentType: "application/json"))
+
+        let update = try XCTUnwrap(WatchRelay.contextUpdate(message: message, reply: reply))
+
+        XCTAssertEqual(WatchRelay.snapshotContextKey, "watch_snapshot")
+        XCTAssertEqual(Array(update.keys), ["watch_snapshot"], "the body and nothing else: no token, no headers")
+        XCTAssertEqual(update["watch_snapshot"] as? Data, golden)
+    }
+
+    func testARevokedOrUnknownWatchClearsTheApplicationContext() async throws {
+        for word in ["revoked", "unknown"] {
+            let (message, reply) = try await forwardSnapshot(
+                TvResponse(status: 401, body: Data(#"{"error":"\#(word)"}"#.utf8)))
+
+            let update = WatchRelay.contextUpdate(message: message, reply: reply)
+
+            XCTAssertNotNil(update, word)
+            XCTAssertEqual(update?.isEmpty, true, word)
+        }
+    }
+
+    func testAnyOtherAnswerToASnapshotLeavesTheApplicationContextAlone() async throws {
+        let answers: [(Int, String)] = [
+            (401, #"{"error":"not_a_watch"}"#), (401, "{}"), (401, ""), (401, "revoked"),
+            (403, #"{"error":"revoked"}"#), (426, "{}"), (429, #"{"error":"rate_limited"}"#),
+            (500, "{}"), (503, #"{"error":"snapshot_unavailable"}"#),
+        ]
+        for (status, body) in answers {
+            let (message, reply) = try await forwardSnapshot(TvResponse(status: status, body: Data(body.utf8)))
+
+            XCTAssertNil(WatchRelay.contextUpdate(message: message, reply: reply), "\(status) \(body)")
+        }
+    }
+
+    func testARelayFailureLeavesTheApplicationContextAlone() throws {
+        let message = try WatchRelay.message(for: snapshotRequest())
+
+        for failure in [WatchRelayFailure.refused, .notPaired, .keyChanged, .unreachable, .phoneUnreachable] {
+            XCTAssertNil(WatchRelay.contextUpdate(message: message, reply: WatchRelay.reply(failure: failure)),
+                         "\(failure)")
+        }
+        XCTAssertNil(WatchRelay.contextUpdate(message: message, reply: [:]))
+    }
+
+    func testAPairExchangeNeverTouchesTheApplicationContext() throws {
+        let message = try WatchRelay.message(for: pairRequest())
+        let paired = try WatchRelay.reply(WatchRelayResponse(status: 200, body: try goldenPairResponse()))
+        let revoked = try WatchRelay.reply(WatchRelayResponse(status: 401,
+                                                              body: Data(#"{"error":"revoked"}"#.utf8)))
+
+        XCTAssertNil(WatchRelay.contextUpdate(message: message, reply: paired), "the pair answer holds a token")
+        XCTAssertNil(WatchRelay.contextUpdate(message: message, reply: revoked))
+    }
+
+    func testAMessageThatIsNotARelayEnvelopeNeverTouchesTheApplicationContext() throws {
+        let ok = try WatchRelay.reply(WatchRelayResponse(status: 200, body: Data("{}".utf8)))
+        let messages: [[String: Any]] = [[:], WatchLinkMessage.probeRequest(), ["relay": Data("junk".utf8)]]
+
+        for message in messages {
+            XCTAssertNil(WatchRelay.contextUpdate(message: message, reply: ok), "\(message)")
+        }
     }
 
     // MARK: - The other two watch messages

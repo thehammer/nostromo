@@ -6,15 +6,19 @@
 //   * "Add Apple Watch": the code the primary minted goes to the watch as `{code, expires_at_ms}`
 //     (`sendMessage` when the watch is reachable, else `transferUserInfo`, cancelled at expiry);
 //   * the watch's relay envelope: checked against the Kit allow-list, sent to the primary with THIS
-//     phone's pinned session, and the exact status and body handed back (`WatchRelay.forward`);
+//     phone's pinned session, and the exact status and body handed back (`WatchRelay.forward`), whether
+//     it came live (`sendMessage`) or was queued while this phone was away (`transferUserInfo`);
+//   * the latest snapshot body goes into the application context, so the watch may get it without
+//     asking; it is cleared when the watch is revoked or this phone unpairs;
 //   * the watch's server-key probe (typed-code fallback): the primary's key fingerprint, read here, and
 //     answered only when it is the key this phone has pinned (the one the code will be sent to).
 //
-// It never signs for the watch, never lends this phone's credential, and keeps nothing: the watch's
-// credential passes through the reply and is forgotten. Nothing here logs.
+// It never signs for the watch, never lends this phone's credential, and keeps nothing else: the watch's
+// token passes through and is forgotten. Nothing here logs.
 
 import Foundation
 import Combine
+import UIKit
 import WatchConnectivity
 import NostromoKit
 
@@ -72,6 +76,11 @@ final class WatchLink: NSObject, ObservableObject, WatchCompanionLink, WCSession
         }
     }
 
+    /// Forgets the snapshot WatchConnectivity is holding for the watch.
+    func clearSnapshot() {
+        try? session?.updateApplicationContext([:])
+    }
+
     // MARK: - From the watch
 
     func session(_ session: WCSession, didReceiveMessage message: [String: Any],
@@ -95,9 +104,31 @@ final class WatchLink: NSObject, ObservableObject, WatchCompanionLink, WCSession
                     fingerprint: probed?.fingerprint == pin.fingerprint ? pin.fingerprint : nil))
                 return
             }
-            replyHandler(await WatchRelay.forward(message: message, server: target.server, pin: target.pin,
-                                                  transport: TvURLSessionTransport()))
+            replyHandler(await self.relay(message, to: target))
         }
+    }
+
+    /// A snapshot request the watch queued while this phone was away. No reply: the answer reaches the watch
+    /// as the application context. Only snapshots: a queued pairing would spend a code with nobody told.
+    func session(_ session: WCSession, didReceiveUserInfo userInfo: [String: Any] = [:]) {
+        Task { @MainActor [primary] in
+            guard WatchRelay.isSnapshot(userInfo), let target = primary() else { return }
+            // Woken only to deliver this: ask for time to finish the request.
+            let background = UIApplication.shared.beginBackgroundTask()
+            _ = await self.relay(userInfo, to: target)
+            UIApplication.shared.endBackgroundTask(background)
+        }
+    }
+
+    @MainActor
+    private func relay(_ message: [String: Any], to target: Primary) async -> [String: Any] {
+        let reply = await WatchRelay.forward(
+            message: message, server: target.server, pin: target.pin,
+            transport: TvURLSessionTransport(timeout: WatchRelay.forwardTimeout(message: message)))
+        if let context = WatchRelay.contextUpdate(message: message, reply: reply) {
+            try? session?.updateApplicationContext(context)
+        }
+        return reply
     }
 
     // MARK: - WCSessionDelegate

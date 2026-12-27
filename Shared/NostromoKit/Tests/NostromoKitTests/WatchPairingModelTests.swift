@@ -34,6 +34,10 @@ private final class FakeWatchRelay: WatchRelaying {
         probes += 1
         return probeResult
     }
+
+    // Pairing never queues anything.
+    func queue(_ request: WatchRelayRequest) {}
+    func cancelQueued() {}
 }
 
 private final class MemoryWatchStore: WatchCredentialStoring {
