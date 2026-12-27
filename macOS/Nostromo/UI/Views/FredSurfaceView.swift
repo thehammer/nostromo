@@ -263,7 +263,10 @@ final class FredSurfaceView: NSView {
 
     /// Re-renders on assignment.
     var model: FredSurfaceModel {
-        didSet { render() }
+        didSet {
+            render()
+            updateArchiveNotice()   // the sign-in button depends on the mailbox
+        }
     }
 
     /// Subscriptions that feed `model`; owned here so they live exactly as long
@@ -326,6 +329,19 @@ final class FredSurfaceView: NSView {
     private let inboxRows = FredInboxRows()
     private let todayRows = FredTodayRows()
 
+    /// This window's identity in the shared `FredArchiveStore` (one surface per window).
+    let archiveWindowId = UUID().uuidString
+    private let archive: FredArchiveStore?
+    /// Asks for permission to change the mailbox (the Microsoft sign-in for the write grant).
+    var onArchiveNeedsConsent: (() -> Void)? {
+        didSet { updateArchiveNotice() }
+    }
+    private var archiveSubscriptions = Set<AnyCancellable>()
+    private let noticeView = FredArchiveNoticeView()
+    private let noticeHost = FredArchiveNoticeHost()
+    /// The notice whose row has already been scrolled into view.
+    private var scrolledNotice: FredArchiveNotice?
+
     private static let refreshInterval: TimeInterval = 30
     private static let bannerLifetime: TimeInterval = 8
     /// A pressed Retry stays disabled this long (the daemon also debounces per source).
@@ -342,8 +358,10 @@ final class FredSurfaceView: NSView {
          slack: FredSlackActions? = nil,
          onRetry: (() -> Void)? = nil,
          onRetrySource: ((FredSourceKind) -> Void)? = nil,
-         onOpened: (() -> Void)? = nil) {
+         onOpened: (() -> Void)? = nil,
+         archive: FredArchiveStore? = nil) {
         self.model = model
+        self.archive = archive
         self.detailActions = detail
         self.onRetry = onRetry
         self.onRetrySource = onRetrySource
@@ -373,6 +391,8 @@ final class FredSurfaceView: NSView {
         slackTab.onRetry = { [weak self] in self?.pressRetry(.slack) }
         slackTab.onSeedResult = { [weak self] failure in self?.showSeedResult(failure) }
         buildHierarchy()
+        noticeView.onAction = { [weak self] in self?.performNoticeAction() }
+        observeArchive()
         render()
     }
 
@@ -463,24 +483,159 @@ final class FredSurfaceView: NSView {
         // With a selection the lists keep the top ~40% and the detail takes the rest.
         let listsHeight = detailView == nil ? available : max(Self.minListsHeight, (available * 0.4).rounded(.down))
         let height = min(available, listsHeight)
+        let leftWidth: CGFloat
         if model.usesNeedsYouLayout {
             let strip = min(max(240, (bounds.width * 0.34).rounded(.down)), bounds.width)
-            let left = max(0, bounds.width - strip - 1)
-            for pane in [needsYouPane, inboxPane, calendarPane, slackTab] as [NSView] {
-                pane.frame = NSRect(x: 0, y: top, width: left, height: height)
-            }
-            todayPane.frame = NSRect(x: left + 1, y: top, width: strip, height: height)
+            leftWidth = max(0, bounds.width - strip - 1)
         } else {
-            inboxPane.frame = NSRect(x: 0, y: top, width: half, height: height)
+            leftWidth = half
+        }
+        // A notice with no row takes the bottom of the left pane area, so it covers no row or composer.
+        let bottomNotice = archiveNotice != nil && archiveNoticeRow == nil
+            ? min(height, noticeView.height(forWidth: leftWidth)) : 0
+        let leftHeight = height - bottomNotice
+        if model.usesNeedsYouLayout {
+            for pane in [needsYouPane, inboxPane, calendarPane, slackTab] as [NSView] {
+                pane.frame = NSRect(x: 0, y: top, width: leftWidth, height: leftHeight)
+            }
+            todayPane.frame = NSRect(x: leftWidth + 1, y: top,
+                                     width: min(max(240, (bounds.width * 0.34).rounded(.down)), bounds.width),
+                                     height: height)
+        } else {
+            inboxPane.frame = NSRect(x: 0, y: top, width: leftWidth, height: leftHeight)
             todayPane.frame = NSRect(x: half + 1, y: top, width: max(0, bounds.width - half - 1), height: height)
         }
         if let detailView {
             let y = top + height + 1
             detailView.frame = NSRect(x: 0, y: y, width: bounds.width, height: max(0, bounds.height - y))
         }
+        inboxPane.layoutSubtreeIfNeeded()
+        placeArchiveNotice()
     }
 
     private static let minListsHeight: CGFloat = 140
+
+    // MARK: - Archive notice
+
+    private var archiveNotice: FredArchiveNotice? { archive?.notice(for: archiveWindowId) }
+
+    /// Whether a notice is on screen. A notice takes precedence over the undo toast.
+    var isArchiveNoticeShown: Bool { archiveNotice != nil }
+
+    /// The Inbox row the notice belongs under: its message is listed and the Inbox pane is showing.
+    private var archiveNoticeRow: Int? {
+        guard let notice = archiveNotice, !inboxPane.isHidden else { return nil }
+        return inboxRows.items.firstIndex { $0.id == notice.messageId }
+    }
+
+    private func observeArchive() {
+        guard let archive else { return }
+        // `objectWillChange` fires before the change, so read the store on the next turn.
+        archive.objectWillChange
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.updateArchiveNotice() }
+            .store(in: &archiveSubscriptions)
+        let clip = inboxPane.scroll.contentView
+        clip.postsBoundsChangedNotifications = true
+        NotificationCenter.default.publisher(for: NSView.boundsDidChangeNotification, object: clip)
+            .sink { [weak self] _ in self?.placeArchiveNotice() }
+            .store(in: &archiveSubscriptions)
+    }
+
+    private func updateArchiveNotice() {
+        if let notice = archiveNotice {
+            noticeView.show(text: notice.text, actionTitle: noticeActionTitle(for: notice))
+        } else {
+            scrolledNotice = nil
+        }
+        noticeHost.isHidden = archiveNotice == nil
+        needsLayout = true
+    }
+
+    /// Whether the Inbox pane (on the Mail tab) is showing the sign-in prompt.
+    private var inboxShowsSignIn: Bool {
+        guard model.mailbox?.state == .unauthenticated, let prompt = model.mailbox?.authPrompt else { return false }
+        return prompt.isBrowserSignIn || prompt.isDeviceCodeSignIn
+    }
+
+    /// The notice's button title, or nil when there is nothing for a button to do.
+    private func noticeActionTitle(for notice: FredArchiveNotice) -> String? {
+        switch notice.action {
+        case .grantPermission:
+            return onArchiveNeedsConsent == nil ? nil : FredArchiveWording.grantPermissionButton
+        case .signIn:
+            return inboxShowsSignIn || onArchiveNeedsConsent != nil ? FredArchiveWording.signInButton : nil
+        case .openInOutlook:
+            guard detailActions != nil, FredWebLink.url(from: notice.webLink) != nil else { return nil }
+            return FredArchiveWording.openInOutlookButton
+        case nil:
+            return nil
+        }
+    }
+
+    private func performNoticeAction() {
+        guard let notice = archiveNotice else { return }
+        switch notice.action {
+        case .grantPermission:
+            onArchiveNeedsConsent?()
+        case .signIn:
+            if !inboxShowsSignIn {
+                onArchiveNeedsConsent?()
+            } else if model.usesNeedsYouLayout {
+                selectTab(.mail)
+            }
+        case .openInOutlook:
+            if let url = FredWebLink.url(from: notice.webLink) { detailActions?.open(url) }
+        case nil:
+            break
+        }
+    }
+
+    /// Put the notice under its row, or at the bottom of the left pane area, and size that row to match.
+    private func placeArchiveNotice() {
+        let table = inboxPane.table
+        guard let notice = archiveNotice else {
+            setNoticeRowHeight(nil)
+            return
+        }
+        guard let row = archiveNoticeRow else {
+            setNoticeRowHeight(nil)
+            noticeHost.scrollTarget = nil
+            // layout() shortened the left panes to leave this gap.
+            let height = noticeView.height(forWidth: inboxPane.frame.width)
+            noticeHost.frame = NSRect(x: inboxPane.frame.minX, y: inboxPane.frame.maxY,
+                                      width: inboxPane.frame.width, height: height)
+            noticeView.frame = noticeHost.bounds
+            return
+        }
+        let height = noticeView.height(forWidth: table.rect(ofRow: row).width)
+        setNoticeRowHeight((notice.messageId, height))
+        let clip = inboxPane.scroll.contentView
+        if scrolledNotice != notice, clip.bounds.height > 0 {
+            scrolledNotice = notice   // first: scrolling re-enters through the bounds observer
+            table.scrollRowToVisible(row)
+        }
+        noticeHost.scrollTarget = inboxPane.scroll
+        noticeHost.frame = convert(clip.bounds, from: clip)
+        let rowRect = table.rect(ofRow: row)
+        noticeView.frame = noticeHost.convert(
+            NSRect(x: rowRect.minX, y: rowRect.minY + FredInboxRows.rowHeight, width: rowRect.width, height: height),
+            from: table)
+    }
+
+    private func setNoticeRowHeight(_ new: (messageId: String, height: CGFloat)?) {
+        let old = inboxRows.notice
+        guard old?.messageId != new?.messageId || old?.height != new?.height else { return }
+        inboxRows.notice = new
+        let changed = IndexSet(inboxRows.items.indices.filter {
+            let id = inboxRows.items[$0].id
+            return id == old?.messageId || id == new?.messageId
+        })
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0
+            inboxPane.table.noteHeightOfRows(withIndexesChanged: changed)
+        }
+    }
 
     // MARK: - Selection
 
@@ -679,6 +834,10 @@ final class FredSurfaceView: NSView {
         addSubview(calendarPane)
         addSubview(slackTab)
         addSubview(todayPane)
+        // A sibling of the panes, so a dimmed (disconnected) pane doesn't dim the notice.
+        noticeHost.isHidden = true
+        noticeHost.addSubview(noticeView)
+        addSubview(noticeHost)
 
         needsYouPane.table.dataSource = needsYouRows
         needsYouPane.table.delegate = needsYouRows
@@ -803,6 +962,7 @@ final class FredSurfaceView: NSView {
                 now: now, zone: timeZone)
         }
         restoreSelection()
+        updateArchiveNotice()
     }
 
     private func renderNeedsYou(now: Date) {
@@ -881,7 +1041,7 @@ private final class FredPane: NSView {
     private let banner = SourceStateBanner()
     private let signIn = FredSignInView()
     private let emptyLabel = NSTextField(labelWithString: "")
-    private let scroll = NSScrollView()
+    let scroll = NSScrollView()
 
     private static let headerHeight: CGFloat = 26
     private static let signInHeight: CGFloat = 104
@@ -1178,11 +1338,131 @@ final class FredSignInView: NSView {
     }
 }
 
+// MARK: - Archive notice
+
+/// Why an archive or undo failed: wrapping text and room for one action button, on an opaque dark fill.
+/// The colours are fixed, so they read the same in a window that isn't key.
+final class FredArchiveNoticeView: NSView {
+
+    private static let fill = NSColor(srgbRed: 0.16, green: 0.11, blue: 0.09, alpha: 1)
+    private static let ink = NSColor(srgbRed: 0.96, green: 0.95, blue: 0.93, alpha: 1)
+    private static let inset = NSSize(width: 10, height: 6)
+    private static let buttonHeight: CGFloat = 20
+
+    private let label = NSTextField(wrappingLabelWithString: "")
+    private let button = FredNoticeButton(title: "", target: nil, action: nil)
+    var onAction: (() -> Void)?
+
+    init() {
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.backgroundColor = Self.fill.cgColor
+        setAccessibilityIdentifier("fred.archive.notice")
+
+        label.font = .systemFont(ofSize: 11)
+        label.textColor = Self.ink
+        label.isSelectable = false
+        label.setAccessibilityIdentifier("fred.archive.notice.text")
+        addSubview(label)
+
+        button.isBordered = false   // a system bezel dims in a window that isn't key
+        button.isHidden = true
+        button.target = self
+        button.action = #selector(pressed)
+        button.setAccessibilityIdentifier("fred.archive.notice.action")
+        addSubview(button)
+    }
+
+    required init?(coder: NSCoder) { fatalError("FredArchiveNoticeView is built in code") }
+
+    @objc private func pressed() { onAction?() }
+
+    /// `actionTitle` nil: no button.
+    func show(text: String, actionTitle: String? = nil) {
+        label.stringValue = text
+        button.isHidden = actionTitle == nil
+        button.attributedTitle = NSAttributedString(string: actionTitle ?? "", attributes: [
+            .font: NSFont.systemFont(ofSize: 11, weight: .semibold),
+            .foregroundColor: Self.ink,
+            .underlineStyle: NSUnderlineStyle.single.rawValue,
+        ])
+        button.setAccessibilityLabel(actionTitle)
+        needsLayout = true
+    }
+
+    /// The height the notice needs when `width` wide.
+    func height(forWidth width: CGFloat) -> CGFloat {
+        labelHeight(forWidth: width) + (button.isHidden ? 0 : Self.buttonHeight) + 2 * Self.inset.height
+    }
+
+    private func labelHeight(forWidth width: CGFloat) -> CGFloat {
+        let size = NSSize(width: max(1, width - 2 * Self.inset.width), height: .greatestFiniteMagnitude)
+        return (label.cell?.cellSize(forBounds: NSRect(origin: .zero, size: size)).height ?? 0).rounded(.up)
+    }
+
+    override var isFlipped: Bool { true }
+
+    override func layout() {
+        super.layout()
+        let height = labelHeight(forWidth: bounds.width)
+        label.frame = NSRect(x: Self.inset.width, y: Self.inset.height,
+                             width: max(0, bounds.width - 2 * Self.inset.width), height: height)
+        button.sizeToFit()
+        button.frame = NSRect(x: Self.inset.width, y: label.frame.maxY,
+                              width: button.frame.width, height: Self.buttonHeight)
+    }
+}
+
+/// In the key view loop even when Full Keyboard Access is off. It never asks for focus itself.
+private final class FredNoticeButton: NSButton {
+    override var canBecomeKeyView: Bool { !isHiddenOrHasHiddenAncestor && isEnabled }
+    override var acceptsFirstResponder: Bool { isEnabled }
+}
+
+/// Clips the notice to the area it is drawn in, and lets clicks outside the notice through.
+private final class FredArchiveNoticeHost: NSView {
+    /// The list under the notice, which still scrolls when the pointer is over the notice.
+    weak var scrollTarget: NSScrollView?
+
+    init() {
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.masksToBounds = true
+        clipsToBounds = true
+    }
+
+    required init?(coder: NSCoder) { fatalError("FredArchiveNoticeHost is built in code") }
+
+    override var isFlipped: Bool { true }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let hit = super.hitTest(point)
+        return hit === self ? nil : hit
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        if let scrollTarget {
+            scrollTarget.scrollWheel(with: event)
+        } else {
+            super.scrollWheel(with: event)
+        }
+    }
+}
+
 // MARK: - Inbox rows
 
 private final class FredInboxRows: NSObject, NSTableViewDataSource, NSTableViewDelegate {
+    static let rowHeight: CGFloat = 44
+
     private(set) var items: [MailboxItem] = []
     private var now = Date()
+    /// The one row made taller to leave room for the archive notice under it.
+    var notice: (messageId: String, height: CGFloat)?
+
+    func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
+        guard let notice, items.indices.contains(row), items[row].id == notice.messageId else { return Self.rowHeight }
+        return Self.rowHeight + notice.height
+    }
 
     func set(_ items: [MailboxItem], now: Date) {
         self.items = items
@@ -1267,7 +1547,8 @@ private final class FredInboxCell: NSTableCellView {
         NSLayoutConstraint.activate([
             row.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
             row.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
-            row.centerYAnchor.constraint(equalTo: centerYAnchor),
+            // Pinned to the top 44 pt: a row with a notice under it is taller.
+            row.centerYAnchor.constraint(equalTo: topAnchor, constant: FredInboxRows.rowHeight / 2),
         ])
         setAccessibilityElement(true)
         setAccessibilityRole(.row)

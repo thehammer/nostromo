@@ -208,12 +208,12 @@ async fn a_client_connecting_while_an_oversized_frame_is_retained_still_gets_a_w
     d.server.tx.send(oversized_teri_state()).unwrap();
     d.server
         .tx
-        .send(ServerMsg::FredState {
-            mailbox: MailboxSnapshot::default(),
-            calendar: CalendarSnapshot::default(),
-            needs_you: None,
-            sources: Vec::new(),
-        })
+        .send(ServerMsg::fred_state(
+            MailboxSnapshot::default(),
+            CalendarSnapshot::default(),
+            None,
+            Vec::new(),
+        ))
         .unwrap();
 
     // Connect afresh until the retained Fred frame is replayed (bounded retry).

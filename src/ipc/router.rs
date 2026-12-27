@@ -311,6 +311,7 @@ pub fn server_msg_tag(msg: &ServerMsg) -> MsgTag<'_> {
         | ServerMsg::SlackState { .. }
         | ServerMsg::SlackConversation { .. }
         | ServerMsg::SlackResult { .. }
+        | ServerMsg::FredArchiveResult { .. }
         | ServerMsg::Pong
         | ServerMsg::Error { .. }
         | ServerMsg::MotherPeek { .. }
@@ -3773,6 +3774,7 @@ mod tests {
                         cost_usd: 0.0,
                         is_error: false,
                         interrupted: false,
+                        budget_exhausted: false,
                     },
                     context_tokens: None,
                 },

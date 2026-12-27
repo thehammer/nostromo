@@ -1291,6 +1291,9 @@ struct MailboxItem: Decodable, Identifiable {
     let webLink:    String?
     /// The configured account label the message came from, in multi-account mode.
     let account:    String?
+    /// Only Microsoft mail with a provider id can be archived. The wire has no field for it,
+    /// so a Gmail `webLink` marks Google mail.
+    let canArchive: Bool
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -1316,20 +1319,22 @@ struct MailboxItem: Decodable, Identifiable {
         account    = try c.decodeIfPresent(String.self, forKey: .account)
         let wireId = try c.decodeIfPresent(String.self, forKey: .id) ?? ""
         id = wireId.isEmpty ? "\(from)|\(subject)|\(receivedAt?.timeIntervalSince1970 ?? 0)" : wireId
+        let host = webLink.flatMap { URL(string: $0)?.host?.lowercased() }
+        canArchive = !wireId.isEmpty && host != FredWebLink.gmailHost
     }
 }
 
 /// Mirrors `MailboxSnapshot` in `src/data/fred_mailbox.rs`.
 struct MailboxSnapshot: Decodable {
     let generatedAt:  Date?
-    let unreadCount:  Int
-    let items:        [MailboxItem]
+    private(set) var unreadCount: Int
+    private(set) var items:       [MailboxItem]
     let stale:        Bool
     let error:        String?
     let authPrompt:   DeviceFlowPrompt?
     /// What the pane should show. Never `.fresh`/`.empty` after a failed fetch.
     /// Derived from the other fields when an older daemon omits it.
-    let state:        SourceState
+    private(set) var state: SourceState
     /// Last successful fetch.
     let updatedAt:    Date?
     /// When `state` is `.rateLimited`: when the daemon will ask the provider again.
@@ -1368,6 +1373,17 @@ struct MailboxSnapshot: Decodable {
         } else {
             state = items.isEmpty && unreadCount == 0 ? .empty : .fresh
         }
+    }
+
+    /// The snapshot with `item` put back, for when a disconnect loses the outcome of its archive.
+    /// Unchanged if the item is already listed. Position is left to the view, which sorts.
+    func restoring(_ item: MailboxItem) -> MailboxSnapshot {
+        guard !items.contains(where: { $0.id == item.id }) else { return self }
+        var restored = self
+        restored.items.append(item)
+        if !item.isRead { restored.unreadCount += 1 }
+        if restored.state == .empty { restored.state = .fresh }
+        return restored
     }
 }
 

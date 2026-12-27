@@ -813,6 +813,127 @@ final class NostromodClientHandshakeTests: XCTestCase {
                        "the previous connection's nonce must not leak to this one: \(after)")
     }
 
+    // MARK: - Fred archive consent
+    //
+    // Turning Fred's archiving on or off is the operator's own act: `fred_archive_consent` carries the
+    // connection's nonce and no request id. With no nonce, or no connection, nothing is written, and
+    // nothing is kept to be sent later. No daemon feature gates it.
+
+    private func consentFrames(connection i: Int) -> [[String: Any]] {
+        daemon.frames(connection: i, ofType: "fred_archive_consent").map(\.json)
+    }
+
+    /// A frame written after a consent call arrives after it on the same socket: once this one is
+    /// there, a consent frame that is not was never written.
+    private func probeAfterConsent(connection i: Int, _ c: NostromodClient) {
+        c.decisionAnswer(requestId: "req-probe", choiceId: "deny")
+        XCTAssertTrue(waitUntil(5) { self.decisionAnswers(connection: i).contains { $0["request_id"] as? String == "req-probe" } },
+                      "connection \(i) never received the probe frame")
+    }
+
+    func testTurningArchivingOnWritesTheConsentFrameWithTheWelcomesNonce() throws {
+        let c = try connectClient(to: [.init(features: nil, operatorNonce: "nonce-F1")])
+        waitForWelcome(connection: 0, c)
+
+        XCTAssertTrue(c.fredArchiveConsent(.enable))
+        waitForFrame(connection: 0, type: "fred_archive_consent")
+
+        let frame = try XCTUnwrap(consentFrames(connection: 0).first)
+        XCTAssertEqual(Set(frame.keys), ["type", "action", "operator_nonce"], "\(frame)")
+        XCTAssertEqual(frame["action"] as? String, "enable")
+        XCTAssertEqual(frame["operator_nonce"] as? String, "nonce-F1")
+    }
+
+    func testTurningArchivingOffWritesTheConsentFrameWithTheWelcomesNonce() throws {
+        let c = try connectClient(to: [.init(features: nil, operatorNonce: "nonce-F2")])
+        waitForWelcome(connection: 0, c)
+
+        XCTAssertTrue(c.fredArchiveConsent(.turnOff))
+        waitForFrame(connection: 0, type: "fred_archive_consent")
+
+        let frame = try XCTUnwrap(consentFrames(connection: 0).first)
+        XCTAssertEqual(Set(frame.keys), ["type", "action", "operator_nonce"], "\(frame)")
+        XCTAssertEqual(frame["action"] as? String, "turn_off")
+        XCTAssertEqual(frame["operator_nonce"] as? String, "nonce-F2")
+    }
+
+    func testWithNoNonceNoArchiveConsentIsSent() throws {
+        let c = try connectClient(to: [.init(features: nil)])
+        waitForWelcome(connection: 0, c)
+
+        XCTAssertFalse(c.fredArchiveConsent(.enable))
+        XCTAssertFalse(c.fredArchiveConsent(.turnOff))
+        probeAfterConsent(connection: 0, c)
+
+        XCTAssertEqual(consentFrames(connection: 0).count, 0, "consent was written with no nonce")
+    }
+
+    func testArchiveConsentIsNotSentWithAPreviousConnectionsNonce() throws {
+        let c = try connectClient(to: [
+            .init(features: nil, end: .afterFirstDecisionAnswer, operatorNonce: "nonce-old"),
+            .init(features: nil),
+        ])
+        waitForWelcome(connection: 0, c)
+        c.decisionAnswer(requestId: "req-before", choiceId: "approve")
+        waitForDecisionAnswer(connection: 0)
+
+        waitForWelcome(connection: 1, c)
+        XCTAssertFalse(c.fredArchiveConsent(.enable), "the old connection's nonce was reused")
+        probeAfterConsent(connection: 1, c)
+
+        XCTAssertEqual(consentFrames(connection: 1).count, 0)
+    }
+
+    func testArchiveConsentAfterAReconnectCarriesOnlyTheNewWelcomesNonce() throws {
+        let c = try connectClient(to: [
+            .init(features: nil, end: .afterFirstDecisionAnswer, operatorNonce: "nonce-old"),
+            .init(features: nil, operatorNonce: "nonce-new"),
+        ])
+        waitForWelcome(connection: 0, c)
+        c.decisionAnswer(requestId: "req-before", choiceId: "approve")
+        waitForDecisionAnswer(connection: 0)
+
+        waitForWelcome(connection: 1, c)
+        XCTAssertTrue(c.fredArchiveConsent(.enable))
+        waitForFrame(connection: 1, type: "fred_archive_consent")
+
+        XCTAssertEqual(consentFrames(connection: 1).map { $0["operator_nonce"] as? String }, ["nonce-new"])
+    }
+
+    func testArchiveConsentBeforeTheClientConnectsIsRefusedAndNeverSentLater() throws {
+        daemon = FakeDaemon(scripts: [.init(features: nil, operatorNonce: "nonce-later")])
+        try daemon.start()
+        let c = NostromodClient(socketPath: daemon.path)
+        client = c
+
+        XCTAssertFalse(c.fredArchiveConsent(.enable))
+        XCTAssertFalse(c.fredArchiveConsent(.turnOff))
+
+        c.start()
+        waitForWelcome(connection: 0, c)
+        probeAfterConsent(connection: 0, c)
+
+        XCTAssertEqual(consentFrames(connection: 0).count, 0, "a refused consent was queued and sent on connect")
+    }
+
+    func testArchiveConsentWhileTheConnectionIsDownIsRefusedAndNotRetriedOnReconnect() throws {
+        let c = try connectClient(to: [
+            .init(features: nil, end: .afterFirstDecisionAnswer, operatorNonce: "nonce-old"),
+            .init(features: nil, operatorNonce: "nonce-new"),
+        ])
+        waitForWelcome(connection: 0, c)
+        c.decisionAnswer(requestId: "req-before", choiceId: "approve")
+        XCTAssertTrue(waitUntil(5) { !c.connected.value }, "the client never noticed the drop")
+
+        XCTAssertFalse(c.fredArchiveConsent(.turnOff))
+
+        waitForWelcome(connection: 1, c)
+        probeAfterConsent(connection: 1, c)
+
+        XCTAssertEqual(consentFrames(connection: 0).count, 0)
+        XCTAssertEqual(consentFrames(connection: 1).count, 0, "a refused consent was retried after the reconnect")
+    }
+
     // MARK: - Background task verbs (BA1)
 
     private func waitForFrame(connection i: Int, type: String, count: Int = 1, file: StaticString = #filePath, line: UInt = #line) {

@@ -245,7 +245,7 @@ _FIXTURE_READERS = {
     "authored_prs": frozenset(("kit",)),
     "background-activity": frozenset(("kit",)),
     "command_offers": frozenset(("mac",)),
-    "device-admin": frozenset(("mac",)),
+    "device-admin": frozenset(("mac", "kit")),
     "env_access": frozenset(("mac",)),
     "fred": frozenset(("mac", "kit")),
     "focus_activity": frozenset(("kit",)),
@@ -262,6 +262,7 @@ _FIXTURE_READERS = {
     "standup": frozenset(("mac",)),
     "terminal_staging": frozenset(("mac", "kit")),
     "tracker": frozenset(("mac", "kit")),
+    "watch": frozenset(("kit",)),
     "work_query_cases.json": frozenset(("mac",)),
 }
 
@@ -291,7 +292,6 @@ _FIXTURES_NOT_READ_BY_SWIFT = frozenset(
         "terminal_text",
         "transcript",
         "voice",
-        "watch",
     )
 )
 

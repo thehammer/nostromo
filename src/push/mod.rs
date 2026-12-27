@@ -2302,10 +2302,10 @@ mod tests {
         .map(|v| serde_json::from_value(v).expect("a frame"))
         .collect();
         let mut frames = frames;
-        frames.push(ServerMsg::FredState {
-            mailbox: Default::default(),
-            calendar: Default::default(),
-            needs_you: Some(crate::data::fred_needs_you::NeedsYouSnapshot {
+        frames.push(ServerMsg::fred_state(
+            Default::default(),
+            Default::default(),
+            Some(crate::data::fred_needs_you::NeedsYouSnapshot {
                 rows: vec![crate::data::fred_needs_you::NeedsYouRow {
                     id: "slack:C1:1".into(),
                     source: crate::data::fred_needs_you::FredSourceKind::Slack,
@@ -2321,8 +2321,8 @@ mod tests {
                 count: 1,
                 ..Default::default()
             }),
-            sources: Vec::new(),
-        });
+            Vec::new(),
+        ));
         for frame in frames {
             let what = format!("{:?}", std::mem::discriminant(&frame));
             assert!(!engine.ingest(frame, Utc::now()), "{what} was ingested");

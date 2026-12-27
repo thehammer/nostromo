@@ -179,12 +179,7 @@ fn fred_state_with_every_row() -> ServerMsg {
         &WakeFlags::default(),
         &Freshness::default(),
     );
-    ServerMsg::FredState {
-        mailbox,
-        calendar,
-        needs_you: Some(list),
-        sources,
-    }
+    ServerMsg::fred_state(mailbox, calendar, Some(list), sources)
 }
 
 /// One status per state, each with and without `checked_at`.

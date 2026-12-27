@@ -102,7 +102,7 @@ jonesy-github = { git = "https://github.com/thehammer/jonesy", rev = "8725770685
 
 # Lambert: the plan tree. Its engine and tool operations run the `lambert.*` tools
 # (src/lambert_host, src/mcp/tools/lambert_*).
-lambert-core = { git = "https://github.com/thehammer/lambert", tag = "gate-v2" }
+lambert-core = { git = "https://github.com/thehammer/lambert", rev = "02032ce43b9c87c9efc3ae13a4337da748a38940" }
 chrono-tz = "0.10"
 notify = "6"
 clap = { version = "4", features = ["derive"] }
@@ -167,6 +167,9 @@ core-foundation = "0.10"
 [dev-dependencies]
 nostromo = { path = ".", features = ["test-support"] }
 wiremock = "0.6"
+# The fake Graph (tests/support/fake_graph.rs) decodes message ids. Already in
+# the lock graph.
+percent-encoding = "2"
 # Enables tokio::time::{pause, advance} for deterministic staleness-tick tests
 # (pane_source_liveness / pane_sources staleness tests). Unified with the main
 # `tokio` dependency's feature set at build time (single-crate, not a workspace).

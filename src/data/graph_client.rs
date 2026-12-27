@@ -15,6 +15,11 @@
 //! `delta()` fetches changes since the last call by persisting the
 //! `@odata.deltaLink` returned by Graph to a per-query file.  On the first
 //! call (or if the file is missing) it uses the supplied `initial_path`.
+//!
+//! # The one write
+//! Everything above reads or signs in. [`GraphClient::move_message`], which
+//! moves one message to Archive or back to Inbox with a [`WriteToken`], is the
+//! only Graph write.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -26,11 +31,15 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
 
+use crate::data::google_client::encode_segment;
+
 const GRAPH_BASE: &str = "https://graph.microsoft.com/v1.0";
 const LOGIN_BASE: &str = "https://login.microsoftonline.com";
 /// Graph's minimum device-code polling interval.
 const MIN_DEVICE_POLL: std::time::Duration = std::time::Duration::from_secs(5);
 const SCOPES: &str = "Mail.Read Calendars.Read offline_access";
+/// Scopes of the separate, opt-in grant that lets Fred archive mail.
+pub const WRITE_SCOPES: &str = "Mail.ReadWrite Mail.Read Calendars.Read offline_access";
 
 // ── Deadlines ─────────────────────────────────────────────────────────────────
 // Every wait on the network or on a child process has one of these, so nothing
@@ -206,6 +215,341 @@ pub fn io_kind(e: &anyhow::Error) -> Option<std::io::ErrorKind> {
         .map(std::io::Error::kind)
 }
 
+// ── Write grant ──────────────────────────────────────────────────────────────
+// The second, opt-in sign-in. Nothing here touches the read token, its sign-in
+// prompt or its cache file: the caller stores the grant.
+
+/// A token within a minute of expiry counts as expired.
+fn expired(expires_at: DateTime<Utc>) -> bool {
+    Utc::now() >= expires_at - ChronoDuration::seconds(60)
+}
+
+/// Whether a space-separated scope list allows writing the user's own mail.
+/// `Mail.ReadWrite.Shared` does not.
+fn has_mail_read_write(scope: &str) -> bool {
+    scope.split_whitespace().any(|s| {
+        s.eq_ignore_ascii_case("Mail.ReadWrite")
+            || s.eq_ignore_ascii_case("https://graph.microsoft.com/Mail.ReadWrite")
+    })
+}
+
+/// An access token that may move mail. The write-consent code is the only
+/// intended producer; a token borrowed from the `m365` CLI must never be passed
+/// in (AC33).
+pub struct WriteToken {
+    access_token: String,
+}
+
+impl WriteToken {
+    /// `None` unless `granted_scope` includes `Mail.ReadWrite`.
+    pub fn from_grant(access_token: String, granted_scope: &str) -> Option<WriteToken> {
+        has_mail_read_write(granted_scope).then_some(Self { access_token })
+    }
+}
+
+impl std::fmt::Debug for WriteToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WriteToken(<redacted>)")
+    }
+}
+
+// ── Message move ─────────────────────────────────────────────────────────────
+
+/// Longest message id [`GraphClient::move_message`] accepts.
+const MAX_MESSAGE_ID_LEN: usize = 512;
+
+/// The only folders a message may be moved to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoveDestination {
+    Archive,
+    Inbox,
+}
+
+impl MoveDestination {
+    /// Graph's well-known folder name.
+    pub fn well_known_name(self) -> &'static str {
+        match self {
+            Self::Archive => "archive",
+            Self::Inbox => "inbox",
+        }
+    }
+}
+
+/// A message that was moved.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct MovedMessage {
+    /// The id after the move.
+    pub id: String,
+}
+
+/// Why a move failed. Carries no token, URL, message id or response body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum MoveError {
+    /// Refused locally; nothing was sent.
+    #[error("not a message id")]
+    InvalidId,
+    #[error("Microsoft denied the move (403)")]
+    Forbidden,
+    /// The message no longer exists under this id.
+    #[error("the message is gone")]
+    Gone,
+    /// A 404 that does not say the message is gone.
+    #[error("the destination folder was not found")]
+    DestinationMissing,
+    #[error("Microsoft is rate limiting requests")]
+    Throttled {
+        retry_after: Option<std::time::Duration>,
+    },
+    #[error("Microsoft Graph is unavailable ({status})")]
+    Server { status: u16 },
+    #[error("Microsoft rejected the sign-in (401)")]
+    TokenRejected,
+    /// No answer. `maybe_applied` is false only when nothing can have been sent.
+    #[error("could not reach Microsoft Graph")]
+    Unreachable { maybe_applied: bool },
+    #[error("Microsoft Graph returned {status}")]
+    Rejected { status: u16 },
+    /// Success without a usable new id: the move was probably applied.
+    #[error("unreadable reply from Microsoft Graph")]
+    UnreadableReply,
+}
+
+impl MoveError {
+    /// How long to stay quiet after this failure, counted on the caller's own
+    /// `backoff`; `None` (and `backoff` untouched) unless throttled.
+    pub fn backoff_wait(&self, backoff: &mut ThrottleBackoff) -> Option<std::time::Duration> {
+        let Self::Throttled { retry_after } = *self else {
+            return None;
+        };
+        backoff.throttled(
+            &GraphHttpError {
+                status: reqwest::StatusCode::TOO_MANY_REQUESTS,
+                url: String::new(),
+                body: String::new(),
+                retry_after,
+            }
+            .into(),
+        )
+    }
+
+    /// The failure a non-success answer stands for.
+    async fn from_answer(resp: reqwest::Response) -> Self {
+        let status = resp.status();
+        let http = GraphHttpError {
+            status,
+            url: String::new(),
+            body: String::new(),
+            retry_after: retry_after_of(&resp),
+        };
+        if http.is_throttle() {
+            return Self::Throttled {
+                retry_after: http.retry_after,
+            };
+        }
+        match status.as_u16() {
+            401 => Self::TokenRejected,
+            403 => Self::Forbidden,
+            404 => {
+                let body: serde_json::Value = resp.json().await.unwrap_or_default();
+                if body["error"]["code"] == "ErrorItemNotFound" {
+                    Self::Gone
+                } else {
+                    Self::DestinationMissing
+                }
+            }
+            code @ 500..=599 => Self::Server { status: code },
+            code => Self::Rejected { status: code },
+        }
+    }
+}
+
+/// A plain Graph message id: no lists, path tricks or `label:` prefixes.
+fn is_message_id(id: &str) -> bool {
+    (1..=MAX_MESSAGE_ID_LEN).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"+/=_-".contains(&b))
+}
+
+/// The tokens of the write sign-in, with the scopes Microsoft granted.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct WriteGrant {
+    access_token: String,
+    refresh_token: Option<String>,
+    #[serde(with = "chrono::serde::ts_seconds")]
+    expires_at: DateTime<Utc>,
+    scope: String,
+}
+
+impl WriteGrant {
+    /// A token for moving mail, if this grant is unexpired and allows it.
+    pub fn write_token(&self) -> Option<WriteToken> {
+        if expired(self.expires_at) {
+            return None;
+        }
+        WriteToken::from_grant(self.access_token.clone(), &self.scope)
+    }
+
+    pub fn scope(&self) -> &str {
+        &self.scope
+    }
+
+    pub fn has_refresh_token(&self) -> bool {
+        self.refresh_token.is_some()
+    }
+
+    pub fn expires_at(&self) -> DateTime<Utc> {
+        self.expires_at
+    }
+}
+
+impl std::fmt::Debug for WriteGrant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WriteGrant")
+            .field("expires_at", &self.expires_at)
+            .field("scope", &self.scope)
+            .finish_non_exhaustive()
+    }
+}
+
+/// How a write sign-in ended.
+#[derive(Debug)]
+pub enum WriteSignInEnd {
+    Granted(WriteGrant),
+    Declined,
+    AdminApprovalRequired,
+    Expired,
+    Failed,
+}
+
+/// Why a write grant could not be refreshed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum WriteRefreshError {
+    /// Microsoft refused: the user has to sign in again.
+    #[error("Microsoft rejected the write sign-in")]
+    Rejected,
+    /// No usable answer; trying again later may work.
+    #[error("could not refresh the write sign-in")]
+    Unavailable,
+}
+
+/// A started write sign-in: show [`prompt`](Self::prompt), then
+/// [`wait`](Self::wait). Dropping the handle or the future cancels it.
+pub struct WriteSignIn {
+    client: GraphClient,
+    prompt: DeviceFlowPrompt,
+    device_code: String,
+    interval: std::time::Duration,
+}
+
+impl std::fmt::Debug for WriteSignIn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WriteSignIn").finish_non_exhaustive()
+    }
+}
+
+impl WriteSignIn {
+    pub fn prompt(&self) -> &DeviceFlowPrompt {
+        &self.prompt
+    }
+
+    /// Poll the token endpoint until the sign-in ends.
+    pub async fn wait(self) -> WriteSignInEnd {
+        let params = device_code_grant(&self.device_code);
+        loop {
+            tokio::time::sleep(self.interval).await;
+            if Utc::now() > self.prompt.expires_at {
+                return WriteSignInEnd::Expired;
+            }
+
+            // Network trouble, a 5xx, throttling or an unreadable answer: poll
+            // again until the deadline.
+            let resp = match self.client.post_token(&params).await {
+                Ok(r) if is_transient(r.status()) => {
+                    warn!(class = "http_transient", "write sign-in poll failed");
+                    continue;
+                }
+                Ok(r) => r.json::<TokenResponse>().await,
+                Err(e) => Err(e),
+            };
+            let resp = match resp {
+                Ok(v) => v,
+                Err(e) => {
+                    let e = anyhow::Error::from(e);
+                    warn!(class = failure_class(&e), "write sign-in poll failed");
+                    continue;
+                }
+            };
+
+            // The AADSTS codes are more specific than `error`: check them first.
+            let has_code = |code| resp.error_codes.contains(&code);
+            let error = resp.error.as_deref();
+            if has_code(90094) || has_code(90095) || error == Some("consent_required") {
+                return WriteSignInEnd::AdminApprovalRequired;
+            }
+            if has_code(65004) {
+                return WriteSignInEnd::Declined;
+            }
+            match error {
+                Some("authorization_declined" | "access_denied") => {
+                    return WriteSignInEnd::Declined
+                }
+                Some("expired_token") => return WriteSignInEnd::Expired,
+                Some("authorization_pending") => continue,
+                Some("slow_down") => {
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    continue;
+                }
+                Some(_) => {
+                    warn!(class = "oauth_error", "write sign-in failed");
+                    return WriteSignInEnd::Failed;
+                }
+                None => {}
+            }
+
+            if let Some(access_token) = resp.access_token {
+                let scope = resp.scope.unwrap_or_default();
+                if !has_mail_read_write(&scope) {
+                    warn!(class = "scope_missing", "write sign-in failed");
+                    return WriteSignInEnd::Failed;
+                }
+                return WriteSignInEnd::Granted(WriteGrant {
+                    access_token,
+                    refresh_token: resp.refresh_token,
+                    expires_at: expiry_in(resp.expires_in),
+                    scope,
+                });
+            }
+        }
+    }
+}
+
+// ── OAuth request fields ──────────────────────────────────────────────────────
+
+/// An answer worth asking again for, whatever its body says.
+fn is_transient(status: reqwest::StatusCode) -> bool {
+    status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+}
+
+fn expiry_in(expires_in: Option<u64>) -> DateTime<Utc> {
+    Utc::now() + ChronoDuration::seconds(expires_in.unwrap_or(3600) as i64)
+}
+
+fn device_code_grant(device_code: &str) -> [(&str, &str); 2] {
+    [
+        ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+        ("device_code", device_code),
+    ]
+}
+
+fn refresh_grant<'a>(refresh_token: &'a str, scope: &'a str) -> [(&'a str, &'a str); 3] {
+    [
+        ("grant_type", "refresh_token"),
+        ("refresh_token", refresh_token),
+        ("scope", scope),
+    ]
+}
+
 // ── Internal types ────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -218,7 +562,7 @@ struct TokenState {
 
 impl TokenState {
     fn is_expired(&self) -> bool {
-        Utc::now() >= self.expires_at - ChronoDuration::seconds(60)
+        expired(self.expires_at)
     }
 }
 
@@ -237,6 +581,9 @@ struct TokenResponse {
     refresh_token: Option<String>,
     expires_in: Option<u64>,
     error: Option<String>,
+    #[serde(default)]
+    error_codes: Vec<i64>,
+    scope: Option<String>,
 }
 
 // ── GraphClient ───────────────────────────────────────────────────────────────
@@ -415,6 +762,112 @@ impl GraphClient {
         // The poll task now owns the flag and clears it when the flow ends.
         claim.hand_to_poll_task();
         Ok(Some(prompt))
+    }
+
+    /// Start the opt-in sign-in that adds `Mail.ReadWrite`. The caller owns
+    /// the returned handle and its polling; nothing is spawned or stored.
+    pub async fn begin_write_sign_in(&self) -> Result<WriteSignIn> {
+        let (dc, prompt) = self.request_device_code(WRITE_SCOPES).await?;
+        Ok(WriteSignIn {
+            client: self.clone(),
+            prompt,
+            interval: self.poll_interval(dc.interval),
+            device_code: dc.device_code,
+        })
+    }
+
+    /// Refresh a write grant. The result keeps the old refresh token and scope
+    /// when the answer has none; a narrowed scope shows in
+    /// [`WriteGrant::write_token`].
+    pub async fn refresh_write_grant(
+        &self,
+        grant: &WriteGrant,
+    ) -> Result<WriteGrant, WriteRefreshError> {
+        let Some(refresh_token) = grant.refresh_token.as_deref() else {
+            return Err(WriteRefreshError::Rejected);
+        };
+        let unavailable = |e: reqwest::Error| {
+            let e = anyhow::Error::from(e);
+            warn!(class = failure_class(&e), "write grant refresh failed");
+            WriteRefreshError::Unavailable
+        };
+
+        let resp = self
+            .post_token(&refresh_grant(refresh_token, WRITE_SCOPES))
+            .await
+            .map_err(unavailable)?;
+        if is_transient(resp.status()) {
+            warn!(class = "http_transient", "write grant refresh failed");
+            return Err(WriteRefreshError::Unavailable);
+        }
+        let resp: TokenResponse = resp.json().await.map_err(unavailable)?;
+
+        if resp.error.is_some() {
+            warn!(class = "oauth_error", "write grant refresh rejected");
+            return Err(WriteRefreshError::Rejected);
+        }
+        let Some(access_token) = resp.access_token else {
+            warn!(class = "unexpected_response", "write grant refresh failed");
+            return Err(WriteRefreshError::Unavailable);
+        };
+        Ok(WriteGrant {
+            access_token,
+            refresh_token: resp.refresh_token.or_else(|| grant.refresh_token.clone()),
+            expires_at: expiry_in(resp.expires_in),
+            scope: resp.scope.unwrap_or_else(|| grant.scope.clone()),
+        })
+    }
+
+    /// Move one message to `destination`, in exactly one attempt: no retry, no
+    /// refresh and no fallback to the read token. Leaves this client's token,
+    /// [`progress`](Self::progress) and backoff alone.
+    ///
+    /// The id changes with the folder, so undo must use the returned one
+    /// (AC18). `Prefer: IdType="ImmutableId"` is deliberately not requested:
+    /// the inbox delta, the detail reads and the saved delta links all use
+    /// default ids and would have to switch together.
+    ///
+    /// Microsoft does not document what a move to `archive` does when the
+    /// mailbox has never had an Archive folder. So only `ErrorItemNotFound`
+    /// counts as [`MoveError::Gone`]; any other 404 is
+    /// [`MoveError::DestinationMissing`], so the caller puts the row back
+    /// rather than claim the message was deleted. The real behaviour is a
+    /// manual check, never an automated one.
+    pub async fn move_message(
+        &self,
+        token: &WriteToken,
+        message_id: &str,
+        destination: MoveDestination,
+        limit: std::time::Duration,
+    ) -> Result<MovedMessage, MoveError> {
+        if !is_message_id(message_id) {
+            return Err(MoveError::InvalidId);
+        }
+        let move_url = format!(
+            "{}/me/messages/{}/move",
+            self.opts.graph_base,
+            encode_segment(message_id)
+        );
+        let resp = self
+            .http
+            .post(&move_url)
+            .bearer_auth(&token.access_token)
+            .json(&serde_json::json!({ "destinationId": destination.well_known_name() }))
+            .timeout(limit)
+            .send()
+            .await
+            .map_err(|e| MoveError::Unreachable {
+                maybe_applied: !(e.is_connect() || e.is_builder()),
+            })?;
+
+        if !resp.status().is_success() {
+            return Err(MoveError::from_answer(resp).await);
+        }
+        resp.json::<MovedMessage>()
+            .await
+            .ok()
+            .filter(|moved| !moved.id.is_empty())
+            .ok_or(MoveError::UnreadableReply)
     }
 
     async fn has_valid_token(&self) -> bool {
@@ -617,19 +1070,8 @@ impl GraphClient {
     }
 
     async fn do_refresh(&self, refresh_token: &str) -> Result<TokenState> {
-        let url = format!("{}/{}/oauth2/v2.0/token", self.opts.login_base, self.tenant);
-        let params = [
-            ("client_id", self.client_id.as_str()),
-            ("grant_type", "refresh_token"),
-            ("refresh_token", refresh_token),
-            ("scope", SCOPES),
-        ];
-
         let resp: TokenResponse = self
-            .http
-            .post(&url)
-            .form(&params)
-            .send()
+            .post_token(&refresh_grant(refresh_token, SCOPES))
             .await
             .context("refresh token request")?
             .json()
@@ -643,22 +1085,31 @@ impl GraphClient {
         let access_token = resp
             .access_token
             .ok_or_else(|| anyhow::anyhow!("no access_token in refresh response"))?;
-        let expires_in = resp.expires_in.unwrap_or(3600);
-        let expires_at = Utc::now() + ChronoDuration::seconds(expires_in as i64);
-
         Ok(TokenState {
             access_token,
             refresh_token: resp.refresh_token,
-            expires_at,
+            expires_at: expiry_in(resp.expires_in),
         })
     }
 
-    async fn start_device_flow(&self) -> Result<DeviceFlowPrompt> {
+    /// `POST .../token` with this client's id and the grant's own fields.
+    async fn post_token(&self, grant: &[(&str, &str)]) -> reqwest::Result<reqwest::Response> {
+        let url = format!("{}/{}/oauth2/v2.0/token", self.opts.login_base, self.tenant);
+        let mut params = vec![("client_id", self.client_id.as_str())];
+        params.extend_from_slice(grant);
+        self.http.post(&url).form(&params).send().await
+    }
+
+    /// Ask for a device code covering `scope`.
+    async fn request_device_code(
+        &self,
+        scope: &str,
+    ) -> Result<(DeviceCodeResponse, DeviceFlowPrompt)> {
         let url = format!(
             "{}/{}/oauth2/v2.0/devicecode",
             self.opts.login_base, self.tenant
         );
-        let params = [("client_id", self.client_id.as_str()), ("scope", SCOPES)];
+        let params = [("client_id", self.client_id.as_str()), ("scope", scope)];
 
         let dc: DeviceCodeResponse = self
             .http
@@ -680,6 +1131,16 @@ impl GraphClient {
             account: None,
             provider: None,
         };
+        Ok((dc, prompt))
+    }
+
+    fn poll_interval(&self, seconds: u64) -> std::time::Duration {
+        std::time::Duration::from_secs(seconds).max(self.opts.min_device_poll)
+    }
+
+    async fn start_device_flow(&self) -> Result<DeviceFlowPrompt> {
+        let (dc, prompt) = self.request_device_code(SCOPES).await?;
+        let expires_at = prompt.expires_at;
 
         *self.pending_prompt.lock().await = Some(prompt.clone());
 
@@ -688,8 +1149,7 @@ impl GraphClient {
         // Spawn background poll task.
         let client = self.clone();
         let device_code = dc.device_code.clone();
-        let poll_interval =
-            std::time::Duration::from_secs(dc.interval).max(self.opts.min_device_poll);
+        let poll_interval = self.poll_interval(dc.interval);
         tokio::spawn(async move {
             client
                 .poll_device_code(&device_code, poll_interval, expires_at)
@@ -705,12 +1165,7 @@ impl GraphClient {
         interval: std::time::Duration,
         deadline: DateTime<Utc>,
     ) {
-        let url = format!("{}/{}/oauth2/v2.0/token", self.opts.login_base, self.tenant);
-        let params = [
-            ("client_id", self.client_id.as_str()),
-            ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
-            ("device_code", device_code),
-        ];
+        let params = device_code_grant(device_code);
 
         loop {
             tokio::time::sleep(interval).await;
@@ -719,7 +1174,7 @@ impl GraphClient {
                 break;
             }
 
-            let resp: TokenResponse = match self.http.post(&url).form(&params).send().await {
+            let resp: TokenResponse = match self.post_token(&params).await {
                 // Azure answers "still pending" / "expired" with HTTP 400 and a
                 // JSON `error` body, so the body (not the status) decides.
                 Ok(r) => match r.json().await {
@@ -751,11 +1206,10 @@ impl GraphClient {
             }
 
             if let Some(access_token) = resp.access_token {
-                let expires_in = resp.expires_in.unwrap_or(3600);
                 let tok = TokenState {
                     access_token,
                     refresh_token: resp.refresh_token,
-                    expires_at: Utc::now() + ChronoDuration::seconds(expires_in as i64),
+                    expires_at: expiry_in(resp.expires_in),
                 };
 
                 match persist_token(&self.cache_path, &tok) {
@@ -891,6 +1345,14 @@ fn persist_token(path: &Path, tok: &TokenState) -> Result<()> {
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
+/// The answer's `Retry-After`, when it has a usable one.
+fn retry_after_of(resp: &reqwest::Response) -> Option<std::time::Duration> {
+    resp.headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| parse_retry_after(v, Utc::now()))
+}
+
 /// Pass a successful response through; turn anything else into a typed
 /// `GraphHttpError` carrying the server's `Retry-After`.
 async fn ensure_success(resp: reqwest::Response, url: &str) -> Result<reqwest::Response> {
@@ -898,11 +1360,7 @@ async fn ensure_success(resp: reqwest::Response, url: &str) -> Result<reqwest::R
     if status.is_success() {
         return Ok(resp);
     }
-    let retry_after = resp
-        .headers()
-        .get(reqwest::header::RETRY_AFTER)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| parse_retry_after(v, Utc::now()));
+    let retry_after = retry_after_of(&resp);
     let body = resp.text().await.unwrap_or_default();
     Err(GraphHttpError {
         status,
@@ -933,34 +1391,356 @@ impl GraphClient {
 
 #[cfg(test)]
 mod tests {
-    /// Contract §9 (least privilege): the daemon only ever reads from Graph.
-    /// The only non-GET requests in this file are the OAuth token / device-code
-    /// POSTs; nothing here may PUT, PATCH or DELETE, and every `.post(` must be
-    /// aimed at an `oauth2/v2.0` endpoint.
-    #[test]
-    fn graph_client_only_issues_get_requests_to_graph_and_posts_only_to_oauth() {
-        let src = include_str!("graph_client.rs");
-        let code = src
-            .split("#[cfg(test)]")
-            .next()
-            .expect("source before tests");
-        for verb in [".put(", ".patch(", ".delete(", ".request("] {
-            assert!(!code.contains(verb), "graph_client.rs must not use {verb}");
-        }
-        let lines: Vec<&str> = code.lines().collect();
-        let mut posts = 0;
-        for (i, line) in lines.iter().enumerate() {
-            if line.contains(".post(") {
-                posts += 1;
-                let context = lines[i.saturating_sub(20)..i].join("\n");
-                assert!(
-                    context.contains("oauth2/v2.0"),
-                    "POST at line {} is not aimed at an OAuth endpoint",
-                    i + 1
-                );
+    /// Test names of the two folders a message may be moved to.
+    const DESTINATIONS: [&str; 2] = ["archive", "inbox"];
+
+    /// Every way the non-test part of `source` breaks the Graph write rule
+    /// (PRD W9, AC37): Graph is read with GET, the OAuth endpoints are POSTed
+    /// to, and the one Graph write allowed is a message move to Archive or
+    /// Inbox. A textual scan of rustfmt-formatted source, so it errs towards
+    /// reporting.
+    ///
+    /// The move has one accepted shape: one function binds `let move_url =
+    /// ...;` with a single string literal (the path) and calls
+    /// `.post(&move_url)` itself, once. A retry loops around that call.
+    fn graph_write_violations(source: &str) -> Vec<String> {
+        let code = match production_source(source) {
+            Ok(code) => code,
+            Err(violation) => return vec![violation],
+        };
+        let mut found = Vec::new();
+
+        for verb in ["put", "patch", "delete", "request", "execute"] {
+            if code.contains(&format!(".{verb}(")) {
+                found.push(format!("must not use .{verb}("));
             }
         }
-        assert!(posts >= 1, "expected the OAuth POSTs to be found");
-        assert!(code.contains(".get(url)"), "Graph reads must use GET");
+        // Path-call forms (`reqwest::post(..)`, `Client::post(..)`).
+        for verb in ["post", "put", "patch", "delete", "request", "execute"] {
+            if code.contains(&format!("::{verb}(")) {
+                found.push(format!("must not use ::{verb}("));
+            }
+        }
+        if code.contains("reqwest::Method") {
+            found.push("must not use reqwest::Method".into());
+        }
+
+        let (mut oauth_posts, mut move_posts) = (0, 0);
+        for (at, _) in code.match_indices(".post(") {
+            let (before, call) = code.split_at(at);
+            let line = before.lines().count();
+            if call.starts_with(".post(&url)")
+                && binding(before, "url").is_some_and(|s| s.contains("oauth2/v2.0"))
+            {
+                oauth_posts += 1;
+            } else if call.starts_with(".post(&move_url)")
+                && binding(before, "move_url").is_some_and(is_move_path)
+            {
+                move_posts += 1;
+            } else {
+                found.push(format!(
+                    "POST at line {line} is neither OAuth nor a message move"
+                ));
+            }
+        }
+        if oauth_posts == 0 {
+            found.push("expected the OAuth POSTs to be found".into());
+        }
+        if !code.contains(".get(url)") {
+            found.push("Graph reads must use GET".into());
+        }
+
+        match move_posts {
+            0 if code.contains("destinationId") => {
+                found.push("destinationId without a message move".into());
+            }
+            0 => {}
+            1 => found.extend(destination_violations(code)),
+            n => found.push(format!("{n} message moves; only one is allowed")),
+        }
+        found
+    }
+
+    /// The part of `source` before its test module, which must be the only
+    /// one and the last item, so that no code can sit outside the scan.
+    fn production_source(source: &str) -> Result<&str, String> {
+        let lines: Vec<&str> = source.split_inclusive('\n').collect();
+        let blocks: Vec<usize> = (0..lines.len())
+            .filter(|&i| {
+                lines[i].trim() == "#[cfg(test)]"
+                    && lines
+                        .get(i + 1)
+                        .is_some_and(|l| l.trim().starts_with("mod tests"))
+            })
+            .collect();
+        let [start] = blocks[..] else {
+            return Err(format!(
+                "expected exactly one test module, found {}",
+                blocks.len()
+            ));
+        };
+        let module = &lines[start..];
+        let close = module.iter().position(|l| l.trim_end() == "}");
+        let is_last = close.is_some_and(|c| module[c + 1..].iter().all(|l| l.trim().is_empty()));
+        if module[0].trim_end() != "#[cfg(test)]"
+            || module[1].trim_end() != "mod tests {"
+            || !is_last
+        {
+            return Err("the test module must be top-level and end the file".into());
+        }
+        let end = lines[..start].iter().map(|l| l.len()).sum();
+        Ok(&source[..end])
+    }
+
+    /// The nearest `let <name> = ...;` statement before a call, in the same
+    /// function. `None` if the nearest binding of `name` has any other shape.
+    fn binding<'a>(before: &'a str, name: &str) -> Option<&'a str> {
+        let start = [
+            format!("let {name} "),
+            format!("let {name}:"),
+            format!("let {name}="),
+            format!("let mut {name}"),
+        ]
+        .iter()
+        .filter_map(|pattern| before.rfind(pattern.as_str()))
+        .max()?;
+        let rest = &before[start..];
+        if !rest.starts_with(&format!("let {name} =")) || rest.contains("fn ") {
+            return None;
+        }
+        rest.find(';').map(|end| &rest[..end])
+    }
+
+    fn string_literals(code: &str) -> Vec<&str> {
+        code.split('"').skip(1).step_by(2).collect()
+    }
+
+    fn is_move_path(statement: &str) -> bool {
+        matches!(
+            string_literals(statement)[..],
+            [path] if path.contains("/me/messages/") && path.ends_with("/move")
+        )
+    }
+
+    /// With a move present, its destination must come from a closed set.
+    fn destination_violations(code: &str) -> Vec<String> {
+        let mut found = Vec::new();
+        let code: String = code
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+
+        let values: Vec<&str> = code.split("\"destinationId\"").skip(1).collect();
+        let closed_value = match values[..] {
+            [after] => after
+                .trim_start()
+                .strip_prefix(':')
+                .and_then(|v| v.trim_start().strip_prefix("destination.well_known_name()"))
+                .is_some_and(|v| v.trim_start().starts_with(['}', ','])),
+            _ => false,
+        };
+        if !closed_value {
+            found.push("need exactly one \"destinationId\": destination.well_known_name()".into());
+        }
+
+        let mut variants: Vec<&str> = code
+            .split_once("pub enum MoveDestination {")
+            .and_then(|(_, rest)| rest.split_once('}'))
+            .map(|(body, _)| body)
+            .unwrap_or_default()
+            .lines()
+            .map(|l| l.split("//").next().unwrap_or_default().trim())
+            .filter(|l| !l.starts_with("#["))
+            .flat_map(|l| l.split(','))
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .collect();
+        variants.sort_unstable();
+        if variants != ["Archive", "Inbox"] {
+            found.push("MoveDestination must be exactly Archive and Inbox".into());
+        }
+
+        let bodies: Vec<&str> = code.split("fn well_known_name").skip(1).collect();
+        let mut names = match bodies[..] {
+            [rest] => string_literals(braced_block(rest)),
+            _ => Vec::new(),
+        };
+        names.sort_unstable();
+        if names != DESTINATIONS {
+            found.push("well_known_name must name exactly archive and inbox".into());
+        }
+        found
+    }
+
+    /// `code` up to the brace that closes its first `{`.
+    fn braced_block(code: &str) -> &str {
+        let mut depth = 0usize;
+        for (at, c) in code.char_indices() {
+            match c {
+                '{' => depth += 1,
+                '}' if depth <= 1 => return &code[..at],
+                '}' => depth -= 1,
+                _ => {}
+            }
+        }
+        code
+    }
+
+    #[test]
+    fn graph_client_writes_to_graph_only_through_one_message_move() {
+        let found = graph_write_violations(include_str!("graph_client.rs"));
+        assert!(found.is_empty(), "graph_client.rs: {found:#?}");
+    }
+
+    // ── The guard itself, over fake sources ──────────────────────────────────
+
+    const READ_AND_SIGN_IN: &str = r#"
+        async fn read(&self, url: &str) {
+            self.http.get(url).send().await;
+        }
+        async fn refresh(&self) {
+            let url = format!(
+                "{}/{}/oauth2/v2.0/token",
+                self.login_base, self.tenant
+            );
+            self.http.post(&url).send().await;
+        }
+    "#;
+
+    const DESTINATION_TYPE: &str = r#"
+        pub enum MoveDestination {
+            /// Out of the inbox.
+            Archive,
+            Inbox,
+        }
+        impl MoveDestination {
+            fn well_known_name(self) -> &'static str {
+                match self {
+                    Self::Archive => "archive",
+                    Self::Inbox => "inbox",
+                }
+            }
+        }
+    "#;
+
+    const MOVE: &str = r#"
+        async fn move_message(&self, id: &str, destination: MoveDestination) {
+            let move_url = format!("{}/me/messages/{id}/move", self.graph_base);
+            let body = json!({ "destinationId": destination.well_known_name() });
+            self.http.post(&move_url).json(&body).send().await;
+        }
+    "#;
+
+    /// A fake source file: reads and sign-in, then `extra`, then a test module.
+    fn scan(extra: &[&str]) -> Vec<String> {
+        let code = [READ_AND_SIGN_IN, &extra.concat()].concat();
+        graph_write_violations(&format!("{code}\n#[cfg(test)]\nmod tests {{\n}}\n"))
+    }
+
+    #[track_caller]
+    fn assert_rejected(found: Vec<String>, why: &str) {
+        assert!(
+            found.iter().any(|v| v.contains(why)),
+            "expected {why:?} in {found:#?}"
+        );
+    }
+
+    #[test]
+    fn guard_accepts_reads_sign_in_and_one_message_move() {
+        assert_eq!(scan(&[]), Vec::<String>::new());
+        assert_eq!(scan(&[DESTINATION_TYPE, MOVE]), Vec::<String>::new());
+    }
+
+    #[test]
+    fn guard_rejects_a_second_move() {
+        assert_rejected(scan(&[DESTINATION_TYPE, MOVE, MOVE]), "only one is allowed");
+    }
+
+    #[test]
+    fn guard_rejects_a_third_destination() {
+        let variant = DESTINATION_TYPE.replace("Inbox,", "Inbox,\n DeletedItems,");
+        assert_rejected(scan(&[&variant, MOVE]), "MoveDestination must be");
+
+        let name = DESTINATION_TYPE.replace(
+            "Self::Inbox => \"inbox\",",
+            "Self::Inbox => \"inbox\",\n _ => \"deleteditems\",",
+        );
+        assert_rejected(scan(&[&name, MOVE]), "well_known_name must name");
+    }
+
+    #[test]
+    fn guard_rejects_a_free_form_destination() {
+        let free = MOVE.replace("destination.well_known_name()", "folder_id");
+        assert_rejected(scan(&[DESTINATION_TYPE, &free]), "destinationId");
+
+        let extended = MOVE.replace("well_known_name()", "well_known_name().to_owned() + x");
+        assert_rejected(scan(&[DESTINATION_TYPE, &extended]), "destinationId");
+    }
+
+    #[test]
+    fn guard_rejects_a_destination_without_a_move() {
+        let body = r#"let body = json!({ "destinationId": folder });"#;
+        assert_rejected(scan(&[body]), "without a message move");
+    }
+
+    #[test]
+    fn guard_rejects_a_post_to_any_other_graph_path() {
+        // Right after the OAuth POST, under its own name and reusing `url`.
+        for name in ["send_url", "url"] {
+            let send = format!(
+                r#"async fn send(&self) {{
+                    let {name} = format!("{{}}/me/sendMail", self.graph_base);
+                    self.http.post(&{name}).send().await;
+                }}"#
+            );
+            assert_rejected(scan(&[&send]), "neither OAuth nor a message move");
+        }
+        // A parameter must not borrow an earlier function's OAuth binding.
+        let param = "async fn send(&self, url: String) { self.http.post(&url); }";
+        assert_rejected(scan(&[param]), "neither OAuth nor a message move");
+
+        let batch = r#"async fn batch(&self) {
+            let batch_url = format!("{}/$batch", self.graph_base);
+            self.http.post(&batch_url).send().await;
+        }"#;
+        assert_rejected(scan(&[batch]), "neither OAuth nor a message move");
+
+        let copy = MOVE.replace("{id}/move", "{id}/copy");
+        assert_rejected(
+            scan(&[DESTINATION_TYPE, &copy]),
+            "neither OAuth nor a message move",
+        );
+    }
+
+    #[test]
+    fn guard_rejects_other_verbs() {
+        for (call, why) in [
+            ("self.http.delete(url);", ".delete("),
+            ("self.http.patch(url);", ".patch("),
+            ("self.http.put(url);", ".put("),
+            ("self.http.request(verb, url);", ".request("),
+            ("self.http.execute(req);", ".execute("),
+            ("let verb = reqwest::Method::DELETE;", "reqwest::Method"),
+            ("reqwest::Client::post(&self.http, url);", "::post("),
+        ] {
+            assert_rejected(scan(&[call]), why);
+        }
+    }
+
+    #[test]
+    fn guard_rejects_code_outside_the_scan() {
+        let block = "#[cfg(test)]\nmod tests {\n}\n";
+        let hidden = "fn f(&self) { self.http.delete(url); }\n";
+        for (source, why) in [
+            (READ_AND_SIGN_IN.to_owned(), "found 0"),
+            (format!("{READ_AND_SIGN_IN}\n{block}{block}"), "found 2"),
+            (
+                format!("{READ_AND_SIGN_IN}\n{block}{hidden}"),
+                "end the file",
+            ),
+        ] {
+            assert_rejected(graph_write_violations(&source), why);
+        }
     }
 }
