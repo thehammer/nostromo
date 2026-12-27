@@ -990,6 +990,13 @@ impl SessionManager {
                     crate::huey::curate::HUEY_RUN_TAG.to_owned(),
                     crate::huey::curate::default_huey_run_restrictions(),
                 ),
+                // Perri's headless review run likewise (no permission bypass
+                // even for a respawn before the first run); each run
+                // re-registers it with its config and its own directories.
+                (
+                    crate::perri_run::PERRI_RUN_TAG.to_owned(),
+                    crate::perri_run::default_perri_run_restrictions(),
+                ),
             ]),
             // Tests: `NOSTROMO_GUARD_BIN`, else a path that fails closed. Never
             // a binary found beside the test executable.
@@ -3823,6 +3830,14 @@ impl SessionManager {
     #[cfg(test)]
     fn session_state(&self, tag: &str) -> Option<SessionState> {
         self.sessions.get(tag).map(|s| s.state())
+    }
+
+    /// The state of `tag`'s session while its process lives (`None`: no live session).
+    pub fn live_session_state(&self, tag: &str) -> Option<SessionState> {
+        self.sessions
+            .get(tag)
+            .filter(|s| s.alive())
+            .map(|s| s.state())
     }
 }
 

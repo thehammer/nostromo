@@ -461,6 +461,11 @@ pub struct ResultSummary {
     /// See [`TurnBlock::ResultSummary::interrupted`].
     #[serde(default)]
     pub interrupted: bool,
+    /// The CLI ended the turn at the session's spend cap (`--max-budget-usd`;
+    /// its result's `subtype` is `error_max_budget_usd`). Local only; never on
+    /// the wire.
+    #[serde(skip)]
+    pub budget_exhausted: bool,
 }
 
 /// Live session lifecycle state, broadcast as `SessionState`.
@@ -793,6 +798,8 @@ fn parse_value(v: &Value) -> Option<ParsedLine> {
             // sets this when it consumes the result (see
             // `SessionTranscript::mark_interrupt_requested`).
             interrupted: false,
+            budget_exhausted: obj.get("subtype").and_then(|x| x.as_str())
+                == Some("error_max_budget_usd"),
         })),
 
         // rate_limit_event and any other type render nothing.
@@ -3907,6 +3914,7 @@ mod tests {
                 cost_usd: 0.05,
                 is_error: false,
                 interrupted: false,
+                budget_exhausted: false,
             }))
         );
     }
@@ -4445,6 +4453,7 @@ mod tests {
                     cost_usd: 0.0,
                     is_error: false,
                     interrupted: false,
+                    budget_exhausted: false,
                 },
                 context_tokens: None,
             },

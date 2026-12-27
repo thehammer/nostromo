@@ -3774,6 +3774,7 @@ mod tests {
                         cost_usd: 0.0,
                         is_error: false,
                         interrupted: false,
+                        budget_exhausted: false,
                     },
                     context_tokens: None,
                 },

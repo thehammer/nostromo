@@ -6,6 +6,10 @@
 //! presenter, no device. [`decide`] is a pure function: a reviewed, read-only
 //! allowlist, deny by default.
 //!
+//! `Read`, `Grep` and `Glob` are allowed on the run's scratch directory and the
+//! review rules (`~/.claude/layers/<layer>/knowledge/review/`) only; every
+//! other tool is refused.
+//!
 //! A Bash command is allowed only when
 //!
 //! 1. it parses whole ([`crate::approvals::shell::parse`], which joins line
@@ -47,6 +51,8 @@ pub enum DenyWhy {
     Redirect,
     /// A command, subcommand, flag or path not on the table.
     CommandNotAllowed,
+    /// A read tool (`Read`, `Grep`, `Glob`) aimed outside what the run may read.
+    PathNotAllowed,
 }
 
 impl DenyWhy {
@@ -57,6 +63,7 @@ impl DenyWhy {
         DenyWhy::Expansion,
         DenyWhy::Redirect,
         DenyWhy::CommandNotAllowed,
+        DenyWhy::PathNotAllowed,
     ];
 
     /// The closed code.
@@ -67,6 +74,7 @@ impl DenyWhy {
             DenyWhy::Expansion => "expansion",
             DenyWhy::Redirect => "redirect",
             DenyWhy::CommandNotAllowed => "command_not_allowed",
+            DenyWhy::PathNotAllowed => "path_not_allowed",
         }
     }
 }
@@ -86,34 +94,184 @@ pub fn deny_message(why: DenyWhy) -> String {
     )
 }
 
-/// Counts the policy's denials (the broker notes each one). The runner reads
-/// the total to give each decision the denials since the previous one
-/// (`denied_commands`).
+/// Counts the policy's verdicts (the broker notes each one). The runner reads
+/// the denial total to give each decision the denials since the previous one
+/// (`denied_commands`), and the call total to tell a session that started
+/// working (a Bash command) from one that never did.
 #[derive(Debug, Default)]
-pub struct DenyCounter(AtomicU64);
+pub struct DenyCounter {
+    denials: AtomicU64,
+    calls: AtomicU64,
+}
 
 impl DenyCounter {
     /// One more denial.
     pub fn note(&self) {
-        self.0.fetch_add(1, Ordering::SeqCst);
+        self.denials.fetch_add(1, Ordering::SeqCst);
     }
 
     /// Every denial since the daemon started.
     pub fn total(&self) -> u64 {
-        self.0.load(Ordering::SeqCst)
+        self.denials.load(Ordering::SeqCst)
+    }
+
+    /// One more request judged by the policy (allowed or denied).
+    pub fn note_call(&self) {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Every request the policy judged since the daemon started.
+    pub fn calls(&self) -> u64 {
+        self.calls.load(Ordering::SeqCst)
     }
 }
 
 /// Decide one permission request of the run session: `tool_name` and its
 /// `input` as the CLI sent them; `scratch` is the run's working directory.
+/// The operator's home directory is this process's.
 pub fn decide(tool_name: &str, input: &Value, scratch: &Path) -> RunVerdict {
-    if tool_name != "Bash" {
-        return RunVerdict::Deny(DenyWhy::ToolNotAllowed);
+    decide_for_home(tool_name, input, scratch, dirs_next::home_dir().as_deref())
+}
+
+/// [`decide`] with the home directory given (`~` in a read tool's path, and
+/// the review rules under it).
+pub fn decide_for_home(
+    tool_name: &str,
+    input: &Value,
+    scratch: &Path,
+    home: Option<&Path>,
+) -> RunVerdict {
+    match tool_name {
+        "Bash" => match input.get("command").and_then(Value::as_str) {
+            Some(command) => decide_bash(command, scratch),
+            None => RunVerdict::Deny(DenyWhy::Unparsed),
+        },
+        "Read" | "Grep" | "Glob" => {
+            if read_tool_allowed(tool_name, input, scratch, home) {
+                RunVerdict::Allow
+            } else {
+                RunVerdict::Deny(DenyWhy::PathNotAllowed)
+            }
+        }
+        _ => RunVerdict::Deny(DenyWhy::ToolNotAllowed),
     }
-    match input.get("command").and_then(Value::as_str) {
-        Some(command) => decide_bash(command, scratch),
-        None => RunVerdict::Deny(DenyWhy::Unparsed),
+}
+
+// ── the read tools ────────────────────────────────────────────────────────────
+
+/// `Read` (`file_path`), `Grep` (`path`, its `glob` filter) and `Glob`
+/// (`pattern` under `path`) read only the run's scratch directory (relative
+/// paths are inside it: the session starts there) and the repositories'
+/// review rules, `~/.claude/layers/<layer>/knowledge/review/`. Nothing else
+/// under the home directory (credentials, keys, settings) and nothing
+/// outside it.
+fn read_tool_allowed(tool: &str, input: &Value, scratch: &Path, home: Option<&Path>) -> bool {
+    let field = |key: &str| input.get(key).and_then(Value::as_str);
+    match tool {
+        "Read" => field("file_path").is_some_and(|p| readable(p, scratch, home)),
+        "Grep" => {
+            field("path").is_none_or(|p| readable(p, scratch, home))
+                && field("glob").is_none_or(relative_pattern)
+        }
+        "Glob" => {
+            let Some(pattern) = field("pattern") else {
+                return false;
+            };
+            match field("path") {
+                // The pattern is read under the directory: the two together
+                // must name only what the run may read (the directory itself
+                // may be above it: `*/knowledge/review/<repo>.md` under
+                // `~/.claude/layers` lists review rules and nothing else).
+                Some(dir) => {
+                    untrimmed_free(dir)
+                        && relative_pattern(pattern)
+                        && readable(
+                            &format!("{}/{pattern}", dir.trim_end_matches('/')),
+                            scratch,
+                            home,
+                        )
+                }
+                None => readable(pattern, scratch, home),
+            }
+        }
+        _ => false,
     }
+}
+
+/// A pattern or path that names nothing above where it is read: not
+/// absolute, not `~`, no `..`, nothing a glob could turn into `..`.
+fn relative_pattern(pattern: &str) -> bool {
+    untrimmed_free(pattern) && !pattern.starts_with(['/', '~']) && plain_path(Path::new(pattern))
+}
+
+/// No surrounding whitespace and no control or invisible format character:
+/// what is checked is what the CLI opens, whether or not it trims
+/// (` /etc/passwd` is relative here, absolute once trimmed; JavaScript's
+/// `trim` also strips U+FEFF, which Rust's does not).
+fn untrimmed_free(path: &str) -> bool {
+    path == path.trim() && !path.chars().any(hidden)
+}
+
+/// A control character or an invisible format character (byte order mark,
+/// zero-width space and joiners, direction marks, word joiner).
+fn hidden(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{feff}' | '\u{200b}'..='\u{200f}' | '\u{2060}')
+}
+
+/// No `..`, no brace or bracket (`{a,..}` and `[.][.]` can become `..`), and
+/// no component made only of `.`, `?` and `*` (`.?` or `.*` can match `..`)
+/// other than `*` and `**`.
+fn plain_path(path: &Path) -> bool {
+    path.components().all(|c| match c {
+        Component::RootDir | Component::CurDir => true,
+        Component::Normal(name) => name.to_str().is_some_and(|n| {
+            // `.. ` is `..` to anything that trims.
+            n == n.trim()
+                && !n.chars().any(hidden)
+                && !n.contains(['{', '}', '[', ']'])
+                && (matches!(n, "*" | "**") || !n.chars().all(|ch| matches!(ch, '.' | '?' | '*')))
+        }),
+        Component::ParentDir | Component::Prefix(_) => false,
+    })
+}
+
+/// May a read tool read `path` (a file, a directory to search, a pattern)?
+fn readable(path: &str, scratch: &Path, home: Option<&Path>) -> bool {
+    if !untrimmed_free(path) {
+        return false;
+    }
+    let expanded = if path == "~" || path.starts_with("~/") {
+        match home {
+            Some(home) => home.join(path[1..].trim_start_matches('/')),
+            None => return false,
+        }
+    } else if path.is_empty() || path.starts_with('~') {
+        // `~user`, `~+`, `~-`: someone else's home or the shell's directories.
+        return false;
+    } else {
+        Path::new(path).to_path_buf()
+    };
+    if !plain_path(&expanded) {
+        return false;
+    }
+    if expanded.is_relative() {
+        return true;
+    }
+    (scratch.is_absolute() && expanded.starts_with(scratch))
+        || home.is_some_and(|home| in_review_rules(&expanded, home))
+}
+
+/// `<home>/.claude/layers/<layer>/knowledge/review` or below it.
+fn in_review_rules(path: &Path, home: &Path) -> bool {
+    let Ok(rest) = path.strip_prefix(home.join(".claude").join("layers")) else {
+        return false;
+    };
+    let mut parts = rest.components();
+    matches!(
+        (parts.next(), parts.next(), parts.next()),
+        (Some(Component::Normal(_)), Some(Component::Normal(k)), Some(Component::Normal(r)))
+            if k == "knowledge" && r == "review"
+    )
 }
 
 /// Decide one Bash command line.
@@ -237,11 +395,20 @@ fn not_plain(raw: &str, word: &shell::Word) -> bool {
     let bare = unquoted(written);
     // A glob can only expand to names that start with the word's first
     // written character, so that character must be a plain literal: not a
-    // quote (`""*`), a backslash, a dash (`-*`) or a glob itself.
-    let safe_start = written
-        .chars()
-        .next()
-        .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '/' | '_'));
+    // quote (`""*`), a backslash, a dash (`-*`) or a glob itself. `~/` (the
+    // home directory, not `~user`, `~+` or `~-`) only for the review rules
+    // (`ls ~/.claude/layers/*/knowledge/review/<repo>.md`): a glob elsewhere
+    // under home would list what the read tools may not read. No quote or
+    // backslash in it, so the text checked is the text the program gets
+    // (`review/".."/*` is `review/../*` to it).
+    let safe_start = (written.starts_with("~/")
+        && !written.contains(['\'', '"', '\\'])
+        && plain_path(Path::new(&bare))
+        && in_review_rules(Path::new(&bare), Path::new("~")))
+        || written
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '/' | '_'));
     bare.contains(['{', '}']) || (bare.contains(['*', '?', '[']) && !safe_start)
 }
 

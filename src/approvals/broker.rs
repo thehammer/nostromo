@@ -3408,18 +3408,23 @@ impl Inner {
     }
 
     /// The Perri run policy's answer to a request of the run session (whose
-    /// working directory is the run's scratch directory). A denial is counted.
+    /// working directory is the run's scratch directory). Every request is
+    /// counted as a call, a denial as a denial too.
     fn perri_run_ending(&self, req: &PermissionRequest, cwd: Option<&Path>) -> Ending {
         use crate::perri_run::{policy, RunVerdict};
         let scratch = cwd.unwrap_or_else(|| Path::new(""));
-        match policy::decide(&req.tool_name, &req.input, scratch) {
-            RunVerdict::Allow => Ending::run_policy_allow(req.input.clone()),
-            RunVerdict::Deny(why) => {
-                if let Some(counter) = lock(&self.perri_run_denials).as_ref() {
-                    counter.note();
-                }
-                Ending::run_policy_deny(why)
+        let verdict = policy::decide(&req.tool_name, &req.input, scratch);
+        if let Some(counter) = lock(&self.perri_run_denials).as_ref() {
+            // Every judged request shows the session working; a denial is
+            // counted for the run's `denied_commands` too.
+            counter.note_call();
+            if matches!(verdict, RunVerdict::Deny(_)) {
+                counter.note();
             }
+        }
+        match verdict {
+            RunVerdict::Allow => Ending::run_policy_allow(req.input.clone()),
+            RunVerdict::Deny(why) => Ending::run_policy_deny(why),
         }
     }
 

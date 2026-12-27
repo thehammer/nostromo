@@ -142,6 +142,18 @@ fn bash_request(tool_use_id: &str, command: &str) -> Value {
     })
 }
 
+fn read_request(tool_use_id: &str, file_path: &str) -> Value {
+    json!({
+        "subtype": "can_use_tool",
+        "tool_name": "Read",
+        "display_name": "Read",
+        "input": { "file_path": file_path },
+        "description": format!("Read {file_path}"),
+        "decision_reason_type": "rule",
+        "tool_use_id": tool_use_id,
+    })
+}
+
 fn write_request(tool_use_id: &str, path: &str) -> Value {
     json!({
         "subtype": "can_use_tool",
@@ -525,6 +537,94 @@ async fn a_tool_other_than_bash_from_the_run_is_denied_tool_not_allowed_and_coun
     assert_eq!(rig.denials.total(), 1);
     assert_eq!(rig.presenter.asked(RUN), 0);
     assert_eq!(held_broadcasts(&rig.events(), RUN), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_read_of_the_operator_s_credentials_from_the_run_is_denied_path_not_allowed_and_counted()
+{
+    let rig = Rig::new(true, &[]);
+
+    rig.submit(RUN, "cli-r", read_request("toolu_ssh", "~/.ssh/id_rsa"));
+    let outcome = rig.wait_outcome("toolu_ssh").await;
+
+    assert_policy_deny(&rig.writes(RUN), "cli-r", DenyWhy::PathNotAllowed);
+    assert_eq!(outcome_window(&outcome), Some(POLICY_WINDOW));
+    assert!(
+        !outcome_name(&outcome).starts_with("allowed"),
+        "{}",
+        outcome_name(&outcome)
+    );
+    assert_eq!(rig.denials.total(), 1);
+    assert_eq!(rig.presenter.asked(RUN), 0);
+    assert_eq!(held_broadcasts(&rig.events(), RUN), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_read_inside_the_run_s_working_directory_is_allowed_once_by_the_policy_without_asking_anyone(
+) {
+    let rig = Rig::new(true, &[]);
+    let file = rig
+        .scratch()
+        .join("wt")
+        .join("pr1")
+        .join("src")
+        .join("lib.rs")
+        .display()
+        .to_string();
+    let value = read_request("toolu_in", &file);
+    let input = value["input"].clone();
+
+    rig.submit(RUN, "cli-in", value);
+    let outcome = rig.wait_outcome("toolu_in").await;
+
+    assert_eq!(
+        rig.writes(RUN),
+        [(
+            "cli-in".to_owned(),
+            json!({ "behavior": "allow", "updatedInput": input })
+        )],
+        "allowed with the input unchanged"
+    );
+    assert_eq!(outcome_name(&outcome), "allowed_once");
+    assert_eq!(outcome_window(&outcome), Some(POLICY_WINDOW));
+    assert_eq!(rig.presenter.asked(RUN), 0);
+    assert_eq!(held_broadcasts(&rig.events(), RUN), 0);
+    assert_eq!(rig.denials.total(), 0, "an allowed read is not a denial");
+}
+
+#[tokio::test(start_paused = true)]
+async fn every_request_the_policy_judges_is_counted_as_a_call_and_only_the_denied_ones_as_denials()
+{
+    let rig = Rig::new(true, &[]);
+    assert_eq!((rig.denials.calls(), rig.denials.total()), (0, 0));
+
+    rig.submit(
+        RUN,
+        "cli-1",
+        bash_request("toolu_1", "gh pr view 1 --repo o/r"),
+    );
+    rig.submit(RUN, "cli-2", bash_request("toolu_2", "gh pr merge 1"));
+    rig.wait_outcome("toolu_1").await;
+    rig.wait_outcome("toolu_2").await;
+
+    assert_eq!(rig.denials.calls(), 2, "one allowed and one denied call");
+    assert_eq!(rig.denials.total(), 1, "one denial");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_from_another_session_is_not_counted_as_a_run_call() {
+    // Nobody can be asked: the normal ending is approval_unavailable.
+    let rig = Rig::new(false, &["perri-other"]);
+
+    rig.submit(
+        "perri-other",
+        "cli-o",
+        bash_request("toolu_o", "gh pr merge 1"),
+    );
+    rig.wait_outcome("toolu_o").await;
+
+    assert_eq!(rig.denials.calls(), 0);
+    assert_eq!(rig.denials.total(), 0);
 }
 
 #[tokio::test(start_paused = true)]
