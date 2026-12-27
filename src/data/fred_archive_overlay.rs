@@ -1,0 +1,984 @@
+//! What to show of a raw Microsoft [`MailboxSnapshot`] while messages are being
+//! archived or moved back. Makes no Graph calls. All ids are native Graph ids
+//! (no account label).
+//!
+//! Every instant is passed in by the caller. The "now" of [`ArchiveOverlay::apply`]
+//! is the time the snapshot's unread count read began.
+
+use std::collections::HashSet;
+use std::fmt;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
+
+use tokio::sync::watch;
+
+use crate::data::{
+    fred_mailbox::{MailboxItem, MailboxSnapshot},
+    fred_mailbox_native::MAX_SNAPSHOT_ITEMS,
+    work::model::SourceState,
+};
+
+/// An unread read must begin this long after a confirmation to reflect it.
+const RECONCILE_AFTER: Duration = Duration::from_secs(2);
+/// How long a final entry keeps hiding its ids.
+const FORGET_AFTER: Duration = Duration::from_secs(30 * 60);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryState {
+    Pending,
+    Archived,
+    MovingBack,
+    Restored,
+    Gone,
+}
+
+/// One message being archived or moved back.
+#[derive(Clone)]
+pub struct ArchiveEntry {
+    /// The saved row. Never printed by `Debug`.
+    pub item: MailboxItem,
+    pub original_id: String,
+    /// Id in the Archive folder, once known.
+    pub archive_id: Option<String>,
+    /// New Inbox id, once restored.
+    pub inbox_id: Option<String>,
+    /// Start of the move the unread count has yet to reflect.
+    pub committed_at: Instant,
+    pub confirmed_at: Option<Instant>,
+    pub state: EntryState,
+    /// Whether the count already included the message before `committed_at`.
+    counted_before: bool,
+    /// An unread read has caught up with the confirmation.
+    reconciled: bool,
+    /// The raw snapshot has listed `inbox_id`; never insert the row again.
+    listed: bool,
+}
+
+impl fmt::Debug for ArchiveEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ArchiveEntry")
+            .field("original_id", &self.original_id)
+            .field("archive_id", &self.archive_id)
+            .field("inbox_id", &self.inbox_id)
+            .field("state", &self.state)
+            .field("committed_at", &self.committed_at)
+            .field("confirmed_at", &self.confirmed_at)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ArchiveEntry {
+    /// Whether the message belongs in the Inbox.
+    fn in_inbox(&self) -> bool {
+        matches!(self.state, EntryState::MovingBack | EntryState::Restored)
+    }
+
+    /// Ids that must not be listed: all of them, except the one it is shown under.
+    fn hidden_ids(&self) -> impl Iterator<Item = &str> {
+        let original = (self.state != EntryState::MovingBack).then_some(&self.original_id);
+        original
+            .into_iter()
+            .chain(&self.archive_id)
+            .map(String::as_str)
+            .filter(|id| Some(*id) != self.inbox_id.as_deref())
+    }
+
+    /// Whether a count read that began at `read_start` includes this move.
+    fn reflected_by(&self, read_start: Instant) -> bool {
+        self.confirmed_at
+            .is_some_and(|at| read_start >= at + RECONCILE_AFTER)
+    }
+
+    fn expired(&self, now: Instant) -> bool {
+        self.state != EntryState::MovingBack
+            && self
+                .confirmed_at
+                .is_some_and(|at| now.saturating_duration_since(at) >= FORGET_AFTER)
+    }
+}
+
+/// A raw unread count and when its read began.
+#[derive(Clone, Copy)]
+struct Reading {
+    started: Instant,
+    count: usize,
+}
+
+#[derive(Default)]
+struct Inner {
+    entries: Vec<ArchiveEntry>,
+    /// Oldest first: the latest reading, plus the latest before each commit.
+    readings: Vec<Reading>,
+}
+
+impl Inner {
+    fn observe(&mut self, new: Reading) {
+        let at = self.readings.partition_point(|r| r.started < new.started);
+        match self.readings.get_mut(at) {
+            Some(r) if r.started == new.started => *r = new,
+            _ => self.readings.insert(at, new),
+        }
+        let mut next = None;
+        for i in (0..self.readings.len()).rev() {
+            let started = self.readings[i].started;
+            let needed = next.is_none_or(|next| {
+                self.entries
+                    .iter()
+                    .any(|e| started < e.committed_at && e.committed_at <= next)
+            });
+            next = Some(started);
+            if !needed {
+                self.readings.remove(i);
+            }
+        }
+    }
+
+    /// The reading to adjust while any entry is unreconciled: one that began
+    /// before the oldest unreconciled commit, and either fully reflects or
+    /// wholly predates every other move.
+    fn baseline(&self) -> Option<Reading> {
+        let mut commit = self
+            .entries
+            .iter()
+            .filter(|e| !e.reconciled)
+            .map(|e| e.committed_at)
+            .min()?;
+        loop {
+            let reading = *self.readings.iter().rev().find(|r| r.started < commit)?;
+            let straddled = self
+                .entries
+                .iter()
+                .filter(|e| e.committed_at < commit && !e.reflected_by(reading.started))
+                .map(|e| e.committed_at)
+                .min();
+            match straddled {
+                Some(earlier) => commit = earlier,
+                None => return Some(reading),
+            }
+        }
+    }
+
+    /// Add the rows that belong in the Inbox but are not in `items`, then
+    /// restore the snapshot's order and cap.
+    fn insert_returning(&self, items: &mut Vec<MailboxItem>, hidden: &HashSet<&str>) {
+        let mut inserted = false;
+        for e in &self.entries {
+            let id = match e.state {
+                EntryState::MovingBack => Some(&e.original_id),
+                EntryState::Restored if !e.listed => e.inbox_id.as_ref(),
+                _ => None,
+            };
+            let Some(id) = id else { continue };
+            if hidden.contains(id.as_str()) || items.iter().any(|i| &i.id == id) {
+                continue;
+            }
+            items.push(MailboxItem {
+                id: id.clone(),
+                ..e.item.clone()
+            });
+            inserted = true;
+        }
+        if inserted {
+            // Unread first, then newest received.
+            items.sort_by(|a, b| {
+                a.is_read
+                    .cmp(&b.is_read)
+                    .then_with(|| b.received_at.cmp(&a.received_at))
+            });
+            items.truncate(MAX_SNAPSHOT_ITEMS);
+        }
+    }
+
+    /// The unread count to show in place of `raw`.
+    fn unread_count(&self, raw: usize) -> usize {
+        let Some(base) = self.baseline() else {
+            return raw;
+        };
+        self.entries
+            .iter()
+            .filter(|e| !e.item.is_read && !e.reflected_by(base.started))
+            .fold(base.count, |count, e| {
+                match (e.counted_before, e.in_inbox()) {
+                    (true, false) => count.saturating_sub(1),
+                    (false, true) => count.saturating_add(1),
+                    _ => count,
+                }
+            })
+    }
+}
+
+/// Cloneable handle; clones share the same entries.
+#[derive(Clone)]
+pub struct ArchiveOverlay {
+    inner: Arc<Mutex<Inner>>,
+    changes: Arc<watch::Sender<u64>>,
+}
+
+impl fmt::Debug for ArchiveOverlay {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ArchiveOverlay")
+            .field("entries", &self.lock().entries)
+            .finish()
+    }
+}
+
+impl Default for ArchiveOverlay {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ArchiveOverlay {
+    /// An empty overlay, independent of [`shared`](Self::shared).
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::default(),
+            changes: Arc::new(watch::channel(0).0),
+        }
+    }
+
+    /// The process-wide instance.
+    pub fn shared() -> Self {
+        static SHARED: OnceLock<ArchiveOverlay> = OnceLock::new();
+        SHARED.get_or_init(Self::new).clone()
+    }
+
+    /// Changes whenever an entry changes (not on `apply`).
+    pub fn subscribe(&self) -> watch::Receiver<u64> {
+        self.changes.subscribe()
+    }
+
+    pub fn entry(&self, original_id: &str) -> Option<ArchiveEntry> {
+        self.lock()
+            .entries
+            .iter()
+            .find(|e| e.original_id == original_id)
+            .cloned()
+    }
+
+    /// An archive was committed for `item` (keyed by `item.id`): `Pending`.
+    /// False if that id is already being archived, is archived, moving back or gone.
+    pub fn begin(&self, item: MailboxItem, at: Instant) -> bool {
+        let mut inner = self.lock();
+        let mut entry = ArchiveEntry {
+            original_id: item.id.clone(),
+            item,
+            archive_id: None,
+            inbox_id: None,
+            committed_at: at,
+            confirmed_at: None,
+            state: EntryState::Pending,
+            counted_before: true,
+            reconciled: false,
+            listed: false,
+        };
+        if let Some(i) = inner
+            .entries
+            .iter()
+            .position(|e| e.original_id == entry.original_id)
+        {
+            let old = &inner.entries[i];
+            if old.state != EntryState::Restored {
+                return false;
+            }
+            // Restored under the same id and not yet counted: still one move.
+            if !old.reconciled {
+                entry.committed_at = old.committed_at;
+                entry.counted_before = old.counted_before;
+            }
+            inner.entries.remove(i);
+        }
+        inner.entries.push(entry);
+        drop(inner);
+        self.notify();
+        true
+    }
+
+    /// `Pending` -> `Archived`, confirmed at `at`.
+    pub fn archived(&self, original_id: &str, archive_id: &str, at: Instant) -> bool {
+        self.update(original_id, |e| {
+            (e.state == EntryState::Pending).then(|| {
+                e.state = EntryState::Archived;
+                e.archive_id = Some(archive_id.to_owned());
+                e.confirmed_at = Some(at);
+            })
+        })
+    }
+
+    /// The archive failed: drop a `Pending` entry.
+    pub fn archive_failed(&self, original_id: &str) -> bool {
+        let mut inner = self.lock();
+        let before = inner.entries.len();
+        inner
+            .entries
+            .retain(|e| e.original_id != original_id || e.state != EntryState::Pending);
+        let removed = inner.entries.len() != before;
+        drop(inner);
+        if removed {
+            self.notify();
+        }
+        removed
+    }
+
+    /// `Archived` -> `MovingBack`.
+    pub fn move_back(&self, original_id: &str, at: Instant) -> bool {
+        self.update(original_id, |e| {
+            (e.state == EntryState::Archived).then(|| {
+                // Once the count has caught up, moving back is a new change.
+                // Until then it undoes the one still outstanding.
+                if e.reconciled {
+                    e.committed_at = at;
+                    e.counted_before = false;
+                    e.reconciled = false;
+                }
+                e.state = EntryState::MovingBack;
+                e.confirmed_at = None;
+            })
+        })
+    }
+
+    /// `MovingBack` -> `Restored` under `inbox_id`, confirmed at `at`.
+    pub fn restored(&self, original_id: &str, inbox_id: &str, at: Instant) -> bool {
+        self.update(original_id, |e| {
+            (e.state == EntryState::MovingBack).then(|| {
+                e.state = EntryState::Restored;
+                e.inbox_id = Some(inbox_id.to_owned());
+                e.confirmed_at = Some(at);
+            })
+        })
+    }
+
+    /// The move back failed: `MovingBack` -> `Archived`, confirmed at `at`.
+    pub fn move_back_failed(&self, original_id: &str, at: Instant) -> bool {
+        self.update(original_id, |e| {
+            (e.state == EntryState::MovingBack).then(|| {
+                e.state = EntryState::Archived;
+                e.confirmed_at = Some(at);
+            })
+        })
+    }
+
+    /// The message no longer exists: `Gone`, confirmed at `at`.
+    pub fn gone(&self, original_id: &str, at: Instant) -> bool {
+        self.update(original_id, |e| {
+            (e.state != EntryState::Gone).then(|| {
+                // An archived message has already left the count's Inbox.
+                if e.state != EntryState::Archived {
+                    if e.reconciled {
+                        e.committed_at = at;
+                        e.counted_before = true;
+                        e.reconciled = false;
+                    }
+                    e.confirmed_at = Some(at);
+                }
+                e.state = EntryState::Gone;
+            })
+        })
+    }
+
+    /// What to show for `raw`, whose unread count read began at `read_start`.
+    pub fn apply(&self, raw: &MailboxSnapshot, read_start: Instant) -> MailboxSnapshot {
+        let mut inner = self.lock();
+        inner.entries.retain(|e| !e.expired(read_start));
+        let mut shown = raw.clone();
+        // Without a successful fetch there is no count and there are no rows.
+        let has_data = raw.updated_at.is_some();
+        if has_data {
+            inner.observe(Reading {
+                started: read_start,
+                count: raw.unread_count,
+            });
+            for e in &mut inner.entries {
+                e.reconciled |= e.reflected_by(read_start);
+                e.listed |= raw.items.iter().any(|i| Some(&i.id) == e.inbox_id.as_ref());
+            }
+        }
+        if inner.entries.is_empty() {
+            return shown;
+        }
+
+        let hidden: HashSet<&str> = inner
+            .entries
+            .iter()
+            .flat_map(ArchiveEntry::hidden_ids)
+            .collect();
+        shown.items.retain(|i| !hidden.contains(i.id.as_str()));
+
+        if has_data {
+            inner.insert_returning(&mut shown.items, &hidden);
+            shown.unread_count = inner.unread_count(raw.unread_count);
+        }
+
+        // Only the two healthy states depend on what is left to show.
+        if matches!(shown.state, SourceState::Fresh | SourceState::Empty) {
+            shown.state = if shown.items.is_empty() && shown.unread_count == 0 {
+                SourceState::Empty
+            } else {
+                SourceState::Fresh
+            };
+        }
+        shown
+    }
+
+    /// Run `change` on the entry; `None` means the transition is not allowed.
+    fn update(
+        &self,
+        original_id: &str,
+        change: impl FnOnce(&mut ArchiveEntry) -> Option<()>,
+    ) -> bool {
+        let changed = self
+            .lock()
+            .entries
+            .iter_mut()
+            .find(|e| e.original_id == original_id)
+            .and_then(change)
+            .is_some();
+        if changed {
+            self.notify();
+        }
+        changed
+    }
+
+    fn notify(&self) {
+        self.changes.send_modify(|v| *v = v.wrapping_add(1));
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::{TimeZone, Utc};
+
+    fn at(base: Instant, secs: u64) -> Instant {
+        base + Duration::from_secs(secs)
+    }
+
+    /// `minute` orders rows: larger is newer.
+    fn item(id: &str, minute: u32, is_read: bool) -> MailboxItem {
+        MailboxItem {
+            id: id.into(),
+            from: format!("Sender {id} <{id}@secret.example>"),
+            subject: format!("Secret subject {id}"),
+            web_link: Some(format!("https://outlook.example/secret-link/{id}")),
+            received_at: Some(Utc.with_ymd_and_hms(2026, 10, 1, 12, minute, 0).unwrap()),
+            is_read,
+            ..Default::default()
+        }
+    }
+
+    fn unread(id: &str, minute: u32) -> MailboxItem {
+        item(id, minute, false)
+    }
+
+    fn read(id: &str, minute: u32) -> MailboxItem {
+        item(id, minute, true)
+    }
+
+    fn raw(unread_count: usize, items: &[MailboxItem]) -> MailboxSnapshot {
+        let when = Utc.with_ymd_and_hms(2026, 10, 1, 13, 0, 0).unwrap();
+        MailboxSnapshot {
+            generated_at: Some(when),
+            updated_at: Some(when),
+            unread_count,
+            items: items.to_vec(),
+            state: SourceState::Fresh,
+            ..Default::default()
+        }
+    }
+
+    fn ids(snap: &MailboxSnapshot) -> Vec<&str> {
+        snap.items.iter().map(|i| i.id.as_str()).collect()
+    }
+
+    /// An overlay with a baseline read of `snap` at `base`.
+    fn primed(snap: &MailboxSnapshot, base: Instant) -> ArchiveOverlay {
+        let overlay = ArchiveOverlay::new();
+        overlay.apply(snap, base);
+        overlay
+    }
+
+    /// Commit at +1 s, confirm at +`confirmed` s.
+    fn archive(o: &ArchiveOverlay, it: MailboxItem, base: Instant) {
+        let id = it.id.clone();
+        assert!(o.begin(it, at(base, 1)));
+        assert!(o.archived(&id, &format!("arch-{id}"), at(base, 10)));
+    }
+
+    // ── Rows ────────────────────────────────────────────────────────────────
+
+    #[test]
+    fn a_snapshot_with_no_entries_passes_through_unchanged() {
+        let mut snap = raw(7, &[read("r", 9), unread("u", 1)]);
+        snap.state = SourceState::Stale;
+        snap.stale = true;
+        snap.error = Some("boom".into());
+        let shown = ArchiveOverlay::new().apply(&snap, Instant::now());
+        assert_eq!(
+            serde_json::to_value(&shown).unwrap(),
+            serde_json::to_value(&snap).unwrap()
+        );
+    }
+
+    #[test]
+    fn a_pending_archive_hides_the_row_even_though_raw_still_lists_it() {
+        let base = Instant::now();
+        let snap = raw(2, &[unread("a", 2), unread("b", 1)]);
+        let o = primed(&snap, base);
+        assert!(o.begin(unread("a", 2), at(base, 1)));
+        assert_eq!(ids(&o.apply(&snap, at(base, 2))), ["b"]);
+    }
+
+    #[test]
+    fn an_archived_message_stays_hidden_under_both_its_ids_after_reconciliation() {
+        let base = Instant::now();
+        let o = primed(&raw(2, &[unread("a", 2), unread("b", 1)]), base);
+        archive(&o, unread("a", 2), base);
+        let lagging = raw(1, &[unread("arch-a", 3), unread("a", 2), unread("b", 1)]);
+        assert_eq!(ids(&o.apply(&lagging, at(base, 60))), ["b"]);
+    }
+
+    #[test]
+    fn a_gone_message_is_hidden_and_no_longer_counted() {
+        let base = Instant::now();
+        let snap = raw(2, &[unread("a", 2), unread("b", 1)]);
+        let o = primed(&snap, base);
+        assert!(o.begin(unread("a", 2), at(base, 1)));
+        assert!(o.gone("a", at(base, 2)));
+        let shown = o.apply(&snap, at(base, 3));
+        assert_eq!(ids(&shown), ["b"]);
+        assert_eq!(shown.unread_count, 1);
+    }
+
+    #[test]
+    fn a_failed_archive_brings_the_row_and_count_back() {
+        let base = Instant::now();
+        let snap = raw(2, &[unread("a", 2), unread("b", 1)]);
+        let o = primed(&snap, base);
+        assert!(o.begin(unread("a", 2), at(base, 1)));
+        assert!(o.archive_failed("a"));
+        let shown = o.apply(&snap, at(base, 3));
+        assert_eq!(ids(&shown), ["a", "b"]);
+        assert_eq!(shown.unread_count, 2);
+        assert!(o.entry("a").is_none());
+    }
+
+    #[test]
+    fn a_message_moving_back_shows_once_in_order_under_its_original_id() {
+        let base = Instant::now();
+        let without = raw(1, &[unread("new", 9), read("r", 8)]);
+        let o = primed(&without, base);
+        archive(&o, unread("a", 5), base);
+        o.apply(&without, at(base, 20));
+        assert!(o.move_back("a", at(base, 30)));
+
+        assert_eq!(ids(&o.apply(&without, at(base, 31))), ["new", "a", "r"]);
+        let lagging = raw(1, &[unread("new", 9), unread("a", 5), read("r", 8)]);
+        assert_eq!(ids(&o.apply(&lagging, at(base, 32))), ["new", "a", "r"]);
+    }
+
+    #[test]
+    fn a_read_message_moving_back_sorts_after_unread_and_by_newest_first() {
+        let base = Instant::now();
+        let snap = raw(1, &[unread("u", 1), read("newer", 9), read("older", 2)]);
+        let o = primed(&snap, base);
+        archive(&o, read("a", 5), base);
+        assert!(o.move_back("a", at(base, 30)));
+        assert_eq!(
+            ids(&o.apply(&snap, at(base, 31))),
+            ["u", "newer", "a", "older"]
+        );
+    }
+
+    #[test]
+    fn inserting_a_moved_back_row_respects_the_snapshot_cap() {
+        let base = Instant::now();
+        let items: Vec<_> = (0..MAX_SNAPSHOT_ITEMS)
+            .map(|n| read(&format!("m{n}"), 1))
+            .collect();
+        let snap = raw(0, &items);
+        let o = primed(&snap, base);
+        archive(&o, unread("a", 5), base);
+        assert!(o.move_back("a", at(base, 30)));
+        let shown = o.apply(&snap, at(base, 31));
+        assert_eq!(shown.items.len(), MAX_SNAPSHOT_ITEMS);
+        assert_eq!(shown.items[0].id, "a");
+    }
+
+    #[test]
+    fn a_restored_message_shows_only_under_its_new_id_and_is_never_reinserted() {
+        let base = Instant::now();
+        let without = raw(0, &[read("r", 1)]);
+        let o = primed(&without, base);
+        archive(&o, read("a", 5), base);
+        assert!(o.move_back("a", at(base, 30)));
+        assert!(o.restored("a", "a2", at(base, 31)));
+
+        // Delta has not caught up, and may still list the old ids.
+        let lagging = raw(0, &[read("a", 5), read("r", 1)]);
+        assert_eq!(ids(&o.apply(&lagging, at(base, 32))), ["a2", "r"]);
+
+        let caught_up = raw(0, &[read("a2", 5), read("a", 5), read("r", 1)]);
+        assert_eq!(ids(&o.apply(&caught_up, at(base, 40))), ["a2", "r"]);
+
+        // The user then deletes it elsewhere.
+        assert_eq!(ids(&o.apply(&without, at(base, 50))), ["r"]);
+    }
+
+    #[test]
+    fn a_failed_move_back_hides_the_message_again() {
+        let base = Instant::now();
+        let without = raw(4, &[unread("b", 1)]);
+        let o = primed(&raw(5, &[unread("a", 2), unread("b", 1)]), base);
+        archive(&o, unread("a", 2), base);
+        o.apply(&without, at(base, 20));
+        assert!(o.move_back("a", at(base, 30)));
+        assert!(o.move_back_failed("a", at(base, 31)));
+        let shown = o.apply(&without, at(base, 32));
+        assert_eq!(ids(&shown), ["b"]);
+        assert_eq!(shown.unread_count, 4);
+        assert_eq!(o.entry("a").unwrap().state, EntryState::Archived);
+    }
+
+    #[test]
+    fn an_archived_id_is_hidden_for_thirty_minutes_after_confirmation_then_forgotten() {
+        let base = Instant::now();
+        let snap = raw(0, &[read("a", 2)]);
+        let o = primed(&snap, base);
+        archive(&o, read("a", 2), base); // confirmed at +10 s
+
+        assert!(o.apply(&snap, at(base, 10 + 29 * 60)).items.is_empty());
+        assert!(o.entry("a").is_some());
+        assert_eq!(ids(&o.apply(&snap, at(base, 10 + 31 * 60))), ["a"]);
+        assert!(o.entry("a").is_none());
+    }
+
+    #[test]
+    fn an_unconfirmed_archive_is_never_forgotten() {
+        let base = Instant::now();
+        let snap = raw(0, &[read("a", 2)]);
+        let o = primed(&snap, base);
+        assert!(o.begin(read("a", 2), at(base, 1)));
+        assert!(o.apply(&snap, at(base, 2 * 60 * 60)).items.is_empty());
+        assert!(o.entry("a").is_some());
+    }
+
+    // ── Unread count ────────────────────────────────────────────────────────
+
+    #[test]
+    fn archiving_an_unread_message_lowers_the_count_at_once_and_a_read_one_does_not() {
+        let base = Instant::now();
+        let snap = raw(5, &[unread("a", 2), read("r", 1)]);
+
+        let o = primed(&snap, base);
+        assert!(o.begin(unread("a", 2), at(base, 1)));
+        assert_eq!(o.apply(&snap, at(base, 2)).unread_count, 4);
+
+        let o = primed(&snap, base);
+        assert!(o.begin(read("r", 1), at(base, 1)));
+        assert_eq!(o.apply(&snap, at(base, 2)).unread_count, 5);
+    }
+
+    #[test]
+    fn the_count_is_not_dropped_twice_when_raw_already_reflects_the_move() {
+        let base = Instant::now();
+        let a = unread("a", 2);
+        let o = primed(&raw(5, std::slice::from_ref(&a)), base);
+        let moved = raw(4, &[]);
+
+        assert!(o.begin(a, at(base, 1)));
+        assert_eq!(o.apply(&moved, at(base, 3)).unread_count, 4);
+        assert!(o.archived("a", "arch-a", at(base, 10)));
+        assert_eq!(o.apply(&moved, at(base, 11)).unread_count, 4);
+        assert_eq!(o.apply(&moved, at(base, 13)).unread_count, 4);
+    }
+
+    #[test]
+    fn reads_between_commit_and_confirmation_neither_double_count_nor_bounce() {
+        let base = Instant::now();
+        let a = unread("a", 2);
+        let o = primed(&raw(5, std::slice::from_ref(&a)), base);
+        assert!(o.begin(a.clone(), at(base, 1)));
+
+        // Read in flight: raw still includes the message, then reflects it.
+        assert_eq!(
+            o.apply(&raw(5, std::slice::from_ref(&a)), at(base, 3))
+                .unread_count,
+            4
+        );
+        assert_eq!(o.apply(&raw(4, &[]), at(base, 5)).unread_count, 4);
+        assert!(o.archived("a", "arch-a", at(base, 10)));
+        assert_eq!(o.apply(&raw(5, &[a]), at(base, 11)).unread_count, 4);
+        assert_eq!(o.apply(&raw(4, &[]), at(base, 20)).unread_count, 4);
+    }
+
+    #[test]
+    fn the_adjustment_starts_from_the_last_read_before_the_commit() {
+        let base = Instant::now();
+        let a = unread("a", 2);
+        let o = primed(&raw(5, std::slice::from_ref(&a)), base);
+        o.apply(&raw(8, std::slice::from_ref(&a)), at(base, 1));
+        assert!(o.begin(a, at(base, 2)));
+        assert_eq!(o.apply(&raw(7, &[]), at(base, 3)).unread_count, 7);
+    }
+
+    #[test]
+    fn graphs_count_is_used_from_the_first_read_two_seconds_after_confirmation() {
+        let base = Instant::now();
+        let a = unread("a", 2);
+        let o = primed(&raw(5, std::slice::from_ref(&a)), base);
+        archive(&o, a, base); // confirmed at +10 s
+        let newer = raw(9, &[]);
+        let early = base + Duration::from_millis(11_999);
+        assert_eq!(o.apply(&newer, early).unread_count, 4);
+        assert_eq!(o.apply(&newer, at(base, 12)).unread_count, 9);
+        assert_eq!(o.apply(&raw(3, &[]), at(base, 40)).unread_count, 3);
+    }
+
+    #[test]
+    fn a_newer_entry_reconciling_does_not_disturb_an_older_pending_one() {
+        let base = Instant::now();
+        let (a, b) = (unread("a", 2), unread("b", 1));
+        let o = primed(&raw(5, &[a.clone(), b.clone()]), base);
+        assert!(o.begin(a.clone(), at(base, 1)));
+        assert!(o.begin(b, at(base, 2)));
+        assert_eq!(o.apply(&raw(5, &[]), at(base, 3)).unread_count, 3);
+        assert!(o.archived("b", "arch-b", at(base, 4)));
+
+        // b is reconciled; a is still pending.
+        assert_eq!(
+            o.apply(&raw(4, std::slice::from_ref(&a)), at(base, 10))
+                .unread_count,
+            3
+        );
+        assert_eq!(o.apply(&raw(4, &[a]), at(base, 15)).unread_count, 3);
+
+        assert!(o.archived("a", "arch-a", at(base, 20)));
+        assert_eq!(o.apply(&raw(3, &[]), at(base, 21)).unread_count, 3);
+        assert_eq!(o.apply(&raw(7, &[]), at(base, 30)).unread_count, 7);
+    }
+
+    #[test]
+    fn the_count_never_goes_negative() {
+        let base = Instant::now();
+        let a = unread("a", 2);
+        let o = primed(&raw(0, std::slice::from_ref(&a)), base);
+        assert!(o.begin(a, at(base, 1)));
+        assert_eq!(o.apply(&raw(0, &[]), at(base, 2)).unread_count, 0);
+    }
+
+    #[test]
+    fn a_read_taken_while_a_reconciled_move_was_in_flight_is_not_the_baseline() {
+        let base = Instant::now();
+        let (a, b) = (unread("a", 2), unread("b", 1));
+        let o = primed(&raw(5, &[a.clone(), b.clone()]), base);
+        assert!(o.begin(a, at(base, 10)));
+        o.apply(&raw(5, &[]), at(base, 11));
+        assert!(o.begin(b, at(base, 12)));
+        assert!(o.archived("a", "arch-a", at(base, 12)));
+        assert_eq!(o.apply(&raw(4, &[]), at(base, 15)).unread_count, 3);
+    }
+
+    #[test]
+    fn an_archived_message_later_found_gone_does_not_change_the_count_again() {
+        let base = Instant::now();
+        let a = unread("a", 2);
+        let o = primed(&raw(5, std::slice::from_ref(&a)), base);
+        archive(&o, a, base);
+        o.apply(&raw(4, &[]), at(base, 20));
+        assert!(o.gone("a", at(base, 30)));
+        assert_eq!(o.apply(&raw(6, &[]), at(base, 31)).unread_count, 6);
+    }
+
+    #[test]
+    fn moving_back_a_reconciled_unread_message_raises_the_count_once() {
+        let base = Instant::now();
+        let a = unread("a", 2);
+        let o = primed(&raw(5, std::slice::from_ref(&a)), base);
+        archive(&o, a.clone(), base);
+        assert_eq!(o.apply(&raw(4, &[]), at(base, 20)).unread_count, 4);
+
+        assert!(o.move_back("a", at(base, 30)));
+        assert_eq!(o.apply(&raw(4, &[]), at(base, 31)).unread_count, 5);
+        // Graph reflects the move before we have confirmed it.
+        assert_eq!(o.apply(&raw(5, &[]), at(base, 32)).unread_count, 5);
+        assert!(o.restored("a", "a2", at(base, 33)));
+        assert_eq!(o.apply(&raw(5, &[]), at(base, 34)).unread_count, 5);
+        assert_eq!(o.apply(&raw(6, &[]), at(base, 40)).unread_count, 6);
+    }
+
+    #[test]
+    fn moving_back_before_reconciliation_restores_the_original_count() {
+        let base = Instant::now();
+        let a = unread("a", 2);
+        let snap = raw(5, std::slice::from_ref(&a));
+        let o = primed(&snap, base);
+        assert!(o.begin(a, at(base, 1)));
+        assert!(o.archived("a", "arch-a", at(base, 2)));
+        assert!(o.move_back("a", at(base, 3)));
+        assert_eq!(o.apply(&snap, at(base, 3)).unread_count, 5);
+    }
+
+    // ── State ───────────────────────────────────────────────────────────────
+
+    #[test]
+    fn hiding_the_last_row_and_last_unread_reads_as_empty() {
+        let base = Instant::now();
+        let a = unread("a", 2);
+        let snap = raw(1, std::slice::from_ref(&a));
+        let o = primed(&snap, base);
+        assert!(o.begin(a, at(base, 1)));
+        assert_eq!(o.apply(&snap, at(base, 2)).state, SourceState::Empty);
+    }
+
+    #[test]
+    fn hiding_every_row_is_not_empty_while_unread_mail_remains() {
+        let base = Instant::now();
+        let a = unread("a", 2);
+        let snap = raw(3, std::slice::from_ref(&a));
+        let o = primed(&snap, base);
+        assert!(o.begin(a, at(base, 1)));
+        assert_eq!(o.apply(&snap, at(base, 2)).state, SourceState::Fresh);
+    }
+
+    #[test]
+    fn hiding_rows_never_turns_an_unhealthy_snapshot_healthy() {
+        let base = Instant::now();
+        let a = unread("a", 2);
+        for state in [
+            SourceState::Stale,
+            SourceState::Error,
+            SourceState::RateLimited,
+            SourceState::Unauthenticated,
+            SourceState::NotConfigured,
+        ] {
+            let mut snap = raw(1, std::slice::from_ref(&a));
+            let o = primed(&snap, base);
+            assert!(o.begin(a.clone(), at(base, 1)));
+            snap.state = state;
+            snap.error = Some("boom".into());
+            let shown = o.apply(&snap, at(base, 2));
+            assert_eq!(shown.state, state);
+            assert_eq!(shown.error.as_deref(), Some("boom"));
+        }
+    }
+
+    #[test]
+    fn a_snapshot_with_a_moved_back_row_is_not_empty() {
+        let base = Instant::now();
+        let mut empty = raw(0, &[]);
+        empty.state = SourceState::Empty;
+        let o = primed(&empty, base);
+        archive(&o, read("a", 2), base);
+        assert!(o.move_back("a", at(base, 30)));
+        let shown = o.apply(&empty, at(base, 31));
+        assert_eq!(ids(&shown), ["a"]);
+        assert_eq!(shown.state, SourceState::Fresh);
+    }
+
+    // ── Entries, handles, privacy ───────────────────────────────────────────
+
+    #[test]
+    fn an_entry_records_its_progress() {
+        let base = Instant::now();
+        let o = ArchiveOverlay::new();
+        assert!(o.begin(unread("a", 2), at(base, 1)));
+        let e = o.entry("a").unwrap();
+        assert_eq!(e.state, EntryState::Pending);
+        assert_eq!(e.original_id, "a");
+        assert_eq!(e.committed_at, at(base, 1));
+        assert!(e.archive_id.is_none() && e.confirmed_at.is_none());
+
+        assert!(o.archived("a", "arch-a", at(base, 2)));
+        let e = o.entry("a").unwrap();
+        assert_eq!(e.state, EntryState::Archived);
+        assert_eq!(e.archive_id.as_deref(), Some("arch-a"));
+        assert_eq!(e.confirmed_at, Some(at(base, 2)));
+
+        assert!(o.move_back("a", at(base, 3)));
+        assert_eq!(o.entry("a").unwrap().state, EntryState::MovingBack);
+
+        assert!(o.restored("a", "a2", at(base, 4)));
+        let e = o.entry("a").unwrap();
+        assert_eq!(e.state, EntryState::Restored);
+        assert_eq!(e.inbox_id.as_deref(), Some("a2"));
+        assert_eq!(e.confirmed_at, Some(at(base, 4)));
+    }
+
+    #[test]
+    fn transitions_from_the_wrong_state_are_refused() {
+        let now = Instant::now();
+        let o = ArchiveOverlay::new();
+        assert!(!o.archived("a", "x", now));
+        assert!(!o.archive_failed("a"));
+        assert!(!o.move_back("a", now));
+
+        assert!(o.begin(unread("a", 2), now));
+        assert!(!o.begin(unread("a", 2), now));
+        assert!(!o.move_back("a", now));
+        assert!(!o.restored("a", "a2", now));
+        assert!(!o.move_back_failed("a", now));
+
+        assert!(o.archived("a", "arch-a", now));
+        assert!(!o.begin(unread("a", 2), now));
+        assert!(!o.archive_failed("a"));
+        assert!(!o.restored("a", "a2", now));
+
+        assert!(o.move_back("a", now));
+        assert!(!o.begin(unread("a", 2), now));
+
+        assert!(o.begin(unread("g", 1), now));
+        assert!(o.gone("g", now));
+        assert!(!o.begin(unread("g", 1), now));
+    }
+
+    #[test]
+    fn clones_share_entries_and_new_overlays_do_not() {
+        let o = ArchiveOverlay::new();
+        let clone = o.clone();
+        assert!(o.begin(unread("a", 2), Instant::now()));
+        assert!(clone.entry("a").is_some());
+        assert!(ArchiveOverlay::new().entry("a").is_none());
+    }
+
+    #[test]
+    fn subscribers_hear_of_each_successful_mutation_only() {
+        let now = Instant::now();
+        let o = ArchiveOverlay::new();
+        let mut rx = o.subscribe();
+        rx.borrow_and_update();
+        let mut changed = || {
+            let c = rx.has_changed().unwrap();
+            rx.borrow_and_update();
+            c
+        };
+
+        assert!(o.begin(unread("f", 1), now) && changed());
+        assert!(o.archive_failed("f") && changed());
+        assert!(o.begin(unread("a", 2), now) && changed());
+        assert!(o.archived("a", "arch-a", now) && changed());
+        assert!(o.move_back("a", now) && changed());
+        assert!(o.move_back_failed("a", now) && changed());
+        assert!(o.move_back("a", now) && changed());
+        assert!(o.restored("a", "a2", now) && changed());
+        assert!(o.begin(unread("g", 1), now) && changed());
+        assert!(o.gone("g", now) && changed());
+
+        assert!(!o.archive_failed("nope"));
+        o.apply(&raw(0, &[]), now);
+        assert!(!changed());
+    }
+
+    #[test]
+    fn debug_output_never_contains_message_content() {
+        let o = ArchiveOverlay::new();
+        assert!(o.begin(unread("a", 2), Instant::now()));
+        let printed = format!("{:?} {:#?}", o.entry("a").unwrap(), o);
+        for secret in ["Secret subject", "Sender", "secret.example", "secret-link"] {
+            assert!(!printed.contains(secret), "leaked {secret}: {printed}");
+        }
+    }
+}
