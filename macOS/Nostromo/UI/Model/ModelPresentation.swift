@@ -93,7 +93,8 @@ enum ModelPresentation {
         // Eight digits are a release date, not part of the version.
         let version = model.split(separator: "-").filter { $0.count < 8 && $0.allSatisfy(\.isNumber) }
         let family = familyName(forModel: model)
-        return version.isEmpty ? family : "\(family) \(version.joined(separator: "."))"
+        // `String` first: on `[Substring]`, interpolation picks the lazy `joined` and prints the sequence type.
+        return version.isEmpty ? family : "\(family) \(version.map(String.init).joined(separator: "."))"
     }
 
     /// Is this a switch to or from a newer version, rather than the same model with a new effort?
@@ -269,7 +270,10 @@ enum ModelPresentation {
     static func effortRows(state: SessionModelStateWire?, catalog: ModelCatalogState?) -> [EffortRow] {
         let current = currentEffort(state: state)
         let family = catalogFamily(of: state, in: catalog)
-        let name = family.map { familyName(forModel: $0.alias) }
+        // A newer version's row is named in full ("Sonnet 5.6"), a family's by the family.
+        let name = family.map { row in
+            catalog?.newer.contains(row) == true ? row.displayName : familyName(forModel: row.alias)
+        }
 
         var rows = [EffortRow(value: defaultEffort, title: "Default", isCurrent: current == defaultEffort,
                               isEnabled: true, tooltip: nil,
@@ -289,10 +293,11 @@ enum ModelPresentation {
         return rows
     }
 
-    /// Every level any family offers: the known ones in their order, then newer ones as the
-    /// catalogue lists them. The standard five when the catalogue offers none.
+    /// Every level any family or newer version offers: the known ones in their order, then
+    /// unknown ones as the catalogue lists them. The standard five when the catalogue offers none.
     private static func levels(in catalog: ModelCatalogState?) -> [String] {
-        let offered = (catalog?.families ?? []).flatMap(\.efforts)
+        let rows = (catalog?.families ?? []) + (catalog?.newer ?? [])
+        let offered = rows.flatMap(\.efforts)
         guard !offered.isEmpty else { return effortLevels }
         let unseen = offered.reduce(into: [String]()) { if !effortLevels.contains($1), !$0.contains($1) { $0.append($1) } }
         return effortLevels.filter(offered.contains) + unseen
