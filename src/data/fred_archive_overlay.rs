@@ -737,6 +737,25 @@ mod tests {
     }
 
     #[test]
+    fn a_twin_restored_during_another_move_back_is_not_hidden_as_its_new_id() {
+        let base = Instant::now();
+        let a = read("a", 5);
+        let b = moved(&a, "b");
+        let o = primed(&raw(0, &[a.clone(), b.clone()]), base);
+        archive(&o, a.clone(), base);
+        archive(&o, b, base);
+        o.apply(&raw(0, &[]), at(base, 20));
+        assert!(o.move_back("a", at(base, 30)));
+        assert!(o.move_back("b", at(base, 30)));
+        assert!(o.restored("a", "a2", at(base, 31)));
+        let polled = raw(0, &[moved(&a, "a2")]);
+        let shown = o.apply(&polled, at(base, 32));
+        let mut shown = ids(&shown);
+        shown.sort_unstable();
+        assert_eq!(shown, ["a2", "b"]);
+    }
+
+    #[test]
     fn two_identical_looking_messages_moving_back_show_exactly_two_rows() {
         let base = Instant::now();
         let a = read("a", 5);
