@@ -870,6 +870,22 @@ private struct DecisionAnswerMsg: Encodable {
     }
 }
 
+/// The two things `fred_archive_consent` can ask for.
+enum FredArchiveConsentAction: String, Encodable {
+    case enable
+    case turnOff = "turn_off"
+}
+
+/// `fred_archive_consent`: the daemon acts on it only for the verified app, with this connection's nonce.
+private struct ClientFredArchiveConsent: Encodable {
+    let type_ = "fred_archive_consent"
+    let action: FredArchiveConsentAction
+    let operatorNonce: String
+    enum CodingKeys: String, CodingKey {
+        case type_ = "type", action, operatorNonce = "operator_nonce"
+    }
+}
+
 /// `tracker_open_link`: the reader clicked a PR, ticket or file chip of a tracker item. The daemon
 /// opens it as a `nostromo.show` would. Refused for network peers; needs no operator nonce.
 private struct ClientTrackerOpenLink: Encodable {
@@ -1673,6 +1689,15 @@ class NostromodClient {
         sendOperatorNonceVerb("slack_mark_read", requiring: nil) {
             SlackMarkReadRequest(requestId: requestId, conversation: conversation, threadTs: threadTs,
                                  upToTs: upToTs, operatorNonce: $0)
+        }
+    }
+
+    /// Start the sign-in that lets Fred archive mail, or turn archive off. There is no reply: the
+    /// outcome is the next `fred_state`. False = nothing was sent, and nothing is queued.
+    @discardableResult
+    func fredArchiveConsent(_ action: FredArchiveConsentAction) -> Bool {
+        sendOperatorNonceVerb("fred_archive_consent", requiring: nil) {
+            ClientFredArchiveConsent(action: action, operatorNonce: $0)
         }
     }
 

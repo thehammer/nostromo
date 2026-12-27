@@ -13,6 +13,14 @@ struct FredDetailActions {
     var open: (URL) -> Void
     /// Open a meeting-join link. The bridge re-checks `FredWebLink.isJoinable` at click time; the default does nothing.
     var join: (URL) -> Void = { _ in }
+    /// The Archive button was pressed for the message `messageId` (no `mail:` prefix). `control` is the button, so
+    /// the surface can check the gesture.
+    var archive: (_ messageId: String, _ control: NSView) -> Void = { _, _ in }
+}
+
+/// Whether Archive can be offered for a message.
+enum FredArchiveAvailability: Equatable {
+    case notOffered, available, needsConsent, disconnected
 }
 
 /// The message or event the pane shows.
@@ -339,6 +347,8 @@ final class FredDetailView: NSView {
 
     static let couldNotSeedNotRunning = "Fred's session isn't running; open Fred's chat once and retry."
     static let sentToFred = "Sent to Fred. Switch to Fred's chat to follow along."
+    /// Behind the white Archive title (about 9:1).
+    private static let archiveFill = NSColor(srgbRed: 62/255, green: 66/255, blue: 78/255, alpha: 1)
 
     private(set) var displayedFields: [(label: String, value: String)] = []
     private(set) var displayedBody = ""
@@ -355,6 +365,11 @@ final class FredDetailView: NSView {
     var openButtonTitle: String { openButton.title }
     var seedButtonIsEnabled: Bool { seedButton.isEnabled }
     var seedButtonTitle: String { seedButton.title }
+
+    /// Updates the Archive button in place: a loaded detail or a prompt being edited survives.
+    var archiveAvailability: FredArchiveAvailability = .notOffered {
+        didSet { refreshArchiveButton() }
+    }
 
     /// A cancelled event is not briefed on: the list row or the detail says so.
     var isCancelled: Bool {
@@ -373,6 +388,7 @@ final class FredDetailView: NSView {
     private let statusLabel = NSTextField(wrappingLabelWithString: "")
     private let openButton = NSButton(title: "Open in Outlook", target: nil, action: nil)
     private let seedButton: NSButton
+    private let archiveButton = NSButton(title: "Archive", target: nil, action: nil)
     private let bodyScroll = NSScrollView()
     private let bodyView = NSTextView()
     private let confirmBox = NSView()
@@ -388,6 +404,7 @@ final class FredDetailView: NSView {
         super.init(frame: NSRect(x: 0, y: 0, width: 600, height: 300))
         build()
         refreshButtons()
+        refreshArchiveButton()
         load()
     }
 
@@ -460,6 +477,28 @@ final class FredDetailView: NSView {
         seedButton.toolTip = isCancelled ? "This meeting was cancelled." : nil
     }
 
+    private func refreshArchiveButton() {
+        archiveButton.isHidden = !subject.isMail || archiveAvailability == .notOffered
+        archiveButton.isEnabled = archiveAvailability != .disconnected
+        switch archiveAvailability {
+        case .notOffered: archiveButton.toolTip = nil
+        case .available: archiveButton.toolTip = "Archive (⌃⌘A)"
+        case .needsConsent: archiveButton.toolTip = "Needs permission to change your mailbox"
+        case .disconnected: archiveButton.toolTip = "Not connected to nostromd"
+        }
+        // Our own fill and title colours: the system bezel dims its title in an inactive window.
+        let enabled = archiveButton.isEnabled
+        archiveButton.layer?.backgroundColor = (enabled ? Self.archiveFill : Theme.bgBar).cgColor
+        let centered = NSMutableParagraphStyle()
+        centered.alignment = .center
+        archiveButton.attributedTitle = NSAttributedString(string: "Archive", attributes: [
+            .paragraphStyle: centered,
+            .font: NSFont.systemFont(ofSize: NSFont.systemFontSize),
+            .foregroundColor: enabled ? NSColor.white : Theme.fgMuted,
+        ])
+        needsLayout = true
+    }
+
     // MARK: Loading
 
     private func load() {
@@ -520,6 +559,9 @@ final class FredDetailView: NSView {
         seedButton.sizeToFit()
         openButton.frame.origin = NSPoint(x: pad, y: y)
         seedButton.frame.origin = NSPoint(x: pad + openButton.frame.width + 8, y: y)
+        archiveButton.sizeToFit()
+        archiveButton.frame = NSRect(x: seedButton.frame.maxX + 8, y: seedButton.frame.midY - 11,
+                                     width: archiveButton.frame.width + 16, height: 22)
         y += 28
         if !statusLabel.isHidden {
             let h = statusLabel.sizeThatFits(NSSize(width: inner, height: .greatestFiniteMagnitude)).height
@@ -572,6 +614,13 @@ final class FredDetailView: NSView {
         seedButton.action = #selector(seedPressed)
         seedButton.bezelStyle = .rounded
         seedButton.setAccessibilityIdentifier("fred.detail.seed")
+        // No key equivalent: it would fire from any focus in the window. ⌃⌘A is `FredSurfaceView`'s.
+        archiveButton.target = self
+        archiveButton.action = #selector(archivePressed)
+        archiveButton.isBordered = false
+        archiveButton.wantsLayer = true
+        archiveButton.layer?.cornerRadius = 5
+        archiveButton.setAccessibilityIdentifier("fred.detail.archive")
 
         bodyView.isEditable = false
         bodyView.isSelectable = true
@@ -612,11 +661,15 @@ final class FredDetailView: NSView {
         confirmBox.wantsLayer = true
         confirmBox.layer?.backgroundColor = Theme.bg.cgColor
 
-        for v in [titleLabel, fieldsLabel, openButton, seedButton, statusLabel, bodyScroll, confirmBox] { addSubview(v) }
+        for v in [titleLabel, fieldsLabel, openButton, seedButton, archiveButton, statusLabel, bodyScroll, confirmBox] { addSubview(v) }
     }
 
     @objc private func openPressed() { openInOutlook() }
     @objc private func seedPressed() { beginSeed() }
+    @objc private func archivePressed() {
+        guard case .mail(let message) = subject else { return }
+        actions.archive(message.id, archiveButton)
+    }
     @objc private func sendPressed() { confirmSeed() }
     @objc private func cancelPressed() { cancelSeed() }
 }

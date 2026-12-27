@@ -1275,8 +1275,9 @@ fn every_server_msg_variant_is_named_in_the_uplink_redaction_match() {
         // `perri_run_start_result`: LocalOnly, dropped too), then Perri from
         // devices' three (`device_perri_state`: LocalOnly; `perri_device_state`:
         // a personal host's projection, never from a work host;
-        // `perri_review_text`: ActText, a targeted reply only: dropped too)
-        179,
+        // `perri_review_text`: ActText, a targeted reply only: dropped too),
+        // then `fred_archive_result` (Sensitive, never published)
+        180,
         "ServerMsg gained or lost a variant: decide whether it may leave a work host, \
          add it to redact_for_uplink_metadata, then update this count"
     );

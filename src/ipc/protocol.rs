@@ -2972,6 +2972,33 @@ pub enum ClientMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         operator_nonce: Option<String>,
     },
+    // ── Fred mail archive (the operator app's alone) ─────────────────────────
+    /// Move one message to the Archive folder. Answered with
+    /// `ServerMsg::FredArchiveResult`.
+    FredArchive {
+        request_id: String,
+        /// A missing or malformed id still decodes, so the handler refuses and
+        /// audits it.
+        #[serde(default)]
+        message_id: crate::ipc::fred_archive_verbs::FredArchiveMessageId,
+        /// The client's clock when the person committed, in ms.
+        committed_at_ms: i64,
+        /// As on `slack_conversation_request`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operator_nonce: Option<String>,
+    },
+    /// Move an archived message back. Answered as `fred_archive` is.
+    FredUndoArchive {
+        request_id: String,
+        /// As on `fred_archive`.
+        #[serde(default)]
+        message_id: crate::ipc::fred_archive_verbs::FredArchiveMessageId,
+        /// The client's clock when the person asked, in ms.
+        requested_at_ms: i64,
+        /// As on `slack_conversation_request`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operator_nonce: Option<String>,
+    },
     /// Sign in with a user token (and an optional app token). The tokens are
     /// secrets: `Debug` prints `<redacted>`, and they are never logged, echoed
     /// or retained.
@@ -5221,6 +5248,18 @@ pub enum ServerMsg {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         scopes: Vec<String>,
     },
+    /// Targeted answer to a Fred archive or undo request; never broadcast,
+    /// never retained.
+    FredArchiveResult {
+        request_id: String,
+        op: crate::ipc::fred_archive_verbs::FredArchiveOp,
+        ok: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<crate::ipc::fred_archive_verbs::FredArchiveReason>,
+        /// Absent when the request named no valid id.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message_id: Option<String>,
+    },
     /// Sent once to a network (TCP) peer after it subscribes: these topics are
     /// deliberately not delivered over this transport.
     Withheld {
@@ -6545,6 +6584,25 @@ pub enum UplinkSecurity {
 }
 
 impl ServerMsg {
+    /// Build a new [`ServerMsg::FredState`] frame.
+    ///
+    /// Code that changes an existing frame must edit it in place and not rebuild
+    /// it through this constructor: fields the constructor does not take would
+    /// be lost.
+    pub fn fred_state(
+        mailbox: crate::data::fred_mailbox::MailboxSnapshot,
+        calendar: crate::data::fred_calendar::CalendarSnapshot,
+        needs_you: Option<crate::data::fred_needs_you::NeedsYouSnapshot>,
+        sources: Vec<crate::data::fred_needs_you::FredSourceStatus>,
+    ) -> ServerMsg {
+        ServerMsg::FredState {
+            mailbox,
+            calendar,
+            needs_you,
+            sources,
+        }
+    }
+
     /// The topic whose subscribers this frame goes to *and* whose updates are
     /// numbered and kept for replay (see [`crate::ipc::seq`]), or `None`.
     ///
@@ -6612,6 +6670,124 @@ mod tests {
         let back: ServerMsg = serde_json::from_str(&json).unwrap();
         let json2 = serde_json::to_string(&back).unwrap();
         assert_eq!(json, json2, "server msg round trip mismatch: {json}");
+    }
+
+    #[test]
+    fn fred_archive_result_round_trips_and_omits_what_it_does_not_have() {
+        use crate::ipc::fred_archive_verbs::{FredArchiveOp, FredArchiveReason};
+
+        let refused = ServerMsg::FredArchiveResult {
+            request_id: "r1".into(),
+            op: FredArchiveOp::Undo,
+            ok: false,
+            reason: Some(FredArchiveReason::NotInInbox),
+            message_id: Some("m1".into()),
+        };
+        assert_eq!(
+            serde_json::to_value(&refused).unwrap(),
+            serde_json::json!({
+                "type": "fred_archive_result",
+                "request_id": "r1",
+                "op": "undo",
+                "ok": false,
+                "reason": "not_in_inbox",
+                "message_id": "m1",
+            })
+        );
+        round_trip_server(refused);
+
+        // No reason, and no valid id named: both keys are absent, not null.
+        let bare = ServerMsg::FredArchiveResult {
+            request_id: "r2".into(),
+            op: FredArchiveOp::Archive,
+            ok: true,
+            reason: None,
+            message_id: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&bare).unwrap(),
+            serde_json::json!({
+                "type": "fred_archive_result",
+                "request_id": "r2",
+                "op": "archive",
+                "ok": true,
+            })
+        );
+        round_trip_server(bare);
+    }
+
+    #[test]
+    fn fred_archive_requests_round_trip_with_their_wire_names() {
+        use crate::ipc::fred_archive_verbs::FredArchiveMessageId;
+
+        for nonce in [None, Some("ab12".to_string())] {
+            let cases = [
+                (
+                    ClientMsg::FredArchive {
+                        request_id: "r1".into(),
+                        message_id: FredArchiveMessageId::Valid("m1".into()),
+                        committed_at_ms: 1_700_000_000_123,
+                        operator_nonce: nonce.clone(),
+                    },
+                    "fred_archive",
+                    "committed_at_ms",
+                ),
+                (
+                    ClientMsg::FredUndoArchive {
+                        request_id: "r1".into(),
+                        message_id: FredArchiveMessageId::Valid("m1".into()),
+                        requested_at_ms: 1_700_000_000_123,
+                        operator_nonce: nonce.clone(),
+                    },
+                    "fred_undo_archive",
+                    "requested_at_ms",
+                ),
+            ];
+            for (msg, tag, time_key) in cases {
+                let mut expected = serde_json::json!({
+                    "type": tag,
+                    "request_id": "r1",
+                    "message_id": "m1",
+                });
+                expected[time_key] = serde_json::json!(1_700_000_000_123i64);
+                // Omitted, not null, when there is no nonce.
+                if let Some(n) = &nonce {
+                    expected["operator_nonce"] = serde_json::json!(n);
+                }
+                assert_eq!(serde_json::to_value(&msg).unwrap(), expected);
+                let back: ClientMsg = serde_json::from_value(expected.clone()).unwrap();
+                assert_eq!(serde_json::to_value(back).unwrap(), expected);
+            }
+        }
+    }
+
+    // It must reach the handler to be refused and audited, not be dropped as
+    // an undecodable frame.
+    #[test]
+    fn a_fred_archive_request_naming_a_list_or_no_message_still_decodes() {
+        use crate::ipc::fred_archive_verbs::FredArchiveMessageId;
+
+        for (tag, time_key) in [
+            ("fred_archive", "committed_at_ms"),
+            ("fred_undo_archive", "requested_at_ms"),
+        ] {
+            for sent in [Some(serde_json::json!(["m1", "m2"])), None] {
+                let mut frame = serde_json::json!({"type": tag, "request_id": "r1"});
+                frame[time_key] = serde_json::json!(5);
+                if let Some(id) = sent {
+                    frame["message_id"] = id;
+                }
+                let decoded: ClientMsg = serde_json::from_str(&frame.to_string())
+                    .unwrap_or_else(|e| panic!("{frame}: {e}"));
+                match decoded {
+                    ClientMsg::FredArchive { message_id, .. }
+                    | ClientMsg::FredUndoArchive { message_id, .. } => {
+                        assert_eq!(message_id, FredArchiveMessageId::Invalid, "{frame}");
+                    }
+                    other => panic!("{frame}: {other:?}"),
+                }
+            }
+        }
     }
 
     #[test]
@@ -8315,12 +8491,12 @@ mod tests {
         };
 
         // (a) Empty snapshots
-        round_trip_server(ServerMsg::FredState {
-            mailbox: MailboxSnapshot::default(),
-            calendar: CalendarSnapshot::default(),
-            needs_you: None,
-            sources: Vec::new(),
-        });
+        round_trip_server(ServerMsg::fred_state(
+            MailboxSnapshot::default(),
+            CalendarSnapshot::default(),
+            None,
+            Vec::new(),
+        ));
 
         // (b) Populated: one VIP unread MailboxItem + one is_now CalendarEvent +
         //     NextEvent + auth_prompt.
@@ -8367,22 +8543,17 @@ mod tests {
             generated_at: Some(chrono::Utc::now()),
             ..Default::default()
         };
-        round_trip_server(ServerMsg::FredState {
-            mailbox,
-            calendar,
-            needs_you: None,
-            sources: Vec::new(),
-        });
+        round_trip_server(ServerMsg::fred_state(mailbox, calendar, None, Vec::new()));
     }
 
     #[test]
     fn fred_state_type_tag_is_fred_state() {
-        let v = serde_json::to_value(ServerMsg::FredState {
-            mailbox: crate::data::fred_mailbox::MailboxSnapshot::default(),
-            calendar: crate::data::fred_calendar::CalendarSnapshot::default(),
-            needs_you: None,
-            sources: Vec::new(),
-        })
+        let v = serde_json::to_value(ServerMsg::fred_state(
+            crate::data::fred_mailbox::MailboxSnapshot::default(),
+            crate::data::fred_calendar::CalendarSnapshot::default(),
+            None,
+            Vec::new(),
+        ))
         .unwrap();
         assert_eq!(v["type"], "fred_state");
     }

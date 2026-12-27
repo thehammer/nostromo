@@ -29,6 +29,7 @@ use crate::{
     config::Config,
     data::{
         dirty_file,
+        fred_archive_overlay::{ArchiveOverlay, RECONCILE_AFTER},
         fred_calendar::CalendarSnapshot,
         fred_detail::GraphFredDetail,
         fred_mailbox::{MailboxItem, MailboxSnapshot},
@@ -129,12 +130,65 @@ const INBOX_FOLDER_PATH: &str = "/me/mailFolders/inbox?$select=unreadItemCount";
 pub struct FredMailboxNativeSource {
     config: Config,
     timing: FredTiming,
+    overlay: ArchiveOverlay,
+}
+
+/// What the poll loop itself publishes: the snapshot as Graph gave it, and when
+/// the read of its unread count began.
+#[derive(Clone)]
+struct RawMailbox {
+    snapshot: MailboxSnapshot,
+    counted_at: Instant,
+}
+
+impl From<MailboxSnapshot> for RawMailbox {
+    fn from(snapshot: MailboxSnapshot) -> Self {
+        Self {
+            snapshot,
+            counted_at: Instant::now(),
+        }
+    }
+}
+
+/// The poller's raw channel, and the receiver that carries its snapshots as
+/// `overlay` shows them. Republishes when either of the two changes.
+fn overlaid(
+    overlay: &ArchiveOverlay,
+) -> (
+    watch::Sender<Option<RawMailbox>>,
+    watch::Receiver<Option<MailboxSnapshot>>,
+) {
+    let (raw_tx, mut raw_rx) = watch::channel::<Option<RawMailbox>>(None);
+    let (tx, rx) = watch::channel(None);
+    let overlay = overlay.clone();
+    let mut changes = overlay.subscribe();
+    tokio::spawn(async move {
+        let mut open = true;
+        loop {
+            changes.borrow_and_update();
+            let latest = raw_rx.borrow_and_update().clone();
+            if let Some(raw) = latest {
+                let _ = tx.send(Some(overlay.apply(&raw.snapshot, raw.counted_at)));
+            }
+            if !open {
+                return;
+            }
+            tokio::select! {
+                // Once the poller is gone, publish its last word and stop.
+                changed = raw_rx.changed() => open = changed.is_ok(),
+                Ok(()) = changes.changed() => {}
+                _ = tx.closed() => return,
+            }
+        }
+    });
+    (raw_tx, rx)
 }
 
 /// The Inbox unread count and when it was last read from Graph.
 #[derive(Default)]
 pub(crate) struct UnreadCount {
     pub(crate) value: Option<usize>,
+    /// When the last successful read began.
     pub(crate) fetched_at: Option<Instant>,
     /// Read state changed since the last successful fetch.
     pub(crate) dirty: bool,
@@ -150,7 +204,8 @@ impl FredMailboxNativeSource {
     /// Production entry point: builds (or reuses) the process-wide Graph
     /// client from `config`, then polls.
     pub fn spawn(config: Config) -> watch::Receiver<Option<MailboxSnapshot>> {
-        let (tx, rx) = watch::channel(None);
+        let overlay = ArchiveOverlay::shared();
+        let (tx, rx) = overlaid(&overlay);
         let (dirty_tx, dirty_rx) = mpsc::unbounded_channel::<()>();
 
         let dirty_path = config.fred_state_dir().join("mailbox.dirty");
@@ -158,14 +213,14 @@ impl FredMailboxNativeSource {
 
         tokio::spawn(async move {
             let graph = match shared_graph_client_retrying(&config, "mailbox", |u| {
-                let _ = tx.send(Some(MailboxSnapshot::from(u)));
+                let _ = tx.send(Some(MailboxSnapshot::from(u).into()));
             })
             .await
             {
                 Ok(g) => g,
                 Err(unavailable) => {
                     warn!(fetcher = "mailbox", "graph is not configured");
-                    let _ = tx.send(Some(MailboxSnapshot::from(unavailable)));
+                    let _ = tx.send(Some(MailboxSnapshot::from(unavailable).into()));
                     return;
                 }
             };
@@ -174,6 +229,7 @@ impl FredMailboxNativeSource {
             let source = FredMailboxNativeSource {
                 config,
                 timing: FredTiming::default(),
+                overlay,
             };
             source.start(graph, tx, dirty_rx);
         });
@@ -187,10 +243,20 @@ impl FredMailboxNativeSource {
         config: Config,
         timing: FredTiming,
     ) -> watch::Receiver<Option<MailboxSnapshot>> {
+        Self::spawn_with_overlay(graph, config, timing, ArchiveOverlay::shared())
+    }
+
+    /// [`spawn_with`](Self::spawn_with) with its own overlay, for tests.
+    pub fn spawn_with_overlay(
+        graph: GraphClient,
+        config: Config,
+        timing: FredTiming,
+        overlay: ArchiveOverlay,
+    ) -> watch::Receiver<Option<MailboxSnapshot>> {
         let (dirty_tx, dirty_rx) = mpsc::unbounded_channel::<()>();
         let dirty_path = config.fred_state_dir().join("mailbox.dirty");
         dirty_file::spawn_watcher(dirty_path, dirty_tx);
-        Self::spawn_with_dirty(graph, config, timing, dirty_rx)
+        Self::spawn_polling(graph, config, timing, overlay, dirty_rx)
     }
 
     /// Like [`spawn_with`](Self::spawn_with) but wakes on a caller-owned dirty
@@ -202,8 +268,24 @@ impl FredMailboxNativeSource {
         timing: FredTiming,
         dirty_rx: mpsc::UnboundedReceiver<()>,
     ) -> watch::Receiver<Option<MailboxSnapshot>> {
-        let (tx, rx) = watch::channel(None);
-        FredMailboxNativeSource { config, timing }.start(graph, tx, dirty_rx);
+        Self::spawn_polling(graph, config, timing, ArchiveOverlay::shared(), dirty_rx)
+    }
+
+    /// Start polling with a ready client, publishing through `overlay`.
+    fn spawn_polling(
+        graph: GraphClient,
+        config: Config,
+        timing: FredTiming,
+        overlay: ArchiveOverlay,
+        dirty_rx: mpsc::UnboundedReceiver<()>,
+    ) -> watch::Receiver<Option<MailboxSnapshot>> {
+        let (tx, rx) = overlaid(&overlay);
+        FredMailboxNativeSource {
+            config,
+            timing,
+            overlay,
+        }
+        .start(graph, tx, dirty_rx);
         rx
     }
 
@@ -212,7 +294,7 @@ impl FredMailboxNativeSource {
     fn start(
         self,
         graph: GraphClient,
-        tx: watch::Sender<Option<MailboxSnapshot>>,
+        tx: watch::Sender<Option<RawMailbox>>,
         dirty_rx: mpsc::UnboundedReceiver<()>,
     ) {
         let poll = self.timing.mailbox_poll;
@@ -239,7 +321,7 @@ impl FredMailboxNativeSource {
     async fn run(
         &self,
         graph: GraphClient,
-        tx: Arc<watch::Sender<Option<MailboxSnapshot>>>,
+        tx: Arc<watch::Sender<Option<RawMailbox>>>,
         dirty_rx: Arc<Mutex<mpsc::UnboundedReceiver<()>>>,
         heartbeat: Heartbeat,
     ) {
@@ -261,9 +343,22 @@ impl FredMailboxNativeSource {
         let mut backoff = ThrottleBackoff::with_base(self.timing.backoff_base);
         let mut success_log = LogEvery::new(self.timing.supervision.success_log_every);
         let progress = graph.progress();
+        // A confirmed move asks for the unread count again. Only a read that
+        // begins `RECONCILE_AFTER` later is sure to include it.
+        let mut rereads = self.overlay.subscribe_rereads();
+        let mut reread_until: Option<Instant> = None;
 
         loop {
-            let previous = tx.borrow().clone();
+            if rereads.has_changed().unwrap_or(false) {
+                rereads.borrow_and_update();
+                unread.dirty = true;
+                reread_until = Some(Instant::now() + RECONCILE_AFTER);
+            }
+            let (previous, previous_counted_at) = tx
+                .borrow()
+                .clone()
+                .map(|raw| (raw.snapshot, raw.counted_at))
+                .unzip();
             let outcome = fred_supervisor::within_deadline(
                 self.timing.supervision.iteration_timeout,
                 &progress,
@@ -290,7 +385,25 @@ impl FredMailboxNativeSource {
             if matches!(next.state, SourceState::Fresh | SourceState::Empty) && success_log.due() {
                 info!(fetcher = "mailbox", "fred mailbox fetch ok");
             }
-            let _ = tx.send(Some(next));
+            // A failed fetch keeps the previous count, so also its read time.
+            let fetched = matches!(next.state, SourceState::Fresh | SourceState::Empty);
+            let counted_at = if fetched {
+                unread.fetched_at
+            } else {
+                previous_counted_at
+            }
+            .unwrap_or_else(Instant::now);
+            if let Some(until) = reread_until {
+                if unread.fetched_at.is_some_and(|at| at >= until) {
+                    reread_until = None;
+                } else {
+                    unread.dirty = true;
+                }
+            }
+            let _ = tx.send(Some(RawMailbox {
+                snapshot: next,
+                counted_at,
+            }));
 
             if let Some(quiet) = throttled_for {
                 // Graph is throttling us: stay silent for the whole wait, dirty
@@ -310,6 +423,10 @@ impl FredMailboxNativeSource {
                     debug!("mailbox dirty signal received");
                     // N queued signals are one read, not N.
                     while dirty.try_recv().is_ok() {}
+                }
+                Ok(()) = rereads.changed() => {
+                    // `changed` marked it seen; the top of the loop must see it.
+                    rereads.mark_changed();
                 }
             }
         }
@@ -381,6 +498,7 @@ impl FredMailboxNativeSource {
 
         if unread.needs_fetch(self.timing.unread_count_ttl) {
             // A folder answer without `unreadItemCount` is a failure, never zero.
+            let started = Instant::now();
             let count = graph
                 .get_json::<GraphMailFolder>(INBOX_FOLDER_PATH)
                 .await
@@ -391,7 +509,7 @@ impl FredMailboxNativeSource {
             match count {
                 Ok(n) => {
                     unread.value = Some(n.max(0) as usize);
-                    unread.fetched_at = Some(Instant::now());
+                    unread.fetched_at = Some(started);
                     unread.dirty = false;
                 }
                 Err(e) => {
@@ -592,13 +710,9 @@ fn build_snapshot(
         generated_at: Some(now),
         unread_count,
         items,
-        stale: false,
-        error: None,
-        auth_prompt: None,
         state,
         updated_at: Some(now),
-        retry_at: None,
-        accounts: Vec::new(),
+        ..Default::default()
     }
 }
 

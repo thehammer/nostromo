@@ -676,6 +676,7 @@ pub fn redact_for_uplink_metadata(
         | ServerMsg::SlackState { .. }
         | ServerMsg::SlackConversation { .. }
         | ServerMsg::SlackResult { .. }
+        | ServerMsg::FredArchiveResult { .. }
         | ServerMsg::Pong
         | ServerMsg::Error { .. }
         | ServerMsg::SessionSpawned { .. }

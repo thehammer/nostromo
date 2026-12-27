@@ -534,6 +534,155 @@ final class HumanGestureTests: MouseQueueTestCase {
         XCTAssertTrue(permitted(GestureFixtures.key(in: menuWindow, characters: "\r", keyCode: 36)))
         XCTAssertTrue(permitted(GestureFixtures.mouse(.rightMouseUp, in: window)))
     }
+
+    // MARK: A row swipe (scroll wheel)
+    //
+    // A full swipe on a table row runs its action while the current event is a
+    // scroll-wheel event. Only a control that opts in with `rowSwipe` accepts
+    // one, and it is held to every other check a click is.
+
+    private func swipeVerdict(_ event: NSEvent?, _ control: NSView, rowSwipe: Bool = true,
+                              menuSelection: Bool = false, contextMenuPick: Bool = false) -> HumanGestureVerdict {
+        let now = clock
+        return HumanGesture.permit(event, control: control, menuSelection: menuSelection,
+                                   contextMenuPick: contextMenuPick, rowSwipe: rowSwipe,
+                                   voiceOverEnabled: { false }, allowsSynthetic: { false }, now: { now })
+    }
+
+    private func scroll(in window: NSWindow?, timestamp: TimeInterval? = nil,
+                        userData: Int64 = 0) throws -> ScrollEvent {
+        try ScrollEvent.make(in: window, timestamp: timestamp ?? clock, userData: userData)
+    }
+
+    func testTheScrollEventHarnessLooksLikeAScrollInTheControlsWindow() throws {
+        let (window, _) = makeWindowAndControl()
+        let event = try scroll(in: window)
+        XCTAssertEqual(event.type, .scrollWheel)
+        XCTAssertTrue(event.window === window)
+        XCTAssertEqual(event.timestamp, clock)
+        XCTAssertEqual(event.cgEvent?.type, .scrollWheel)
+    }
+
+    func testRefusesAScrollWheelEventByDefault() throws {
+        let (window, control) = makeWindowAndControl()
+        let event = try scroll(in: window)
+        // `rowSwipe` not passed at all: the default must be off.
+        let now = clock
+        XCTAssertEqual(HumanGesture.permit(event, control: control, voiceOverEnabled: { false },
+                                           allowsSynthetic: { false }, now: { now }),
+                       .refused(reason: .notAUserEvent))
+    }
+
+    func testAcceptsAScrollWheelEventForARowSwipeAndRecordsItsSource() throws {
+        let (window, control) = makeWindowAndControl()
+        let event = try scroll(in: window)
+        event.stamped.setIntegerValueField(.eventSourceUnixProcessID, value: 777)
+        event.stamped.setIntegerValueField(.eventSourceStateID, value: 5)
+        XCTAssertEqual(swipeVerdict(event, control), .human(sourcePid: 777, sourceState: 5))
+    }
+
+    func testARowSwipeStillAcceptsAClick() {
+        let (window, control) = makeWindowAndControl()
+        let click = GestureFixtures.mouse(.leftMouseUp, in: window, timestamp: clock)
+        XCTAssertEqual(swipeVerdict(click, control).isHuman, true)
+    }
+
+    func testARowSwipeRefusesAMarkedScrollAsAppControl() throws {
+        let (window, control) = makeWindowAndControl()
+        let event = try scroll(in: window, userData: SyntheticInputGate.marker)
+        XCTAssertEqual(swipeVerdict(event, control), .refused(reason: .appControl))
+    }
+
+    func testARowSwipeRefusesAScrollDuringAnAppControlRequestAsAppControl() throws {
+        let (window, control) = makeWindowAndControl()
+        let event = try scroll(in: window)
+        SyntheticInputGate.begin()
+        defer { SyntheticInputGate.end() }
+        XCTAssertEqual(swipeVerdict(event, control), .refused(reason: .appControl))
+    }
+
+    func testARowSwipeStillRefusesAMissingEventWithVoiceOverOff() {
+        let (_, control) = makeWindowAndControl()
+        XCTAssertEqual(swipeVerdict(nil, control), .refused(reason: .accessibilityPress))
+    }
+
+    func testARowSwipeRefusesAStaleScroll() throws {
+        let (window, control) = makeWindowAndControl()
+        let event = try scroll(in: window, timestamp: clock - 1.5)
+        XCTAssertEqual(swipeVerdict(event, control), .refused(reason: .staleEvent))
+    }
+
+    func testARowSwipeRefusesAFutureStampedScroll() throws {
+        let (window, control) = makeWindowAndControl()
+        let event = try scroll(in: window, timestamp: clock + 0.5)
+        XCTAssertEqual(swipeVerdict(event, control), .refused(reason: .futureEvent))
+    }
+
+    func testARowSwipeRefusesAScrollFromAnotherWindowOrNoWindow() throws {
+        let (_, control) = makeWindowAndControl()
+        let other = GestureFixtures.offscreenWindow()
+        addTeardownBlock { other.close() }
+        XCTAssertEqual(swipeVerdict(try scroll(in: other), control), .refused(reason: .notAUserEvent))
+        XCTAssertEqual(swipeVerdict(try scroll(in: nil), control), .refused(reason: .notAUserEvent))
+    }
+
+    /// A menu selection lets a mouse event belong to the menu's window. That
+    /// exception is for the click that tracked the menu, never for a scroll.
+    func testTheMenuSelectionWindowExceptionDoesNotExtendToAScroll() throws {
+        let (_, control) = makeWindowAndControl()
+        let other = GestureFixtures.offscreenWindow()
+        addTeardownBlock { other.close() }
+        for contextMenuPick in [false, true] {
+            for (name, window) in [("another window", other as NSWindow?), ("no window", nil)] {
+                let event = try scroll(in: window)
+                XCTAssertEqual(swipeVerdict(event, control, menuSelection: true, contextMenuPick: contextMenuPick),
+                               .refused(reason: .notAUserEvent), "\(name), contextMenuPick \(contextMenuPick)")
+            }
+        }
+    }
+
+    func testARowSwipeAdmitsNoOtherEventType() {
+        let (window, control) = makeWindowAndControl()
+        let events: [(String, NSEvent)] = [
+            ("mouseMoved", GestureFixtures.mouse(.mouseMoved, in: window, timestamp: clock)),
+            ("leftMouseDragged", GestureFixtures.mouse(.leftMouseDragged, in: window, timestamp: clock)),
+            ("rightMouseUp", GestureFixtures.mouse(.rightMouseUp, in: window, timestamp: clock)),
+            ("keyUp", GestureFixtures.key(.keyUp, in: window, timestamp: clock)),
+        ]
+        for (name, event) in events {
+            XCTAssertEqual(swipeVerdict(event, control), .refused(reason: .notAUserEvent), "\(name) must not act")
+        }
+    }
+}
+
+/// A scroll-wheel event tied to a window of the test's choosing. An `NSEvent`
+/// made from a scratch scroll `CGEvent` belongs to no window, so `type`,
+/// `window` and `timestamp` are supplied here; `cgEvent` is a real scroll
+/// event, which carries the marker and source fields `permit` reads.
+private final class ScrollEvent: NSEvent {
+    private(set) var stamped: CGEvent!
+    private weak var host: NSWindow?
+    private var time: TimeInterval = 0
+
+    static func make(in window: NSWindow?, timestamp: TimeInterval, userData: Int64) throws -> ScrollEvent {
+        let cg = try XCTUnwrap(CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2,
+                                       wheel1: 0, wheel2: -120, wheel3: 0), "no scroll CGEvent")
+        cg.setIntegerValueField(.eventSourceUserData, value: userData)
+        let event = ScrollEvent()
+        event.stamped = cg
+        event.host = window
+        event.time = timestamp
+        return event
+    }
+
+    override init() { super.init() }
+    required init?(coder: NSCoder) { return nil }
+
+    override var type: NSEvent.EventType { .scrollWheel }
+    override var window: NSWindow? { host }
+    override var windowNumber: Int { host?.windowNumber ?? 0 }
+    override var timestamp: TimeInterval { time }
+    override var cgEvent: CGEvent? { stamped }
 }
 
 private extension HumanGestureVerdict {

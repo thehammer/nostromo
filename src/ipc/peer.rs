@@ -1097,6 +1097,7 @@ pub fn classify_server_msg(msg: &ServerMsg) -> ServerClass<'_> {
         | ServerMsg::SlackState { .. }
         | ServerMsg::SlackConversation { .. }
         | ServerMsg::SlackResult { .. }
+        | ServerMsg::FredArchiveResult { .. }
         | ServerMsg::WorkSourceStatus { .. }
         | ServerMsg::WorkSnapshot { .. }
         | ServerMsg::TeriPicks { .. }
@@ -1653,26 +1654,17 @@ pub fn outbound(trust: PeerTrust, msg: ServerMsg, tags: &SensitiveTags) -> Optio
 /// Slack rows carry message text and sender names, which only the verified Mac
 /// app is sent (like `slack_state`); another local process keeps the mail and
 /// calendar rows and the counts. Mail rows are not touched here.
-pub fn without_slack_rows(msg: ServerMsg) -> ServerMsg {
-    match msg {
-        ServerMsg::FredState {
-            mailbox,
-            calendar,
-            needs_you: Some(mut needs_you),
-            sources,
-        } => {
-            needs_you
-                .rows
-                .retain(|r| r.source != crate::data::fred_needs_you::FredSourceKind::Slack);
-            ServerMsg::FredState {
-                mailbox,
-                calendar,
-                needs_you: Some(needs_you),
-                sources,
-            }
-        }
-        other => other,
+pub fn without_slack_rows(mut msg: ServerMsg) -> ServerMsg {
+    if let ServerMsg::FredState {
+        needs_you: Some(needs_you),
+        ..
+    } = &mut msg
+    {
+        needs_you
+            .rows
+            .retain(|r| r.source != crate::data::fred_needs_you::FredSourceKind::Slack);
     }
+    msg
 }
 
 /// A focus list frame without `cwd` and `keep_running` (the operator's app's
@@ -1965,6 +1957,8 @@ pub fn network_policy(msg: &ClientMsg) -> NetworkPolicy {
         // Slack: the operator app's alone (the daemon checks the trust again).
         | ClientMsg::SlackConversationRequest { .. }
         | ClientMsg::SlackMarkRead { .. }
+        | ClientMsg::FredArchive { .. }
+        | ClientMsg::FredUndoArchive { .. }
         | ClientMsg::SlackSignIn { .. }
         | ClientMsg::SlackSignOut { .. }
         | ClientMsg::ModelCatalogRefresh {}
@@ -2316,6 +2310,8 @@ pub fn targets_sensitive_session(msg: &ClientMsg, tags: &SensitiveTags) -> bool 
         | ClientMsg::FredSeed { .. }
         | ClientMsg::SlackConversationRequest { .. }
         | ClientMsg::SlackMarkRead { .. }
+        | ClientMsg::FredArchive { .. }
+        | ClientMsg::FredUndoArchive { .. }
         | ClientMsg::SlackSignIn { .. }
         | ClientMsg::SlackSignOut { .. }
         | ClientMsg::ModelCatalogRequest {}
@@ -2852,23 +2848,25 @@ mod tests {
             join_url: None,
             dimmed: false,
         };
-        let frame = || ServerMsg::FredState {
-            mailbox: Default::default(),
-            calendar: Default::default(),
-            needs_you: Some(NeedsYouSnapshot {
-                rows: vec![
-                    row("mail:1", FredSourceKind::Mail, NeedsYouKind::UnreadMail),
-                    row("slack:1", FredSourceKind::Slack, NeedsYouKind::SlackDm),
-                    row(
-                        "meeting:1",
-                        FredSourceKind::Calendar,
-                        NeedsYouKind::MeetingSoon,
-                    ),
-                ],
-                count: 3,
-                ..Default::default()
-            }),
-            sources: Vec::new(),
+        let frame = || {
+            ServerMsg::fred_state(
+                Default::default(),
+                Default::default(),
+                Some(NeedsYouSnapshot {
+                    rows: vec![
+                        row("mail:1", FredSourceKind::Mail, NeedsYouKind::UnreadMail),
+                        row("slack:1", FredSourceKind::Slack, NeedsYouKind::SlackDm),
+                        row(
+                            "meeting:1",
+                            FredSourceKind::Calendar,
+                            NeedsYouKind::MeetingSoon,
+                        ),
+                    ],
+                    count: 3,
+                    ..Default::default()
+                }),
+                Vec::new(),
+            )
         };
         let ids = |m: ServerMsg| -> Vec<String> {
             match m {
@@ -2935,12 +2933,7 @@ mod tests {
             ServerMsg::TeriState {
                 todos: Default::default(),
             },
-            ServerMsg::FredState {
-                mailbox: Default::default(),
-                calendar: Default::default(),
-                needs_you: None,
-                sources: Vec::new(),
-            },
+            ServerMsg::fred_state(Default::default(), Default::default(), None, Vec::new()),
             ServerMsg::WorkSourceStatus { status },
             ServerMsg::WorkSnapshot {
                 source: WorkSource::Todos,
@@ -2977,6 +2970,33 @@ mod tests {
             let tags = SensitiveTags::in_memory();
             assert!(!may_receive(PeerTrust::Tcp, msg, &tags), "{msg:?}");
             assert!(may_receive(PeerTrust::LocalOther, msg, &tags), "{msg:?}");
+        }
+    }
+
+    #[test]
+    fn a_network_peer_may_not_receive_a_fred_archive_result() {
+        use crate::ipc::fred_archive_verbs::{FredArchiveOp, FredArchiveReason};
+
+        let tags = SensitiveTags::in_memory();
+        for (ok, reason) in [
+            (true, None),
+            (false, Some(FredArchiveReason::NotOperatorApp)),
+        ] {
+            let msg = ServerMsg::FredArchiveResult {
+                request_id: "r".into(),
+                op: FredArchiveOp::Archive,
+                ok,
+                reason,
+                message_id: Some("m1".into()),
+            };
+            assert!(is_sensitive_server_msg(&msg).is_sensitive(), "{msg:?}");
+            for trust in [PeerTrust::Tcp, PeerTrust::Paired, PeerTrust::Routed] {
+                assert!(!may_receive(trust, &msg, &tags), "{trust:?} {msg:?}");
+            }
+            // The requester's own reply still arrives, a refusal included.
+            for trust in [PeerTrust::OperatorApp, PeerTrust::LocalOther] {
+                assert!(may_receive(trust, &msg, &tags), "{trust:?} {msg:?}");
+            }
         }
     }
 
@@ -3053,6 +3073,22 @@ mod tests {
             },
             ClientMsg::SlackSignOut {
                 request_id: "r".into(),
+                operator_nonce: None,
+            },
+            ClientMsg::FredArchive {
+                request_id: "r".into(),
+                message_id: crate::ipc::fred_archive_verbs::FredArchiveMessageId::Valid(
+                    "m1".into(),
+                ),
+                committed_at_ms: 1,
+                operator_nonce: None,
+            },
+            ClientMsg::FredUndoArchive {
+                request_id: "r".into(),
+                message_id: crate::ipc::fred_archive_verbs::FredArchiveMessageId::Valid(
+                    "m1".into(),
+                ),
+                requested_at_ms: 1,
                 operator_nonce: None,
             },
         ];
@@ -4938,6 +4974,22 @@ mod tests {
                 visual_id: "v_3q2LxV0dQ6m8f1Zt4bKc9A".into(),
                 show_id: "s_3q2LxV0dQ6m8f1Zt4bKc9A".into(),
             },
+            ClientMsg::FredArchive {
+                request_id: "r".into(),
+                message_id: crate::ipc::fred_archive_verbs::FredArchiveMessageId::Valid(
+                    "m1".into(),
+                ),
+                committed_at_ms: 1,
+                operator_nonce: None,
+            },
+            ClientMsg::FredUndoArchive {
+                request_id: "r".into(),
+                message_id: crate::ipc::fred_archive_verbs::FredArchiveMessageId::Valid(
+                    "m1".into(),
+                ),
+                requested_at_ms: 1,
+                operator_nonce: None,
+            },
         ]
     }
 
@@ -4976,7 +5028,7 @@ mod tests {
     /// number, bump this, and add a fixture to `every_client_msg()`; the test below fails
     /// otherwise, so a verb can't be added to the Allowed arm of `network_policy` without the
     /// fixture list (and so the exactness test) covering it.
-    const CLIENT_MSG_VARIANTS: usize = 175;
+    const CLIENT_MSG_VARIANTS: usize = 177;
 
     /// Wildcard-free: a new `ClientMsg` variant does not compile until it gets an ordinal.
     fn ordinal(msg: &ClientMsg) -> usize {
@@ -5159,6 +5211,8 @@ mod tests {
             ClientMsg::PerriReviewRead { .. } => 172,
             ClientMsg::DevicePerriSet { .. } => 173,
             ClientMsg::DevicePerriGet { .. } => 174,
+            ClientMsg::FredArchive { .. } => 175,
+            ClientMsg::FredUndoArchive { .. } => 176,
         }
     }
 
@@ -5234,8 +5288,26 @@ mod tests {
         // 170 with Perri's three run verbs (start, stop, get: the verified operator app's alone).
         // 175 with Perri from devices: the two signed verbs, the review read (the Act hook's
         // alone) and the switch's two verbs (the verified operator app's alone).
-        assert_eq!(CLIENT_MSG_VARIANTS, 175);
-        assert_eq!(every_client_msg().len(), 175);
+        // 177 with Fred's archive and undo verbs (the verified operator app's alone).
+        assert_eq!(CLIENT_MSG_VARIANTS, 177);
+        assert_eq!(every_client_msg().len(), 177);
+    }
+
+    #[test]
+    fn fred_archive_and_undo_are_closed_to_network_peers_satellites_and_read_only_kinds() {
+        use crate::ipc::devices::DeviceKind;
+        let verbs: Vec<ClientMsg> = every_client_msg()
+            .into_iter()
+            .filter(|m| matches!(variant_name(m).as_str(), "FredArchive" | "FredUndoArchive"))
+            .collect();
+        assert_eq!(verbs.len(), 2);
+        for msg in &verbs {
+            assert_eq!(network_policy(msg), NetworkPolicy::Refused, "{msg:?}");
+            assert!(!satellite_allowed(msg), "{msg:?}");
+            for kind in [DeviceKind::AppleTv, DeviceKind::Unknown] {
+                assert!(!kind_allows(kind, msg), "{kind:?}: {msg:?}");
+            }
+        }
     }
 
     #[test]

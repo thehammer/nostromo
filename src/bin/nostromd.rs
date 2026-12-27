@@ -2464,12 +2464,12 @@ fn build_fred_state(
         waking,
         windows,
     );
-    ServerMsg::FredState {
-        mailbox: mailbox.unwrap_or_default(),
-        calendar: calendar.unwrap_or_default(),
-        needs_you: Some(needs_you),
+    ServerMsg::fred_state(
+        mailbox.unwrap_or_default(),
+        calendar.unwrap_or_default(),
+        Some(needs_you),
         sources,
-    }
+    )
 }
 
 // ── teri broadcaster ──────────────────────────────────────────────────────────

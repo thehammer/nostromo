@@ -47,11 +47,11 @@ public struct QueueStateGroup: Identifiable, Equatable {
 
 public enum QueueStateGroups {
     /// The Mac's `MotherJobGrouping.stateOrder`.
-    public static let stateOrder = ["awaiting", "running", "queued", "ready", "failed", "succeeded", "cancelled"]
+    public static let stateOrder = ["awaiting", "running", "ready", "queued", "failed", "succeeded", "cancelled"]
 
     /// Display order: Needs you first, then the Mac's order with Sessions after Running, Other last.
     public static let groupOrder: [QueueGroupID] =
-        [.needsYou, .awaiting, .running, .sessions, .queued, .ready, .failed, .succeeded, .cancelled, .other]
+        [.needsYou, .awaiting, .running, .sessions, .ready, .queued, .failed, .succeeded, .cancelled, .other]
 
     static let titles: [QueueGroupID: String] = [
         .needsYou: "Needs you", .awaiting: "Held", .running: "Running", .sessions: "Sessions",
