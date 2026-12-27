@@ -1272,8 +1272,9 @@ fn every_server_msg_variant_is_named_in_the_uplink_redaction_match() {
         // dropped too), then Perri's two review-decision frames
         // (`perri_decisions`, `perri_decision_answer_result`: LocalOnly,
         // dropped too), then Perri's two run frames (`perri_run_state`,
-        // `perri_run_start_result`: LocalOnly, dropped too)
-        176,
+        // `perri_run_start_result`: LocalOnly, dropped too), then
+        // `fred_archive_result` (Sensitive, never published)
+        177,
         "ServerMsg gained or lost a variant: decide whether it may leave a work host, \
          add it to redact_for_uplink_metadata, then update this count"
     );

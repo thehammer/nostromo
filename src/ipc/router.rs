@@ -311,6 +311,7 @@ pub fn server_msg_tag(msg: &ServerMsg) -> MsgTag<'_> {
         | ServerMsg::SlackState { .. }
         | ServerMsg::SlackConversation { .. }
         | ServerMsg::SlackResult { .. }
+        | ServerMsg::FredArchiveResult { .. }
         | ServerMsg::Pong
         | ServerMsg::Error { .. }
         | ServerMsg::MotherPeek { .. }
