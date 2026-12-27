@@ -2927,6 +2927,15 @@ pub enum ClientMsg {
         request_id: String,
         text: String,
     },
+    /// Start the sign-in that grants permission to archive mail, or turn
+    /// archive off. There is no dedicated reply: the outcome is the next
+    /// `FredState` (`mailbox.archive`), and a refusal is `ServerMsg::Error`.
+    FredArchiveConsent {
+        action: crate::data::fred_write_consent::FredArchiveConsentAction,
+        /// As on `slack_conversation_request`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operator_nonce: Option<String>,
+    },
 
     // ── Slack (the operator app's alone; see `docs/fred-slack.md`) ───────────
     /// Read a conversation (or a thread). Answered with `ServerMsg::SlackConversation`,
@@ -4585,6 +4594,11 @@ pub enum ServerMsg {
         /// One state per source this daemon runs, in the closed vocabulary.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         sources: Vec<crate::data::fred_needs_you::FredSourceStatus>,
+        /// Which messages are pending, archived or moving back. Carries ids and
+        /// state only. Additive: omitted when empty, and absent from an older
+        /// daemon (read as none).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        archive: Vec<crate::ipc::fred_archive_verbs::FredArchiveRow>,
     },
     Pong,
     Error {
@@ -6500,6 +6514,7 @@ impl ServerMsg {
             calendar,
             needs_you,
             sources,
+            archive: Vec::new(),
         }
     }
 
@@ -6650,6 +6665,34 @@ mod tests {
                     "message_id": "m1",
                 });
                 expected[time_key] = serde_json::json!(1_700_000_000_123i64);
+                // Omitted, not null, when there is no nonce.
+                if let Some(n) = &nonce {
+                    expected["operator_nonce"] = serde_json::json!(n);
+                }
+                assert_eq!(serde_json::to_value(&msg).unwrap(), expected);
+                let back: ClientMsg = serde_json::from_value(expected.clone()).unwrap();
+                assert_eq!(serde_json::to_value(back).unwrap(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn fred_archive_consent_round_trips_with_its_wire_names() {
+        use crate::data::fred_write_consent::FredArchiveConsentAction;
+
+        for nonce in [None, Some("ab12".to_string())] {
+            for (action, wire) in [
+                (FredArchiveConsentAction::Enable, "enable"),
+                (FredArchiveConsentAction::TurnOff, "turn_off"),
+            ] {
+                let msg = ClientMsg::FredArchiveConsent {
+                    action,
+                    operator_nonce: nonce.clone(),
+                };
+                let mut expected = serde_json::json!({
+                    "type": "fred_archive_consent",
+                    "action": wire,
+                });
                 // Omitted, not null, when there is no nonce.
                 if let Some(n) = &nonce {
                     expected["operator_nonce"] = serde_json::json!(n);
@@ -8444,6 +8487,46 @@ mod tests {
             ..Default::default()
         };
         round_trip_server(ServerMsg::fred_state(mailbox, calendar, None, Vec::new()));
+    }
+
+    #[test]
+    fn fred_state_without_archive_rows_has_no_archive_key_and_decodes_empty() {
+        let msg = ServerMsg::fred_state(Default::default(), Default::default(), None, Vec::new());
+        let v = serde_json::to_value(msg).unwrap();
+        assert!(v.get("archive").is_none(), "{v}");
+        match serde_json::from_value(v).unwrap() {
+            ServerMsg::FredState { archive, .. } => assert!(archive.is_empty()),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn fred_state_archive_rows_round_trip_in_every_state() {
+        use crate::ipc::fred_archive_verbs::{FredArchiveRow, FredArchiveState};
+
+        let rows: Vec<FredArchiveRow> = [
+            FredArchiveState::Pending,
+            FredArchiveState::Archived,
+            FredArchiveState::MovingBack,
+            FredArchiveState::Unknown,
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, state)| FredArchiveRow {
+            message_id: format!("m{i}"),
+            state,
+        })
+        .collect();
+        let mut msg =
+            ServerMsg::fred_state(Default::default(), Default::default(), None, Vec::new());
+        if let ServerMsg::FredState { archive, .. } = &mut msg {
+            *archive = rows.clone();
+        }
+        let json = serde_json::to_string(&msg).unwrap();
+        match serde_json::from_str(&json).unwrap() {
+            ServerMsg::FredState { archive, .. } => assert_eq!(archive, rows),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

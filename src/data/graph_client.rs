@@ -15,6 +15,11 @@
 //! `delta()` fetches changes since the last call by persisting the
 //! `@odata.deltaLink` returned by Graph to a per-query file.  On the first
 //! call (or if the file is missing) it uses the supplied `initial_path`.
+//!
+//! # The one write
+//! Everything above reads or signs in. [`GraphClient::move_message`], which
+//! moves one message to Archive or back to Inbox with a [`WriteToken`], is the
+//! only Graph write.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -25,6 +30,8 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
+
+use crate::data::google_client::encode_segment;
 
 const GRAPH_BASE: &str = "https://graph.microsoft.com/v1.0";
 const LOGIN_BASE: &str = "https://login.microsoftonline.com";
@@ -230,8 +237,6 @@ fn has_mail_read_write(scope: &str) -> bool {
 /// intended producer; a token borrowed from the `m365` CLI must never be passed
 /// in (AC33).
 pub struct WriteToken {
-    // Only the move call reads it.
-    #[allow(dead_code)]
     access_token: String,
 }
 
@@ -246,6 +251,124 @@ impl std::fmt::Debug for WriteToken {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("WriteToken(<redacted>)")
     }
+}
+
+// ── Message move ─────────────────────────────────────────────────────────────
+
+/// Longest message id [`GraphClient::move_message`] accepts.
+const MAX_MESSAGE_ID_LEN: usize = 512;
+
+/// The only folders a message may be moved to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoveDestination {
+    Archive,
+    Inbox,
+}
+
+impl MoveDestination {
+    /// Graph's well-known folder name.
+    pub fn well_known_name(self) -> &'static str {
+        match self {
+            Self::Archive => "archive",
+            Self::Inbox => "inbox",
+        }
+    }
+}
+
+/// A message that was moved.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct MovedMessage {
+    /// The id after the move.
+    pub id: String,
+}
+
+/// Why a move failed. Carries no token, URL, message id or response body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum MoveError {
+    /// Refused locally; nothing was sent.
+    #[error("not a message id")]
+    InvalidId,
+    #[error("Microsoft denied the move (403)")]
+    Forbidden,
+    /// The message no longer exists under this id.
+    #[error("the message is gone")]
+    Gone,
+    /// A 404 that does not say the message is gone.
+    #[error("the destination folder was not found")]
+    DestinationMissing,
+    #[error("Microsoft is rate limiting requests")]
+    Throttled {
+        retry_after: Option<std::time::Duration>,
+    },
+    #[error("Microsoft Graph is unavailable ({status})")]
+    Server { status: u16 },
+    #[error("Microsoft rejected the sign-in (401)")]
+    TokenRejected,
+    /// No answer. `maybe_applied` is false only when nothing can have been sent.
+    #[error("could not reach Microsoft Graph")]
+    Unreachable { maybe_applied: bool },
+    #[error("Microsoft Graph returned {status}")]
+    Rejected { status: u16 },
+    /// Success without a usable new id: the move was probably applied.
+    #[error("unreadable reply from Microsoft Graph")]
+    UnreadableReply,
+}
+
+impl MoveError {
+    /// How long to stay quiet after this failure, counted on the caller's own
+    /// `backoff`; `None` (and `backoff` untouched) unless throttled.
+    pub fn backoff_wait(&self, backoff: &mut ThrottleBackoff) -> Option<std::time::Duration> {
+        let Self::Throttled { retry_after } = *self else {
+            return None;
+        };
+        backoff.throttled(
+            &GraphHttpError {
+                status: reqwest::StatusCode::TOO_MANY_REQUESTS,
+                url: String::new(),
+                body: String::new(),
+                retry_after,
+            }
+            .into(),
+        )
+    }
+
+    /// The failure a non-success answer stands for.
+    async fn from_answer(resp: reqwest::Response) -> Self {
+        let status = resp.status();
+        let http = GraphHttpError {
+            status,
+            url: String::new(),
+            body: String::new(),
+            retry_after: retry_after_of(&resp),
+        };
+        if http.is_throttle() {
+            return Self::Throttled {
+                retry_after: http.retry_after,
+            };
+        }
+        match status.as_u16() {
+            401 => Self::TokenRejected,
+            403 => Self::Forbidden,
+            404 => {
+                let body: serde_json::Value = resp.json().await.unwrap_or_default();
+                if body["error"]["code"] == "ErrorItemNotFound" {
+                    Self::Gone
+                } else {
+                    Self::DestinationMissing
+                }
+            }
+            code @ 500..=599 => Self::Server { status: code },
+            code => Self::Rejected { status: code },
+        }
+    }
+}
+
+/// A plain Graph message id: no lists, path tricks or `label:` prefixes.
+fn is_message_id(id: &str) -> bool {
+    (1..=MAX_MESSAGE_ID_LEN).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"+/=_-".contains(&b))
 }
 
 /// The tokens of the write sign-in, with the scopes Microsoft granted.
@@ -269,6 +392,10 @@ impl WriteGrant {
 
     pub fn scope(&self) -> &str {
         &self.scope
+    }
+
+    pub fn has_refresh_token(&self) -> bool {
+        self.refresh_token.is_some()
     }
 
     pub fn expires_at(&self) -> DateTime<Utc> {
@@ -689,6 +816,58 @@ impl GraphClient {
             expires_at: expiry_in(resp.expires_in),
             scope: resp.scope.unwrap_or_else(|| grant.scope.clone()),
         })
+    }
+
+    /// Move one message to `destination`, in exactly one attempt: no retry, no
+    /// refresh and no fallback to the read token. Leaves this client's token,
+    /// [`progress`](Self::progress) and backoff alone.
+    ///
+    /// The id changes with the folder, so undo must use the returned one
+    /// (AC18). `Prefer: IdType="ImmutableId"` is deliberately not requested:
+    /// the inbox delta, the detail reads and the saved delta links all use
+    /// default ids and would have to switch together.
+    ///
+    /// Microsoft does not document what a move to `archive` does when the
+    /// mailbox has never had an Archive folder. So only `ErrorItemNotFound`
+    /// counts as [`MoveError::Gone`]; any other 404 is
+    /// [`MoveError::DestinationMissing`], so the caller puts the row back
+    /// rather than claim the message was deleted. The real behaviour is a
+    /// manual check, never an automated one.
+    pub async fn move_message(
+        &self,
+        token: &WriteToken,
+        message_id: &str,
+        destination: MoveDestination,
+        limit: std::time::Duration,
+    ) -> Result<MovedMessage, MoveError> {
+        if !is_message_id(message_id) {
+            return Err(MoveError::InvalidId);
+        }
+        let move_url = format!(
+            "{}/me/messages/{}/move",
+            self.opts.graph_base,
+            encode_segment(message_id)
+        );
+        let resp = self
+            .http
+            .post(&move_url)
+            .bearer_auth(&token.access_token)
+            .json(&serde_json::json!({ "destinationId": destination.well_known_name() }))
+            .timeout(limit)
+            .send()
+            .await
+            .map_err(|e| MoveError::Unreachable {
+                maybe_applied: !(e.is_connect() || e.is_builder()),
+            })?;
+
+        if !resp.status().is_success() {
+            return Err(MoveError::from_answer(resp).await);
+        }
+        resp.json::<MovedMessage>()
+            .await
+            .ok()
+            .filter(|moved| !moved.id.is_empty())
+            .ok_or(MoveError::UnreadableReply)
     }
 
     async fn has_valid_token(&self) -> bool {
@@ -1166,6 +1345,14 @@ fn persist_token(path: &Path, tok: &TokenState) -> Result<()> {
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
+/// The answer's `Retry-After`, when it has a usable one.
+fn retry_after_of(resp: &reqwest::Response) -> Option<std::time::Duration> {
+    resp.headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| parse_retry_after(v, Utc::now()))
+}
+
 /// Pass a successful response through; turn anything else into a typed
 /// `GraphHttpError` carrying the server's `Retry-After`.
 async fn ensure_success(resp: reqwest::Response, url: &str) -> Result<reqwest::Response> {
@@ -1173,11 +1360,7 @@ async fn ensure_success(resp: reqwest::Response, url: &str) -> Result<reqwest::R
     if status.is_success() {
         return Ok(resp);
     }
-    let retry_after = resp
-        .headers()
-        .get(reqwest::header::RETRY_AFTER)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| parse_retry_after(v, Utc::now()));
+    let retry_after = retry_after_of(&resp);
     let body = resp.text().await.unwrap_or_default();
     Err(GraphHttpError {
         status,

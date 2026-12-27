@@ -28,8 +28,10 @@ W11 fix round 1 adds five more source checks (each with a "bites" test):
   - the confirmation screen shows the address, port and code.
 
 Act tier slice 4 adds three more checks on the transport's outbound policy (each with "bites" tests):
-  - `OutboundPolicy.actDeviceTypes` equals the daemon's `ACT_DEVICE_VERBS` (`src/ipc/peer.rs`, in its
-    tests module) in wire form: exactly the five signed Act verbs;
+  - `OutboundPolicy.actDeviceTypes` equals the daemon's `ACT_DEVICE_VERBS` plus
+    `ACT_DEVICE_VERBS_AHEAD_OF_THE_PHONE` (both in `src/ipc/peer.rs`, in its tests module) in wire
+    form: the signed Act verbs, including `device_act_pair_watch` (the daemon took it before the phone
+    sent it, so it sat on the ahead list until the watch job);
   - `actDeviceTypes` shares nothing with `allowedTypes`, `pairedDeviceTypes` or `NETWORK_ALLOWED`;
   - `OutboundPolicy.allows(type:)` admits `allowedTypes`, `pairedDeviceTypes` and `actDeviceTypes`
     and nothing else.
@@ -170,6 +172,7 @@ def paired_device_violations(rust_source, swift_source):
 
 # Act tier slice 4: the five signed Act verbs the phone may send, and nothing around them.
 RUST_ACT_RE = re.compile(r"const ACT_DEVICE_VERBS: &\[&str\] = &\[(.*?)\];", re.S)
+RUST_ACT_AHEAD_RE = re.compile(r"const ACT_DEVICE_VERBS_AHEAD_OF_THE_PHONE: &\[&str\] = &\[(.*?)\];", re.S)
 SWIFT_ACT_RE = re.compile(r"static let actDeviceTypes: Set<String> = \[(.*?)\]", re.S)
 SWIFT_ALLOWS_RE = re.compile(r"static func allows\(type: String\) -> Bool \{(.*?)\}", re.S)
 ALLOWS_SETS = {"allowedTypes", "pairedDeviceTypes", "actDeviceTypes"}
@@ -195,15 +198,25 @@ def swift_act_device_types(source):
     return set(re.findall(r'"([a-z0-9_]+)"', m.group(1)))
 
 
+def rust_act_ahead_verbs(source):
+    """The wire `type` values of `ACT_DEVICE_VERBS_AHEAD_OF_THE_PHONE`: verbs the daemon takes that the
+    phone may already send (or is about to). Empty when the list is absent."""
+    m = RUST_ACT_AHEAD_RE.search(source)
+    if not m:
+        return set()
+    return {_camel_to_snake(n) for n in re.findall(r'"([A-Za-z0-9]+)"', m.group(1))}
+
+
 def act_list_violations(rust_source, swift_source):
-    """`actDeviceTypes` equals the daemon's `ACT_DEVICE_VERBS`, verb for verb."""
-    rust, swift = rust_act_device_verbs(rust_source), swift_act_device_types(swift_source)
+    """`actDeviceTypes` equals the daemon's `ACT_DEVICE_VERBS` plus `ACT_DEVICE_VERBS_AHEAD_OF_THE_PHONE`."""
+    rust = rust_act_device_verbs(rust_source) | rust_act_ahead_verbs(rust_source)
+    swift = swift_act_device_types(swift_source)
     if not rust:
         return ["ACT_DEVICE_VERBS was not found in src/ipc/peer.rs"]
     if not swift:
         return ["OutboundPolicy.actDeviceTypes was not found in WebSocketClient.swift"]
     out = ["daemon's ACT_DEVICE_VERBS has %r, the phone does not list it" % t for t in sorted(rust - swift)]
-    out += ["the phone lists %r in actDeviceTypes, the daemon's ACT_DEVICE_VERBS does not" % t
+    out += ["the phone lists %r in actDeviceTypes, neither of the daemon's ACT_DEVICE_VERBS lists has it" % t
             for t in sorted(swift - rust)]
     return out
 
@@ -410,13 +423,15 @@ class ActDeviceVerbPolicyTests(unittest.TestCase):
         self.assertEqual(swift_act_device_types(_read(WS_CLIENT)),
                          {"device_act_confirm", "device_act_send", "device_act_answer",
                           "device_act_approve", "device_act_decide", "device_act_perri_queue",
-                          "device_act_stop", "device_act_status"})
+                          "device_act_stop", "device_act_status", "device_act_pair_watch"})
 
     def test_the_rust_act_list_is_found_and_converted_to_wire_names(self):
         rust = rust_act_device_verbs(_read(PEER_RS))
         self.assertEqual(len(rust), 8, "the eight verbs must have been found")
         self.assertIn("device_act_send", rust)
         self.assertIn("device_act_status", rust)
+        self.assertEqual(rust_act_ahead_verbs(_read(PEER_RS)), {"device_act_pair_watch"},
+                         "the watch pairing verb is the one the daemon takes ahead of the phone")
 
     def test_act_list_accepts_matching_lists(self):
         self.assertEqual(act_list_violations(self.RUST, self.swift()), [])
@@ -434,6 +449,23 @@ class ActDeviceVerbPolicyTests(unittest.TestCase):
         self.assertEqual(len(act_list_violations(rust, self.swift())), 1)
         rust = self.RUST.replace('"DeviceActStatus",', "")
         self.assertEqual(len(act_list_violations(rust, self.swift())), 1)
+
+    AHEAD = '\nconst ACT_DEVICE_VERBS_AHEAD_OF_THE_PHONE: &[&str] = &["DeviceActPairWatch"];'
+
+    def test_a_phone_verb_on_the_daemons_ahead_list_is_accepted(self):
+        swift = self.swift(act=self.FIVE + ', "device_act_pair_watch"')
+        self.assertEqual(act_list_violations(self.RUST + self.AHEAD, swift), [])
+
+    def test_a_phone_verb_on_neither_daemon_list_is_still_caught_with_an_ahead_list_present(self):
+        swift = self.swift(act=self.FIVE + ', "device_act_pair_watch", "device_act_resume"')
+        violations = act_list_violations(self.RUST + self.AHEAD, swift)
+        self.assertEqual(len(violations), 1)
+        self.assertIn("device_act_resume", violations[0])
+
+    def test_the_ahead_list_is_read_from_its_own_const_not_the_main_one(self):
+        self.assertEqual(rust_act_ahead_verbs(self.RUST + self.AHEAD), {"device_act_pair_watch"})
+        self.assertEqual(rust_act_device_verbs(self.RUST + self.AHEAD), rust_act_device_verbs(self.RUST))
+        self.assertEqual(rust_act_ahead_verbs(self.RUST), set())
 
     def test_act_list_bites_when_either_list_is_missing(self):
         self.assertTrue(act_list_violations("", self.swift()))

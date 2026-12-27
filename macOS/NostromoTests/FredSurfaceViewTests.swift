@@ -3022,6 +3022,221 @@ extension FredSurfaceViewTests {
         XCTAssertFalse(isShown(noticeID))
         XCTAssertEqual(try rowRect(1).height, 44, accuracy: 0.5)
     }
+
+    // MARK: Notice action button
+
+    private var actionID: String { "fred.archive.notice.action" }
+
+    private func actionButton(file: StaticString = #filePath, line: UInt = #line) throws -> NSButton {
+        let button: NSButton = try requireView(actionID, file: file, line: line)
+        XCTAssertTrue(visible(button), "the notice should offer its button", file: file, line: line)
+        return button
+    }
+
+    private func assertNoActionButton(_ why: String = "", file: StaticString = #filePath, line: UInt = #line) throws {
+        _ = try shownNotice(file: file, line: line)
+        XCTAssertFalse(isShown(actionID), "no button expected \(why)", file: file, line: line)
+    }
+
+    /// Archive `id` with a saved `link`, undo it, and have the daemon give up on moving it back.
+    private func giveUpUndo(_ id: String, link: String?, _ store: FredArchiveStore, _ log: RequestLog) {
+        XCTAssertEqual(store.commit(FredArchiveMessage(id: id, subject: "s", webLink: link), origin: .swipe,
+                                    windowId: sut.archiveWindowId), .sent)
+        XCTAssertTrue(store.undo())
+        store.undoOutcome(requestId: log.ids.last ?? "", .gaveUp)
+        settle()
+    }
+
+    private func signedOutInbox(_ prompt: Prompt?) throws -> MailboxSnapshot {
+        try mailbox(state: "unauthenticated", unread: 0, prompt: prompt)
+    }
+
+    private func useNeedsYouLayout(mailbox: MailboxSnapshot) throws {
+        sut.model = FredSurfaceModel(
+            mailbox: mailbox,
+            sources: try decode([FredSourceStatus].self, json: #"[{"source":"mail","state":"live","has_data":true}]"#))
+        sut.layoutSubtreeIfNeeded()
+    }
+
+    func testThePermissionNoticeButtonAsksForConsent() throws {
+        let log = RequestLog(); let store = archiveStore(log)
+        makeView(mailbox: try numberedInbox(3), archive: store)
+        var consents = 0
+        sut.onArchiveNeedsConsent = { consents += 1 }
+        failArchive("m-1", store, log, .permission)
+
+        let button = try actionButton()
+        XCTAssertEqual(button.attributedTitle.string, FredArchiveWording.grantPermissionButton)
+        XCTAssertEqual(consents, 0, "nothing happens until it is pressed")
+        button.performClick(nil)
+        XCTAssertEqual(consents, 1)
+    }
+
+    func testThePermissionNoticeHasNoButtonUntilSomethingCanHandleIt() throws {
+        let log = RequestLog(); let store = archiveStore(log)
+        makeView(mailbox: try numberedInbox(3), archive: store)
+        failArchive("m-1", store, log, .permission)
+        try assertNoActionButton("with no consent handler")
+
+        var consents = 0
+        sut.onArchiveNeedsConsent = { consents += 1 }
+        settle()
+        try actionButton().performClick(nil)
+        XCTAssertEqual(consents, 1)
+        try assertNotice(underRow: 1)
+    }
+
+    func testTheNoticeButtonIsFullyInsideTheNotice() throws {
+        let log = RequestLog(); let store = archiveStore(log)
+        makeView(mailbox: try numberedInbox(3), archive: store)
+        sut.onArchiveNeedsConsent = {}
+        failArchive("m-1", store, log, .permission)
+
+        let notice = try shownNotice()
+        let button = try actionButton()
+        XCTAssertGreaterThan(button.frame.height, 0)
+        XCTAssertGreaterThan(button.frame.width, 0)
+        XCTAssertTrue(notice.bounds.insetBy(dx: -0.5, dy: -0.5).contains(button.convert(button.bounds, to: notice)),
+                      "the button is not clipped")
+        try assertNotice(underRow: 1)
+    }
+
+    func testTheNoticeButtonIsReachableByKeyboardAndVoiceOverWithoutTakingFocus() throws {
+        let log = RequestLog(); let store = archiveStore(log)
+        makeView(mailbox: try numberedInbox(3), archive: store)
+        sut.onArchiveNeedsConsent = {}
+        let focused = window?.firstResponder
+        failArchive("m-1", store, log, .permission)
+
+        let button = try actionButton()
+        XCTAssertTrue(window?.firstResponder === focused, "the notice never takes focus")
+        XCTAssertTrue(button.canBecomeKeyView)
+        XCTAssertTrue(button.isAccessibilityElement() || button.cell?.isAccessibilityElement() == true)
+        XCTAssertTrue(button.accessibilityRole() == .button || button.cell?.accessibilityRole() == .button)
+        XCTAssertEqual(button.accessibilityLabel(), FredArchiveWording.grantPermissionButton)
+    }
+
+    func testTheSignInNoticeButtonShowsTheInboxSignInWhenThereIsAPrompt() throws {
+        for prompt in [signInPrompt(), browserPrompt()] {
+            let log = RequestLog(); let store = archiveStore(log)
+            makeView(archive: store)
+            try useNeedsYouLayout(mailbox: try signedOutInbox(prompt))
+            var consents = 0
+            sut.onArchiveNeedsConsent = { consents += 1 }
+            failArchive("m-1", store, log, .signInExpired)
+            XCTAssertEqual(sut.selectedTab, .needsYou, "precondition")
+
+            let button = try actionButton()
+            XCTAssertEqual(button.attributedTitle.string, FredArchiveWording.signInButton)
+            button.performClick(nil)
+            settle()
+            XCTAssertEqual(sut.selectedTab, .mail)
+            XCTAssertTrue(isShown("fred.inbox.signin"))
+            XCTAssertEqual(consents, 0)
+        }
+    }
+
+    func testTheSignInNoticeButtonNeedsNoConsentHandlerWhenThereIsAPrompt() throws {
+        let log = RequestLog(); let store = archiveStore(log)
+        makeView(archive: store)
+        try useNeedsYouLayout(mailbox: try signedOutInbox(signInPrompt()))
+        failArchive("m-1", store, log, .signInExpired)
+
+        try actionButton().performClick(nil)
+        settle()
+        XCTAssertEqual(sut.selectedTab, .mail)
+    }
+
+    func testTheSignInNoticeButtonDoesNotAskForConsentWhileTheSignInIsAlreadyOnScreen() throws {
+        let log = RequestLog(); let store = archiveStore(log)
+        makeView(mailbox: try signedOutInbox(signInPrompt()), archive: store)
+        var consents = 0
+        sut.onArchiveNeedsConsent = { consents += 1 }
+        failArchive("m-1", store, log, .signInExpired)
+
+        try actionButton().performClick(nil)
+        XCTAssertEqual(consents, 0)
+    }
+
+    func testTheSignInNoticeButtonFallsBackToConsentWhenTheInboxCannotShowASignIn() throws {
+        let inboxes: [(String, MailboxSnapshot)] = [
+            ("signed out, no prompt", try signedOutInbox(nil)),
+            ("signed in, leftover prompt", try mailbox(prompt: signInPrompt())),
+        ]
+        for (name, inbox) in inboxes {
+            let log = RequestLog(); let store = archiveStore(log)
+            makeView(archive: store)
+            try useNeedsYouLayout(mailbox: inbox)
+            failArchive("m-1", store, log, .signInExpired)
+            try assertNoActionButton("(\(name), no handler)")
+
+            var consents = 0
+            sut.onArchiveNeedsConsent = { consents += 1 }
+            settle()
+            let button = try actionButton()
+            XCTAssertEqual(button.attributedTitle.string, FredArchiveWording.signInButton, name)
+            button.performClick(nil)
+            XCTAssertEqual(consents, 1, name)
+        }
+    }
+
+    func testTheGaveUpUndoNoticeOpensTheLinkSavedWithTheMessage() throws {
+        // m-1 is still listed, with a different link; "moved-away" is not listed at all.
+        for id in ["m-1", "moved-away"] {
+            let log = RequestLog(); let store = archiveStore(log)
+            let fake = DetailFake()
+            makeView(mailbox: try numberedInbox(3), detail: fake.actions, archive: store)
+            giveUpUndo(id, link: "https://outlook.office.com/saved/1", store, log)
+
+            let button = try actionButton()
+            XCTAssertEqual(button.attributedTitle.string, FredArchiveWording.openInOutlookButton)
+            XCTAssertTrue(fake.opened.isEmpty)
+            button.performClick(nil)
+            XCTAssertEqual(fake.opened.map(\.absoluteString), ["https://outlook.office.com/saved/1"], id)
+        }
+    }
+
+    func testTheGaveUpUndoNoticeHasNoButtonWithoutASafeSavedLink() throws {
+        let links: [String?] = [
+            nil,
+            "http://outlook.office.com/m/1",
+            "https://evil.example.com/m/1",
+            "https://outlook.office.com.evil.example.com/m/1",
+            "https://user:pw@outlook.office.com/m/1",
+        ]
+        for link in links {
+            let log = RequestLog(); let store = archiveStore(log)
+            let fake = DetailFake()
+            // The listed row has a good link; it must not be borrowed.
+            makeView(mailbox: try numberedInbox(3), detail: fake.actions, archive: store)
+            giveUpUndo("m-1", link: link, store, log)
+
+            XCTAssertEqual(try text("fred.archive.notice.text"), FredArchiveWording.undoGaveUp)
+            try assertNoActionButton("for link \(link ?? "nil")")
+            XCTAssertTrue(fake.opened.isEmpty)
+        }
+    }
+
+    func testNoticesWithNothingToDoHaveNoButton() throws {
+        let log = RequestLog(); let store = archiveStore(log)
+        makeView(mailbox: try signedOutInbox(signInPrompt()), detail: DetailFake().actions, archive: store)
+        sut.onArchiveNeedsConsent = {}
+        failArchive("m-0", store, log, .permission)
+        _ = try actionButton()
+
+        for (i, outcome) in [FredArchiveOutcome.network, .gone, .throttled, .server].enumerated() {
+            failArchive("m-\(i + 1)", store, log, outcome)
+            try assertNoActionButton("for \(outcome)")
+        }
+
+        XCTAssertEqual(store.commit(FredArchiveMessage(id: "m-9", subject: "s",
+                                                       webLink: "https://outlook.office.com/m/9"),
+                                    origin: .swipe, windowId: sut.archiveWindowId), .sent)
+        XCTAssertTrue(store.undo())
+        store.undoOutcome(requestId: log.ids.last ?? "", .gone)
+        settle()
+        try assertNoActionButton("when the message is gone")
+    }
 }
 
 // MARK: - Archive consent sheet

@@ -35,6 +35,7 @@ use super::protocol::{
 use crate::data::authored_prs::wire::AuthoredPrResult;
 use crate::data::work::WorkResult;
 use crate::ipc::devices::SatelliteAdmin;
+use crate::ipc::fred_archive_verbs::FredArchiveReason;
 
 /// Wire transport a connection arrived on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1538,6 +1539,12 @@ pub fn is_refusal(msg: &ServerMsg) -> bool {
         ServerMsg::DeviceAdminError { reason, .. } => {
             crate::ipc::device_hub::ROTATE_REFUSALS.contains(&reason.as_str())
         }
+        // A refused archive or undo: a closed reason and the asker's own ids.
+        ServerMsg::FredArchiveResult {
+            ok: false,
+            reason: Some(FredArchiveReason::NotOperatorApp),
+            ..
+        } => true,
         _ => false,
     }
 }
@@ -1927,6 +1934,7 @@ pub fn network_policy(msg: &ClientMsg) -> NetworkPolicy {
         | ClientMsg::WorkSendPreviewRequest { .. }
         | ClientMsg::WorkSend { .. }
         | ClientMsg::FredSeed { .. }
+        | ClientMsg::FredArchiveConsent { .. }
         // Slack: the operator app's alone (the daemon checks the trust again).
         | ClientMsg::SlackConversationRequest { .. }
         | ClientMsg::SlackMarkRead { .. }
@@ -2265,6 +2273,7 @@ pub fn targets_sensitive_session(msg: &ClientMsg, tags: &SensitiveTags) -> bool 
         | ClientMsg::WorkSendPreviewRequest { .. }
         | ClientMsg::WorkSend { .. }
         | ClientMsg::FredSeed { .. }
+        | ClientMsg::FredArchiveConsent { .. }
         | ClientMsg::SlackConversationRequest { .. }
         | ClientMsg::SlackMarkRead { .. }
         | ClientMsg::FredArchive { .. }
@@ -2853,6 +2862,54 @@ mod tests {
     }
 
     #[test]
+    fn dropping_slack_rows_for_another_local_process_leaves_the_archive_list() {
+        use crate::data::fred_needs_you::{
+            FredSourceKind, NeedsYouKind, NeedsYouRow, NeedsYouSnapshot,
+        };
+        use crate::ipc::fred_archive_verbs::{FredArchiveRow, FredArchiveState};
+        let rows = vec![FredArchiveRow {
+            message_id: "m1".into(),
+            state: FredArchiveState::Pending,
+        }];
+        let mut frame = ServerMsg::fred_state(
+            Default::default(),
+            Default::default(),
+            Some(NeedsYouSnapshot {
+                rows: vec![NeedsYouRow {
+                    id: "slack:1".into(),
+                    source: FredSourceKind::Slack,
+                    kind: NeedsYouKind::SlackDm,
+                    title: "t".into(),
+                    from: None,
+                    at: None,
+                    account: None,
+                    web_link: None,
+                    join_url: None,
+                    dimmed: false,
+                }],
+                count: 1,
+                ..Default::default()
+            }),
+            Vec::new(),
+        );
+        if let ServerMsg::FredState { archive, .. } = &mut frame {
+            *archive = rows.clone();
+        }
+        match outbound(PeerTrust::LocalOther, frame, &SensitiveTags::default()).unwrap() {
+            ServerMsg::FredState {
+                needs_you, archive, ..
+            } => {
+                assert!(
+                    needs_you.unwrap().rows.is_empty(),
+                    "the Slack row is dropped"
+                );
+                assert_eq!(archive, rows);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
     fn is_perri_agent_matches_the_bare_name_only() {
         for yes in ["perri", "Perri", "mother:perri", " perri "] {
             assert!(is_perri_agent(yes), "{yes}");
@@ -2931,13 +2988,14 @@ mod tests {
     }
 
     #[test]
-    fn a_network_peer_may_not_receive_a_fred_archive_result() {
+    fn a_network_peer_may_receive_only_the_fred_archive_refusal() {
         use crate::ipc::fred_archive_verbs::{FredArchiveOp, FredArchiveReason};
 
         let tags = SensitiveTags::in_memory();
-        for (ok, reason) in [
-            (true, None),
-            (false, Some(FredArchiveReason::NotOperatorApp)),
+        for (ok, reason, is_the_refusal) in [
+            (true, None, false),
+            (false, Some(FredArchiveReason::NeedsPermission), false),
+            (false, Some(FredArchiveReason::NotOperatorApp), true),
         ] {
             let msg = ServerMsg::FredArchiveResult {
                 request_id: "r".into(),
@@ -2948,7 +3006,11 @@ mod tests {
             };
             assert!(is_sensitive_server_msg(&msg).is_sensitive(), "{msg:?}");
             for trust in [PeerTrust::Tcp, PeerTrust::Paired, PeerTrust::Routed] {
-                assert!(!may_receive(trust, &msg, &tags), "{trust:?} {msg:?}");
+                assert_eq!(
+                    may_receive(trust, &msg, &tags),
+                    is_the_refusal,
+                    "{trust:?} {msg:?}"
+                );
             }
             // The requester's own reply still arrives, a refusal included.
             for trust in [PeerTrust::OperatorApp, PeerTrust::LocalOther] {
@@ -3046,6 +3108,10 @@ mod tests {
                     "m1".into(),
                 ),
                 requested_at_ms: 1,
+                operator_nonce: None,
+            },
+            ClientMsg::FredArchiveConsent {
+                action: crate::data::fred_write_consent::FredArchiveConsentAction::Enable,
                 operator_nonce: None,
             },
         ];
@@ -4914,6 +4980,10 @@ mod tests {
                 requested_at_ms: 1,
                 operator_nonce: None,
             },
+            ClientMsg::FredArchiveConsent {
+                action: crate::data::fred_write_consent::FredArchiveConsentAction::Enable,
+                operator_nonce: None,
+            },
         ]
     }
 
@@ -4952,7 +5022,7 @@ mod tests {
     /// number, bump this, and add a fixture to `every_client_msg()`; the test below fails
     /// otherwise, so a verb can't be added to the Allowed arm of `network_policy` without the
     /// fixture list (and so the exactness test) covering it.
-    const CLIENT_MSG_VARIANTS: usize = 172;
+    const CLIENT_MSG_VARIANTS: usize = 173;
 
     /// Wildcard-free: a new `ClientMsg` variant does not compile until it gets an ordinal.
     fn ordinal(msg: &ClientMsg) -> usize {
@@ -5132,6 +5202,7 @@ mod tests {
             ClientMsg::PerriRunGet { .. } => 169,
             ClientMsg::FredArchive { .. } => 170,
             ClientMsg::FredUndoArchive { .. } => 171,
+            ClientMsg::FredArchiveConsent { .. } => 172,
         }
     }
 
@@ -5206,8 +5277,9 @@ mod tests {
         // 167 with Perri's two review-decision verbs (the verified operator app's alone).
         // 170 with Perri's three run verbs (start, stop, get: the verified operator app's alone).
         // 172 with Fred's archive and undo verbs (the verified operator app's alone).
-        assert_eq!(CLIENT_MSG_VARIANTS, 172);
-        assert_eq!(every_client_msg().len(), 172);
+        // 173 with `FredArchiveConsent` (the verified operator app's alone).
+        assert_eq!(CLIENT_MSG_VARIANTS, 173);
+        assert_eq!(every_client_msg().len(), 173);
     }
 
     #[test]
@@ -5223,6 +5295,31 @@ mod tests {
             assert!(!satellite_allowed(msg), "{msg:?}");
             for kind in [DeviceKind::AppleTv, DeviceKind::Unknown] {
                 assert!(!kind_allows(kind, msg), "{kind:?}: {msg:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn fred_archive_consent_is_refused_to_every_network_peer_paired_devices_included() {
+        use crate::data::fred_write_consent::FredArchiveConsentAction;
+        use crate::ipc::devices::DeviceKind;
+        for action in [
+            FredArchiveConsentAction::Enable,
+            FredArchiveConsentAction::TurnOff,
+        ] {
+            let msg = ClientMsg::FredArchiveConsent {
+                action,
+                operator_nonce: Some("ab12".into()),
+            };
+            // Tcp, Paired and Routed peers, whatever the sensitive tags say.
+            assert_eq!(network_policy(&msg), NetworkPolicy::Refused, "{msg:?}");
+            assert!(
+                refuse_for_network(&msg, &SensitiveTags::default()),
+                "{msg:?}"
+            );
+            assert!(!satellite_allowed(&msg), "{msg:?}");
+            for kind in [DeviceKind::AppleTv, DeviceKind::Unknown] {
+                assert!(!kind_allows(kind, &msg), "{kind:?}: {msg:?}");
             }
         }
     }
