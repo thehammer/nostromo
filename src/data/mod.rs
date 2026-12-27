@@ -17,6 +17,7 @@ pub mod fred_mailbox;
 pub mod fred_mailbox_native;
 pub mod fred_needs_you;
 pub mod fred_refresh;
+pub mod fred_statusline;
 pub mod fred_supervisor;
 pub mod fred_wake;
 pub mod github_client;
