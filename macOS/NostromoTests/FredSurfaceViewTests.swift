@@ -119,7 +119,8 @@ final class FredSurfaceViewTests: XCTestCase {
                           timeZone: TimeZone = FredSurfaceViewTests.chicago,
                           detail: FredDetailActions? = nil,
                           onRetry: (() -> Void)? = nil,
-                          archive: FredArchiveStore? = nil) -> FredSurfaceView {
+                          archive: FredArchiveStore? = nil,
+                          undoPermit: ((NSEvent?, NSView) -> HumanGestureVerdict)? = nil) -> FredSurfaceView {
         let clock = self.clock
         let view = FredSurfaceView(
             model: FredSurfaceModel(mailbox: mailbox, calendar: calendar, isConnected: isConnected),
@@ -129,7 +130,8 @@ final class FredSurfaceViewTests: XCTestCase {
             scheduler: fakeScheduler.scheduler,
             detail: detail,
             onRetry: onRetry,
-            archive: archive)
+            archive: archive,
+            undoPermit: undoPermit)
         let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 420),
                          styleMask: [.titled], backing: .buffered, defer: false)
         w.isReleasedWhenClosed = false
@@ -2770,7 +2772,11 @@ final class FredSurfaceViewTests: XCTestCase {
 @MainActor
 extension FredSurfaceViewTests {
 
-    private final class RequestLog { var ids: [String] = [] }
+    private final class RequestLog {
+        var ids: [String] = []
+        /// One "requestId messageId" per undo the store sent.
+        var undos: [String] = []
+    }
 
     private var noticeID: String { "fred.archive.notice" }
 
@@ -2781,7 +2787,7 @@ extension FredSurfaceViewTests {
             clock: { clock.now },
             after: { interval, action in timers.after(interval) { MainActor.assumeIsolated { action() } } },
             sendArchive: { requestId, _, _, _ in log.ids.append(requestId); return true },
-            sendUndo: { _, _ in true })
+            sendUndo: { requestId, messageId in log.undos.append("\(requestId) \(messageId)"); return true })
         store.setAvailability(.ready)
         return store
     }
@@ -2793,8 +2799,8 @@ extension FredSurfaceViewTests {
 
     /// Archive `id` from `windowId` (this surface's unless given) and return the request id.
     private func commit(_ id: String, _ store: FredArchiveStore, _ log: RequestLog,
-                        windowId: String? = nil) -> String {
-        XCTAssertEqual(store.commit(FredArchiveMessage(id: id, subject: "s"), origin: .swipe,
+                        windowId: String? = nil, subject: String = "s") -> String {
+        XCTAssertEqual(store.commit(FredArchiveMessage(id: id, subject: subject), origin: .swipe,
                                     windowId: windowId ?? sut.archiveWindowId), .sent)
         return log.ids.last ?? ""
     }
@@ -3236,5 +3242,208 @@ extension FredSurfaceViewTests {
         store.undoOutcome(requestId: log.ids.last ?? "", .gone)
         settle()
         try assertNoActionButton("when the message is gone")
+    }
+}
+
+// MARK: - Undo toast
+//
+// The store's one live toast, shown only by the surface of the window that archived, along the bottom of the
+// left pane area. Undo is a human-only action: the gate is injected here except where the default is under test.
+
+@MainActor
+extension FredSurfaceViewTests {
+
+    private var toastID: String { "fred.undo.toast" }
+
+    private var leftPanes: [NSView] {
+        ["fred.needs.pane", "fred.inbox.pane", "fred.calendar.pane"].compactMap { find($0, in: sut) }
+            + [sut.slackTabView]
+    }
+
+    private func toastView(file: StaticString = #filePath, line: UInt = #line) throws -> FredUndoToastView {
+        let toast: FredUndoToastView = try requireView(toastID, file: file, line: line)
+        XCTAssertTrue(visible(toast), "the toast should be on screen", file: file, line: line)
+        XCTAssertGreaterThan(toast.frame.height, 0, file: file, line: line)
+        return toast
+    }
+
+    private func undoButton() throws -> NSButton { try requireView("fred.undo.toast.button") }
+
+    /// The toast ends where `pane` ended without it, `pane` stops where the toast starts, and Today is as it was.
+    private func assertToast(below pane: NSView, originally: NSRect, today: NSRect,
+                             file: StaticString = #filePath, line: UInt = #line) throws {
+        let toast = frameInSurface(try toastView(file: file, line: line))
+        XCTAssertEqual(toast.maxY, originally.maxY, accuracy: 0.5, "at the bottom", file: file, line: line)
+        XCTAssertEqual(frameInSurface(pane).maxY, toast.minY, accuracy: 0.5,
+                       "the pane is shortened by the toast's height", file: file, line: line)
+        XCTAssertGreaterThanOrEqual(toast.minX, originally.minX - 0.5, file: file, line: line)
+        XCTAssertLessThanOrEqual(toast.maxX, originally.maxX + 0.5, "left pane area only", file: file, line: line)
+        let todayPane: NSView = try requireView("fred.today.pane", file: file, line: line)
+        XCTAssertEqual(frameInSurface(todayPane), today, "Today keeps its height", file: file, line: line)
+    }
+
+    private func fireToastExpiry() {
+        now = now.addingTimeInterval(5)
+        fakeScheduler.activeAfter.filter { $0.interval == 5 }.forEach(fakeScheduler.fire)
+        settle()
+    }
+
+    func testArchivingShowsAnUndoToastAtTheBottomOfTheInboxUntilTheStoreEndsIt() throws {
+        let log = RequestLog(); let store = archiveStore(log)
+        makeView(mailbox: try numberedInbox(20), archive: store)
+        XCTAssertFalse(isShown(toastID), "nothing archived yet")
+        let pane: NSView = try requireView("fred.inbox.pane")
+        let original = frameInSurface(pane)
+        let today = frameInSurface(try requireView("fred.today.pane"))
+
+        _ = commit("m-1", store, log, subject: "Budget")
+        settle()
+
+        XCTAssertEqual(try shownText("fred.undo.toast.text"), "Archived \"Budget\" ·")
+        XCTAssertEqual(try undoButton().title, "Undo")
+        XCTAssertTrue(visible(try undoButton()))
+        XCTAssertTrue(try toastView().superview === sut)
+        try assertToast(below: pane, originally: original, today: today)
+
+        _ = commit("m-2", store, log, subject: "Lunch")
+        settle()
+        XCTAssertEqual(try shownText("fred.undo.toast.text"), "Archived \"Lunch\" ·", "the newer archive replaces it")
+        XCTAssertEqual(count(identifier: toastID, in: sut), 1)
+
+        fireToastExpiry()
+        XCTAssertFalse(isShown(toastID))
+        XCTAssertEqual(frameInSurface(pane), original, "the pane gets its height back")
+    }
+
+    func testTheUndoToastShortensEveryLeftPaneAndSurvivesARefreshAndTabChanges() throws {
+        let log = RequestLog(); let store = archiveStore(log)
+        makeView(archive: store)
+        sut.model = FredSurfaceModel(
+            mailbox: try numberedInbox(3),
+            sources: try decode([FredSourceStatus].self, json: #"[{"source":"mail","state":"live","has_data":true}]"#))
+        sut.layoutSubtreeIfNeeded()
+        let originals = leftPanes.map(frameInSurface)
+        XCTAssertEqual(originals.count, 4, "precondition: needs, inbox, calendar, slack")
+        let today = frameInSurface(try requireView("fred.today.pane"))
+
+        _ = commit("m-1", store, log)
+        settle()
+        let first = try toastView()
+        for (pane, original) in zip(leftPanes, originals) {
+            try assertToast(below: pane, originally: original, today: today)
+        }
+
+        sut.refreshClock()
+        sut.selectTab(.mail)
+        sut.selectTab(.slack)
+        settle()
+        XCTAssertTrue(try toastView() === first)
+        XCTAssertEqual(count(identifier: toastID, in: sut), 1)
+        try assertToast(below: sut.slackTabView, originally: originals[3], today: today)
+    }
+
+    func testTheUndoToastIsShownOnlyByTheWindowThatArchived() throws {
+        let log = RequestLog(); let store = archiveStore(log)
+        let inbox = try numberedInbox(3)
+        let archiving = makeView(mailbox: inbox, archive: store)
+        let archivingWindow = window
+        let other = makeView(mailbox: inbox, archive: store)
+
+        _ = commit("m-1", store, log, windowId: archiving.archiveWindowId)
+        settle()
+        archiving.layoutSubtreeIfNeeded()
+
+        let shown = try XCTUnwrap(find(toastID, in: archiving))
+        XCTAssertFalse(shown.isHidden)
+        XCTAssertFalse(isShown(toastID), "the second window shows no toast")
+        XCTAssertTrue(sut === other)
+        withExtendedLifetime(archivingWindow) {}
+    }
+
+    func testAnArchiveNoticeTakesTheToastsPlaceOnlyInItsOwnWindow() throws {
+        let log = RequestLog(); let store = archiveStore(log)
+        makeView(mailbox: try numberedInbox(4), archive: store)
+        let elsewhere = commit("m-3", store, log, windowId: "another-window")
+        let older = commit("m-2", store, log)
+        _ = commit("m-0", store, log)
+
+        store.archiveOutcome(requestId: elsewhere, .server)
+        settle()
+        _ = try toastView()
+
+        store.archiveOutcome(requestId: older, .server)
+        settle()
+        XCTAssertNotNil(store.toast)
+        XCTAssertFalse(isShown(toastID), "the notice takes precedence")
+        _ = try shownNotice()
+
+        fireNoticeExpiry()
+        _ = try toastView()
+    }
+
+    func testClickingUndoUndoesTheNewestArchiveExactlyOnce() throws {
+        let log = RequestLog(); let store = archiveStore(log)
+        let verdict = human
+        makeView(mailbox: try numberedInbox(4), archive: store, undoPermit: { _, _ in verdict })
+        _ = commit("m-2", store, log)
+        let newest = commit("m-1", store, log)
+        settle()
+        let button = try undoButton()
+
+        button.performClick(nil)
+        settle()
+        XCTAssertEqual(log.undos, ["\(newest) m-1"])
+        XCTAssertFalse(isShown(toastID))
+
+        button.performClick(nil)
+        settle()
+        XCTAssertEqual(log.undos.count, 1)
+    }
+
+    func testARefusedGestureUndoesNothingAndLeavesTheToast() throws {
+        let log = RequestLog(); let store = archiveStore(log)
+        var asked: [NSEvent?] = []
+        makeView(mailbox: try numberedInbox(3), archive: store, undoPermit: { event, _ in
+            asked.append(event)
+            return .refused(reason: .appControl)
+        })
+        _ = commit("m-1", store, log)
+        settle()
+
+        let event = GestureFixtures.key(in: try XCTUnwrap(window))
+        sut.requestUndo(event)
+        XCTAssertEqual(asked.count, 1)
+        XCTAssertTrue(asked.first.flatMap { $0 } === event, "the gate judges the event that triggered the undo")
+
+        try undoButton().performClick(nil)
+        settle()
+        XCTAssertEqual(asked.count, 2, "the button goes through the same gate")
+        XCTAssertTrue(log.undos.isEmpty)
+        _ = try toastView()
+    }
+
+    func testWithoutAnInjectedGateOnlyAFreshUserEventUndoes() throws {
+        let log = RequestLog(); let store = archiveStore(log)
+        let view = makeView(mailbox: try numberedInbox(3), archive: store)
+        let gestureWindow = GestureFixtures.offscreenWindow(size: NSSize(width: 900, height: 420))
+        addTeardownBlock { @MainActor in gestureWindow.close() }
+        gestureWindow.contentView = view
+        _ = commit("m-1", store, log)
+        settle()
+
+        let stale = ProcessInfo.processInfo.systemUptime - 60
+        sut.requestUndo(GestureFixtures.key(in: gestureWindow, timestamp: stale))
+        settle()
+        XCTAssertTrue(log.undos.isEmpty)
+        _ = try toastView()
+
+        sut.requestUndo(GestureFixtures.key(in: gestureWindow))
+        settle()
+        XCTAssertEqual(log.undos.count, 1)
+    }
+
+    func testThereIsNoUndoToastWithoutAStore() throws {
+        makeView(mailbox: try numberedInbox(3))
+        XCTAssertFalse(isShown(toastID))
     }
 }
