@@ -98,7 +98,7 @@ async fn recv<S: AsyncRead + Unpin>(stream: &mut S) -> ServerMsg {
     serde_json::from_slice(&bytes).unwrap()
 }
 
-/// `Hello` claiming to be the Mac app; returns the Welcome's `operator_nonce`.
+/// `Hello` claiming to be the Mac app, then `Subscribe`; returns the Welcome's `operator_nonce`.
 async fn hello<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S) -> Option<String> {
     send(
         stream,
@@ -112,10 +112,25 @@ async fn hello<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S) -> Option<Stri
         },
     )
     .await;
-    match recv(stream).await {
+    let nonce = match recv(stream).await {
         ServerMsg::Welcome { operator_nonce, .. } => operator_nonce,
         other => panic!("expected Welcome, got {other:?}"),
-    }
+    };
+    // The daemon expects a Subscribe before anything else.
+    send(
+        stream,
+        &ClientMsg::Subscribe {
+            topics: Vec::new(),
+            renders_decisions: false,
+            renders_approvals: false,
+            capabilities: Vec::new(),
+            operator_nonce: None,
+            resume: Default::default(),
+            seq_epoch: None,
+        },
+    )
+    .await;
+    nonce
 }
 
 /// Send `msg`, then `Ping`; every `fred_archive_result` before the `Pong`.
@@ -169,6 +184,10 @@ fn assert_one_refusal(replies: &[Value], op: &str, reason: &str, outcome: &str, 
             "message_id": "AAMk-1",
         })]
     );
+    assert_one_audit(outcome, origin);
+}
+
+fn assert_one_audit(outcome: &str, origin: &str) {
     let lines = audit_lines();
     assert_eq!(lines.len(), 1, "{lines:?}");
     assert_eq!(lines[0]["action"], "refused", "{lines:?}");
@@ -177,7 +196,7 @@ fn assert_one_refusal(replies: &[Value], op: &str, reason: &str, outcome: &str, 
 }
 
 #[test]
-fn a_network_peer_is_told_not_operator_app_and_audited_once() {
+fn a_network_peer_is_sent_no_result_and_audited_once() {
     isolated(async {
         let d = daemon(FakePeerVerifier::always_app());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -197,10 +216,13 @@ fn a_network_peer_is_told_not_operator_app_and_audited_once() {
             .expect("tcp connect");
         hello(&mut tcp).await;
 
-        for (msg, op) in verbs(None) {
+        // `fred_archive_result` is withheld from network peers (see
+        // `peer::classify_server_msg`), the refusal included.
+        for (msg, _) in verbs(None) {
             let _ = std::fs::remove_file(activity_log());
             let replies = results(&mut tcp, &msg).await;
-            assert_one_refusal(&replies, op, "not_operator_app", "refused_network", "tcp");
+            assert!(replies.is_empty(), "{replies:?}");
+            assert_one_audit("refused_network", "tcp");
         }
     });
 }
