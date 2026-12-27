@@ -19,7 +19,7 @@ struct MotherJobGroup: Identifiable, Equatable {
 /// for both — a retried job showed another job's title.
 enum MotherJobGrouping {
     /// awaiting → running → queued → ready → failed → succeeded → cancelled → others.
-    static let stateOrder = ["awaiting", "running", "queued", "ready", "failed", "succeeded", "cancelled"]
+    static let stateOrder = ["awaiting", "running", "ready", "queued", "failed", "succeeded", "cancelled"]
 
     static func groups(from jobs: [MotherJob]) -> [MotherJobGroup] {
         var byState: [String: [MotherJob]] = [:]

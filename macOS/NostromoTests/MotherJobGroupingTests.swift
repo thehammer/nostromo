@@ -17,9 +17,9 @@ final class MotherJobGroupingTests: XCTestCase {
         // Same rank in the old code, no start times: they used to interleave.
         let jobs = [job("a", "ready"), job("b", "queued"), job("c", "ready"), job("d", "queued")]
         let groups = MotherJobGrouping.groups(from: jobs)
-        XCTAssertEqual(groups.map(\.state), ["queued", "ready"])
-        XCTAssertEqual(Set(groups[0].jobs.map(\.id)), ["b", "d"])
-        XCTAssertEqual(Set(groups[1].jobs.map(\.id)), ["a", "c"])
+        XCTAssertEqual(groups.map(\.state), ["ready", "queued"])
+        XCTAssertEqual(Set(groups[0].jobs.map(\.id)), ["a", "c"])
+        XCTAssertEqual(Set(groups[1].jobs.map(\.id)), ["b", "d"])
     }
 
     func testSucceededAndCancelledAreSeparateSections() {
@@ -31,7 +31,7 @@ final class MotherJobGroupingTests: XCTestCase {
         let jobs = ["cancelled", "failed", "weird", "ready", "awaiting", "running", "queued", "succeeded"]
             .enumerated().map { job("j\($0.offset)", $0.element) }
         XCTAssertEqual(MotherJobGrouping.groups(from: jobs).map(\.state),
-                       ["awaiting", "running", "queued", "ready", "failed", "succeeded", "cancelled", "weird"])
+                       ["awaiting", "running", "ready", "queued", "failed", "succeeded", "cancelled", "weird"])
     }
 
     func testNewestFirstWithAStableTiebreak() {
