@@ -19,7 +19,7 @@ use crate::data::{
 };
 
 /// An unread read must begin this long after a confirmation to reflect it.
-const RECONCILE_AFTER: Duration = Duration::from_secs(2);
+pub(crate) const RECONCILE_AFTER: Duration = Duration::from_secs(2);
 /// How long a final entry keeps hiding its ids.
 const FORGET_AFTER: Duration = Duration::from_secs(30 * 60);
 
@@ -109,6 +109,8 @@ struct Inner {
     entries: Vec<ArchiveEntry>,
     /// Oldest first: the latest reading, plus the latest before each commit.
     readings: Vec<Reading>,
+    /// Items of the latest raw snapshot, hidden rows included.
+    raw_items: Vec<MailboxItem>,
 }
 
 impl Inner {
@@ -212,6 +214,7 @@ impl Inner {
 pub struct ArchiveOverlay {
     inner: Arc<Mutex<Inner>>,
     changes: Arc<watch::Sender<u64>>,
+    rereads: Arc<watch::Sender<u64>>,
 }
 
 impl fmt::Debug for ArchiveOverlay {
@@ -234,6 +237,7 @@ impl ArchiveOverlay {
         Self {
             inner: Arc::default(),
             changes: Arc::new(watch::channel(0).0),
+            rereads: Arc::new(watch::channel(0).0),
         }
     }
 
@@ -246,6 +250,18 @@ impl ArchiveOverlay {
     /// Changes whenever an entry changes (not on `apply`).
     pub fn subscribe(&self) -> watch::Receiver<u64> {
         self.changes.subscribe()
+    }
+
+    /// Changes whenever a move is confirmed (or ends), so the unread count
+    /// should be read again.
+    pub fn subscribe_rereads(&self) -> watch::Receiver<u64> {
+        self.rereads.subscribe()
+    }
+
+    /// Items of the latest raw snapshot given to [`apply`](Self::apply),
+    /// including rows the overlay hides.
+    pub fn raw_items(&self) -> Vec<MailboxItem> {
+        self.lock().raw_items.clone()
     }
 
     pub fn entry(&self, original_id: &str) -> Option<ArchiveEntry> {
@@ -296,7 +312,7 @@ impl ArchiveOverlay {
 
     /// `Pending` -> `Archived`, confirmed at `at`.
     pub fn archived(&self, original_id: &str, archive_id: &str, at: Instant) -> bool {
-        self.update(original_id, |e| {
+        self.confirm(original_id, |e| {
             (e.state == EntryState::Pending).then(|| {
                 e.state = EntryState::Archived;
                 e.archive_id = Some(archive_id.to_owned());
@@ -339,7 +355,7 @@ impl ArchiveOverlay {
 
     /// `MovingBack` -> `Restored` under `inbox_id`, confirmed at `at`.
     pub fn restored(&self, original_id: &str, inbox_id: &str, at: Instant) -> bool {
-        self.update(original_id, |e| {
+        self.confirm(original_id, |e| {
             (e.state == EntryState::MovingBack).then(|| {
                 e.state = EntryState::Restored;
                 e.inbox_id = Some(inbox_id.to_owned());
@@ -350,7 +366,7 @@ impl ArchiveOverlay {
 
     /// The move back failed: `MovingBack` -> `Archived`, confirmed at `at`.
     pub fn move_back_failed(&self, original_id: &str, at: Instant) -> bool {
-        self.update(original_id, |e| {
+        self.confirm(original_id, |e| {
             (e.state == EntryState::MovingBack).then(|| {
                 e.state = EntryState::Archived;
                 e.confirmed_at = Some(at);
@@ -360,7 +376,7 @@ impl ArchiveOverlay {
 
     /// The message no longer exists: `Gone`, confirmed at `at`.
     pub fn gone(&self, original_id: &str, at: Instant) -> bool {
-        self.update(original_id, |e| {
+        self.confirm(original_id, |e| {
             (e.state != EntryState::Gone).then(|| {
                 // An archived message has already left the count's Inbox.
                 if e.state != EntryState::Archived {
@@ -380,6 +396,7 @@ impl ArchiveOverlay {
     pub fn apply(&self, raw: &MailboxSnapshot, read_start: Instant) -> MailboxSnapshot {
         let mut inner = self.lock();
         inner.entries.retain(|e| !e.expired(read_start));
+        inner.raw_items.clone_from(&raw.items);
         let mut shown = raw.clone();
         // Without a successful fetch there is no count and there are no rows.
         let has_data = raw.updated_at.is_some();
@@ -418,6 +435,19 @@ impl ArchiveOverlay {
             };
         }
         shown
+    }
+
+    /// [`update`](Self::update), then ask for a fresh unread count.
+    fn confirm(
+        &self,
+        original_id: &str,
+        change: impl FnOnce(&mut ArchiveEntry) -> Option<()>,
+    ) -> bool {
+        let changed = self.update(original_id, change);
+        if changed {
+            self.rereads.send_modify(|v| *v = v.wrapping_add(1));
+        }
+        changed
     }
 
     /// Run `change` on the entry; `None` means the transition is not allowed.
