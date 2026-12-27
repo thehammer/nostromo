@@ -2942,6 +2942,15 @@ pub enum ClientMsg {
         request_id: String,
         text: String,
     },
+    /// Start the sign-in that grants permission to archive mail, or turn
+    /// archive off. There is no dedicated reply: the outcome is the next
+    /// `FredState` (`mailbox.archive`), and a refusal is `ServerMsg::Error`.
+    FredArchiveConsent {
+        action: crate::data::fred_write_consent::FredArchiveConsentAction,
+        /// As on `slack_conversation_request`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operator_nonce: Option<String>,
+    },
 
     // ── Slack (the operator app's alone; see `docs/fred-slack.md`) ───────────
     /// Read a conversation (or a thread). Answered with `ServerMsg::SlackConversation`,
@@ -4513,9 +4522,13 @@ pub struct TerminalClosedInfo {
 
 // ── daemon → client messages ──────────────────────────────────────────────────
 
+// Why `large_enum_variant` is allowed: `FredState` carries whole snapshots
+// inline; boxing them would only add indirection at every place that builds or
+// matches the frame.
 /// Messages sent from the daemon to a TUI client.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum ServerMsg {
     Welcome {
         protocol_version: u32,
@@ -6756,6 +6769,34 @@ mod tests {
                     "message_id": "m1",
                 });
                 expected[time_key] = serde_json::json!(1_700_000_000_123i64);
+                // Omitted, not null, when there is no nonce.
+                if let Some(n) = &nonce {
+                    expected["operator_nonce"] = serde_json::json!(n);
+                }
+                assert_eq!(serde_json::to_value(&msg).unwrap(), expected);
+                let back: ClientMsg = serde_json::from_value(expected.clone()).unwrap();
+                assert_eq!(serde_json::to_value(back).unwrap(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn fred_archive_consent_round_trips_with_its_wire_names() {
+        use crate::data::fred_write_consent::FredArchiveConsentAction;
+
+        for nonce in [None, Some("ab12".to_string())] {
+            for (action, wire) in [
+                (FredArchiveConsentAction::Enable, "enable"),
+                (FredArchiveConsentAction::TurnOff, "turn_off"),
+            ] {
+                let msg = ClientMsg::FredArchiveConsent {
+                    action,
+                    operator_nonce: nonce.clone(),
+                };
+                let mut expected = serde_json::json!({
+                    "type": "fred_archive_consent",
+                    "action": wire,
+                });
                 // Omitted, not null, when there is no nonce.
                 if let Some(n) = &nonce {
                     expected["operator_nonce"] = serde_json::json!(n);

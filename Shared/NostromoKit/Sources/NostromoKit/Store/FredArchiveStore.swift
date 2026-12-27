@@ -16,10 +16,13 @@ import Foundation
 public struct FredArchiveMessage: Equatable {
     public let id: String
     public let subject: String
+    /// The message's web link, kept so a later notice can open it after its row is gone.
+    public let webLink: String?
 
-    public init(id: String, subject: String) {
+    public init(id: String, subject: String, webLink: String? = nil) {
         self.id = id
         self.subject = subject
+        self.webLink = webLink
     }
 }
 
@@ -27,7 +30,7 @@ public enum FredArchiveOrigin {
     case swipe, menu, keyboard, detail, accessibility
 }
 
-public enum FredArchiveAvailability {
+public enum FredArchiveStoreAvailability {
     case ready, needsConsent, disconnected
 }
 
@@ -61,10 +64,15 @@ public struct FredArchiveNotice: Equatable {
     public let messageId: String
     public let text: String
     public let action: FredArchiveNoticeAction?
+    /// The archived message's web link (unvalidated), for `.openInOutlook`.
+    public internal(set) var webLink: String? = nil
 }
 
 public enum FredArchiveWording {
     public static let undoButton = "Undo"
+    public static let grantPermissionButton = "Grant permission…"
+    public static let signInButton = "Sign in again…"
+    public static let openInOutlookButton = "Open in Outlook"
     public static let permission = "Archive needs permission to change your mailbox. Grant permission…"
     public static let gone = "This message was already moved or deleted in another app."
     public static let throttled = "Outlook is busy. Try again in a minute."
@@ -107,6 +115,7 @@ public final class FredArchiveStore: ObservableObject {
     private struct Record {
         let requestId: String
         let windowId: String
+        let webLink: String?
         var answered = false
         var movingBack = false
     }
@@ -117,7 +126,7 @@ public final class FredArchiveStore: ObservableObject {
         let deadline: Date
     }
 
-    public private(set) var availability: FredArchiveAvailability = .disconnected
+    public private(set) var availability: FredArchiveStoreAvailability = .disconnected
     public var onAnnouncement: ((_ text: String, _ windowId: String) -> Void)?
     /// An unanswered archive was lost to a disconnect: put its row back.
     public var onLost: ((_ messageId: String) -> Void)?
@@ -164,7 +173,7 @@ public final class FredArchiveStore: ObservableObject {
 
     // MARK: Actions
 
-    public func setAvailability(_ new: FredArchiveAvailability) {
+    public func setAvailability(_ new: FredArchiveStoreAvailability) {
         guard new != availability else { return }
         objectWillChange.send()
         availability = new
@@ -185,7 +194,7 @@ public final class FredArchiveStore: ObservableObject {
         let now = clock()
         guard sendArchive(requestId, message.id, origin, now) else { return .notSent }
 
-        records[message.id] = Record(requestId: requestId, windowId: windowId)
+        records[message.id] = Record(requestId: requestId, windowId: windowId, webLink: message.webLink)
         clearNotices()
         endToast()
         undoable = Undoable(messageId: message.id, deadline: now.addingTimeInterval(Self.undoWindow))
@@ -252,7 +261,8 @@ public final class FredArchiveStore: ObservableObject {
         case .gaveUp:
             records[messageId]?.movingBack = false
             show(FredArchiveNotice(windowId: record.windowId, messageId: messageId,
-                                   text: FredArchiveWording.undoGaveUp, action: .openInOutlook))
+                                   text: FredArchiveWording.undoGaveUp, action: .openInOutlook,
+                                   webLink: record.webLink))
         }
     }
 

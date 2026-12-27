@@ -30,7 +30,7 @@ pub use crate::data::graph_client::DeviceFlowPrompt;
 
 use crate::{
     config::Config,
-    data::{dirty_file, work::model::SourceState},
+    data::{dirty_file, fred_write_consent::FredArchiveConsentState, work::model::SourceState},
 };
 
 // ── Snapshot types ──────────────────────────────────────────────────────────
@@ -99,6 +99,11 @@ pub struct MailboxSnapshot {
     /// Per-account health (multi-account mode only).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub accounts: Vec<AccountStatus>,
+    /// Where the permission to archive mail stands. Mail sources never set
+    /// this: the Fred broadcaster in `nostromd` fills it when it builds the
+    /// frame, so an absent value means the daemon predates archive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive: Option<FredArchiveConsentState>,
 }
 
 impl MailboxSnapshot {
@@ -288,5 +293,47 @@ mod tests {
         .unwrap();
         assert_eq!(p.kind, "device_code");
         assert!(p.account.is_none() && p.provider.is_none());
+    }
+
+    #[test]
+    fn snapshot_without_archive_state_serialises_without_an_archive_key() {
+        let json = serde_json::to_value(MailboxSnapshot::default()).unwrap();
+        assert!(json.get("archive").is_none(), "{json}");
+    }
+
+    #[test]
+    fn snapshot_json_without_an_archive_key_decodes_to_no_archive_state() {
+        let snap: MailboxSnapshot =
+            serde_json::from_str(r#"{"unread_count":0,"items":[],"stale":false}"#).unwrap();
+        assert!(snap.archive.is_none());
+    }
+
+    #[test]
+    fn snapshot_archive_consent_state_round_trips() {
+        use crate::data::fred_write_consent::{FredArchiveConsentState, FredArchiveConsentStatus};
+
+        let prompt: DeviceFlowPrompt = serde_json::from_str(
+            r#"{"verification_uri":"https://x","user_code":"A","expires_at":"2026-10-10T16:00:00Z"}"#,
+        )
+        .unwrap();
+        let snap = MailboxSnapshot {
+            archive: Some(FredArchiveConsentState {
+                status: FredArchiveConsentStatus::NeedsConsent,
+                prompt: Some(prompt),
+                message: Some("Please sign in.".into()),
+            }),
+            ..Default::default()
+        };
+
+        let json = serde_json::to_string(&snap).unwrap();
+        let back: MailboxSnapshot = serde_json::from_str(&json).unwrap();
+
+        let archive = back.archive.expect("archive state survives the round trip");
+        assert_eq!(archive.status, FredArchiveConsentStatus::NeedsConsent);
+        assert_eq!(archive.message.as_deref(), Some("Please sign in."));
+        let prompt = archive.prompt.expect("sign-in prompt survives");
+        assert_eq!(prompt.verification_uri, "https://x");
+        assert_eq!(prompt.user_code, "A");
+        assert_eq!(prompt.expires_at.to_rfc3339(), "2026-10-10T16:00:00+00:00");
     }
 }
