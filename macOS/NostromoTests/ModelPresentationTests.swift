@@ -870,14 +870,32 @@ final class ModelPresentationTests: XCTestCase {
             XCTAssertEqual(rows.map(\.value), ["default", "low", "medium", "high", "xhigh", "max"])
             XCTAssertEqual(rows.map(\.isEnabled), [true, true, false, false, true, false])
             XCTAssertEqual(try XCTUnwrap(rows.first { $0.value == "medium" }).tooltip,
-                           "Sonnet doesn't support medium effort")
+                           "Sonnet 5.6 doesn't support medium effort")
         }
     }
 
     func testANewerVersionWithNoEffortSupportDisablesEveryLevel() {
         let rows = effortRows(running("claude-sonnet-5-6"), newerCatalog(sonnetEfforts: []))
         XCTAssertEqual(rows.map(\.isEnabled), [true, false, false, false, false, false])
-        XCTAssertEqual(rows.last?.tooltip, "Sonnet doesn't support effort levels")
+        XCTAssertEqual(rows.last?.tooltip, "Sonnet 5.6 doesn't support effort levels")
+    }
+
+    func testALevelOnlyANewerVersionOffersIsListedAfterTheStandardOnesAndEnabledOnThatVersion() throws {
+        let c = newerCatalog(sonnetEfforts: Self.allLevels + ["ultra"])
+        let rows = effortRows(running("claude-sonnet-5-6"), c)
+        XCTAssertEqual(rows.map(\.value), ["default"] + Self.allLevels + ["ultra"])
+        let ultra = try XCTUnwrap(rows.first { $0.value == "ultra" })
+        XCTAssertTrue(ultra.isEnabled)
+        XCTAssertNil(ultra.tooltip)
+    }
+
+    func testALevelOnlyANewerVersionOffersIsDisabledOnAFamilyDefaultThatLacksIt() throws {
+        let c = newerCatalog(sonnetEfforts: Self.allLevels + ["ultra"])
+        let rows = effortRows(running("claude-sonnet-5-5"), c)
+        XCTAssertEqual(rows.map(\.value), ["default"] + Self.allLevels + ["ultra"])
+        let ultra = try XCTUnwrap(rows.first { $0.value == "ultra" })
+        XCTAssertFalse(ultra.isEnabled)
+        XCTAssertEqual(ultra.tooltip, "Sonnet doesn't support ultra effort")
     }
 
     func testAPendingMoveBetweenVersionsOfAFamilyNamesBothVersions() {
