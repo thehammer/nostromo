@@ -34,6 +34,8 @@ final class WatchLink: NSObject, ObservableObject, WatchCompanionLink, WCSession
     private let session: WCSession?
     /// The pairing code on its way by `transferUserInfo`, cancelled at its expiry.
     private var pendingTransfer: WCSessionUserInfoTransfer?
+    /// Bumped by `clearSnapshot()`, so a relay already in flight can't write the old snapshot back.
+    @MainActor private var snapshotGeneration = 0
 
     init(primary: @escaping @MainActor () -> Primary?) {
         self.primary = primary
@@ -77,7 +79,9 @@ final class WatchLink: NSObject, ObservableObject, WatchCompanionLink, WCSession
     }
 
     /// Forgets the snapshot WatchConnectivity is holding for the watch.
+    @MainActor
     func clearSnapshot() {
+        snapshotGeneration += 1
         try? session?.updateApplicationContext([:])
     }
 
@@ -122,10 +126,12 @@ final class WatchLink: NSObject, ObservableObject, WatchCompanionLink, WCSession
 
     @MainActor
     private func relay(_ message: [String: Any], to target: Primary) async -> [String: Any] {
+        let generation = snapshotGeneration
         let reply = await WatchRelay.forward(
             message: message, server: target.server, pin: target.pin,
             transport: TvURLSessionTransport(timeout: WatchRelay.forwardTimeout(message: message)))
-        if let context = WatchRelay.contextUpdate(message: message, reply: reply) {
+        if generation == snapshotGeneration,
+           let context = WatchRelay.contextUpdate(message: message, reply: reply) {
             try? session?.updateApplicationContext(context)
         }
         return reply
