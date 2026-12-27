@@ -32,6 +32,7 @@ use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
 
 use crate::data::google_client::encode_segment;
+use crate::env_access::policy::InstanceFacts;
 
 const GRAPH_BASE: &str = "https://graph.microsoft.com/v1.0";
 const LOGIN_BASE: &str = "https://login.microsoftonline.com";
@@ -360,6 +361,23 @@ impl MoveError {
             code @ 500..=599 => Self::Server { status: code },
             code => Self::Rejected { status: code },
         }
+    }
+}
+
+/// Whether this process may move mail at `graph_base`. A QA daemon may only
+/// move mail on a loopback fake; a base that does not parse is refused.
+fn may_move_mail(qa_flag: bool, graph_base: &str) -> bool {
+    if !qa_flag {
+        return true;
+    }
+    let Ok(base) = url::Url::parse(graph_base) else {
+        return false;
+    };
+    match base.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain(name)) => name == "localhost",
+        None => false,
     }
 }
 
@@ -833,6 +851,9 @@ impl GraphClient {
     /// [`MoveError::DestinationMissing`], so the caller puts the row back
     /// rather than claim the message was deleted. The real behaviour is a
     /// manual check, never an automated one.
+    ///
+    /// A QA daemon (`NOSTROMO_QA_DAEMON=1`) gets [`MoveError::Forbidden`],
+    /// with nothing sent, unless Graph is a loopback fake.
     pub async fn move_message(
         &self,
         token: &WriteToken,
@@ -840,6 +861,25 @@ impl GraphClient {
         destination: MoveDestination,
         limit: std::time::Duration,
     ) -> Result<MovedMessage, MoveError> {
+        // The flag alone, not `is_qa_instance`: a badly isolated QA daemon
+        // must be refused too.
+        let qa_flag = InstanceFacts::from_process().qa_flag;
+        self.move_message_as(qa_flag, token, message_id, destination, limit)
+            .await
+    }
+
+    /// [`move_message`](Self::move_message) with the QA flag passed in.
+    async fn move_message_as(
+        &self,
+        qa_flag: bool,
+        token: &WriteToken,
+        message_id: &str,
+        destination: MoveDestination,
+        limit: std::time::Duration,
+    ) -> Result<MovedMessage, MoveError> {
+        if !may_move_mail(qa_flag, &self.opts.graph_base) {
+            return Err(MoveError::Forbidden);
+        }
         if !is_message_id(message_id) {
             return Err(MoveError::InvalidId);
         }
@@ -1742,5 +1782,98 @@ mod tests {
         ] {
             assert_rejected(graph_write_violations(&source), why);
         }
+    }
+
+    // ── QA daemon write guard ────────────────────────────────────────────────
+    // The production URL goes to the pure function only, never to a client.
+
+    use super::{may_move_mail, GraphClient, GraphOptions, MoveDestination, MoveError, WriteToken};
+
+    #[test]
+    fn a_qa_daemon_may_not_move_mail_unless_the_graph_host_is_loopback() {
+        for base in [
+            "https://graph.microsoft.com/v1.0",
+            "http://192.0.2.1",
+            "http://0.0.0.0",
+            "http://[2001:db8::1]",
+            "http://127.0.0.1.example.com",
+            "http://localhost.example.com",
+            "http://127.0.0.1@example.com",
+            "http://localhost:80@example.com/v1.0",
+            "http://example.com/127.0.0.1",
+            "http://example.com?host=localhost",
+        ] {
+            assert!(!may_move_mail(true, base), "allowed {base}");
+        }
+    }
+
+    #[test]
+    fn a_qa_daemon_may_not_move_mail_when_the_graph_base_does_not_parse() {
+        for base in [
+            "",
+            "not a url",
+            "127.0.0.1",
+            "localhost:8080",
+            "http://",
+            "http://[::1",
+        ] {
+            assert!(!may_move_mail(true, base), "allowed {base:?}");
+        }
+    }
+
+    #[test]
+    fn a_qa_daemon_may_move_mail_on_a_loopback_graph() {
+        for base in [
+            "http://127.0.0.1",
+            "http://127.0.0.1:4321/v1.0",
+            "http://127.255.255.254",
+            "http://[::1]",
+            "http://[::1]:4321/v1.0",
+            "http://localhost",
+            "http://localhost:4321/v1.0",
+            "http://user@127.0.0.1",
+        ] {
+            assert!(may_move_mail(true, base), "refused {base}");
+        }
+    }
+
+    #[test]
+    fn without_the_qa_flag_mail_may_be_moved_on_the_production_graph() {
+        assert!(may_move_mail(false, "https://graph.microsoft.com/v1.0"));
+    }
+
+    #[tokio::test]
+    async fn a_qa_daemon_refuses_a_move_to_a_remote_graph_without_sending_it() {
+        // Reserved (TEST-NET-1): if the guard is broken nothing real is
+        // reached, and the answer is `Unreachable` instead of `Forbidden`.
+        const REMOTE: &str = "http://192.0.2.1";
+        let dir = tempfile::TempDir::new().unwrap();
+        let client = GraphClient::with_options(
+            "test-client".into(),
+            "common".into(),
+            dir.path().join("graph-token.json"),
+            GraphOptions {
+                graph_base: REMOTE.to_owned(),
+                login_base: REMOTE.to_owned(),
+                use_m365_cli: false,
+                ..GraphOptions::default()
+            },
+        )
+        .await
+        .expect("graph client builds");
+        let token = WriteToken::from_grant("write-access-token".into(), "Mail.ReadWrite")
+            .expect("a Mail.ReadWrite grant makes a write token");
+
+        let moved = client
+            .move_message_as(
+                true,
+                &token,
+                "message-id",
+                MoveDestination::Archive,
+                std::time::Duration::from_millis(300),
+            )
+            .await;
+
+        assert_eq!(moved, Err(MoveError::Forbidden));
     }
 }
