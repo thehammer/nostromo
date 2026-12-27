@@ -1449,7 +1449,8 @@ pull requests). A static type-reference map cannot select Mac tests safely (the 
 hub-connected), but a dynamic per-class coverage map can: record nightly on `main` which source files
 each test class executes, and on a pull request select the classes whose files changed. This section
 describes the **advisory** phase only: three workflows that record the map, report what selection
-*would* have run on every pull request, and measure what it would have missed. They change no gate,
+*would* have run on every pull request, and measure what it would have missed, and a fourth that
+raises an issue when the map goes missing. They change no gate,
 no required check and no job of `ci.yml`; every pull request still runs every shard.
 
 | Workflow | When | Runner | What it does |
@@ -1457,6 +1458,7 @@ no required check and no job of `ci.yml`; every pull request still runs every sh
 | `Test class map (nightly)` (`test-class-map-nightly.yml`) | 08:17 UTC daily, or dispatch; `main` only | macos-26 x3, then ubuntu-24.04 | records the map, publishes the `mac-test-class-map` artifact (30 days) |
 | `Test selection (advisory)` (`test-selection-advisory.yml`) | every pull request to `main` | ubuntu-24.04 | writes the one-line report and uploads the advice (`test-selection-advice`, 30 days) |
 | `Test selection outcomes` (`test-selection-outcomes.yml`) | 12:41 UTC daily, or dispatch; `main` only | ubuntu-24.04 | joins advice with Mac shard results, keeps the ledger (`test-selection-ledger`, 90 days) |
+| `Test class map watchdog` (`test-class-map-watchdog.yml`) | 20:43 UTC daily, or dispatch; `main` only | ubuntu-24.04 | keeps the issue "Test class map missing or stale" open while the nightly is disabled or its newest map is over 72 hours old or gone |
 
 ### The map
 
@@ -1469,8 +1471,17 @@ forwards to the test process without the prefix). `MAC_TEST_EXTRA_FLAGS` is empt
 
 `CoverageRecorder` (`macOS/NostromoTests/CoverageRecorder.swift`), installed by the bundle's principal
 class only when the variable is set, resets the LLVM profile counters when a test class's suite starts
-and writes `<dir>/<Class>.profraw` when it finishes. The three profile-runtime functions
-(`__llvm_profile_reset_counters`, `__llvm_profile_set_filename`, `__llvm_profile_write_file`) are
+and saves `<dir>/<Class>.profraw` when it finishes. How it saves depends on the runtime's mode:
+
+- **continuous** (what Xcode gives: it sets `LLVM_PROFILE_FILE` to `…-%p%c.profraw`, and `%c` turns this
+  mode on). The counters are memory-mapped onto a live file, so that file always holds the current
+  counts, and the recorder copies it. In this mode the runtime's write call saves nothing: it logs
+  `LLVM Profile Note: Profile data not written to file: already written.` and returns 0, and setting the
+  file name does nothing.
+- **buffered** (no `%c`). The recorder points the runtime at the class's file and asks it to write.
+
+The five profile-runtime functions (`__llvm_profile_reset_counters`, `__llvm_profile_set_filename`,
+`__llvm_profile_write_file`, `__llvm_profile_is_continuous_mode_enabled`, `__llvm_profile_get_filename`) are
 hidden-visibility symbols in compiler-rt: once linked they are local to the image, so `dlsym` cannot find
 them. `CoverageRecorderProfileRuntime.swift` binds them at link time (`@_silgen_name`), and the whole
 file is inside `#if NOSTROMO_COVERAGE_RECORDER`. That compilation condition is on only when the build
@@ -1478,11 +1489,15 @@ passes `NOSTROMO_COVERAGE_RECORDER_CONDITION=NOSTROMO_COVERAGE_RECORDER` (the No
 into `SWIFT_ACTIVE_COMPILATION_CONDITIONS`; no other target does), which only the nightly does, beside
 `-enableCodeCoverage YES`: an uninstrumented build that referenced the symbols would not link. So there
 are two switches: the compilation condition (is the binding compiled in) and the environment variable
-(is the recorder installed). It prints `coverage-recorder: active dir=<dir>` once; with the variable set
+(is the recorder installed). It prints
+`coverage-recorder: active dir=<dir> mode=continuous|buffered profile_file=<path or none>` once, then one
+`coverage-recorder: wrote class=<C> result=0 bytes=<n>` per class. A class whose profile could not be saved
+gets `coverage-recorder: ERROR class=<C> write_result=<code or copy_failed> file_exists=<b> …` instead, also
+appended to `<dir>/RECORDER-ERROR` (counts, paths and flags only, never file contents). With the variable set
 in a build without the condition it prints `coverage-recorder: ERROR profile runtime not compiled in
 (NOSTROMO_COVERAGE_RECORDER unset)` and writes `<dir>/RECORDER-ERROR`. The shard fails unless the log
-has the active line, at least one per-class profile exists (`_tail.profraw` does not count) and there is
-no error marker. Granularity is the class, never finer; bundle setup is attributed
+has the active line and no `Profile data not written to file` note, at least one per-class profile exists
+(`_tail.profraw` does not count) and there is no error marker. Granularity is the class, never finer; bundle setup is attributed
 to no class.
 
 `scripts/test_selection_map.py shard` turns each profile into the repo files that class covered
@@ -1516,19 +1531,18 @@ class map (nightly)`, "Disable workflow"); `gh workflow enable` turns it back on
 newest map ages: the advisory reports `run all: map stale (<h>h)` after 48 hours and `run all: no map`
 once the last map's artifact expires (30 days). Nothing else depends on it.
 
-**Status of the nightly.** `Test class map (nightly)` failed on all six nights 18-23 Dec with the tests green,
-`coverage-recorder: active` in the log and `the recorder wrote no per-class .profraw file`; it is currently
-**disabled** (`gh workflow disable`). The recorder now checks every class's `write()`: it logs
-`coverage-recorder: wrote class=<C> result=0 bytes=<n>` on success, and on a non-zero result or a missing
-file prints `coverage-recorder: ERROR class=<C> write_result=<r> file_exists=<b> dir_exists=<b>
-dir_writable=<b> LLVM_PROFILE_FILE_set=<b>` to stderr and appends it to `<dir>/RECORDER-ERROR`
-(counts and flags only, never file contents). The check step prints that marker's text, or the first
-`coverage-recorder:` log lines, in its failure message, so one manual dispatch shows which condition holds:
-the write returned an error, the file was not created, the directory is missing or unwritable, or Xcode's own
-`LLVM_PROFILE_FILE` is in play. The cause was not provable by reading (the profile-runtime binding is
-unchanged); `CoverageRecorderTests` now inject a runtime whose `write()` fails and one that writes nothing,
-and assert the error line and marker. **The operator re-enables the workflow after one successful manual
-dispatch** (`gh workflow run test-class-map-nightly.yml`, then `gh workflow enable`).
+**Status of the nightly.** `Test class map (nightly)` failed on all six nights it ran, 18-23 Dec 2026, with the
+tests green, `coverage-recorder: active` in the log and `the recorder wrote no per-class .profraw file`, so no
+map was ever published. The cause: the recorder only knew the buffered path, and Xcode runs the profile runtime
+in continuous mode, where that path saves nothing and reports success (the log had one `Profile data not written
+to file: already written` note per class). The recorder now handles both modes, and the check step fails on that
+note by name. The workflow has been **disabled** by hand since 23 Dec. To bring it back, enable it first: GitHub
+refuses to dispatch a disabled workflow.
+
+```
+gh workflow enable test-class-map-nightly.yml
+gh workflow run test-class-map-nightly.yml --ref main
+```
 
 ### Full width sweep (`NOSTROMO_FULL_SWEEP`)
 
@@ -1610,10 +1624,15 @@ or post-merge), flaky classes.
 
 ### Security model
 
-- No secrets: only `GITHUB_TOKEN`, read-only everywhere (`contents: read`; plus `actions: read` for the
-  advisory and outcomes; plus `pull-requests: read` for outcomes). No `pull_request_target`, no
-  `workflow_run`, no write permission of any kind. The advisory's token cannot comment on a pull
-  request.
+- No secrets: only `GITHUB_TOKEN`, read-only in the nightly, the advisory and outcomes (`contents: read`;
+  plus `actions: read` for the advisory and outcomes; plus `pull-requests: read` for outcomes). No
+  `pull_request_target`, no `workflow_run`, no write permission of any kind in those three. The advisory's
+  token cannot comment on a pull request.
+- The watchdog is a separate workflow because it needs one write permission. Its `check` job runs `main`'s
+  `test_selection.py map-health` with `actions: read` and `contents: read`; its `notify` and `recover` jobs hold
+  `issues: write` and nothing else, and run no repository code (no checkout, no action). `map-health` reads only
+  the API, never the artifact, and the text it passes to the issue is fixed words, integers and known workflow
+  states. `tests/ci_policy/test_test_class_map_watchdog.py` pins this.
 - The advisory runs the pull request's merge commit with a read-only token, exactly as `CI` does: the
   existing trust model for `pull_request`, nothing new for a fork.
 - Maps are accepted only from `test-class-map-nightly.yml` runs on `main` of this repository triggered
@@ -1626,7 +1645,8 @@ or post-merge), flaky classes.
 - Artifact and log downloads redirect to blob storage; the client drops the `Authorization` header on
   every redirect, so the token never leaves `api.github.com`.
 
-`tests/ci_policy/test_test_selection_workflows.py` pins these properties of the three workflow files.
+`tests/ci_policy/test_test_selection_workflows.py` pins these properties of the nightly, advisory and
+outcomes workflow files.
 
 ### Failure modes
 
@@ -1639,6 +1659,16 @@ or post-merge), flaky classes.
 - Nightly: a shard that loses its runner or times out leaves no map that night (the report shows the
   older map's age, then `stale`); an inactive or broken recorder fails its shard and publishes no map,
   never a partial one; test failures publish the map with `full_suite_passed: false` and a red run.
+- Nightly, a lost runner: hosted macOS jobs are often `cancelled` with no steps and the annotation `The job was
+  not acquired by Runner of type hosted even after multiple attempts` (3 of the first 6 nights), and the merge
+  needs all three shards. `CI rerun lost macOS runners` covers only `CI`, so rerun it by hand; the finished
+  shards' maps are kept for the merge: `gh run rerun <run-id> --failed`.
+- Watchdog: the issue "Test class map missing or stale" names the reason. `workflow not active (…)`: enable the
+  nightly, then dispatch it (above). `no live map artifact` or `map stale: run <id>, <h>h old`: open the latest
+  nightly runs, and rerun lost shards or fix what failed. `lookup error (HTTP <code>)`: the API call failed, look
+  again the next day. Scheduled runs open the issue or comment on the open one; any run that finds a fresh map
+  closes it. If the watchdog's own `check` job dies (a lost runner, a failed checkout) it opens no issue: that
+  run is just red.
 - Outcomes: a missing advice artifact, CI run or log leaves the row `pending`; an error on one row does
   not stop the others; failing to list the advisory runs or read the previous ledger fails only this
   scheduled workflow (and uploads no ledger, so the previous one stays the newest).
