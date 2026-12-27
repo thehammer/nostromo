@@ -4455,9 +4455,13 @@ pub struct TerminalClosedInfo {
 
 // ── daemon → client messages ──────────────────────────────────────────────────
 
+// Why `large_enum_variant` is allowed: `FredState` carries whole snapshots
+// inline; boxing them would only add indirection at every place that builds or
+// matches the frame.
 /// Messages sent from the daemon to a TUI client.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum ServerMsg {
     Welcome {
         protocol_version: u32,
