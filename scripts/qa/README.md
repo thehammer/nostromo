@@ -171,6 +171,19 @@ Leaving Sentry resets its markers. So:
 * Step ids: `a` reachable/daemon, `b` focus, `c` tabs, `d` legibility, `e` list → detail, `f` Send to agent
   sheet, `g` Fred, `h` sidebar badges.
 
+## No swiping, archiving or undoing
+
+QA scripts never swipe, archive or undo: they run against real mail. `tests/test_no_archive_steps.py`
+enforces it over every script and helper here (and checks that `bin/nostromo-app` has no archive, undo or
+swipe command). It has two exact exemptions, neither of which touches mail: ⌘Z inside the Send sheet (undoes
+the newline the smoke script typed), and the one line in `terminal-staging.sh` that presses Archive on a
+staged terminal command in the isolated QA instance.
+
+The scan reads source text, so a script that clicks by bare coordinates is not caught by it; the app's own
+gate on synthetic input is what stops that. Smoke coverage of archive and undo waits for fixture mode
+(`.claude/plans/qa-fixture-mode.md`, slices QF-2 and QF-5), which must add the exemption for its own
+fake-Graph scenarios when it lands.
+
 ## What is guaranteed read-only
 
 * All traffic goes through `lib/appctl.py`: only `ping`, `windows`, `tree`, `find`, `click`, `key`,
