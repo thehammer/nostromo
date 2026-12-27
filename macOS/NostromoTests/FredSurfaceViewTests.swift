@@ -1,6 +1,7 @@
 import XCTest
 import AppKit
 import Combine
+import NostromoKit
 
 // Behavioural spec for Fred's native surface (slice F0): an Inbox pane and a Today pane
 // rendered from `MailboxSnapshot` / `CalendarSnapshot`.
@@ -117,7 +118,8 @@ final class FredSurfaceViewTests: XCTestCase {
                           isConnected: Bool = true,
                           timeZone: TimeZone = FredSurfaceViewTests.chicago,
                           detail: FredDetailActions? = nil,
-                          onRetry: (() -> Void)? = nil) -> FredSurfaceView {
+                          onRetry: (() -> Void)? = nil,
+                          archive: FredArchiveStore? = nil) -> FredSurfaceView {
         let clock = self.clock
         let view = FredSurfaceView(
             model: FredSurfaceModel(mailbox: mailbox, calendar: calendar, isConnected: isConnected),
@@ -126,7 +128,8 @@ final class FredSurfaceViewTests: XCTestCase {
             timeZone: timeZone,
             scheduler: fakeScheduler.scheduler,
             detail: detail,
-            onRetry: onRetry)
+            onRetry: onRetry,
+            archive: archive)
         let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 420),
                          styleMask: [.titled], backing: .buffered, defer: false)
         w.isReleasedWhenClosed = false
@@ -2754,5 +2757,269 @@ final class FredSurfaceViewTests: XCTestCase {
         // 2026-03-08: 02:00 CST becomes 03:00 CDT. 07:30Z is 1:30 am CST, 09:30Z is 4:30 am CDT.
         let e = try listEvent("2026-03-08T07:30:00Z", "2026-03-08T09:30:00Z")
         XCTAssertEqual(FredPresentation.timeRange(e, in: Self.chicago), "1:30–4:30 am")
+    }
+}
+
+// MARK: - Archive failure notice
+//
+// The notice the shared `FredArchiveStore` holds for this surface's window: drawn under the message's Inbox
+// row when that row is on screen, otherwise along the bottom of the left pane area. The store is real; only
+// its timer and senders are stand-ins. The surface hears of store changes on the main queue, so every store
+// call is followed by `settle()`.
+
+@MainActor
+extension FredSurfaceViewTests {
+
+    private final class RequestLog { var ids: [String] = [] }
+
+    private var noticeID: String { "fred.archive.notice" }
+
+    private func archiveStore(_ log: RequestLog) -> FredArchiveStore {
+        let clock = self.clock
+        let timers = fakeScheduler.scheduler
+        let store = FredArchiveStore(
+            clock: { clock.now },
+            after: { interval, action in timers.after(interval) { MainActor.assumeIsolated { action() } } },
+            sendArchive: { requestId, _, _, _ in log.ids.append(requestId); return true },
+            sendUndo: { _, _ in true })
+        store.setAvailability(.ready)
+        return store
+    }
+
+    private func settle() {
+        flushMain()
+        sut.layoutSubtreeIfNeeded()
+    }
+
+    /// Archive `id` from `windowId` (this surface's unless given) and return the request id.
+    private func commit(_ id: String, _ store: FredArchiveStore, _ log: RequestLog,
+                        windowId: String? = nil) -> String {
+        XCTAssertEqual(store.commit(FredArchiveMessage(id: id, subject: "s"), origin: .swipe,
+                                    windowId: windowId ?? sut.archiveWindowId), .sent)
+        return log.ids.last ?? ""
+    }
+
+    private func failArchive(_ id: String, _ store: FredArchiveStore, _ log: RequestLog,
+                             _ outcome: FredArchiveOutcome = .network) {
+        store.archiveOutcome(requestId: commit(id, store, log), outcome)
+        settle()
+    }
+
+    /// `m-0`…`m-(n-1)`, all unread and newest first, so row i is `m-i`.
+    private func numberedInbox(_ n: Int) throws -> MailboxSnapshot {
+        try mailbox(items: (0..<n).map { Mail(from: "Sender \($0) <s@x.com>", subject: "subject \($0)",
+                                              ago: TimeInterval(60 * ($0 + 1))) })
+    }
+
+    private func frameInSurface(_ v: NSView) -> NSRect { v.convert(v.bounds, to: sut) }
+
+    private func shownNotice(file: StaticString = #filePath, line: UInt = #line) throws -> FredArchiveNoticeView {
+        let notice: FredArchiveNoticeView = try requireView(noticeID, file: file, line: line)
+        XCTAssertTrue(visible(notice), "the notice should be on screen", file: file, line: line)
+        XCTAssertGreaterThan(notice.frame.height, 0, file: file, line: line)
+        return notice
+    }
+
+    private func rowRect(_ row: Int) throws -> NSRect {
+        let table: NSTableView = try requireView("fred.inbox.table")
+        return table.convert(table.rect(ofRow: row), to: sut)
+    }
+
+    private func assertNotice(underRow row: Int, file: StaticString = #filePath, line: UInt = #line) throws {
+        let notice = frameInSurface(try shownNotice(file: file, line: line))
+        let rect = try rowRect(row)
+        XCTAssertEqual(notice.minY, rect.minY + 44, accuracy: 0.5, "directly under the row", file: file, line: line)
+        XCTAssertEqual(rect.height, 44 + notice.height, accuracy: 0.5, "the row makes room", file: file, line: line)
+    }
+
+    /// Along the bottom of the left pane area, covering no pane.
+    private func assertNotice(atBottomOf paneID: String, originally: NSRect,
+                              file: StaticString = #filePath, line: UInt = #line) throws {
+        let notice = frameInSurface(try shownNotice(file: file, line: line))
+        let pane: NSView = try requireView(paneID, file: file, line: line)
+        XCTAssertEqual(notice.maxY, originally.maxY, accuracy: 0.5, "at the bottom", file: file, line: line)
+        XCTAssertLessThanOrEqual(frameInSurface(pane).maxY, notice.minY + 0.5,
+                                 "the pane is shortened so the notice covers nothing", file: file, line: line)
+        XCTAssertGreaterThanOrEqual(notice.minX, originally.minX - 0.5, file: file, line: line)
+        XCTAssertLessThanOrEqual(notice.maxX, originally.maxX + 0.5, "left pane area only", file: file, line: line)
+        let today: NSView = try requireView("fred.today.pane", file: file, line: line)
+        XCTAssertEqual(frameInSurface(today).maxY, originally.maxY, accuracy: 0.5,
+                       "Today keeps its height", file: file, line: line)
+    }
+
+    private func count(identifier: String, in root: NSView) -> Int {
+        (root.accessibilityIdentifier() == identifier ? 1 : 0)
+            + root.subviews.reduce(0) { $0 + count(identifier: identifier, in: $1) }
+    }
+
+    private func fireNoticeExpiry() {
+        fakeScheduler.activeAfter.filter { $0.interval == 8 }.forEach(fakeScheduler.fire)
+        settle()
+    }
+
+    func testTheArchiveNoticeSitsDirectlyUnderItsInboxRowWithoutAddingARow() throws {
+        let log = RequestLog(); let store = archiveStore(log)
+        makeView(mailbox: try numberedInbox(4), archive: store)
+        failArchive("m-1", store, log)
+
+        try assertNotice(underRow: 1)
+        XCTAssertEqual(try rowCount("fred.inbox.table"), 4)
+        for row in [0, 2, 3] { XCTAssertEqual(try rowRect(row).height, 44, accuracy: 0.5, "row \(row)") }
+        let top = try rowRect(1).minY
+        for id in ["fred.row.sender", "fred.row.subject", "fred.row.time"] {
+            let label = try rowField("fred.inbox.table", 1, id)
+            XCTAssertLessThanOrEqual(frameInSurface(label).maxY, top + 44.5, "\(id) stays in the top 44 points")
+        }
+        XCTAssertEqual(try text("fred.archive.notice.text"), FredArchiveWording.network)
+        let action: NSButton = try requireView("fred.archive.notice.action")
+        XCTAssertTrue(action.isHidden)
+    }
+
+    func testTheArchiveNoticeLivesInAClippingContainerOnTheSurfaceOutsideThePanes() throws {
+        let log = RequestLog(); let store = archiveStore(log)
+        makeView(mailbox: try numberedInbox(3), archive: store)
+        failArchive("m-0", store, log)
+
+        var container: NSView = try shownNotice()
+        while let parent = container.superview, parent !== sut {
+            XCTAssertFalse(parent is NSTableView, "the notice is not inside a table")
+            container = parent
+        }
+        XCTAssertTrue(container.superview === sut)
+        for pane in ["fred.inbox.pane", "fred.today.pane", "fred.needs.pane", "fred.calendar.pane"] {
+            XCTAssertNotEqual(container.accessibilityIdentifier(), pane)
+        }
+        XCTAssertTrue(container.clipsToBounds || container.layer?.masksToBounds == true)
+    }
+
+    func testTheArchiveNoticeForAMessageNoLongerListedSitsAtTheBottomOfTheInboxPane() throws {
+        let log = RequestLog(); let store = archiveStore(log)
+        makeView(mailbox: try numberedInbox(20), archive: store)
+        let pane: NSView = try requireView("fred.inbox.pane")
+        let original = frameInSurface(pane)
+        failArchive("moved-elsewhere", store, log, .gone)
+
+        try assertNotice(atBottomOf: "fred.inbox.pane", originally: original)
+        XCTAssertEqual(try text("fred.archive.notice.text"), FredArchiveWording.gone)
+        XCTAssertEqual(try rowCount("fred.inbox.table"), 20)
+        for row in 0..<20 { XCTAssertEqual(try rowRect(row).height, 44, accuracy: 0.5, "row \(row)") }
+
+        fireNoticeExpiry()
+        XCTAssertFalse(isShown(noticeID))
+        XCTAssertEqual(frameInSurface(pane).maxY, original.maxY, accuracy: 0.5, "the pane gets its height back")
+    }
+
+    func testTheArchiveNoticeSitsAtTheBottomWhileAnotherTabHidesTheInboxAndMovesUnderTheRowOnMail() throws {
+        let log = RequestLog(); let store = archiveStore(log)
+        makeView(archive: store)
+        sut.model = FredSurfaceModel(
+            mailbox: try numberedInbox(3),
+            sources: try decode([FredSourceStatus].self, json: #"[{"source":"mail","state":"live","has_data":true}]"#))
+        sut.layoutSubtreeIfNeeded()
+        let pane: NSView = try requireView("fred.needs.pane")
+        let original = frameInSurface(pane)
+        failArchive("m-1", store, log)
+        try assertNotice(atBottomOf: "fred.needs.pane", originally: original)
+
+        sut.selectTab(.mail)
+        sut.layoutSubtreeIfNeeded()
+        try assertNotice(underRow: 1)
+        XCTAssertEqual(count(identifier: noticeID, in: sut), 1)
+    }
+
+    func testAnOlderArchivesNoticeSitsUnderItsRowWhileANewerToastIsLive() throws {
+        let log = RequestLog(); let store = archiveStore(log)
+        makeView(mailbox: try numberedInbox(4), archive: store)
+        let older = commit("m-2", store, log)
+        _ = commit("m-0", store, log)
+        store.archiveOutcome(requestId: older, .server)
+        settle()
+
+        XCTAssertNotNil(store.toast)
+        try assertNotice(underRow: 2)
+        XCTAssertEqual(try text("fred.archive.notice.text"), FredArchiveWording.server)
+    }
+
+    func testTheArchiveNoticeSurvivesARefreshAndGoesWhenTheStoreClearsIt() throws {
+        let log = RequestLog(); let store = archiveStore(log)
+        makeView(mailbox: try numberedInbox(4), archive: store)
+        failArchive("m-1", store, log)
+        let first = try shownNotice()
+
+        sut.refreshClock()
+        settle()
+        try assertNotice(underRow: 1)
+        XCTAssertTrue(try shownNotice() === first)
+        XCTAssertEqual(count(identifier: noticeID, in: sut), 1)
+
+        fireNoticeExpiry()
+        XCTAssertFalse(isShown(noticeID))
+        XCTAssertEqual(try rowRect(1).height, 44, accuracy: 0.5)
+    }
+
+    func testTheLostConnectionNoticeIsNotDimmedWithTheInboxPane() throws {
+        let log = RequestLog(); let store = archiveStore(log)
+        let inbox = try numberedInbox(3)
+        makeView(mailbox: inbox, archive: store)
+        _ = commit("m-1", store, log)
+        render(mailbox: inbox, isConnected: false)
+        store.setAvailability(.disconnected)
+        settle()
+
+        XCTAssertEqual(try text("fred.archive.notice.text"), FredArchiveWording.lostConnection)
+        try assertNotice(underRow: 1)
+        let pane: NSView = try requireView("fred.inbox.pane")
+        XCTAssertEqual(pane.alphaValue, 0.5, accuracy: 0.01)
+        var view: NSView? = try shownNotice()
+        while let v = view {
+            XCTAssertEqual(v.alphaValue, 1, accuracy: 0.01, "\(type(of: v)) dims the notice")
+            view = v === sut ? nil : v.superview
+        }
+    }
+
+    func testTheArchiveNoticeScrollsItsRowIntoViewOnceOnly() throws {
+        let log = RequestLog(); let store = archiveStore(log)
+        makeView(mailbox: try numberedInbox(20), archive: store)
+        let table: NSTableView = try requireView("fred.inbox.table")
+        let clip = try XCTUnwrap(table.enclosingScrollView).contentView
+        XCTAssertFalse(table.visibleRect.intersects(table.rect(ofRow: 15)), "precondition: row 15 is off screen")
+
+        failArchive("m-15", store, log)
+        XCTAssertTrue(table.visibleRect.insetBy(dx: -0.5, dy: -0.5).contains(table.rect(ofRow: 15)),
+                      "row and notice are scrolled into view")
+        try assertNotice(underRow: 15)
+
+        clip.scroll(to: .zero)
+        table.enclosingScrollView?.reflectScrolledClipView(clip)
+        sut.refreshClock()
+        settle()
+        XCTAssertEqual(table.visibleRect.minY, 0, accuracy: 0.5, "a refresh does not scroll back")
+    }
+
+    func testTheArchiveNoticeFollowsItsRowWhenTheInboxScrolls() throws {
+        let log = RequestLog(); let store = archiveStore(log)
+        makeView(mailbox: try numberedInbox(20), archive: store)
+        failArchive("m-3", store, log)
+        let before = frameInSurface(try shownNotice()).minY
+        let table: NSTableView = try requireView("fred.inbox.table")
+        let scroll = try XCTUnwrap(table.enclosingScrollView)
+
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: 44))
+        scroll.reflectScrolledClipView(scroll.contentView)
+        settle()
+        XCTAssertEqual(frameInSurface(try shownNotice()).minY, before - 44, accuracy: 0.5)
+        try assertNotice(underRow: 3)
+    }
+
+    func testNoArchiveNoticeIsShownWithoutAStoreOrForAnotherWindowsFailure() throws {
+        makeView(mailbox: try numberedInbox(3))
+        XCTAssertFalse(isShown(noticeID))
+
+        let log = RequestLog(); let store = archiveStore(log)
+        makeView(mailbox: try numberedInbox(3), archive: store)
+        store.archiveOutcome(requestId: commit("m-1", store, log, windowId: "another-window"), .network)
+        settle()
+        XCTAssertFalse(isShown(noticeID))
+        XCTAssertEqual(try rowRect(1).height, 44, accuracy: 0.5)
     }
 }
