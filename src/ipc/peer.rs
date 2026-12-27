@@ -1930,6 +1930,8 @@ pub fn network_policy(msg: &ClientMsg) -> NetworkPolicy {
         // Slack: the operator app's alone (the daemon checks the trust again).
         | ClientMsg::SlackConversationRequest { .. }
         | ClientMsg::SlackMarkRead { .. }
+        | ClientMsg::FredArchive { .. }
+        | ClientMsg::FredUndoArchive { .. }
         | ClientMsg::SlackSignIn { .. }
         | ClientMsg::SlackSignOut { .. }
         | ClientMsg::ModelCatalogRefresh {}
@@ -2265,6 +2267,8 @@ pub fn targets_sensitive_session(msg: &ClientMsg, tags: &SensitiveTags) -> bool 
         | ClientMsg::FredSeed { .. }
         | ClientMsg::SlackConversationRequest { .. }
         | ClientMsg::SlackMarkRead { .. }
+        | ClientMsg::FredArchive { .. }
+        | ClientMsg::FredUndoArchive { .. }
         | ClientMsg::SlackSignIn { .. }
         | ClientMsg::SlackSignOut { .. }
         | ClientMsg::ModelCatalogRequest {}
@@ -3026,6 +3030,22 @@ mod tests {
             },
             ClientMsg::SlackSignOut {
                 request_id: "r".into(),
+                operator_nonce: None,
+            },
+            ClientMsg::FredArchive {
+                request_id: "r".into(),
+                message_id: crate::ipc::fred_archive_verbs::FredArchiveMessageId::Valid(
+                    "m1".into(),
+                ),
+                committed_at_ms: 1,
+                operator_nonce: None,
+            },
+            ClientMsg::FredUndoArchive {
+                request_id: "r".into(),
+                message_id: crate::ipc::fred_archive_verbs::FredArchiveMessageId::Valid(
+                    "m1".into(),
+                ),
+                requested_at_ms: 1,
                 operator_nonce: None,
             },
         ];
@@ -4878,6 +4898,22 @@ mod tests {
                 visual_id: "v_3q2LxV0dQ6m8f1Zt4bKc9A".into(),
                 show_id: "s_3q2LxV0dQ6m8f1Zt4bKc9A".into(),
             },
+            ClientMsg::FredArchive {
+                request_id: "r".into(),
+                message_id: crate::ipc::fred_archive_verbs::FredArchiveMessageId::Valid(
+                    "m1".into(),
+                ),
+                committed_at_ms: 1,
+                operator_nonce: None,
+            },
+            ClientMsg::FredUndoArchive {
+                request_id: "r".into(),
+                message_id: crate::ipc::fred_archive_verbs::FredArchiveMessageId::Valid(
+                    "m1".into(),
+                ),
+                requested_at_ms: 1,
+                operator_nonce: None,
+            },
         ]
     }
 
@@ -4916,7 +4952,7 @@ mod tests {
     /// number, bump this, and add a fixture to `every_client_msg()`; the test below fails
     /// otherwise, so a verb can't be added to the Allowed arm of `network_policy` without the
     /// fixture list (and so the exactness test) covering it.
-    const CLIENT_MSG_VARIANTS: usize = 170;
+    const CLIENT_MSG_VARIANTS: usize = 172;
 
     /// Wildcard-free: a new `ClientMsg` variant does not compile until it gets an ordinal.
     fn ordinal(msg: &ClientMsg) -> usize {
@@ -5094,6 +5130,8 @@ mod tests {
             ClientMsg::PerriRunStart { .. } => 167,
             ClientMsg::PerriRunStop { .. } => 168,
             ClientMsg::PerriRunGet { .. } => 169,
+            ClientMsg::FredArchive { .. } => 170,
+            ClientMsg::FredUndoArchive { .. } => 171,
         }
     }
 
@@ -5167,8 +5205,26 @@ mod tests {
         // 165 with the two client diagnostics verbs (a paired iPhone or iPad's report, a local read).
         // 167 with Perri's two review-decision verbs (the verified operator app's alone).
         // 170 with Perri's three run verbs (start, stop, get: the verified operator app's alone).
-        assert_eq!(CLIENT_MSG_VARIANTS, 170);
-        assert_eq!(every_client_msg().len(), 170);
+        // 172 with Fred's archive and undo verbs (the verified operator app's alone).
+        assert_eq!(CLIENT_MSG_VARIANTS, 172);
+        assert_eq!(every_client_msg().len(), 172);
+    }
+
+    #[test]
+    fn fred_archive_and_undo_are_closed_to_network_peers_satellites_and_read_only_kinds() {
+        use crate::ipc::devices::DeviceKind;
+        let verbs: Vec<ClientMsg> = every_client_msg()
+            .into_iter()
+            .filter(|m| matches!(variant_name(m).as_str(), "FredArchive" | "FredUndoArchive"))
+            .collect();
+        assert_eq!(verbs.len(), 2);
+        for msg in &verbs {
+            assert_eq!(network_policy(msg), NetworkPolicy::Refused, "{msg:?}");
+            assert!(!satellite_allowed(msg), "{msg:?}");
+            for kind in [DeviceKind::AppleTv, DeviceKind::Unknown] {
+                assert!(!kind_allows(kind, msg), "{kind:?}: {msg:?}");
+            }
+        }
     }
 
     #[test]

@@ -2957,6 +2957,33 @@ pub enum ClientMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         operator_nonce: Option<String>,
     },
+    // ── Fred mail archive (the operator app's alone) ─────────────────────────
+    /// Move one message to the Archive folder. Answered with
+    /// `ServerMsg::FredArchiveResult`.
+    FredArchive {
+        request_id: String,
+        /// A missing or malformed id still decodes, so the handler refuses and
+        /// audits it.
+        #[serde(default)]
+        message_id: crate::ipc::fred_archive_verbs::FredArchiveMessageId,
+        /// The client's clock when the person committed, in ms.
+        committed_at_ms: i64,
+        /// As on `slack_conversation_request`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operator_nonce: Option<String>,
+    },
+    /// Move an archived message back. Answered as `fred_archive` is.
+    FredUndoArchive {
+        request_id: String,
+        /// As on `fred_archive`.
+        #[serde(default)]
+        message_id: crate::ipc::fred_archive_verbs::FredArchiveMessageId,
+        /// The client's clock when the person asked, in ms.
+        requested_at_ms: i64,
+        /// As on `slack_conversation_request`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operator_nonce: Option<String>,
+    },
     /// Sign in with a user token (and an optional app token). The tokens are
     /// secrets: `Debug` prints `<redacted>`, and they are never logged, echoed
     /// or retained.
@@ -6587,6 +6614,80 @@ mod tests {
             })
         );
         round_trip_server(bare);
+    }
+
+    #[test]
+    fn fred_archive_requests_round_trip_with_their_wire_names() {
+        use crate::ipc::fred_archive_verbs::FredArchiveMessageId;
+
+        for nonce in [None, Some("ab12".to_string())] {
+            let cases = [
+                (
+                    ClientMsg::FredArchive {
+                        request_id: "r1".into(),
+                        message_id: FredArchiveMessageId::Valid("m1".into()),
+                        committed_at_ms: 1_700_000_000_123,
+                        operator_nonce: nonce.clone(),
+                    },
+                    "fred_archive",
+                    "committed_at_ms",
+                ),
+                (
+                    ClientMsg::FredUndoArchive {
+                        request_id: "r1".into(),
+                        message_id: FredArchiveMessageId::Valid("m1".into()),
+                        requested_at_ms: 1_700_000_000_123,
+                        operator_nonce: nonce.clone(),
+                    },
+                    "fred_undo_archive",
+                    "requested_at_ms",
+                ),
+            ];
+            for (msg, tag, time_key) in cases {
+                let mut expected = serde_json::json!({
+                    "type": tag,
+                    "request_id": "r1",
+                    "message_id": "m1",
+                });
+                expected[time_key] = serde_json::json!(1_700_000_000_123i64);
+                // Omitted, not null, when there is no nonce.
+                if let Some(n) = &nonce {
+                    expected["operator_nonce"] = serde_json::json!(n);
+                }
+                assert_eq!(serde_json::to_value(&msg).unwrap(), expected);
+                let back: ClientMsg = serde_json::from_value(expected.clone()).unwrap();
+                assert_eq!(serde_json::to_value(back).unwrap(), expected);
+            }
+        }
+    }
+
+    // It must reach the handler to be refused and audited, not be dropped as
+    // an undecodable frame.
+    #[test]
+    fn a_fred_archive_request_naming_a_list_or_no_message_still_decodes() {
+        use crate::ipc::fred_archive_verbs::FredArchiveMessageId;
+
+        for (tag, time_key) in [
+            ("fred_archive", "committed_at_ms"),
+            ("fred_undo_archive", "requested_at_ms"),
+        ] {
+            for sent in [Some(serde_json::json!(["m1", "m2"])), None] {
+                let mut frame = serde_json::json!({"type": tag, "request_id": "r1"});
+                frame[time_key] = serde_json::json!(5);
+                if let Some(id) = sent {
+                    frame["message_id"] = id;
+                }
+                let decoded: ClientMsg = serde_json::from_str(&frame.to_string())
+                    .unwrap_or_else(|e| panic!("{frame}: {e}"));
+                match decoded {
+                    ClientMsg::FredArchive { message_id, .. }
+                    | ClientMsg::FredUndoArchive { message_id, .. } => {
+                        assert_eq!(message_id, FredArchiveMessageId::Invalid, "{frame}");
+                    }
+                    other => panic!("{frame}: {other:?}"),
+                }
+            }
+        }
     }
 
     #[test]
