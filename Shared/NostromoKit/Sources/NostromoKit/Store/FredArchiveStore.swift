@@ -161,6 +161,9 @@ public final class FredArchiveStore: ObservableObject {
 
     public func wasArchived(_ messageId: String) -> Bool { records[messageId] != nil }
 
+    /// The window that archived `messageId`, while it counts as archived here.
+    public func archivingWindow(of messageId: String) -> String? { records[messageId]?.windowId }
+
     public func isMovingBack(_ messageId: String) -> Bool { records[messageId]?.movingBack ?? false }
 
     public var disabledReason: String? {

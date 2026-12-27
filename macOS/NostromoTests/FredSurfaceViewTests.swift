@@ -3238,3 +3238,335 @@ extension FredSurfaceViewTests {
         try assertNoActionButton("when the message is gone")
     }
 }
+
+// MARK: - Archived row removal
+//
+// The app publishes a mailbox without the archived message; the surface, asking the shared store whether this
+// app archived it, takes the row out and moves the selection. Any other disappearance is left as before.
+
+/// Watches what the Inbox table is told to do: whole reloads, and row removals with the animation duration in
+/// force at the time. AppKit offers no observable difference between the two once they have finished.
+@MainActor
+private final class InboxTableSpy {
+    struct Removal { let rows: IndexSet; let duration: TimeInterval }
+    private(set) var reloads = 0
+    private(set) var removals: [Removal] = []
+    private var originals: [(Method, IMP)] = []
+
+    init() {
+        let reload = NSSelectorFromString("reloadData")
+        if let method = class_getInstanceMethod(NSTableView.self, reload) {
+            typealias Original = @convention(c) (AnyObject, Selector) -> Void
+            let imp = method_getImplementation(method)
+            let original = unsafeBitCast(imp, to: Original.self)
+            let block: @convention(block) (AnyObject) -> Void = { [weak self] table in
+                if (table as? NSTableView)?.accessibilityIdentifier() == "fred.inbox.table" { self?.reloads += 1 }
+                original(table, reload)
+            }
+            originals.append((method, imp))
+            method_setImplementation(method, imp_implementationWithBlock(block))
+        }
+        let remove = NSSelectorFromString("removeRowsAtIndexes:withAnimation:")
+        if let method = class_getInstanceMethod(NSTableView.self, remove) {
+            typealias Original = @convention(c) (AnyObject, Selector, NSIndexSet, UInt) -> Void
+            let imp = method_getImplementation(method)
+            let original = unsafeBitCast(imp, to: Original.self)
+            let block: @convention(block) (AnyObject, NSIndexSet, UInt) -> Void = { [weak self] table, rows, options in
+                if (table as? NSTableView)?.accessibilityIdentifier() == "fred.inbox.table" {
+                    self?.removals.append(Removal(rows: rows as IndexSet, duration: NSAnimationContext.current.duration))
+                }
+                original(table, remove, rows, options)
+            }
+            originals.append((method, imp))
+            method_setImplementation(method, imp_implementationWithBlock(block))
+        }
+    }
+
+    func restore() {
+        for (method, imp) in originals { method_setImplementation(method, imp) }
+        originals = []
+    }
+}
+
+@MainActor
+extension FredSurfaceViewTests {
+
+    /// Like `numberedInbox`, minus `gone`. Every message keeps its own id, age and link whatever else is listed.
+    private func inbox(_ n: Int, without gone: Set<Int> = []) throws -> MailboxSnapshot {
+        try mailbox(items: (0..<n).filter { !gone.contains($0) }.map {
+            Mail(from: "Sender \($0) <s@x.com>", subject: "subject \($0)", ago: TimeInterval(60 * ($0 + 1)),
+                 id: "m-\($0)", link: .custom("https://outlook.office.com/m/id\($0)"))
+        })
+    }
+
+    private func subjects() throws -> [String] { try column("fred.inbox.table", "fred.row.subject") }
+
+    private func publish(_ mailbox: MailboxSnapshot, to view: FredSurfaceView? = nil) {
+        let target: FredSurfaceView = view ?? sut
+        target.model = FredSurfaceModel(mailbox: mailbox)
+        target.layoutSubtreeIfNeeded()
+    }
+
+    private func detailSurface(_ n: Int, _ fake: DetailFake, _ store: FredArchiveStore?) throws -> FredSurfaceView {
+        answerEverything(fake)
+        return makeView(mailbox: try inbox(n), detail: fake.actions, archive: store)
+    }
+
+    func testAnArchivedRowLeavesByAnAnimatedRemovalNotATableReload() throws {
+        let log = RequestLog(); let store = archiveStore(log)
+        makeView(mailbox: try inbox(4), archive: store)
+        _ = commit("m-1", store, log)
+        settle()
+        let spy = InboxTableSpy()
+        defer { spy.restore() }
+
+        publish(try inbox(4, without: [1]))
+
+        XCTAssertEqual(spy.removals.map(\.rows), [IndexSet(integer: 1)])
+        XCTAssertEqual(spy.removals.first?.duration ?? 0, 0.2, accuracy: 0.04, "about 200 ms")
+        XCTAssertEqual(spy.reloads, 0, "a reload would replace the removal animation")
+        XCTAssertEqual(try subjects(), ["subject 0", "subject 2", "subject 3"])
+    }
+
+    func testARenderThatChangesNothingInTheInboxDoesNotReloadItButTimesStillMove() throws {
+        let log = RequestLog(); let store = archiveStore(log)
+        makeView(mailbox: try inbox(4), archive: store)
+        _ = commit("m-1", store, log)
+        settle()
+        publish(try inbox(4, without: [1]))
+        let unchanged = sut.model
+        let spy = InboxTableSpy()
+        defer { spy.restore() }
+
+        sut.refreshClock()
+        sut.model = unchanged
+        advance(to: now.addingTimeInterval(10 * 60))
+
+        XCTAssertEqual(spy.reloads, 0, "a reload would cut the removal animation short")
+        XCTAssertTrue(spy.removals.isEmpty)
+        XCTAssertEqual(try column("fred.inbox.table", "fred.row.time"), ["11 min ago", "13 min ago", "14 min ago"])
+        XCTAssertTrue(contains(try rowLabel("fred.inbox.table", 0), "11 min ago"))
+
+        let table: NSTableView = try requireView("fred.inbox.table")
+        table.reloadData()
+        XCTAssertEqual(spy.reloads, 1, "control: the spy does see reloads")
+    }
+
+    func testArchivingTheSelectedMessageSelectsTheRowNowInItsPlaceAndShowsItsDetail() throws {
+        let log = RequestLog(); let store = archiveStore(log)
+        let fake = DetailFake()
+        _ = try detailSurface(4, fake, store)
+        sut.selectInboxRow(1)
+        let old = try XCTUnwrap(sut.detailView)
+
+        _ = commit("m-1", store, log)
+        settle()
+        publish(try inbox(4, without: [1]))
+
+        XCTAssertEqual(sut.selectedInboxRow, 1)
+        XCTAssertEqual(fake.requested, ["mail:m-1", "mail:m-2"])
+        let new = try XCTUnwrap(sut.detailView)
+        XCTAssertFalse(new === old)
+        XCTAssertNil(old.superview, "the archived message's detail is gone")
+
+        sut.refreshClock()
+        settle()
+        XCTAssertEqual(sut.selectedInboxRow, 1)
+        XCTAssertTrue(sut.detailView === new)
+        XCTAssertEqual(fake.requested.count, 2)
+    }
+
+    func testArchivingTheSelectedLastRowSelectsTheOneAboveIt() throws {
+        let log = RequestLog(); let store = archiveStore(log)
+        let fake = DetailFake()
+        _ = try detailSurface(3, fake, store)
+        sut.selectInboxRow(2)
+
+        _ = commit("m-2", store, log)
+        settle()
+        publish(try inbox(3, without: [2]))
+
+        XCTAssertEqual(sut.selectedInboxRow, 1)
+        XCTAssertEqual(fake.requested, ["mail:m-2", "mail:m-1"])
+    }
+
+    func testArchivingTheOnlyMessageRemovesTheDetailAndShowsTheEmptyInbox() throws {
+        let log = RequestLog(); let store = archiveStore(log)
+        let fake = DetailFake()
+        _ = try detailSurface(1, fake, store)
+        sut.selectInboxRow(0)
+        let old = try XCTUnwrap(sut.detailView)
+
+        _ = commit("m-0", store, log)
+        settle()
+        publish(try inbox(1, without: [0]))
+
+        XCTAssertNil(sut.selectedInboxRow)
+        XCTAssertNil(sut.detailView)
+        XCTAssertNil(old.superview)
+        XCTAssertEqual(try rowCount("fred.inbox.table"), 0)
+        XCTAssertTrue(isShown("fred.inbox.empty"))
+        XCTAssertEqual(try text("fred.inbox.empty"), "No messages in your Inbox")
+        XCTAssertEqual(fake.requested, ["mail:m-0"])
+    }
+
+    func testTheArchivingWindowSelectsTheNextRowWhateverWasSelectedBefore() throws {
+        for before in [nil, 3] as [Int?] {
+            let log = RequestLog(); let store = archiveStore(log)
+            let fake = DetailFake()
+            _ = try detailSurface(4, fake, store)
+            if let before { sut.selectInboxRow(before) }
+
+            _ = commit("m-1", store, log)   // e.g. swiped, not selected
+            settle()
+            publish(try inbox(4, without: [1]))
+
+            XCTAssertEqual(sut.selectedInboxRow, 1, "selected before: \(String(describing: before))")
+            XCTAssertEqual(fake.requested.last, "mail:m-2", "selected before: \(String(describing: before))")
+            XCTAssertNotNil(sut.detailView)
+            window?.contentView = nil
+        }
+    }
+
+    func testReplacingTheDetailAfterAnArchiveClosesAnOpenAskFredConfirmation() throws {
+        let log = RequestLog(); let store = archiveStore(log)
+        let fake = DetailFake()
+        _ = try detailSurface(3, fake, store)
+        sut.selectInboxRow(0)
+        let old = try XCTUnwrap(sut.detailView)
+        old.beginSeed()
+        XCTAssertTrue(old.isConfirming, "precondition")
+
+        _ = commit("m-0", store, log)
+        settle()
+        publish(try inbox(3, without: [0]))
+
+        let new = try XCTUnwrap(sut.detailView)
+        XCTAssertFalse(new === old)
+        XCTAssertNil(old.superview, "the open confirmation left the screen with its detail")
+        XCTAssertFalse(new.isConfirming)
+        XCTAssertTrue(fake.seeds.isEmpty)
+    }
+
+    func testArchivingAMessageOpenedFromNeedsYouMovesOnInInboxOrder() throws {
+        let log = RequestLog(); let store = archiveStore(log)
+        let fake = DetailFake()
+        answerEverything(fake)
+        // Needs you lists m-1 then m-3; the Inbox has m-2 between them.
+        func model(without gone: Set<Int>) throws -> FredSurfaceModel {
+            let rows: [[String: Any]] = [1, 3].filter { !gone.contains($0) }.map {
+                ["id": "mail:m-\($0)", "source": "mail", "kind": "unread_mail", "title": "subject \($0)",
+                 "from": "Sender \($0)", "at": isoOut.string(from: now), "dimmed": false]
+            }
+            return FredSurfaceModel(
+                mailbox: try inbox(4, without: gone),
+                needsYou: try decode(FredNeedsYouSnapshot.self,
+                                     ["rows": rows, "count": rows.count, "summary": "has_items"]),
+                sources: try decode([FredSourceStatus].self,
+                                    json: #"[{"source":"mail","state":"live","has_data":true}]"#))
+        }
+        makeView(detail: fake.actions, archive: store)
+        sut.model = try model(without: [])
+        sut.layoutSubtreeIfNeeded()
+        sut.selectNeedsYouRow(0)
+        let old = try XCTUnwrap(sut.detailView)
+        XCTAssertEqual(fake.requested, ["mail:m-1"], "precondition")
+
+        _ = commit("m-1", store, log)
+        settle()
+        sut.model = try model(without: [1])
+        sut.layoutSubtreeIfNeeded()
+
+        XCTAssertEqual(fake.requested, ["mail:m-1", "mail:m-2"])
+        let new = try XCTUnwrap(sut.detailView)
+        XCTAssertFalse(new === old)
+        XCTAssertNil(old.superview)
+    }
+
+    func testAnotherWindowShowingTheArchivedMessageMovesToTheNextRowToo() throws {
+        let log = RequestLog(); let store = archiveStore(log)
+        let firstFake = DetailFake(); let secondFake = DetailFake()
+        let first = try detailSurface(4, firstFake, store)
+        let firstWindow = window
+        defer { firstWindow?.contentView = nil }
+        let second = try detailSurface(4, secondFake, store)
+        second.selectInboxRow(1)
+
+        _ = commit("m-1", store, log, windowId: first.archiveWindowId)
+        settle()
+        let after = try inbox(4, without: [1])
+        publish(after, to: first)
+        publish(after, to: second)
+
+        XCTAssertEqual(second.selectedInboxRow, 1)
+        XCTAssertEqual(secondFake.requested, ["mail:m-1", "mail:m-2"])
+        XCTAssertEqual(first.selectedInboxRow, 1, "the archiving window moves on even with nothing selected")
+        XCTAssertEqual(firstFake.requested, ["mail:m-2"])
+    }
+
+    func testAnotherWindowNotShowingTheArchivedMessageIsNotDisturbed() throws {
+        let log = RequestLog(); let store = archiveStore(log)
+        let selectedFake = DetailFake(); let idleFake = DetailFake()
+        let selected = try detailSurface(4, selectedFake, store)
+        let selectedWindow = window
+        defer { selectedWindow?.contentView = nil }
+        selected.selectInboxRow(3)
+        let kept = try XCTUnwrap(selected.detailView)
+        let idle = try detailSurface(4, idleFake, store)
+
+        _ = commit("m-1", store, log, windowId: "the-archiving-window")
+        settle()
+        let after = try inbox(4, without: [1])
+        publish(after, to: selected)
+        publish(after, to: idle)
+
+        XCTAssertEqual(selected.selectedInboxRow, 2, "still m-3, now one row higher")
+        XCTAssertTrue(selected.detailView === kept)
+        XCTAssertEqual(selectedFake.requested, ["mail:m-3"])
+        XCTAssertNil(idle.selectedInboxRow)
+        XCTAssertNil(idle.detailView)
+        XCTAssertTrue(idleFake.requested.isEmpty)
+    }
+
+    func testAMessageThatLeavesForAnyOtherReasonKeepsItsDetailWithNoRowSelected() throws {
+        for withStore in [true, false] {
+            let log = RequestLog()
+            let fake = DetailFake()
+            _ = try detailSurface(3, fake, withStore ? archiveStore(log) : nil)
+            sut.selectInboxRow(1)
+            let kept = try XCTUnwrap(sut.detailView)
+
+            publish(try inbox(3, without: [1]))   // moved in another app
+            settle()
+
+            XCTAssertEqual(try subjects(), ["subject 0", "subject 2"], "with store: \(withStore)")
+            XCTAssertNil(sut.selectedInboxRow, "with store: \(withStore)")
+            XCTAssertTrue(sut.detailView === kept, "with store: \(withStore)")
+            XCTAssertEqual(fake.requested, ["mail:m-1"], "with store: \(withStore)")
+            window?.contentView = nil
+        }
+    }
+
+    func testAMessageReturningAfterAFailedArchiveOrAnUndoReappearsAtItsSortedPosition() throws {
+        let log = RequestLog(); let store = archiveStore(log)
+        makeView(mailbox: try inbox(4), archive: store)
+        let all = ["subject 0", "subject 1", "subject 2", "subject 3"]
+
+        let failed = commit("m-1", store, log)
+        settle()
+        publish(try inbox(4, without: [1]))
+        store.archiveOutcome(requestId: failed, .server)
+        settle()
+        publish(try inbox(4))
+        XCTAssertEqual(try subjects(), all, "after a failure")
+
+        let undone = commit("m-2", store, log)
+        settle()
+        publish(try inbox(4, without: [2]))
+        XCTAssertTrue(store.undo())
+        store.undoOutcome(requestId: undone, .ok)
+        settle()
+        publish(try inbox(4))
+        XCTAssertEqual(try subjects(), all, "after an undo")
+    }
+}
