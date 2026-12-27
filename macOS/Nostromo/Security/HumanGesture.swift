@@ -7,7 +7,7 @@ enum HumanGestureRefusal: String, Equatable {
     /// No current event and VoiceOver is off: an Accessibility press
     /// (`AXPress`) from another process.
     case accessibilityPress
-    /// Not a mouse-up/mouse-down/key-down in the control's own window.
+    /// Not a mouse-up/mouse-down/key-down (or, for a row swipe, scroll-wheel) in the control's own window.
     case notAUserEvent
     /// The current event is older than `HumanGesture.maxEventAge`. AppKit
     /// keeps `NSApp.currentEvent` set to the last event it dispatched, even in
@@ -63,9 +63,13 @@ enum HumanGesture {
     ///   - contextMenuPick: with `menuSelection`, the item is in a context menu, which can also be chosen by
     ///     the keyboard (a key event with no window, or the menu's own) or by releasing the right button.
     ///     Off for every other caller: never for a control whose single permitted action changes state;
-    ///     only for a step that cannot itself confirm.
+    ///     only for a step that cannot itself confirm. The one exception is the Fred Inbox's Archive
+    ///     context-menu item, allowed because the archive can be undone for 5 seconds.
+    ///   - rowSwipe: also accept a scroll-wheel event, the current event while a full swipe runs a table
+    ///     row's action. Only for the action of a revealed or fully swiped table row. The `menuSelection`
+    ///     window exception never covers a scroll-wheel event.
     static func permit(_ event: NSEvent?, control: NSView, menuSelection: Bool = false,
-                       contextMenuPick: Bool = false,
+                       contextMenuPick: Bool = false, rowSwipe: Bool = false,
                        voiceOverEnabled: () -> Bool = { NSWorkspace.shared.isVoiceOverEnabled },
                        allowsSynthetic: () -> Bool = { SyntheticInputGate.allowsSynthetic },
                        now: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
@@ -79,13 +83,17 @@ enum HumanGesture {
                                       : .refused(reason: .accessibilityPress)
         }
         // A context menu (`contextMenuPick`) is also chosen by releasing the right button over an item.
-        let types: [NSEvent.EventType] = menuSelection && contextMenuPick ? [.leftMouseUp, .leftMouseDown, .rightMouseUp, .keyDown]
+        var types: [NSEvent.EventType] = menuSelection && contextMenuPick ? [.leftMouseUp, .leftMouseDown, .rightMouseUp, .keyDown]
                                                          : [.leftMouseUp, .leftMouseDown, .keyDown]
+        if rowSwipe { types.append(.scrollWheel) }
         guard types.contains(event.type) else {
             return .refused(reason: .notAUserEvent)
         }
         guard let window = control.window else { return .refused(reason: .notAUserEvent) }
-        if event.window !== window && !(menuSelection && (event.type != .keyDown || (contextMenuPick && keyBelongsToMenu(event)))) {
+        // A menu's own event may belong to another window; a scroll-wheel event is never a menu's.
+        let fromMenu = menuSelection && event.type != .scrollWheel
+            && (event.type != .keyDown || (contextMenuPick && keyBelongsToMenu(event)))
+        if event.window !== window && !fromMenu {
             return .refused(reason: .notAUserEvent)
         }
         let age = now() - event.timestamp
