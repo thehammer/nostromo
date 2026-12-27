@@ -1,0 +1,57 @@
+// Nostromo watchOS — NostromoWatchApp.swift
+//
+// The Apple Watch app: its own device (View tier), paired through the iPhone, never connecting to the
+// primary itself. Not paired -> PairingView; paired or removed -> StatusView.
+
+import SwiftUI
+import NostromoKit
+
+@main
+struct NostromoWatchApp: App {
+    @StateObject private var model = WatchAppModel()
+
+    var body: some Scene {
+        WindowGroup {
+            RootView(pairing: model.pairing)
+                .environmentObject(model)
+        }
+    }
+}
+
+private struct RootView: View {
+    @EnvironmentObject var model: WatchAppModel
+    @ObservedObject var pairing: WatchPairingModel
+
+    var body: some View {
+        NavigationStack {
+            switch pairing.state {
+            case .paired, .removed:
+                StatusView(pairing: pairing)
+            default:
+                PairingView(pairing: pairing)
+            }
+        }
+        .sheet(item: $model.openOnPhone) { request in
+            OpenOnPhoneView(host: request.host)
+        }
+    }
+}
+
+/// What a mirrored "Answer…" or "Deny" shows: nothing was sent.
+private struct OpenOnPhoneView: View {
+    let host: String?
+
+    var body: some View {
+        VStack(spacing: 8) {
+            Image(systemName: "iphone")
+                .font(.title2)
+            Text(WatchPairingCopy.openOnPhone)
+                .font(.headline)
+            if let host {
+                Text(host)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .multilineTextAlignment(.center)
+    }
+}

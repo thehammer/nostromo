@@ -697,6 +697,21 @@ struct ClientDeviceActStop: Codable, Equatable {
     enum CodingKeys: String, CodingKey { case type_ = "type", host, tag, turnId = "turn_id", proof }
 }
 
+/// A phone holding Act asks for a code to pair its Apple Watch (`docs/device-watch.md`). Signed with kind
+/// `pair_watch`, empty host and tag, body = `nonce`. Answered `device_watch_pairing` or a refused
+/// `device_act_result`. Golden: `tests/fixtures/watch/client-device-act-pair-watch.json`.
+struct ClientDeviceActPairWatch: Codable, Equatable {
+    var type_ = "device_act_pair_watch"
+    let nonce: String
+    let proof: ActProofWire
+    enum CodingKeys: String, CodingKey { case type_ = "type", nonce, proof }
+
+    init(nonce: String, proof: ActProofWire) {
+        self.nonce = nonce
+        self.proof = proof
+    }
+}
+
 /// A read: where the device's own actions stand on `host` (at most 20 ids).
 struct ClientDeviceActStatus: Encodable {
     let type_ = "device_act_status"

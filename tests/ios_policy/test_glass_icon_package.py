@@ -550,9 +550,12 @@ def _wired(root, rel):
         bf_id = build_files[0]
 
     phases = dict(_objects(text, "PBXResourcesBuildPhase"))
-    # The tvOS app (`NostromoTV`) has its own tvOS brand-assets icon stack, not this package.
+    # The tvOS app (`NostromoTV`) has its own tvOS brand-assets icon stack, not this package; the watch app
+    # (`NostromoWatch`, embedded in the iOS app) has no icon of its own yet.
+    others = ("name = NostromoTV;", "name = NostromoWatch;")
     apps = [body for _, body in _objects(text, "PBXNativeTarget")
-            if 'productType = "com.apple.product-type.application";' in body and "name = NostromoTV;" not in body]
+            if 'productType = "com.apple.product-type.application";' in body
+            and not any(o in body for o in others)]
     if len(apps) != 1:
         v.append("%s has %d application targets, want exactly one" % (rel, len(apps)))
     elif bf_id:

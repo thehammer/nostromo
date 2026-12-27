@@ -927,6 +927,12 @@ public final class DaemonStore: ObservableObject {
         client.refreshNow()
     }
 
+    /// "Add Apple Watch" for this phone's watch, over this store's link and Act client.
+    public func makeCompanionPairing(link: any WatchCompanionLink) -> CompanionPairingModel {
+        CompanionPairingModel(transport: client, client: deviceActClient, store: deviceActStore,
+                              session: actSession, link: link)
+    }
+
     /// Forgets everything shown and deletes the cache file. Called when the pairing is gone (revoke,
     /// un-pair, pairing with a different server): after it, memory and disk hold no Nostromo content.
     /// The client forgets its sequence numbers too: a client restarted after a failed pairing would
