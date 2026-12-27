@@ -11412,15 +11412,15 @@ mod retain_republish_tests {
     async fn a_fred_state_sent_once_and_not_repeated_stays_replayable_to_a_later_client() {
         use crate::data::fred_mailbox::MailboxSnapshot;
         let rig = Rig::start();
-        let _ = rig.tx.send(ServerMsg::FredState {
-            mailbox: MailboxSnapshot {
+        let _ = rig.tx.send(ServerMsg::fred_state(
+            MailboxSnapshot {
                 unread_count: 7,
                 ..Default::default()
             },
-            calendar: Default::default(),
-            needs_you: None,
-            sources: Vec::new(),
-        });
+            Default::default(),
+            None,
+            Vec::new(),
+        ));
         for _ in 0..10 {
             tokio::task::yield_now().await;
         }
