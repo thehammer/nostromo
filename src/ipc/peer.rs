@@ -2896,6 +2896,54 @@ mod tests {
     }
 
     #[test]
+    fn dropping_slack_rows_for_another_local_process_leaves_the_archive_list() {
+        use crate::data::fred_needs_you::{
+            FredSourceKind, NeedsYouKind, NeedsYouRow, NeedsYouSnapshot,
+        };
+        use crate::ipc::fred_archive_verbs::{FredArchiveRow, FredArchiveState};
+        let rows = vec![FredArchiveRow {
+            message_id: "m1".into(),
+            state: FredArchiveState::Pending,
+        }];
+        let mut frame = ServerMsg::fred_state(
+            Default::default(),
+            Default::default(),
+            Some(NeedsYouSnapshot {
+                rows: vec![NeedsYouRow {
+                    id: "slack:1".into(),
+                    source: FredSourceKind::Slack,
+                    kind: NeedsYouKind::SlackDm,
+                    title: "t".into(),
+                    from: None,
+                    at: None,
+                    account: None,
+                    web_link: None,
+                    join_url: None,
+                    dimmed: false,
+                }],
+                count: 1,
+                ..Default::default()
+            }),
+            Vec::new(),
+        );
+        if let ServerMsg::FredState { archive, .. } = &mut frame {
+            *archive = rows.clone();
+        }
+        match outbound(PeerTrust::LocalOther, frame, &SensitiveTags::default()).unwrap() {
+            ServerMsg::FredState {
+                needs_you, archive, ..
+            } => {
+                assert!(
+                    needs_you.unwrap().rows.is_empty(),
+                    "the Slack row is dropped"
+                );
+                assert_eq!(archive, rows);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
     fn is_perri_agent_matches_the_bare_name_only() {
         for yes in ["perri", "Perri", "mother:perri", " perri "] {
             assert!(is_perri_agent(yes), "{yes}");
