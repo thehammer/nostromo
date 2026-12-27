@@ -463,6 +463,7 @@ pub fn merge_mailboxes(
         updated_at: c.updated_at,
         retry_at: c.retry_at,
         accounts: c.accounts,
+        archive: None,
     }
 }
 
