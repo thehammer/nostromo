@@ -4585,6 +4585,11 @@ pub enum ServerMsg {
         /// One state per source this daemon runs, in the closed vocabulary.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         sources: Vec<crate::data::fred_needs_you::FredSourceStatus>,
+        /// Which messages are pending, archived or moving back. Carries ids and
+        /// state only. Additive: omitted when empty, and absent from an older
+        /// daemon (read as none).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        archive: Vec<crate::ipc::fred_archive_verbs::FredArchiveRow>,
     },
     Pong,
     Error {
@@ -6500,6 +6505,7 @@ impl ServerMsg {
             calendar,
             needs_you,
             sources,
+            archive: Vec::new(),
         }
     }
 
@@ -8444,6 +8450,46 @@ mod tests {
             ..Default::default()
         };
         round_trip_server(ServerMsg::fred_state(mailbox, calendar, None, Vec::new()));
+    }
+
+    #[test]
+    fn fred_state_without_archive_rows_has_no_archive_key_and_decodes_empty() {
+        let msg = ServerMsg::fred_state(Default::default(), Default::default(), None, Vec::new());
+        let v = serde_json::to_value(msg).unwrap();
+        assert!(v.get("archive").is_none(), "{v}");
+        match serde_json::from_value(v).unwrap() {
+            ServerMsg::FredState { archive, .. } => assert!(archive.is_empty()),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn fred_state_archive_rows_round_trip_in_every_state() {
+        use crate::ipc::fred_archive_verbs::{FredArchiveRow, FredArchiveState};
+
+        let rows: Vec<FredArchiveRow> = [
+            FredArchiveState::Pending,
+            FredArchiveState::Archived,
+            FredArchiveState::MovingBack,
+            FredArchiveState::Unknown,
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, state)| FredArchiveRow {
+            message_id: format!("m{i}"),
+            state,
+        })
+        .collect();
+        let mut msg =
+            ServerMsg::fred_state(Default::default(), Default::default(), None, Vec::new());
+        if let ServerMsg::FredState { archive, .. } = &mut msg {
+            *archive = rows.clone();
+        }
+        let json = serde_json::to_string(&msg).unwrap();
+        match serde_json::from_str(&json).unwrap() {
+            ServerMsg::FredState { archive, .. } => assert_eq!(archive, rows),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
