@@ -1,0 +1,204 @@
+{
+  "client": [
+    {
+      "type": "fred_archive",
+      "request_id": "req-archive-1",
+      "message_id": "AAMk-FAKE-0001",
+      "committed_at_ms": 1796914800000,
+      "operator_nonce": "nonce-FAKE-0000"
+    },
+    {
+      "type": "fred_undo_archive",
+      "request_id": "req-undo-1",
+      "message_id": "work:AAMk-FAKE-0002",
+      "requested_at_ms": 1796914803000
+    }
+  ],
+  "server": [
+    {
+      "type": "fred_archive_result",
+      "request_id": "req-archive-1",
+      "op": "archive",
+      "ok": true,
+      "message_id": "AAMk-FAKE-0001"
+    },
+    {
+      "type": "fred_archive_result",
+      "request_id": "req-undo-1",
+      "op": "undo",
+      "ok": true,
+      "message_id": "work:AAMk-FAKE-0002"
+    },
+    {
+      "type": "fred_archive_result",
+      "request_id": "req-refused-1",
+      "op": "archive",
+      "ok": false,
+      "reason": "not_operator_app",
+      "message_id": "AAMk-FAKE-0003"
+    },
+    {
+      "type": "fred_archive_result",
+      "request_id": "req-refused-2",
+      "op": "archive",
+      "ok": false,
+      "reason": "invalid_request",
+      "message_id": "AAMk-FAKE-0003"
+    },
+    {
+      "type": "fred_archive_result",
+      "request_id": "req-refused-3",
+      "op": "archive",
+      "ok": false,
+      "reason": "not_in_inbox",
+      "message_id": "AAMk-FAKE-0003"
+    },
+    {
+      "type": "fred_archive_result",
+      "request_id": "req-refused-4",
+      "op": "archive",
+      "ok": false,
+      "reason": "not_microsoft",
+      "message_id": "AAMk-FAKE-0003"
+    },
+    {
+      "type": "fred_archive_result",
+      "request_id": "req-refused-5",
+      "op": "undo",
+      "ok": false,
+      "reason": "undo_not_allowed",
+      "message_id": "AAMk-FAKE-0003"
+    },
+    {
+      "type": "fred_archive_result",
+      "request_id": "req-refused-6",
+      "op": "archive",
+      "ok": false,
+      "reason": "needs_permission",
+      "message_id": "AAMk-FAKE-0003"
+    },
+    {
+      "type": "fred_archive_result",
+      "request_id": "req-refused-7",
+      "op": "archive",
+      "ok": false,
+      "reason": "already_gone",
+      "message_id": "AAMk-FAKE-0003"
+    },
+    {
+      "type": "fred_archive_result",
+      "request_id": "req-refused-8",
+      "op": "archive",
+      "ok": false,
+      "reason": "throttled",
+      "message_id": "AAMk-FAKE-0003"
+    },
+    {
+      "type": "fred_archive_result",
+      "request_id": "req-refused-9",
+      "op": "archive",
+      "ok": false,
+      "reason": "server_error",
+      "message_id": "AAMk-FAKE-0003"
+    },
+    {
+      "type": "fred_archive_result",
+      "request_id": "req-refused-10",
+      "op": "archive",
+      "ok": false,
+      "reason": "network",
+      "message_id": "AAMk-FAKE-0003"
+    },
+    {
+      "type": "fred_archive_result",
+      "request_id": "req-refused-11",
+      "op": "archive",
+      "ok": false,
+      "reason": "sign_in_expired",
+      "message_id": "AAMk-FAKE-0003"
+    },
+    {
+      "type": "fred_archive_result",
+      "request_id": "req-refused-12",
+      "op": "undo",
+      "ok": false,
+      "reason": "in_archive_folder",
+      "message_id": "AAMk-FAKE-0003"
+    },
+    {
+      "type": "fred_archive_result",
+      "request_id": "req-invalid-1",
+      "op": "archive",
+      "ok": false,
+      "reason": "invalid_request"
+    }
+  ],
+  "state": [
+    {
+      "type": "fred_state",
+      "mailbox": {
+        "generated_at": null,
+        "unread_count": 0,
+        "items": [],
+        "stale": false,
+        "error": null,
+        "auth_prompt": null,
+        "state": "loading",
+        "updated_at": null,
+        "retry_at": null
+      },
+      "calendar": {
+        "events": [],
+        "next": null,
+        "sweater": "",
+        "stale": false,
+        "error": null,
+        "generated_at": null,
+        "state": "loading",
+        "updated_at": null,
+        "auth_prompt": null,
+        "retry_at": null
+      },
+      "archive": [
+        {
+          "message_id": "AAMk-FAKE-0001",
+          "state": "pending"
+        },
+        {
+          "message_id": "work:AAMk-FAKE-0002",
+          "state": "archived"
+        },
+        {
+          "message_id": "AAMk-FAKE-0004",
+          "state": "moving_back"
+        }
+      ]
+    },
+    {
+      "type": "fred_state",
+      "mailbox": {
+        "generated_at": null,
+        "unread_count": 0,
+        "items": [],
+        "stale": false,
+        "error": null,
+        "auth_prompt": null,
+        "state": "loading",
+        "updated_at": null,
+        "retry_at": null
+      },
+      "calendar": {
+        "events": [],
+        "next": null,
+        "sweater": "",
+        "stale": false,
+        "error": null,
+        "generated_at": null,
+        "state": "loading",
+        "updated_at": null,
+        "auth_prompt": null,
+        "retry_at": null
+      }
+    }
+  ]
+}
