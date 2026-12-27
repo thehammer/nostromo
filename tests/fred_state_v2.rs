@@ -1618,12 +1618,12 @@ fn json_of<T: serde::Serialize>(v: &T) -> Value {
 }
 
 fn broadcast_of(mailbox: &MailboxSnapshot, calendar: &CalendarSnapshot) -> Value {
-    json_of(&ServerMsg::FredState {
-        mailbox: mailbox.clone(),
-        calendar: calendar.clone(),
-        needs_you: None,
-        sources: Vec::new(),
-    })
+    json_of(&ServerMsg::fred_state(
+        mailbox.clone(),
+        calendar.clone(),
+        None,
+        Vec::new(),
+    ))
 }
 
 fn fixed<S>(snapshot: S) -> watch::Receiver<Option<S>> {
