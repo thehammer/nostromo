@@ -43,15 +43,15 @@ use rig::*;
 // ── payloads ──────────────────────────────────────────────────────────────────
 
 fn fred_state() -> ServerMsg {
-    ServerMsg::FredState {
-        mailbox: MailboxSnapshot {
+    ServerMsg::fred_state(
+        MailboxSnapshot {
             unread_count: 7,
             ..Default::default()
         },
-        calendar: CalendarSnapshot::default(),
-        needs_you: None,
-        sources: Vec::new(),
-    }
+        CalendarSnapshot::default(),
+        None,
+        Vec::new(),
+    )
 }
 
 fn teri_state() -> ServerMsg {

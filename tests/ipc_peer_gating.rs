@@ -297,15 +297,15 @@ async fn sync<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S) -> Vec<ServerMs
 // ── payload builders ──────────────────────────────────────────────────────────
 
 fn fred_state(unread: usize) -> ServerMsg {
-    ServerMsg::FredState {
-        mailbox: MailboxSnapshot {
+    ServerMsg::fred_state(
+        MailboxSnapshot {
             unread_count: unread,
             ..Default::default()
         },
-        calendar: CalendarSnapshot::default(),
-        needs_you: None,
-        sources: Vec::new(),
-    }
+        CalendarSnapshot::default(),
+        None,
+        Vec::new(),
+    )
 }
 
 fn teri_state() -> ServerMsg {
