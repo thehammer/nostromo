@@ -5565,11 +5565,13 @@ mod tests {
 
     /// Device Act verbs the daemon takes that no phone sends yet: the phone job
     /// moves each into [`ACT_DEVICE_VERBS`] (precedent: device approvals slice 1).
-    /// Perri from devices (job 4): the two signed verbs and the review read;
-    /// job 5's phone moves them (`OutboundPolicy.actDeviceTypes` must equal
-    /// [`ACT_DEVICE_VERBS`]).
-    const ACT_DEVICE_VERBS_AHEAD_OF_THE_PHONE: &[&str] = &[
-        "DeviceActPairWatch",
+    const ACT_DEVICE_VERBS_AHEAD_OF_THE_PHONE: &[&str] = &["DeviceActPairWatch"];
+
+    /// Perri from devices (job 4): the two signed verbs and the review read. The
+    /// daemon takes them and no phone lists them. Job 5 adds them to the phone's
+    /// `OutboundPolicy.actDeviceTypes` and moves them to [`ACT_DEVICE_VERBS`]
+    /// (`tests/ios_policy/test_ios_backplane_policy.py` holds both halves).
+    const ACT_DEVICE_VERBS_NO_PHONE_SENDS_YET: &[&str] = &[
         "DeviceActPerriDecide",
         "DeviceActPerriStart",
         "PerriReviewRead",
@@ -5595,7 +5597,8 @@ mod tests {
         for msg in every_client_msg() {
             let name = variant_name(&msg);
             let expected = ACT_DEVICE_VERBS.contains(&name.as_str())
-                || ACT_DEVICE_VERBS_AHEAD_OF_THE_PHONE.contains(&name.as_str());
+                || ACT_DEVICE_VERBS_AHEAD_OF_THE_PHONE.contains(&name.as_str())
+                || ACT_DEVICE_VERBS_NO_PHONE_SENDS_YET.contains(&name.as_str());
             assert_eq!(
                 handled(&msg, PeerTrust::Paired, Some("dev_x")),
                 expected,
@@ -5620,6 +5623,7 @@ mod tests {
         for name in ACT_DEVICE_VERBS
             .iter()
             .chain(ACT_DEVICE_VERBS_AHEAD_OF_THE_PHONE)
+            .chain(ACT_DEVICE_VERBS_NO_PHONE_SENDS_YET)
         {
             assert!(
                 every_client_msg().iter().any(|m| variant_name(m) == *name),
