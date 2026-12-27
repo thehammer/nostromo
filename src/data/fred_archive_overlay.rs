@@ -52,6 +52,9 @@ pub struct ArchiveEntry {
     reconciled: bool,
     /// The raw snapshot has listed `inbox_id`; never insert the row again.
     listed: bool,
+    /// Ids of other messages that looked like this one when it turned
+    /// `MovingBack`; they are never taken for its new id.
+    lookalikes: HashSet<String>,
 }
 
 impl fmt::Debug for ArchiveEntry {
@@ -81,6 +84,16 @@ impl ArchiveEntry {
             .chain(&self.archive_id)
             .map(String::as_str)
             .filter(|id| Some(*id) != self.inbox_id.as_deref())
+    }
+
+    /// Whether `other` could be this message under another id. Graph gives a
+    /// message a new id on every move, so only its content can tell.
+    fn looks_like(&self, other: &MailboxItem) -> bool {
+        other.id != self.original_id
+            && self.item.received_at.is_some()
+            && other.received_at == self.item.received_at
+            && other.from == self.item.from
+            && other.subject == self.item.subject
     }
 
     /// Whether a count read that began at `read_start` includes this move.
@@ -156,6 +169,31 @@ impl Inner {
             match straddled {
                 Some(earlier) => commit = earlier,
                 None => return Some(reading),
+            }
+        }
+    }
+
+    /// Drop the rows that are a message moving back, already listed under its
+    /// new id: one row per entry. The unread count needs no change, as
+    /// [`unread_count`](Self::unread_count) counts the entry itself.
+    fn hide_early_arrivals(&self, items: &mut Vec<MailboxItem>) {
+        // Ids already known to belong to an entry are not anyone's new id.
+        let known: HashSet<&str> = self
+            .entries
+            .iter()
+            .flat_map(|e| [Some(&e.original_id), e.inbox_id.as_ref()])
+            .flatten()
+            .map(String::as_str)
+            .collect();
+        for e in &self.entries {
+            if e.state != EntryState::MovingBack {
+                continue;
+            }
+            let arrival = items.iter().position(|i| {
+                e.looks_like(i) && !e.lookalikes.contains(&i.id) && !known.contains(i.id.as_str())
+            });
+            if let Some(at) = arrival {
+                items.remove(at);
             }
         }
     }
@@ -287,6 +325,7 @@ impl ArchiveOverlay {
             counted_before: true,
             reconciled: false,
             listed: false,
+            lookalikes: HashSet::new(),
         };
         if let Some(i) = inner
             .entries
@@ -338,8 +377,14 @@ impl ArchiveOverlay {
 
     /// `Archived` -> `MovingBack`.
     pub fn move_back(&self, original_id: &str, at: Instant) -> bool {
+        let raw_items = self.raw_items();
         self.update(original_id, |e| {
             (e.state == EntryState::Archived).then(|| {
+                e.lookalikes = raw_items
+                    .iter()
+                    .filter(|i| e.looks_like(i))
+                    .map(|i| i.id.clone())
+                    .collect();
                 // Once the count has caught up, moving back is a new change.
                 // Until then it undoes the one still outstanding.
                 if e.reconciled {
@@ -420,6 +465,8 @@ impl ArchiveOverlay {
             .flat_map(ArchiveEntry::hidden_ids)
             .collect();
         shown.items.retain(|i| !hidden.contains(i.id.as_str()));
+
+        inner.hide_early_arrivals(&mut shown.items);
 
         if has_data {
             inner.insert_returning(&mut shown.items, &hidden);
@@ -608,6 +655,103 @@ mod tests {
         assert_eq!(ids(&o.apply(&without, at(base, 31))), ["new", "a", "r"]);
         let lagging = raw(1, &[unread("new", 9), unread("a", 5), read("r", 8)]);
         assert_eq!(ids(&o.apply(&lagging, at(base, 32))), ["new", "a", "r"]);
+    }
+
+    /// `of` as Graph lists it after a move: new id and link, same message.
+    fn moved(of: &MailboxItem, id: &str) -> MailboxItem {
+        MailboxItem {
+            id: id.into(),
+            web_link: Some(format!("https://outlook.example/moved/{id}")),
+            ..of.clone()
+        }
+    }
+
+    /// `it` archived, gone from the latest snapshot `without`, then moving back.
+    fn moving_back(without: &MailboxSnapshot, it: MailboxItem, base: Instant) -> ArchiveOverlay {
+        let o = primed(without, base);
+        let id = it.id.clone();
+        archive(&o, it, base);
+        o.apply(without, at(base, 20));
+        assert!(o.move_back(&id, at(base, 30)));
+        o
+    }
+
+    #[test]
+    fn a_new_inbox_id_listed_while_moving_back_is_not_shown_as_a_second_row() {
+        let base = Instant::now();
+        let a = read("a", 5);
+        let o = moving_back(&raw(0, &[read("r", 1)]), a.clone(), base);
+        let polled = raw(0, &[moved(&a, "a2"), read("r", 1)]);
+        assert_eq!(ids(&o.apply(&polled, at(base, 31))), ["a", "r"]);
+        assert_eq!(ids(&o.apply(&polled, at(base, 32))), ["a", "r"]);
+    }
+
+    #[test]
+    fn an_unread_message_listed_under_its_new_id_while_moving_back_is_counted_once() {
+        let base = Instant::now();
+        let a = unread("a", 2);
+        let o = moving_back(&raw(4, &[]), a.clone(), base);
+        let shown = o.apply(&raw(5, &[moved(&a, "a2")]), at(base, 31));
+        assert_eq!(ids(&shown), ["a"]);
+        assert_eq!(shown.unread_count, 5);
+    }
+
+    #[test]
+    fn a_look_alike_listed_before_the_move_back_stays_visible_beside_the_returning_message() {
+        let base = Instant::now();
+        let a = read("a", 5);
+        let twin = moved(&a, "twin");
+        let o = moving_back(&raw(0, std::slice::from_ref(&twin)), a.clone(), base);
+        let polled = raw(0, &[twin, moved(&a, "a2")]);
+        for secs in [31, 32] {
+            let shown = o.apply(&polled, at(base, secs));
+            let mut shown = ids(&shown);
+            shown.sort_unstable();
+            assert_eq!(shown, ["a", "twin"]);
+        }
+    }
+
+    #[test]
+    fn a_message_listed_early_under_its_new_id_is_one_row_with_that_id_once_restored() {
+        let base = Instant::now();
+        let a = read("a", 5);
+        let o = moving_back(&raw(0, &[]), a.clone(), base);
+        let polled = raw(0, &[moved(&a, "a2")]);
+        assert_eq!(ids(&o.apply(&polled, at(base, 31))), ["a"]);
+        assert!(o.restored("a", "a2", at(base, 32)));
+        assert_eq!(ids(&o.apply(&polled, at(base, 33))), ["a2"]);
+    }
+
+    #[test]
+    fn a_message_with_no_received_time_is_never_matched_to_another_id() {
+        let base = Instant::now();
+        let a = MailboxItem {
+            received_at: None,
+            ..read("a", 5)
+        };
+        let o = moving_back(&raw(0, &[]), a.clone(), base);
+        let shown = o.apply(&raw(0, &[moved(&a, "other")]), at(base, 31));
+        let mut shown = ids(&shown);
+        shown.sort_unstable();
+        assert_eq!(shown, ["a", "other"]);
+    }
+
+    #[test]
+    fn two_identical_looking_messages_moving_back_show_exactly_two_rows() {
+        let base = Instant::now();
+        let a = read("a", 5);
+        let b = moved(&a, "b");
+        let o = primed(&raw(0, &[a.clone(), b.clone()]), base);
+        archive(&o, a.clone(), base);
+        archive(&o, b.clone(), base);
+        o.apply(&raw(0, &[]), at(base, 20));
+        assert!(o.move_back("a", at(base, 30)));
+        assert!(o.move_back("b", at(base, 30)));
+        let polled = raw(0, &[moved(&a, "a2"), moved(&b, "b2")]);
+        let shown = o.apply(&polled, at(base, 31));
+        let mut shown = ids(&shown);
+        shown.sort_unstable();
+        assert_eq!(shown, ["a", "b"]);
     }
 
     #[test]
