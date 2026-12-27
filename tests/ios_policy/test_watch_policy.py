@@ -1,0 +1,578 @@
+"""The Apple Watch app pairs through the iPhone and stays a thin, network-free, decision-free client.
+
+Source scan only (the watchOS compile is CI's; the behaviour is `Shared/NostromoKit/Tests`). Six properties:
+
+  (a) Nothing under `iOS/NostromoWatch/` opens a connection or speaks an Act verb: no `URLSession` (and so
+      no `URLSessionWebSocketTask`), no `NWConnection`, no `http://` or `https://` string literal, no
+      `device_act_` text, no `ClientDeviceAct` type, no `/v1/watch/act`. The watch reaches the primary only
+      through the iPhone (WatchConnectivity); it cannot decide anything.
+  (b) Nothing under any `iOS/NostromoWatch*` directory defines notification actions: no
+      `UNNotificationAction` (or text-input variant), no `UNNotificationCategory(` with a non-empty
+      `actions:` list (`actions: []` is allowed), no `WKUserNotificationHostingController`, no
+      `WKNotificationScene`. Mirrored phone actions only send the person to the iPhone.
+  (c) `iOS/NostromoWatch/Info.plist` has no `NSAppTransportSecurity` and no `NSLocalNetworkUsageDescription`
+      (the watch makes no network request), and does have `WKApplication` true and a
+      `WKCompanionAppBundleIdentifier`.
+  (d) `iOS/Nostromo/WatchLink.swift` (the phone's end of the relay) never has a string literal `token` or
+      `proof`, never names `UserDefaults`, `FileManager`, `.write(to:`, `createFile`, `print(`, `NSLog`,
+      `os_log` or `Logger(`, and does call `WatchRelay.forward(` (the allow-list is on the path).
+  (e) The Xcode project has a `NostromoWatch` application target for watchOS (SDKROOT watchos,
+      WATCHOS_DEPLOYMENT_TARGET 11.0), an "Embed Watch Content" copy phase (dstPath
+      `$(CONTENTS_FOLDER_PATH)/Watch`, holding `NostromoWatch.app`) in the Nostromo target's build phases, a
+      target dependency of Nostromo on NostromoWatch, no merge-conflict markers, and a shared
+      `NostromoWatch.xcscheme`.
+  (f) `iOS/NostromoWatch/NostromoWatch.entitlements` has `keychain-access-groups` and an
+      `com.apple.security.application-groups` entry ending in `.watch`.
+
+Each check is a function over text (or a parsed plist) returning violations (empty == pass), with a
+"bites" test on synthetic input. Each real-tree test first asserts the tree it scans is not empty, so a
+scan cannot pass blind. This suite must never report a skip; SuiteNeverSkipsTests guards it.
+
+Run with:
+    python3 -I -m unittest discover -s tests/ios_policy -p 'test_watch_policy.py' -v
+"""
+
+import ast
+import os
+import plistlib
+import re
+import unittest
+
+REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+IOS = os.path.join(REPO_ROOT, "iOS")
+WATCH_DIR = os.path.join(IOS, "NostromoWatch")
+WATCH_PLIST = os.path.join(WATCH_DIR, "Info.plist")
+WATCH_ENTITLEMENTS = os.path.join(WATCH_DIR, "NostromoWatch.entitlements")
+WATCH_LINK = os.path.join(IOS, "Nostromo", "WatchLink.swift")
+PBXPROJ = os.path.join(IOS, "Nostromo.xcodeproj", "project.pbxproj")
+WATCH_SCHEME = os.path.join(IOS, "Nostromo.xcodeproj", "xcshareddata", "xcschemes", "NostromoWatch.xcscheme")
+
+
+# --------------------------------------------------------------------------
+# Reading and stripping
+# --------------------------------------------------------------------------
+
+def _read(path):
+    if not os.path.isfile(path):
+        raise AssertionError("missing file: %s" % os.path.relpath(path, REPO_ROOT))
+    with open(path, encoding="utf-8") as fh:
+        return fh.read()
+
+
+def _swift_files(root):
+    out = []
+    for dirpath, _dirs, names in os.walk(root):
+        out.extend(os.path.join(dirpath, n) for n in names if n.endswith(".swift"))
+    return sorted(out)
+
+
+def _rel(path):
+    return os.path.relpath(path, REPO_ROOT).replace(os.sep, "/")
+
+
+def strip_comments(source):
+    """`source` without `//` and (nested) `/* */` comments, newlines kept. String literals are kept whole,
+    so a `//` inside `"https://x"` is not a comment. (Copied from test_ios_tls_policy.py: each file here
+    runs standalone under `discover -s`.)"""
+    out = []
+    i, n = 0, len(source)
+    while i < n:
+        if source.startswith('"""', i):
+            end = source.find('"""', i + 3)
+            end = n if end < 0 else end + 3
+            out.append(source[i:end])
+            i = end
+        elif source[i] == '"':
+            j = i + 1
+            while j < n and source[j] not in '"\n':
+                j += 2 if source[j] == "\\" else 1
+            out.append(source[i:j + 1])
+            i = j + 1
+        elif source.startswith("//", i):
+            end = source.find("\n", i)
+            i = n if end < 0 else end
+        elif source.startswith("/*", i):
+            depth, j = 1, i + 2
+            while j < n and depth:
+                if source.startswith("/*", j):
+                    depth, j = depth + 1, j + 2
+                elif source.startswith("*/", j):
+                    depth, j = depth - 1, j + 2
+                else:
+                    out.append("\n" if source[j] == "\n" else "")
+                    j += 1
+            i = j
+        else:
+            out.append(source[i])
+            i += 1
+    return "".join(out)
+
+
+_STRING_RE = re.compile(r'"""(?:.|\n)*?"""|"(?:\\.|[^"\\\n])*"')
+
+
+def string_literals(code):
+    """The contents of every string literal in comment-stripped `code`."""
+    return [m.group(0).strip('"') if not m.group(0).startswith('"""') else m.group(0)[3:-3]
+            for m in _STRING_RE.finditer(code)]
+
+
+def blank_strings(code):
+    """`code` with each string literal's contents removed (newlines kept), so a word inside text is not an
+    identifier."""
+    return _STRING_RE.sub(lambda m: '""' + "\n" * m.group(0).count("\n"), code)
+
+
+def _line(text, offset):
+    return text.count("\n", 0, offset) + 1
+
+
+# --------------------------------------------------------------------------
+# (a) The watch opens no connection and speaks no Act verb
+# --------------------------------------------------------------------------
+
+WATCH_IDENTIFIERS = re.compile(r"\bURLSession\w*|\bNWConnection\b|\bClientDeviceAct\w*")
+WATCH_TEXT = re.compile(r"device_act_|/v1/watch/act")
+URL_LITERAL = re.compile(r"https?://", re.I)
+
+
+def watch_network_violations(rel, source):
+    code = strip_comments(source)
+    out = []
+    bare = blank_strings(code)
+    for m in WATCH_IDENTIFIERS.finditer(bare):
+        out.append("%s:%d: names %s" % (rel, _line(bare, m.start()), m.group(0)))
+    for m in WATCH_TEXT.finditer(code):
+        out.append("%s:%d: names %s" % (rel, _line(code, m.start()), m.group(0)))
+    for lit in string_literals(code):
+        if URL_LITERAL.search(lit):
+            out.append("%s: has the URL literal %r" % (rel, lit))
+    return out
+
+
+# --------------------------------------------------------------------------
+# (b) No notification actions on the watch
+# --------------------------------------------------------------------------
+
+WATCH_NOTIFICATION_NAMES = re.compile(
+    r"\bUN\w*NotificationAction\b|\bWKUserNotificationHostingController\b|\bWKNotificationScene\b")
+
+
+def _call_arguments(code, start):
+    """The text between the parenthesis at/after `start` and its match."""
+    i = code.index("(", start)
+    depth, j = 1, i + 1
+    while j < len(code) and depth:
+        if code[j] == "(":
+            depth += 1
+        elif code[j] == ")":
+            depth -= 1
+        j += 1
+    return code[i + 1:j - 1]
+
+
+def watch_notification_violations(rel, source):
+    code = strip_comments(source)
+    bare = blank_strings(code)
+    out = []
+    for m in WATCH_NOTIFICATION_NAMES.finditer(bare):
+        out.append("%s:%d: names %s" % (rel, _line(bare, m.start()), m.group(0)))
+    for m in re.finditer(r"\bUNNotificationCategory\s*\(", bare):
+        args = _call_arguments(bare, m.start())
+        am = re.search(r"\bactions\s*:\s*(\[\s*\])?", args)
+        # No `actions:` label would be a different initializer; only an explicit empty list passes.
+        if am is None or am.group(1) is None:
+            out.append("%s:%d: UNNotificationCategory with actions that are not an empty list"
+                       % (rel, _line(bare, m.start())))
+    return out
+
+
+# --------------------------------------------------------------------------
+# (c) The watch's Info.plist
+# --------------------------------------------------------------------------
+
+def watch_plist_violations(info):
+    out = []
+    for key in ("NSAppTransportSecurity", "NSLocalNetworkUsageDescription"):
+        if key in info:
+            out.append("Info.plist has %s: the watch makes no network request" % key)
+    if info.get("WKApplication") is not True:
+        out.append("Info.plist: WKApplication must be true")
+    if not info.get("WKCompanionAppBundleIdentifier"):
+        out.append("Info.plist has no WKCompanionAppBundleIdentifier")
+    return out
+
+
+# --------------------------------------------------------------------------
+# (d) The phone's end of the relay
+# --------------------------------------------------------------------------
+
+WATCH_LINK_NAMES = re.compile(
+    r"\bUserDefaults\b|\bFileManager\b|\.write\(to:|\bcreateFile\b|(?<![\w.])print\(|\bNSLog\b|\bos_log\b|\bLogger\(")
+SECRET_LITERALS = {"token", "proof"}
+
+
+def watch_link_violations(source):
+    code = strip_comments(source)
+    bare = blank_strings(code)
+    out = []
+    for lit in string_literals(code):
+        if lit.strip().lower() in SECRET_LITERALS:
+            out.append('WatchLink.swift has the string literal "%s"' % lit)
+    for m in WATCH_LINK_NAMES.finditer(bare):
+        out.append("WatchLink.swift:%d: uses %s" % (_line(bare, m.start()), m.group(0)))
+    if "WatchRelay.forward(" not in bare:
+        out.append("WatchLink.swift never calls WatchRelay.forward(: the allow-list is not on the path")
+    return out
+
+
+# --------------------------------------------------------------------------
+# (e) The Xcode project
+# --------------------------------------------------------------------------
+
+def _block(text, start):
+    i = text.index("{", start)
+    depth = 0
+    for j in range(i, len(text)):
+        if text[j] == "{":
+            depth += 1
+        elif text[j] == "}":
+            depth -= 1
+            if depth == 0:
+                return text[i:j + 1]
+    raise ValueError("unbalanced braces in the project file")
+
+
+def _object(text, object_id):
+    m = re.search(r"\n\t\t%s /\*[^\n]*?\*/ = \{" % re.escape(object_id), text)
+    return _block(text, m.start()) if m else None
+
+
+def _native_target(text, name):
+    m = re.search(r"\n\t\t(\w+) /\* %s \*/ = \{\s*isa = PBXNativeTarget;" % re.escape(name), text)
+    if not m:
+        return None, None
+    return m.group(1), _block(text, m.start())
+
+
+def _list(body, key):
+    m = re.search(r"\b%s = \((.*?)\);" % key, body, re.S)
+    return re.findall(r"(\w+) /\*", m.group(1)) if m else []
+
+
+def _setting(settings_text, key):
+    m = re.search(r"\b%s = (\"[^\"]*\"|[^;\s]+);" % re.escape(key), settings_text)
+    return m.group(1).strip('"') if m else None
+
+
+def _target_settings(text, target_body):
+    """The `buildSettings` text of each configuration of the target."""
+    out = []
+    m = re.search(r"buildConfigurationList = (\w+) ", target_body)
+    cfg_list = _object(text, m.group(1)) if m else None
+    for cfg_id in _list(cfg_list or "", "buildConfigurations"):
+        cfg = _object(text, cfg_id) or ""
+        sm = re.search(r"buildSettings = \{", cfg)
+        out.append(_block(cfg, sm.start()) if sm else "")
+    return out
+
+
+def project_violations(text):
+    out = []
+    for n, line in enumerate(text.splitlines(), 1):
+        if re.match(r"^(<{7}|={7}$|>{7})", line):
+            out.append("project.pbxproj:%d: merge-conflict marker" % n)
+
+    watch_id, watch = _native_target(text, "NostromoWatch")
+    if watch is None:
+        out.append("no native target named NostromoWatch")
+    else:
+        if _setting(watch, "productType") != "com.apple.product-type.application":
+            out.append("NostromoWatch is not an application (productType)")
+        configs = _target_settings(text, watch)
+        if not configs:
+            out.append("NostromoWatch has no build configurations")
+        for settings in configs:
+            if _setting(settings, "SDKROOT") != "watchos":
+                out.append("a NostromoWatch configuration does not set SDKROOT = watchos")
+            if _setting(settings, "WATCHOS_DEPLOYMENT_TARGET") != "11.0":
+                out.append("a NostromoWatch configuration does not set WATCHOS_DEPLOYMENT_TARGET = 11.0")
+
+    app_id, app = _native_target(text, "Nostromo")
+    if app is None:
+        out.append("no native target named Nostromo")
+        return out
+
+    phase_match = re.search(r"\n\t\t(\w+) /\* Embed Watch Content \*/ = \{\s*isa = PBXCopyFilesBuildPhase;", text)
+    if not phase_match:
+        out.append('no PBXCopyFilesBuildPhase named "Embed Watch Content"')
+    else:
+        phase = _block(text, phase_match.start())
+        if _setting(phase, "dstPath") != "$(CONTENTS_FOLDER_PATH)/Watch":
+            out.append('"Embed Watch Content" does not copy to $(CONTENTS_FOLDER_PATH)/Watch')
+        if "NostromoWatch.app" not in (re.search(r"files = \((.*?)\);", phase, re.S) or [None, ""])[1]:
+            out.append('"Embed Watch Content" does not list NostromoWatch.app')
+        if phase_match.group(1) not in _list(app, "buildPhases"):
+            out.append('"Embed Watch Content" is not one of the Nostromo target\'s buildPhases')
+
+    depends = False
+    for dep_id in _list(app, "dependencies"):
+        dep = _object(text, dep_id) or ""
+        if watch_id and re.search(r"\btarget = %s /\*" % re.escape(watch_id), dep):
+            depends = True
+    if watch_id and not depends:
+        out.append("the Nostromo target has no target dependency on NostromoWatch")
+    return out
+
+
+def scheme_violations(exists):
+    return [] if exists else ["iOS/Nostromo.xcodeproj/xcshareddata/xcschemes/NostromoWatch.xcscheme does not exist"]
+
+
+# --------------------------------------------------------------------------
+# (f) The watch's entitlements
+# --------------------------------------------------------------------------
+
+def entitlements_violations(ent):
+    out = []
+    if not ent.get("keychain-access-groups"):
+        out.append("entitlements have no keychain-access-groups")
+    groups = ent.get("com.apple.security.application-groups") or []
+    if not any(isinstance(g, str) and g.endswith(".watch") for g in groups):
+        out.append("com.apple.security.application-groups has no entry ending in .watch")
+    return out
+
+
+# --------------------------------------------------------------------------
+# The real tree
+# --------------------------------------------------------------------------
+
+def _watch_dirs():
+    return sorted(os.path.join(IOS, d) for d in os.listdir(IOS)
+                  if d.startswith("NostromoWatch") and os.path.isdir(os.path.join(IOS, d)))
+
+
+class WatchPolicyTests(unittest.TestCase):
+    def test_a_the_watch_sources_open_no_connection_and_speak_no_act_verb(self):
+        files = _swift_files(WATCH_DIR)
+        self.assertGreater(len(files), 0, "no .swift under iOS/NostromoWatch: the scan would pass blind")
+        bad = [v for f in files for v in watch_network_violations(_rel(f), _read(f))]
+        self.assertEqual(bad, [])
+
+    def test_b_no_watch_directory_defines_notification_actions(self):
+        dirs = _watch_dirs()
+        self.assertGreater(len(dirs), 0, "no iOS/NostromoWatch* directory: the scan would pass blind")
+        files = [f for d in dirs for f in _swift_files(d)]
+        self.assertGreater(len(files), 0, "no .swift under iOS/NostromoWatch*: the scan would pass blind")
+        bad = [v for f in files for v in watch_notification_violations(_rel(f), _read(f))]
+        self.assertEqual(bad, [])
+
+    def test_c_the_watch_info_plist_asks_for_no_network_and_names_its_companion(self):
+        with open(WATCH_PLIST, "rb") as fh:
+            info = plistlib.load(fh)
+        self.assertTrue(info, "the Info.plist is empty")
+        self.assertEqual(watch_plist_violations(info), [])
+
+    def test_d_the_phones_watch_link_forwards_through_the_allow_list_and_keeps_nothing(self):
+        source = _read(WATCH_LINK)
+        self.assertGreater(len(source.strip()), 0)
+        self.assertEqual(watch_link_violations(source), [])
+
+    def test_e_the_project_embeds_a_watchos_application_the_phone_depends_on(self):
+        text = _read(PBXPROJ)
+        self.assertIn("PBXNativeTarget", text, "the project file is not being read")
+        self.assertEqual(project_violations(text), [])
+
+    def test_e_the_watch_scheme_is_shared(self):
+        self.assertEqual(scheme_violations(os.path.isfile(WATCH_SCHEME)), [])
+
+    def test_f_the_watch_entitlements_hold_the_keychain_and_a_watch_app_group(self):
+        with open(WATCH_ENTITLEMENTS, "rb") as fh:
+            ent = plistlib.load(fh)
+        self.assertTrue(ent, "the entitlements are empty")
+        self.assertEqual(entitlements_violations(ent), [])
+
+
+# --------------------------------------------------------------------------
+# Bites: each check fails on synthetic input that breaks its rule
+# --------------------------------------------------------------------------
+
+class BitesTests(unittest.TestCase):
+    def test_a_bites_on_each_forbidden_name_and_accepts_clean_code_and_comments(self):
+        self.assertEqual(watch_network_violations("W.swift", "import SwiftUI\nstruct V: View {}\n"), [])
+        for snippet in ("let s = URLSession.shared", "var t: URLSessionWebSocketTask?",
+                        "let c = NWConnection(host: h, port: p, using: .tcp)",
+                        'let u = "http://tokyo.example"', 'let u = "https://tokyo.example/x"',
+                        'send("device_act_approve")', "let m = ClientDeviceActApprove()",
+                        'let p = "/v1/watch/act"'):
+            with self.subTest(snippet=snippet):
+                self.assertTrue(watch_network_violations("W.swift", snippet + "\n"), snippet)
+        self.assertEqual(watch_network_violations(
+            "W.swift", "// URLSession is not allowed here\n/* https://x */\nlet ok = 1\n"), [])
+        self.assertEqual(watch_network_violations("W.swift", 'let p = "/v1/watch/pair"\n'), [],
+                         "the pair path is the phone's one allowed request and is built in Kit, not forbidden text")
+
+    def test_a_a_url_in_a_string_after_a_slash_slash_inside_the_string_is_still_seen(self):
+        self.assertTrue(watch_network_violations("W.swift", 'let u = "https://x" // fine\n'))
+
+    def test_b_bites_on_actions_categories_and_notification_scenes(self):
+        self.assertEqual(watch_notification_violations("W.swift", "let c = UNNotificationCategory(\n  identifier: \"x\",\n  actions: [],\n  intentIdentifiers: [])\n"), [])
+        for snippet in ('let a = UNNotificationAction(identifier: "a", title: "t")',
+                        'let a = UNTextInputNotificationAction(identifier: "a", title: "t", options: [])',
+                        'let c = UNNotificationCategory(identifier: "x", actions: [a], intentIdentifiers: [])',
+                        'let c = UNNotificationCategory(identifier: "x", actions: actions, intentIdentifiers: [])',
+                        'let c = UNNotificationCategory(identifier: "x", actions: [\n a,\n], intentIdentifiers: [])',
+                        "final class C: WKUserNotificationHostingController<V> {}",
+                        "WKNotificationScene(controller: C.self, category: \"x\")"):
+            with self.subTest(snippet=snippet):
+                self.assertTrue(watch_notification_violations("W.swift", snippet + "\n"), snippet)
+        self.assertEqual(watch_notification_violations("W.swift", "// UNNotificationAction is forbidden\n"), [])
+
+    def test_c_bites_on_ats_local_network_and_a_missing_companion(self):
+        good = {"WKApplication": True, "WKCompanionAppBundleIdentifier": "app.nostromo.ios"}
+        self.assertEqual(watch_plist_violations(good), [])
+        self.assertTrue(watch_plist_violations({**good, "NSAppTransportSecurity": {"NSAllowsLocalNetworking": True}}))
+        self.assertTrue(watch_plist_violations({**good, "NSLocalNetworkUsageDescription": "x"}))
+        self.assertTrue(watch_plist_violations({k: v for k, v in good.items() if k != "WKApplication"}))
+        self.assertTrue(watch_plist_violations({**good, "WKApplication": False}))
+        self.assertTrue(watch_plist_violations({k: v for k, v in good.items() if k != "WKCompanionAppBundleIdentifier"}))
+        self.assertTrue(watch_plist_violations({**good, "WKCompanionAppBundleIdentifier": ""}))
+
+    GOOD_LINK = ("final class WatchLink {\n"
+                 "  func reply(_ m: [String: Any]) async -> [String: Any] {\n"
+                 "    await WatchRelay.forward(message: m, server: s, pin: p, transport: t)\n  }\n}\n")
+
+    def test_d_accepts_a_link_that_forwards_and_ignores_comments(self):
+        self.assertEqual(watch_link_violations(self.GOOD_LINK), [])
+        self.assertEqual(watch_link_violations(self.GOOD_LINK + '// "token" and UserDefaults and print(x)\n'), [])
+
+    def test_d_bites_on_a_secret_literal_storage_and_logging(self):
+        for snippet in ('let d = ["token": t]', 'let d = ["proof": p]', 'let k = "Token"',
+                        "UserDefaults.standard.set(1, forKey: k)", "let f = FileManager.default",
+                        "try data.write(to: url)", "FileManager.default.createFile(atPath: p, contents: d)",
+                        "print(reply)", 'NSLog("x")', 'os_log("x")', 'let l = Logger(subsystem: "a", category: "b")'):
+            with self.subTest(snippet=snippet):
+                self.assertTrue(watch_link_violations(self.GOOD_LINK + snippet + "\n"), snippet)
+
+    def test_d_bites_when_the_forward_is_gone(self):
+        self.assertTrue(watch_link_violations("final class WatchLink {}\n"))
+        self.assertTrue(watch_link_violations("// WatchRelay.forward(message: m)\nfinal class WatchLink {}\n"))
+
+    def test_d_a_word_that_only_contains_token_or_print_is_not_a_violation(self):
+        self.assertEqual(watch_link_violations(self.GOOD_LINK + 'let a = "tokenizer"\nlet b = blueprint(x)\n'), [])
+
+    GOOD_PBX = (
+        "// !$*UTF8*$!\n{\n\tobjects = {\n\n"
+        "/* Begin PBXBuildFile section */\n"
+        "\t\tAA01 /* NostromoWatch.app in Embed Watch Content */ = {isa = PBXBuildFile; fileRef = AA02 /* NostromoWatch.app */; "
+        "settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };\n"
+        "/* End PBXBuildFile section */\n\n"
+        "/* Begin PBXCopyFilesBuildPhase section */\n"
+        "\t\tAA03 /* Embed Watch Content */ = {\n\t\t\tisa = PBXCopyFilesBuildPhase;\n\t\t\tbuildActionMask = 2147483647;\n"
+        "\t\t\tdstPath = \"$(CONTENTS_FOLDER_PATH)/Watch\";\n\t\t\tdstSubfolderSpec = 16;\n\t\t\tfiles = (\n"
+        "\t\t\t\tAA01 /* NostromoWatch.app in Embed Watch Content */,\n\t\t\t);\n\t\t\tname = \"Embed Watch Content\";\n"
+        "\t\t\trunOnlyForDeploymentPostprocessing = 0;\n\t\t};\n"
+        "/* End PBXCopyFilesBuildPhase section */\n\n"
+        "/* Begin PBXNativeTarget section */\n"
+        "\t\tAA10 /* Nostromo */ = {\n\t\t\tisa = PBXNativeTarget;\n"
+        "\t\t\tbuildConfigurationList = AA11 /* Build configuration list for PBXNativeTarget \"Nostromo\" */;\n"
+        "\t\t\tbuildPhases = (\n\t\t\t\tAA20 /* Sources */,\n\t\t\t\tAA03 /* Embed Watch Content */,\n\t\t\t);\n"
+        "\t\t\tdependencies = (\n\t\t\t\tAA12 /* PBXTargetDependency */,\n\t\t\t);\n"
+        "\t\t\tname = Nostromo;\n\t\t\tproductType = \"com.apple.product-type.application\";\n\t\t};\n"
+        "\t\tAA30 /* NostromoWatch */ = {\n\t\t\tisa = PBXNativeTarget;\n"
+        "\t\t\tbuildConfigurationList = AA31 /* Build configuration list for PBXNativeTarget \"NostromoWatch\" */;\n"
+        "\t\t\tbuildPhases = (\n\t\t\t\tAA21 /* Sources */,\n\t\t\t);\n\t\t\tdependencies = (\n\t\t\t);\n"
+        "\t\t\tname = NostromoWatch;\n\t\t\tproductReference = AA02 /* NostromoWatch.app */;\n"
+        "\t\t\tproductType = \"com.apple.product-type.application\";\n\t\t};\n"
+        "/* End PBXNativeTarget section */\n\n"
+        "/* Begin PBXTargetDependency section */\n"
+        "\t\tAA12 /* PBXTargetDependency */ = {\n\t\t\tisa = PBXTargetDependency;\n\t\t\ttarget = AA30 /* NostromoWatch */;\n"
+        "\t\t\ttargetProxy = AA40 /* PBXContainerItemProxy */;\n\t\t};\n"
+        "/* End PBXTargetDependency section */\n\n"
+        "/* Begin XCBuildConfiguration section */\n"
+        "\t\tAA32 /* Debug */ = {\n\t\t\tisa = XCBuildConfiguration;\n\t\t\tbuildSettings = {\n"
+        "\t\t\t\tSDKROOT = watchos;\n\t\t\t\tWATCHOS_DEPLOYMENT_TARGET = 11.0;\n\t\t\t};\n\t\t\tname = Debug;\n\t\t};\n"
+        "\t\tAA33 /* Release */ = {\n\t\t\tisa = XCBuildConfiguration;\n\t\t\tbuildSettings = {\n"
+        "\t\t\t\tSDKROOT = watchos;\n\t\t\t\tWATCHOS_DEPLOYMENT_TARGET = 11.0;\n\t\t\t};\n\t\t\tname = Release;\n\t\t};\n"
+        "\t\tAA13 /* Debug */ = {\n\t\t\tisa = XCBuildConfiguration;\n\t\t\tbuildSettings = {\n"
+        "\t\t\t\tSDKROOT = iphoneos;\n\t\t\t};\n\t\t\tname = Debug;\n\t\t};\n"
+        "/* End XCBuildConfiguration section */\n\n"
+        "/* Begin XCConfigurationList section */\n"
+        "\t\tAA11 /* Build configuration list for PBXNativeTarget \"Nostromo\" */ = {\n\t\t\tisa = XCConfigurationList;\n"
+        "\t\t\tbuildConfigurations = (\n\t\t\t\tAA13 /* Debug */,\n\t\t\t);\n\t\t};\n"
+        "\t\tAA31 /* Build configuration list for PBXNativeTarget \"NostromoWatch\" */ = {\n\t\t\tisa = XCConfigurationList;\n"
+        "\t\t\tbuildConfigurations = (\n\t\t\t\tAA32 /* Debug */,\n\t\t\t\tAA33 /* Release */,\n\t\t\t);\n\t\t};\n"
+        "/* End XCConfigurationList section */\n\t};\n}\n")
+
+    def test_e_accepts_a_project_with_the_watch_embedded(self):
+        self.assertEqual(project_violations(self.GOOD_PBX), [])
+
+    def _mutated(self, old, new):
+        self.assertIn(old, self.GOOD_PBX, "the bites fixture changed: %r is gone" % old)
+        return self.GOOD_PBX.replace(old, new)
+
+    def test_e_bites_on_each_missing_or_wrong_piece_of_the_project(self):
+        cases = {
+            "no watch target": self._mutated("\t\tAA30 /* NostromoWatch */ = {", "\t\tAA30 /* NostromoWatchX */ = {"),
+            "not an application": self._mutated(
+                'productReference = AA02 /* NostromoWatch.app */;\n\t\t\tproductType = "com.apple.product-type.application";',
+                'productReference = AA02 /* NostromoWatch.app */;\n\t\t\tproductType = "com.apple.product-type.watchkit2-extension";'),
+            "wrong sdk": self._mutated("SDKROOT = watchos;", "SDKROOT = iphoneos;"),
+            "wrong deployment target": self._mutated("WATCHOS_DEPLOYMENT_TARGET = 11.0;", "WATCHOS_DEPLOYMENT_TARGET = 10.0;"),
+            "no deployment target": self._mutated("\t\t\t\tWATCHOS_DEPLOYMENT_TARGET = 11.0;\n", ""),
+            "no embed phase": self._mutated("/* Embed Watch Content */ = {", "/* Embed Something Else */ = {"),
+            "wrong dstPath": self._mutated('"$(CONTENTS_FOLDER_PATH)/Watch"', '"$(CONTENTS_FOLDER_PATH)/PlugIns"'),
+            "phase does not list the watch app": self._mutated(
+                "\t\t\t\tAA01 /* NostromoWatch.app in Embed Watch Content */,\n\t\t\t);\n\t\t\tname", "\t\t\t);\n\t\t\tname"),
+            "phase not on the Nostromo target": self._mutated("\t\t\t\tAA03 /* Embed Watch Content */,\n\t\t\t);\n\t\t\tdependencies = (\n\t\t\t\tAA12",
+                                                                "\t\t\t);\n\t\t\tdependencies = (\n\t\t\t\tAA12"),
+            "no dependency": self._mutated("\t\t\t\tAA12 /* PBXTargetDependency */,\n", ""),
+            "dependency on another target": self._mutated("target = AA30 /* NostromoWatch */;", "target = AA99 /* Other */;"),
+            "conflict start": self._mutated("// !$*UTF8*$!\n", "// !$*UTF8*$!\n<<<<<<< HEAD\n"),
+            "conflict middle": self._mutated("// !$*UTF8*$!\n", "// !$*UTF8*$!\n=======\n"),
+            "conflict end": self._mutated("// !$*UTF8*$!\n", "// !$*UTF8*$!\n>>>>>>> main\n"),
+        }
+        for label, text in cases.items():
+            with self.subTest(label=label):
+                self.assertTrue(project_violations(text), label)
+
+    def test_e_a_row_of_equals_signs_inside_a_line_is_not_a_conflict_marker(self):
+        self.assertEqual(project_violations(self._mutated("// !$*UTF8*$!\n", "// !$*UTF8*$!\n// a ======= b\n")), [])
+
+    def test_e_bites_when_the_scheme_is_missing(self):
+        self.assertEqual(scheme_violations(True), [])
+        self.assertTrue(scheme_violations(False))
+
+    def test_f_bites_without_a_keychain_group_or_a_watch_app_group(self):
+        good = {"keychain-access-groups": ["$(AppIdentifierPrefix)app.nostromo.watch"],
+                "com.apple.security.application-groups": ["group.app.nostromo.watch"]}
+        self.assertEqual(entitlements_violations(good), [])
+        self.assertTrue(entitlements_violations({k: v for k, v in good.items() if k != "keychain-access-groups"}))
+        self.assertTrue(entitlements_violations({**good, "keychain-access-groups": []}))
+        self.assertTrue(entitlements_violations({k: v for k, v in good.items() if k != "com.apple.security.application-groups"}))
+        self.assertTrue(entitlements_violations({**good, "com.apple.security.application-groups": ["group.app.nostromo"]}))
+        self.assertTrue(entitlements_violations({**good, "com.apple.security.application-groups": []}))
+
+    def test_the_comment_stripper_keeps_strings_whole(self):
+        code = strip_comments('let u = "https://x" // note\n/* gone */ let v = 1\n')
+        self.assertIn('"https://x"', code)
+        self.assertNotIn("note", code)
+        self.assertNotIn("gone", code)
+
+
+class SuiteNeverSkipsTests(unittest.TestCase):
+    """Source-level guard (via ast) that this module defines no skip decorator and makes no skipTest call."""
+
+    def test_this_module_defines_no_skip_decorator_or_skiptest_call(self):
+        tree = ast.parse(_read(__file__))
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                for dec in node.decorator_list:
+                    self.assertNotIn("skip", ast.dump(dec).lower(), node.name)
+            if isinstance(node, ast.Call):
+                name = getattr(node.func, "attr", None) or getattr(node.func, "id", None)
+                self.assertNotEqual(name, "skipTest", "a skipTest(...) call was found")
+
+
+if __name__ == "__main__":
+    unittest.main()

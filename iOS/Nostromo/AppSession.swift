@@ -77,6 +77,9 @@ final class AppSession: ObservableObject, PairingSideEffects {
     /// to secure this device again.
     @Published private(set) var serverKeyChanged = false
     private var rotationWatch: AnyCancellable?
+    /// WatchConnectivity with this phone's Apple Watch app ("Add Apple Watch", and the watch's one relayed
+    /// request). Made last in `init`: it reads this session.
+    private(set) var watchLink: WatchLink?
 
     let credentials: DeviceCredentialStore
     private let cache: ContentCache
@@ -114,6 +117,15 @@ final class AppSession: ObservableObject, PairingSideEffects {
             .publisher(for: UIApplication.didReceiveMemoryWarningNotification)
             .sink { [weak self] _ in self?.store?.memoryPressure() }
         launch()
+        watchLink = WatchLink(primary: { [weak self] in self?.watchPrimary })
+    }
+
+    /// Where the watch's relayed request goes: this phone's own server and pin. Nil when not paired.
+    private var watchPrimary: WatchLink.Primary? {
+        guard phase == .paired, ConnectionSettings.transport == .webSocket,
+              let address = ConnectionSettings.lastAddress, let credential = credentials.load() else { return nil }
+        return WatchLink.Primary(server: TvServer(host: address, port: ConnectionSettings.webSocketPort),
+                                 pin: credential.serverPin)
     }
 
     // MARK: - Launch
