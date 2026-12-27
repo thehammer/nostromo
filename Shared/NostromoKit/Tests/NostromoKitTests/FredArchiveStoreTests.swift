@@ -65,7 +65,7 @@ private final class Rig {
     var undoSendSucceeds = true
     private(set) var store: FredArchiveStore!
 
-    init(_ availability: FredArchiveAvailability = .ready) {
+    init(_ availability: FredArchiveStoreAvailability = .ready) {
         let time = self.time
         store = FredArchiveStore(
             clock: { time.now },
