@@ -71,6 +71,36 @@ a specific address, that address only. The same list is in every `/v1/watch/…`
 A watch's token is **not** accepted on the WebSocket listener (`Unauthorized not_paired`, close 4001): a watch has no
 live session, only the HTTP endpoints below.
 
+## Through the phone
+
+The watch app makes no network request of its own. It hands the iPhone app the exact request (path, headers, body
+bytes) over WatchConnectivity; the phone sends it with its own session, pinned to the primary's key, and hands back
+the exact status, body, `Retry-After` and `Content-Type`. The primary sees an ordinary watch request from the phone's
+address. **The watch needs its phone for fresh data.**
+
+**What the phone relays.** `POST /v1/watch/pair` (`Content-Type`, `Accept`) and `POST /v1/watch/snapshot` (those and
+`Authorization`); request body at most 64 KiB, answer at most 1 MiB. Anything else is refused on the phone before a
+byte reaches the primary. WatchConnectivity has a message size limit of its own, which may be smaller than these and
+has not been measured.
+
+**What the phone can and cannot do with the watch's token.** The phone sees the watch's bearer token in flight, in
+each snapshot request. That token grants only the watch's reads, a subset of what the phone already reads, and it
+cannot act: acting needs the watch's Secure Enclave key, which never leaves the watch. The phone adds nothing to a
+request, changes nothing, never signs for the watch, never logs it, and does not keep the token. A request queued
+while the phone is away is held, token included, by WatchConnectivity until it is delivered; the watch keeps at most
+one queued, and cancels it when the watch is no longer paired.
+
+**The one thing kept.** After each successful snapshot the phone puts that response body in the WatchConnectivity
+application context, which the system holds until replaced. It is only what the watch would have fetched, is
+overwritten by the next one, and is cleared when the primary answers that the watch is revoked or unknown, or when
+the phone unpairs or pairs again. A watch revoked while it asks for nothing is cleared at its next request.
+
+**What the watch shows.** A request the phone has not answered within 5 s, or a phone that is not reachable, reads
+"iPhone not reachable"; a primary the phone cannot reach reads "Can't reach Nostromo". Either way the last list stays,
+marked "as of <time>" once it is over a minute old. With the phone away the watch queues a snapshot request
+(`transferUserInfo`, at most one a minute) so the answer is waiting at the next open. Whether a locked phone in a
+pocket answers live has not been measured.
+
 ## The HTTP surface
 
 HTTP/1.1, one request per connection, `Connection: close`. Responses are JSON with `Cache-Control: no-store`.
