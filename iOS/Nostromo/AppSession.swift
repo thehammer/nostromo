@@ -293,6 +293,7 @@ final class AppSession: ObservableObject, PairingSideEffects {
 
     func setTransport(_ transport: ConnectionSettings.Transport) {
         guard transport != ConnectionSettings.transport else { return }
+        watchLink?.clearSnapshot()
         client?.stop()
         store?.stop()
         store = nil

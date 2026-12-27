@@ -135,7 +135,11 @@ final class WatchLink: NSObject, ObservableObject, WatchCompanionLink, WCSession
 
     func session(_ session: WCSession, activationDidCompleteWith activationState: WCSessionActivationState,
                  error: Error?) {
-        DispatchQueue.main.async { self.objectWillChange.send() }
+        Task { @MainActor [primary] in
+            // A snapshot left from a pairing this phone no longer has (nothing could be cleared before now).
+            if activationState == .activated, primary() == nil { self.clearSnapshot() }
+            self.objectWillChange.send()
+        }
     }
 
     func sessionWatchStateDidChange(_ session: WCSession) {

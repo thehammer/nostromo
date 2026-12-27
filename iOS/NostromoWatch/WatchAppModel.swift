@@ -45,6 +45,8 @@ final class WatchAppModel: NSObject, ObservableObject {
         super.init()
         relay.onReachability = { [weak self] reachable in
             self?.phoneReachable = reachable
+            // Not paired: a request queued by an earlier run must not deliver its token.
+            if let self, self.transport == nil, self.relay.isActivated { self.relay.cancelQueued() }
             // Reachable: fetch. Not: say so, keep the last list, and leave a request for the phone.
             self?.transport?.refreshNow()
         }
