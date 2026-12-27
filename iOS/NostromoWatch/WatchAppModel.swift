@@ -8,6 +8,7 @@
 // and sends nothing (`WatchNotificationResponder`).
 
 import Foundation
+import LocalAuthentication
 import UserNotifications
 import NostromoKit
 
@@ -29,7 +30,10 @@ final class WatchAppModel: NSObject, ObservableObject {
     override init() {
         let relay = PhoneRelay()
         self.relay = relay
-        self.pairing = WatchPairingModel(relay: relay, store: KeychainWatchCredentialStore())
+        let store = KeychainWatchCredentialStore(passcodeSet: {
+            LAContext().canEvaluatePolicy(.deviceOwnerAuthentication, error: nil)
+        })
+        self.pairing = WatchPairingModel(relay: relay, store: store)
         super.init()
         relay.onReachability = { [weak self] reachable in self?.phoneReachable = reachable }
         relay.onPairing = { [weak self] code, expiresAtMs in

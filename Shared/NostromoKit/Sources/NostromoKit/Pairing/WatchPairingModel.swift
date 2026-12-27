@@ -15,7 +15,6 @@
 // watch's passcode off deletes it (PRD), and it never syncs or reaches a backup.
 
 import Foundation
-import LocalAuthentication
 import Security
 
 /// The watch's side of WatchConnectivity. The real one wraps `WCSession`; tests use a fake.
@@ -65,15 +64,17 @@ public final class KeychainWatchCredentialStore: WatchCredentialStoring {
     static let account = "watch"
 
     private let accessGroup: String?
+    private let passcodeSet: () -> Bool
 
-    public init(accessGroup: String? = nil) {
+    /// `passcodeSet`: whether this device has a passcode. The watch app asks the system; Kit can't, because
+    /// it is compiled for tvOS too, where that API is unavailable.
+    public init(accessGroup: String? = nil, passcodeSet: @escaping () -> Bool) {
         self.accessGroup = accessGroup
+        self.passcodeSet = passcodeSet
     }
 
-    /// `WhenPasscodeSetThisDeviceOnly` items can't be added on a watch without a passcode.
-    public var canStore: Bool {
-        LAContext().canEvaluatePolicy(.deviceOwnerAuthentication, error: nil)
-    }
+    /// `WhenPasscodeSetThisDeviceOnly` items can't be added on a device without a passcode.
+    public var canStore: Bool { passcodeSet() }
 
     public func load() -> WatchCredential? {
         var query = baseQuery()

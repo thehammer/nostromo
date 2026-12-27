@@ -398,7 +398,7 @@ final class WatchPairingModelTests: XCTestCase {
     }
 
     func testTheKeychainItemIsThisDeviceOnlyAndNotSynchronizable() throws {
-        let query = KeychainWatchCredentialStore().addQuery(for: Data("x".utf8))
+        let query = KeychainWatchCredentialStore(passcodeSet: { true }).addQuery(for: Data("x".utf8))
 
         XCTAssertEqual(query[kSecClass as String] as? String, kSecClassGenericPassword as String)
         XCTAssertEqual(query[kSecAttrAccessible as String] as? String,
