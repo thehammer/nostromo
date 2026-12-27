@@ -13,7 +13,9 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use nostromo::ipc::session_manager::{SessionManager, CLAUDE_BIN_ENV};
-use nostromo::perri_run::{default_perri_run_restrictions, PERRI_RUN_GIT_ENV, PERRI_RUN_TAG};
+use nostromo::perri_run::{
+    default_perri_run_restrictions, PERRI_RUN_CLI_ENV, PERRI_RUN_GIT_ENV, PERRI_RUN_TAG,
+};
 
 // ── a fake claude that records its argv and its environment ───────────────────
 
@@ -216,6 +218,42 @@ async fn the_git_settings_the_run_forces_are_in_the_spawned_session_s_environmen
     }
     // And whatever the constant holds, all of it.
     for (key, value) in PERRI_RUN_GIT_ENV {
+        assert_eq!(
+            env.get(key).map(String::as_str),
+            Some(value),
+            "{key} in the session's environment"
+        );
+    }
+}
+
+// ── every Bash command starts in the scratch directory ────────────────────────
+
+/// The policy judges a relative path from the scratch directory, so a `cd` of
+/// an earlier command must not still hold: the CLI goes back to the session's
+/// working directory after every Bash command.
+const START_IN_SCRATCH: (&str, &str) = ("CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR", "1");
+
+#[test]
+fn the_run_s_cli_settings_keep_a_cd_from_carrying_over_to_the_next_command() {
+    assert!(
+        PERRI_RUN_CLI_ENV.contains(&START_IN_SCRATCH),
+        "{PERRI_RUN_CLI_ENV:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_cli_settings_the_run_forces_are_in_the_spawned_session_s_environment() {
+    let (mut mgr, dir) = manager();
+    let view = "perri-run-cli-env";
+
+    spawn_before_any_run(&mut mgr, view, dir.path().to_path_buf());
+
+    let env = env_of(view).await;
+    // Literally, then whatever the constant holds.
+    for (key, value) in [START_IN_SCRATCH, ("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1")]
+        .into_iter()
+        .chain(PERRI_RUN_CLI_ENV)
+    {
         assert_eq!(
             env.get(key).map(String::as_str),
             Some(value),
