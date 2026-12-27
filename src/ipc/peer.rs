@@ -35,6 +35,7 @@ use super::protocol::{
 use crate::data::authored_prs::wire::AuthoredPrResult;
 use crate::data::work::WorkResult;
 use crate::ipc::devices::SatelliteAdmin;
+use crate::ipc::fred_archive_verbs::FredArchiveReason;
 
 /// Wire transport a connection arrived on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1538,6 +1539,12 @@ pub fn is_refusal(msg: &ServerMsg) -> bool {
         ServerMsg::DeviceAdminError { reason, .. } => {
             crate::ipc::device_hub::ROTATE_REFUSALS.contains(&reason.as_str())
         }
+        // A refused archive or undo: a closed reason and the asker's own ids.
+        ServerMsg::FredArchiveResult {
+            ok: false,
+            reason: Some(FredArchiveReason::NotOperatorApp),
+            ..
+        } => true,
         _ => false,
     }
 }
@@ -2979,13 +2986,14 @@ mod tests {
     }
 
     #[test]
-    fn a_network_peer_may_not_receive_a_fred_archive_result() {
+    fn a_network_peer_may_receive_only_the_fred_archive_refusal() {
         use crate::ipc::fred_archive_verbs::{FredArchiveOp, FredArchiveReason};
 
         let tags = SensitiveTags::in_memory();
-        for (ok, reason) in [
-            (true, None),
-            (false, Some(FredArchiveReason::NotOperatorApp)),
+        for (ok, reason, is_the_refusal) in [
+            (true, None, false),
+            (false, Some(FredArchiveReason::NeedsPermission), false),
+            (false, Some(FredArchiveReason::NotOperatorApp), true),
         ] {
             let msg = ServerMsg::FredArchiveResult {
                 request_id: "r".into(),
@@ -2996,7 +3004,11 @@ mod tests {
             };
             assert!(is_sensitive_server_msg(&msg).is_sensitive(), "{msg:?}");
             for trust in [PeerTrust::Tcp, PeerTrust::Paired, PeerTrust::Routed] {
-                assert!(!may_receive(trust, &msg, &tags), "{trust:?} {msg:?}");
+                assert_eq!(
+                    may_receive(trust, &msg, &tags),
+                    is_the_refusal,
+                    "{trust:?} {msg:?}"
+                );
             }
             // The requester's own reply still arrives, a refusal included.
             for trust in [PeerTrust::OperatorApp, PeerTrust::LocalOther] {
