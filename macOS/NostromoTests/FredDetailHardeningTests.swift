@@ -384,6 +384,19 @@ final class FredDetailHardeningTests: XCTestCase {
         XCTAssertTrue(FredDetailPrompts.prep(d, nonce: nonce).contains("<untrusted_agenda_\(nonce)>"))
     }
 
+    /// Graph gives a message a new id when it is archived, so the Ask Fred focus must not rely on it.
+    func test_askFredPromptCarriesTheSubjectAndBodyButNotTheSourceMessageId() throws {
+        let messageId = "AAMkAGZlZC1zd2lwZS1kaXN0aW5jdGl2ZS1pZA"
+        let d = try detail(title: "Quarterly roof inspection",
+                           markdown: "Can we move the walkthrough to Friday?",
+                           id: "mail:\(messageId)")
+        let prompt = FredDetailPrompts.ask(d)
+        XCTAssertTrue(prompt.contains("Quarterly roof inspection"), prompt)
+        XCTAssertTrue(prompt.contains("Can we move the walkthrough to Friday?"), prompt)
+        XCTAssertFalse(prompt.contains("mail:\(messageId)"), prompt)
+        XCTAssertFalse(prompt.contains(messageId), prompt)
+    }
+
     // MARK: - B. Web link validation (Outlook and Google)
 
     func testOnlyHTTPSLinksToTheOutlookWebHostsAreAccepted() {
