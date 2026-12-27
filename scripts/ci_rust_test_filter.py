@@ -4,35 +4,38 @@
     git diff -z --no-renames --name-only HEAD^1 HEAD \\
         | python3 -I scripts/ci_rust_test_filter.py [--root DIR] [--summary PATH]
 
-On a selection, prints ONE line of cargo target flags for `cargo nextest run`, in this order:
-`--lib`, `--bins`, then `--test <name>` pairs sorted by name. Flags, never a filter expression:
-binaries left out are then neither built nor run. On the full suite it prints NOTHING. A reason and the
-counts always go to stderr, and `--summary` appends a markdown block to the given file. Any internal
-error prints nothing on stdout and exits 1, which the workflow also treats as the full suite. The job
-asks only on `pull_request`; push to `main` and dispatches always run everything.
+Only a change confined to `tests/` is narrowed. On a selection, prints ONE line of cargo target flags for
+`cargo nextest run`: `--test <name>` pairs sorted by name. Flags, never a filter expression: binaries left
+out are then neither built nor run. On the full suite it prints NOTHING. A reason and the counts always go
+to stderr, and `--summary` appends a markdown block to the given file. Any internal error prints nothing on
+stdout and exits 1, which the workflow also treats as the full suite. The job asks only on `pull_request`;
+push to `main` and dispatches always run everything.
 
 Full suite (the first that applies):
   * no paths, or a path that is not a plain repo-relative name;
   * nothing left after dropping docs that no Rust test can read (`ci_changes._code_skippable`);
-  * any other path that is not `src/**/*.rs` (except `src/lib.rs` and `src/bin/**`, which are full),
-    `tests/<name>.rs` or `tests/<dir>/**/*.rs` outside `tests/fixtures/`;
-  * a changed `src` file that no longer exists (deleted, or the old side of a rename);
-  * a changed support file under `tests/<dir>/` that no test includes;
-  * a test name that is not `[A-Za-z0-9_]+`, an empty selection, or a selection of at least
+  * any other path that is not `tests/<name>.rs` or `tests/<dir>/**/*.rs` outside `tests/fixtures/`. That
+    includes everything under `src/`: a test can depend on a changed file through other modules without
+    naming it, so matching names is not a sound way to leave tests out;
+  * a support file under `tests/<dir>/` that was deleted, or that no test includes;
+  * a change that selects nothing, a test name that is not `[A-Za-z0-9_]+`, or a selection of at least
     `RUN_ALL_SHARE` of all `tests/*.rs` (too little to save).
 
 Rules. A test's "include closure" is its file plus everything it pulls in, transitively, through
-`#[path = ...]`, `include!(...)` and `mod name;` (commented-out lines do not count).
-  * a changed `tests/<name>.rs` selects that binary;
+`#[path = ...]`, `include!(...)`, `mod name;`, and `include_str!` / `include_bytes!` of a `.rs` file under
+`tests/` (commented-out lines do not count).
+  * a changed `tests/<name>.rs` selects that binary and every test whose closure holds it;
   * a changed support file selects every test whose closure holds it;
-  * a changed `src` file selects `--lib`, `--bins`, every test whose closure mentions `CARGO_BIN_EXE`
-    (it runs the real daemon) or has a `"src/`-style literal (it reads source text), and every test
-    whose closure mentions `nostromo` plus the changed module's name or one of its top-level `pub` items.
+  * every selection also holds the "tests-tree readers": the tests whose closure can read other files under
+    `tests/` at run time, so that a change to any of them may fail it. They are found in the sources on each
+    run (`tests_tree_reads`), not listed: a test that names a path under `tests/`, or that holds the bare
+    repo root and so could go anywhere from it. This takes in some that only read `src/`.
 
-KNOWN BLIND SPOT: this is a heuristic, not a proof. Every module under `src/` is reachable from every
-other, so no sound analysis would save anything. A test that reaches the changed code only through other
-modules is missed, and so is a test that scans `tests/` for text when only `tests/` files change. The
-run on `main` after the merge (and `make ci-remote`, which dispatches) runs everything and is the net.
+Both the closure and the readers are found by matching text, so an unusual shape could escape them: a `git`
+or `grep` run in the default directory, say, or a `path` inside `cfg_attr`. No test has one.
+`tests/ci_policy/test_rust_test_filter.py` guards the likely ones: it fails on a test that lists directories
+and is neither a reader nor explained there, and on a file in `src/` (whose unit tests are not selected) that
+names a path under `tests/` outside the fixtures or holds the bare `CARGO_MANIFEST_DIR`.
 
 Standard library only; Python 3.9+.
 """
@@ -57,13 +60,23 @@ _INCLUDE_RE = re.compile(r'\binclude!\s*\(\s*"([^"]+)"')
 _MOD_RE = re.compile(
     r"^\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z0-9_]+)\s*;", re.M
 )
-_SOURCE_LITERAL_RE = re.compile(r'"(?:(?:\.\./)+|/)?src(?:/|")')
-_PUB_ITEM_RE = re.compile(
-    r"^pub(?:\([^)]*\))?\s+(?:async\s+|const\s+|unsafe\s+)*"
-    r"(?:fn|struct|enum|trait|type|const|static|mod|union)\s+([A-Za-z_][A-Za-z0-9_]*)",
-    re.M,
+_INCLUDE_TEXT_RE = re.compile(r'\binclude_(?:str|bytes)!\s*\(\s*"([^"]+\.rs)"')
+
+# Code that can read files under `tests/` at run time. A match too many only runs one more test.
+_TESTS_TREE_RES = (
+    # A literal path to `tests` or into it. Not `tests/fixtures` (also as two joins) nor a file that is not
+    # `.rs`: a change to either runs everything.
+    re.compile(
+        r'"(?:[^"\s]*/)?tests(?:/(?!fixtures[/"])(?![^"\s]*\.(?!rs")\w+")[^"\s]*)?"'
+        r'(?!\s*\)\s*\.join\(\s*"fixtures[/"])'
+    ),
+    # The repo root, unless a literal path completes it on the spot.
+    re.compile(
+        r'CARGO_MANIFEST_DIR(?!"\s*\)[\s)]*(?:,\s*"/\w|\.join\(\s*(?:format!\(\s*)?"\w))'
+    ),
+    # The working directory of a test, which is the repo root, and the test's own path.
+    re.compile(r'\bcurrent_dir\(\)|\bfile!\(\)|\b(?:Path::new|PathBuf::from|read_dir|WalkDir::new)\(\s*"\./?"'),
 )
-_MACRO_RE = re.compile(r"#\[macro_export\]\s*(?:#\[[^\]]*\]\s*)*macro_rules!\s+([A-Za-z_][A-Za-z0-9_]*)")
 
 
 def _classifier():
@@ -82,11 +95,25 @@ def _is_file(root, path):
     return os.path.isfile(os.path.join(root, path))
 
 
+def _code(text):
+    """`text` without its whole-line `//` comments."""
+    return "\n".join(line for line in text.splitlines() if not line.strip().startswith("//"))
+
+
+def tests_tree_reads(text):
+    """The snippets of a Rust source that let it read files under `tests/` at run time; empty if none."""
+    code = _code(text)
+    return [found.group(0) for pattern in _TESTS_TREE_RES for found in pattern.finditer(code)]
+
+
 def _references(path, text):
     """The repo-relative paths `path` (with contents `text`) may pull in; some may not exist."""
-    code = "\n".join(line for line in text.splitlines() if not line.strip().startswith("//"))
+    code = _code(text)
     here = posixpath.dirname(path)
     found = [posixpath.join(here, x) for x in _PATH_ATTR_RE.findall(code) + _INCLUDE_RE.findall(code)]
+    # Text of a file under `src/` or elsewhere needs no following: a change to it runs everything.
+    texts = [posixpath.normpath(posixpath.join(here, x)) for x in _INCLUDE_TEXT_RE.findall(code)]
+    found += [x for x in texts if x.startswith("tests/")]
     # `mod name;` looks beside a `mod.rs` or a top-level test. Other files may also look in a directory
     # named after themselves; trying both only ever over-selects.
     bases = [here]
@@ -100,43 +127,39 @@ def _references(path, text):
 
 
 def _closure(root, start, cache):
-    """`{path: text}` of `start` and everything it pulls in that exists."""
-    seen = {}
+    """`start` and every path it pulls in, transitively, whether or not the file exists.
+
+    `cache` maps each path to (what it references, whether it can read the tests tree).
+    """
+    seen = set()
     todo = [start]
     while todo:
         path = todo.pop()
         if path in seen:
             continue
+        seen.add(path)
         if path not in cache:
-            if not _is_file(root, path):
-                continue
-            text = _read(root, path)
-            cache[path] = (text, _references(path, text))
-        seen[path] = cache[path][0]
-        todo += cache[path][1]
+            text = _read(root, path) if _is_file(root, path) else ""
+            cache[path] = (_references(path, text), bool(tests_tree_reads(text)))
+        todo += cache[path][0]
     return seen
 
 
-def _source_names(root, path):
-    """The words that mark a direct user of `src` file `path`: its module name and top-level `pub` items."""
-    parts = path.split("/")
-    module = parts[-2] if parts[-1] == "mod.rs" else parts[-1][: -len(".rs")]
-    text = _read(root, path)
-    return {module, *_PUB_ITEM_RE.findall(text), *_MACRO_RE.findall(text)}
+def _load_tests(root):
+    """`({test name: its include closure}, the names of the tests-tree readers)` for every `tests/*.rs`."""
+    tests_dir = os.path.join(root, "tests")
+    names = [f[: -len(".rs")] for f in os.listdir(tests_dir) if f.endswith(".rs") and _is_file(tests_dir, f)]
+    cache = {}
+    closures = {name: _closure(root, "tests/%s.rs" % name, cache) for name in names}
+    return closures, {name for name, files in closures.items() if any(cache[path][1] for path in files)}
 
 
 def _kind(path):
-    """`src`, `test` (a top-level test file), `support`, or None (anything else runs everything)."""
+    """`test` (a top-level test file), `support`, or None (anything else runs everything)."""
     segments = path.split("/")
-    if not path.endswith(".rs"):
+    if not path.endswith(".rs") or segments[0] != "tests" or segments[1] == "fixtures":
         return None
-    if segments[0] == "src":
-        return None if path == "src/lib.rs" or segments[1] == "bin" else "src"
-    if segments[0] != "tests" or len(segments) < 2:
-        return None
-    if len(segments) == 2:
-        return "test"
-    return None if segments[1] == "fixtures" else "support"
+    return "test" if len(segments) == 2 else "support"
 
 
 def _full(reason):
@@ -156,58 +179,29 @@ def _select(paths, root):
     for path in paths:
         if _kind(path) is None:
             return _full("%r can affect any test" % path)
-    for path in paths:
-        if _kind(path) == "src" and not _is_file(root, path):
-            return _full("%r was deleted or renamed" % path)
 
-    tests_dir = os.path.join(root, "tests")
-    binaries = sorted(
-        f[: -len(".rs")] for f in os.listdir(tests_dir) if f.endswith(".rs") and _is_file(tests_dir, f)
-    )
-    cache = {}
-    closures = {name: _closure(root, "tests/%s.rs" % name, cache) for name in binaries}
-
+    closures, readers = _load_tests(root)
     selected = set()
-    words = set()
     for path in paths:
-        kind = _kind(path)
-        if kind == "src":
-            words |= _source_names(root, path)
-        elif kind == "test":
-            name = path[len("tests/") : -len(".rs")]
-            if name in closures:
-                selected.add(name)
-        else:
-            users = {name for name, files in closures.items() if path in files}
+        users = {name for name, files in closures.items() if path in files}
+        if _kind(path) == "support":
+            if not _is_file(root, path):
+                return _full("%r was deleted or renamed" % path)
             if not users:
                 return _full("no test includes %r" % path)
-            selected |= users
-
-    flags = []
-    if words:
-        flags = ["--lib", "--bins"]
-        uses = re.compile(r"\b(?:%s)\b" % "|".join(map(re.escape, sorted(words))))
-        for name, files in closures.items():
-            text = "\n".join(files.values())
-            if (
-                "CARGO_BIN_EXE" in text
-                or _SOURCE_LITERAL_RE.search(text)
-                or ("nostromo" in text and uses.search(text))
-            ):
-                selected.add(name)
-
-    for name in sorted(selected):
-        if not _NAME_RE.fullmatch(name):
-            return _full("test name %r is not safe to pass on" % name)
-    if not selected and not flags:
+        selected |= users
+    if not selected:
         return _full("the change selects nothing")
-    if selected and len(selected) >= RUN_ALL_SHARE * len(binaries):
-        return _full("%d of %d test binaries are affected" % (len(selected), len(binaries)))
+    selected |= readers
 
     names = sorted(selected)
     for name in names:
-        flags += ["--test", name]
-    return flags, "affected by %d changed path(s)" % len(paths), names
+        if not _NAME_RE.fullmatch(name):
+            return _full("test name %r is not safe to pass on" % name)
+    if len(names) >= RUN_ALL_SHARE * len(closures):
+        return _full("%d of %d test binaries are affected" % (len(names), len(closures)))
+    args = [word for name in names for word in ("--test", name)]
+    return args, "%d changed path(s), %d tests that read the tests tree" % (len(paths), len(readers)), names
 
 
 def select(paths, root):

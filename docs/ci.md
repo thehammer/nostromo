@@ -15,7 +15,7 @@ instead; see "Skipping jobs by path" below.
 | `Build & Lint` | ubuntu-24.04 | **the aggregate of the four Rust jobs below**: succeeds only if all four did (a `Rust macOS (platform code)` that skipped its steps counts as success). This is the required status check. | fmt, clippy and test together | the slowest of the four |
 | `Rust format` | ubuntu-24.04 | `cargo fmt --check` | same | ~15 s |
 | `Rust clippy` | ubuntu-24.04 | `cargo clippy --all-targets -- -D warnings`, then `systemd-analyze verify` on the rendered `dist/systemd/nostromd.service` (the Linux primary's unit) | same; the verify step needs a Linux host with systemd | ~2.5 min |
-| `Rust tests` | ubuntu-24.04 | `cargo nextest run --no-fail-fast` (on a full run, compiles and links the lib, the bins and every test binary; **on a pull request only the test binaries the change can affect**, see "Selecting Rust test binaries on a pull request"; cargo-nextest pinned, no retries), then `cargo test --doc` as its own step because nextest skips doc tests | same (see `docs/rwx-sandbox.md` for the install) | see "Where the time goes" |
+| `Rust tests` | ubuntu-24.04 | `cargo nextest run --no-fail-fast` (on a full run, compiles and links the lib, the bins and every test binary; **on a pull request that only changes test files under `tests/`, only the test binaries it can affect**, see "Selecting Rust test binaries on a pull request"; cargo-nextest pinned, no retries), then `cargo test --doc` as its own step because nextest skips doc tests | same (see `docs/rwx-sandbox.md` for the install) | see "Where the time goes" |
 | `Rust macOS (platform code)` | macos-26 (ubuntu-24.04 when `rsmac` is `false`, where every step is skipped) | `cargo clippy --all-targets -- -D warnings` on macOS (every target, every macOS cfg), then `python3 scripts/ci_rust_macos.py run`: only the tests of the files that hold a `target_os` cfg (four `cargo test` commands, never the full suite; the count of code-identity tests that could not be exercised is reported, see below). Feeds `Build & Lint`. | none: the operator does not run cargo on the Mac; `Rust tests` stays on Linux | see "Where the time goes" |
 | `Detect changed paths` | ubuntu-24.04 | `scripts/ci_changes.py` over the PR's changed paths; publishes `mac`, `kit`, `ios`, `code`, `pymac` and `rsmac` | n/a | ~10 s |
 | `Python tooling tests` | ubuntu-24.04 | **the aggregate of the two Python parts below**: succeeds only if both did. This is the required check name, unchanged. | n/a | seconds after the slower part |
@@ -1183,39 +1183,50 @@ reading a new file, that test fails until the file is carved out in `scripts/ci_
 ### Selecting Rust test binaries on a pull request
 
 On `pull_request` only, the `Select Rust tests` step of `Rust tests` runs `scripts/ci_rust_test_filter.py` over
-the same `HEAD^1..HEAD` diff as the `changes` job and hands `cargo nextest run` cargo target flags (`--lib`,
-`--bins`, `--test <name>`). Binaries left out are neither built nor run. Flags, never a filter expression:
-nextest would still build everything before filtering, and `tests/ci_policy/test_nextest_pin.py` forbids
-filter flags. Pushes to `main` and dispatches run everything. `Doc tests` always runs.
+the same `HEAD^1..HEAD` diff as the `changes` job and hands `cargo nextest run` cargo target flags
+(`--test <name>`). Binaries left out are neither built nor run. Flags, never a filter expression: nextest would
+still build everything before filtering, and `tests/ci_policy/test_nextest_pin.py` forbids filter flags. Pushes
+to `main` and dispatches run everything. `Doc tests` always runs.
 
-**This is a heuristic, not a proof, and it gates the pull request: the post-merge run on `main` is the net.**
-Every module under `src/` is reachable from every other, so a sound "which tests can reach this file" analysis
-would save nothing. The blind spot, in one sentence: a test that reaches the changed code only through other
-modules is not selected (nor, for a change under `tests/` alone, is a test that scans `tests/` for text).
+This gates the pull request, so it has to be right on its own. Two rules:
 
-Rules. A test's "include closure" is its file plus everything it pulls in through `#[path]`, `include!` and
-`mod name;`, transitively.
+1. **Any change under `src/` runs the full suite.** An earlier version picked the tests that name the changed
+   module or its `pub` items. That was not sound: it looked one hop deep, and a test that reaches the changed
+   code through another module was skipped (`tracker_injection` depends on `src/sensitive_text.rs` through
+   `src/tracker/sensitive.rs`). Narrowing `src/` changes needs a real dependency or coverage map.
+2. **A change confined to test files under `tests/` is narrowed**, and always keeps the tests that can read other
+   files under `tests/` at run time ("tests-tree readers"). For example `claude_login` and `huey_eval_guard` scan
+   every `.rs` file there for forbidden text, so a change to any test can fail them.
+
+A test's "include closure" is its file plus everything it pulls in, transitively, through `#[path]`, `include!`,
+`mod name;`, and `include_str!` or `include_bytes!` of a `.rs` file under `tests/`.
 
 | Changed path | Selects |
 |---|---|
-| `tests/<name>.rs` | that binary |
-| `tests/<dir>/**/*.rs` (not `fixtures`) | every test whose closure holds the file |
-| `src/**/*.rs` | `--lib`, `--bins`, every test that runs the daemon (`CARGO_BIN_EXE`) or reads source text (a `"src/` literal), and every test naming `nostromo` plus the changed module or one of its top-level `pub` items |
+| `tests/<name>.rs` | that binary, every test whose closure holds the file, and the readers |
+| `tests/<dir>/**/*.rs` (not `fixtures`) | every test whose closure holds the file, and the readers |
 | `docs/**`, `.claude/**` that no test reads | nothing (ignored) |
+| anything else | the full suite |
 
-The full suite runs (the step publishes empty `args`) when: the change holds any other path (Cargo and
-toolchain files, `build.rs`, `.config/**`, `.cargo/**`, `.github/**`, `scripts/**`, `tests/fixtures/**`,
-Python tests, non-`.rs` files under `src/`, code-read docs); `src/lib.rs` or `src/bin/**` changed; a `src` file
-was deleted or renamed; a support file has no includer; a test name is not `[A-Za-z0-9_]+`; nothing would be
-selected; at least 75% of the test binaries would be; the checkout is not a merge commit; or the script fails
-or prints anything but the accepted flags.
+The readers are found in the test sources on every run, not kept in a list: a test whose closure has a literal
+path to `tests` or into it (other than `tests/fixtures` and non-`.rs` files, whose changes run everything), or
+that holds the bare repo root (`CARGO_MANIFEST_DIR` not completed on the spot by a literal path, `current_dir()`,
+`file!()`, `Path::new(".")`). This takes in some tests that only read `src/`; running them is the price of not
+missing one. `tests/ci_policy/test_rust_test_filter.py` fails when a file under `tests/` lists directories and is
+neither a reader nor in `READS_ONLY_OTHER_PATHS` with a reason, and when a file under `src/` (whose unit tests do
+not run on a `tests/`-only change) names a non-fixture path under `tests/` or holds the bare `CARGO_MANIFEST_DIR`.
+This is text matching: when writing a test that reads other test files in an unusual way (a `git` or `grep` run in
+the default directory, a `path` inside `cfg_attr`), check that the selector sees it.
 
-Approximate sizes when this was written (of about 330 test binaries): a change to `src/data/graph_client.rs`
-selects about 130 (the planner measured about 54% of test CPU time for it), `src/ipc/protocol.rs` about 240 (about
-79%), a `mod.rs` usually enough to cross 75% and run everything, and a tests-only change one or a few. The
-floor for any `src` change is about 110 binaries (the daemon-spawning and source-reading tests). Expected job
-time: about 14 to 20 minutes for a typical `src` pull request and 5 to 8 for a tests-only one, against about 27
-for a full run.
+The full suite runs (the step publishes empty `args`) when: the change holds any other path (`src/**`, Cargo and
+toolchain files, `build.rs`, `.config/**`, `.cargo/**`, `.github/**`, `scripts/**`, `tests/fixtures/**`, Swift
+sources, Python tests, any other non-`.rs` file, code-read docs); a support file was deleted or has no includer; a
+test name is not `[A-Za-z0-9_]+`; the change selects nothing; at least 75% of the test binaries would be selected;
+the checkout is not a merge commit; or the script fails or prints anything but the accepted flags.
+
+What to expect: a pull request that touches `src/` saves nothing. One that only touches `tests/` is narrowed: when
+this was written, 18 of 338 test binaries were readers, so changing one test runs about 19. The most widely shared
+support file (`tests/support/ws_rig.rs`, 55 tests) selects about 70.
 
 The job summary lists what was selected. To force a full run on a branch, dispatch it: `make ci-remote`.
 

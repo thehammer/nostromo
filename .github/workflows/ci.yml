@@ -178,8 +178,8 @@ jobs:
   # `cargo build --all-targets` is gone: `clippy --all-targets` type-checks
   # every target (lib, bins, tests; the repo has no examples or benches) and
   # `cargo nextest run` compiles and links the lib, the bins and every test binary on
-  # a full run (pushes to `main`, dispatches); a pull request may build and run only
-  # the test binaries its change can affect (`Select Rust tests` in `rust-test`).
+  # a full run (pushes to `main`, dispatches, most pull requests); one that only changes
+  # test files may build and run fewer (`Select Rust tests` in `rust-test`).
   #
   # Docs-only gate. The three parts and `Python tooling tests (Linux)` are gated by the
   # `code` output of the `changes` job exactly the way the Swift jobs are gated by
@@ -277,9 +277,9 @@ jobs:
         with:
           tool: cargo-nextest@0.9.152
 
-      # Pull requests only build and run the test binaries the change can affect, as cargo target
-      # flags (scripts/ci_rust_test_filter.py holds the rules; docs/ci.md, "Selecting Rust test
-      # binaries on a pull request"). A heuristic: pushes to `main` and dispatches run everything.
+      # A pull request that only changes test files under `tests/` builds and runs the test binaries
+      # it can affect, as cargo target flags (scripts/ci_rust_test_filter.py holds the rules; docs/ci.md,
+      # "Selecting Rust test binaries on a pull request"). Any other change runs everything.
       # Any doubt means the full suite: `args` stays empty unless the script exits 0 and its whole
       # output is one line of the accepted vocabulary, which `Test` then splits into words.
       - name: Select Rust tests
