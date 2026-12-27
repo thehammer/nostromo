@@ -90,26 +90,25 @@ final class WatchLink: NSObject, ObservableObject, WatchCompanionLink, WCSession
     func session(_ session: WCSession, didReceiveMessage message: [String: Any],
                  replyHandler: @escaping ([String: Any]) -> Void) {
         Task { @MainActor [primary] in
-            guard let target = primary() else {
-                replyHandler(WatchLinkMessage.isProbeRequest(message)
-                             ? WatchLinkMessage.probeReply(fingerprint: nil)
-                             : WatchRelay.reply(failure: .notPaired))
-                return
-            }
+            let target = primary()
             if WatchLinkMessage.isProbeRequest(message) {
-                // The code will go out pinned to this phone's stored key, so the key the watch compares must
-                // be that one: a probed key that differs (or no pin at all) answers nothing.
-                guard let pin = target.pin else {
-                    replyHandler(WatchLinkMessage.probeReply(fingerprint: nil))
-                    return
-                }
-                let probed = try? await ServerKeyProbe().probe(host: target.server.host, port: target.server.port).get()
-                replyHandler(WatchLinkMessage.probeReply(
-                    fingerprint: probed?.fingerprint == pin.fingerprint ? pin.fingerprint : nil))
-                return
+                replyHandler(await self.probeReply(for: target))
+            } else if let target {
+                replyHandler(await self.relay(message, to: target))
+            } else {
+                replyHandler(WatchRelay.reply(failure: .notPaired))
             }
-            replyHandler(await self.relay(message, to: target))
         }
+    }
+
+    /// The code will go out pinned to this phone's stored key, so the key the watch compares must be that
+    /// one: a probed key that differs (or no pairing, or no pin) answers nothing.
+    @MainActor
+    private func probeReply(for target: Primary?) async -> [String: Any] {
+        guard let target, let pin = target.pin else { return WatchLinkMessage.probeReply(fingerprint: nil) }
+        let probed = try? await ServerKeyProbe().probe(host: target.server.host, port: target.server.port).get()
+        return WatchLinkMessage.probeReply(
+            fingerprint: probed?.fingerprint == pin.fingerprint ? pin.fingerprint : nil)
     }
 
     /// A snapshot request the watch queued while this phone was away. No reply: the answer reaches the watch

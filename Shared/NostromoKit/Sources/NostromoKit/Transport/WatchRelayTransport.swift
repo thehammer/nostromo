@@ -188,7 +188,8 @@ public final class WatchRelayTransport: ObservableObject, DaemonTransport {
         case 429:
             let wait = response.headers["Retry-After"].flatMap { Int($0) } ?? Self.defaultRetryAfter
             notBefore = now().addingTimeInterval(TimeInterval(wait))
-            status = statusBefore
+            // The phone just answered, so it is no longer unreachable.
+            status = statusBefore == .phoneUnreachable ? .idle : statusBefore
         default:
             status = .cantReachNostromo
         }

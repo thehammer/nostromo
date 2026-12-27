@@ -172,8 +172,6 @@ public enum WatchRelay {
         return (try? reply(response)) ?? reply(failure: .refused)
     }
 
-    // MARK: - The phone's application context
-
     /// How long the phone waits for the primary. A snapshot gets less than the watch's 5 s reply timeout,
     /// so an unreachable primary is reported as that, not as an unreachable iPhone.
     public static func forwardTimeout(message: [String: Any]) -> TimeInterval {
@@ -183,6 +181,8 @@ public enum WatchRelay {
     public static func isSnapshot(_ message: [String: Any]) -> Bool {
         (try? request(from: message))?.path == snapshotPath
     }
+
+    // MARK: - The phone's application context
 
     /// What one forward does to the application context: nil leaves it, an empty dictionary clears it (the
     /// watch is gone), else it is replaced by the snapshot body just fetched.

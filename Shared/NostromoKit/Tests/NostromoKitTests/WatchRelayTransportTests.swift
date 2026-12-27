@@ -510,6 +510,18 @@ final class WatchRelayTransportTests: XCTestCase {
         XCTAssertEqual(rig.relay.sent.count, 3)
     }
 
+    func testARateLimitAfterTheIPhoneWasAwayDoesNotStillSayItIsAway() async {
+        let rig = makeRig([.status(429)])
+        rig.relay.isReachable = false
+        await rig.transport.refresh()
+        XCTAssertEqual(rig.transport.status, .phoneUnreachable)
+
+        rig.relay.isReachable = true
+        await rig.transport.refresh()
+
+        XCTAssertEqual(rig.transport.status, .idle, "the phone relayed the answer")
+    }
+
     func testARateLimitWithNoRetryAfterWaitsAMinute() async {
         let rig = makeRig([.status(429)])
 
