@@ -196,7 +196,7 @@ fn assert_one_audit(outcome: &str, origin: &str) {
 }
 
 #[test]
-fn a_network_peer_is_sent_no_result_and_audited_once() {
+fn a_network_peer_is_refused_and_audited_once() {
     isolated(async {
         let d = daemon(FakePeerVerifier::always_app());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -216,13 +216,10 @@ fn a_network_peer_is_sent_no_result_and_audited_once() {
             .expect("tcp connect");
         hello(&mut tcp).await;
 
-        // `fred_archive_result` is withheld from network peers (see
-        // `peer::classify_server_msg`), the refusal included.
-        for (msg, _) in verbs(None) {
+        for (msg, op) in verbs(None) {
             let _ = std::fs::remove_file(activity_log());
             let replies = results(&mut tcp, &msg).await;
-            assert!(replies.is_empty(), "{replies:?}");
-            assert_one_audit("refused_network", "tcp");
+            assert_one_refusal(&replies, op, "not_operator_app", "refused_network", "tcp");
         }
     });
 }
