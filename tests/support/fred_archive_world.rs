@@ -2,7 +2,7 @@
 //! fake Graph: the real Graph client, write consent, mailbox source with its
 //! archive overlay, archive service and IPC server. A [`FakePeerVerifier`]
 //! makes every Unix connection the operator app, unless the test passes its own
-//! to [`FredArchiveWorld::build_with`].
+//! in [`WorldOptions`] to [`FredArchiveWorld::build_with`].
 //!
 //! The one piece that is not the real thing is the Fred broadcaster, which is
 //! private to the `nostromd` binary: the world forwards `FredState` itself, the
@@ -87,6 +87,35 @@ fn listing_item(m: &FakeMail) -> Value {
     })
 }
 
+/// Nostromo's own write grant, as the world finds it on disk.
+pub enum WriteGrant {
+    /// No write grant: only the read token.
+    None,
+    /// A grant whose access token is good for an hour.
+    Present,
+    /// A grant whose access token has this many seconds left; negative for one
+    /// already expired.
+    ExpiresIn(i64),
+}
+
+/// What a test may change about the world.
+pub struct WorldOptions {
+    pub timing: ArchiveTiming,
+    /// The verdict on each Unix connection.
+    pub verifier: FakePeerVerifier,
+    pub write_grant: WriteGrant,
+}
+
+impl Default for WorldOptions {
+    fn default() -> Self {
+        Self {
+            timing: ArchiveTiming::default(),
+            verifier: FakePeerVerifier::always_app(),
+            write_grant: WriteGrant::Present,
+        }
+    }
+}
+
 pub struct FredArchiveWorld {
     pub fake: FakeGraph,
     server: Server,
@@ -112,17 +141,11 @@ impl FredArchiveWorld {
     /// Build the world on `fake` (already seeded), with `elsewhere` further
     /// unread messages beyond the ones listed.
     pub async fn build(fake: FakeGraph, elsewhere: u64) -> Self {
-        Self::build_with(fake, elsewhere, FakePeerVerifier::always_app(), true).await
+        Self::build_with(fake, elsewhere, WorldOptions::default()).await
     }
 
-    /// [`build`](Self::build) with this verdict on each Unix connection, and
-    /// without Nostromo's own write grant when `write_grant` is false.
-    pub async fn build_with(
-        fake: FakeGraph,
-        elsewhere: u64,
-        verifier: FakePeerVerifier,
-        write_grant: bool,
-    ) -> Self {
+    /// [`build`](Self::build) with `options`.
+    pub async fn build_with(fake: FakeGraph, elsewhere: u64, options: WorldOptions) -> Self {
         let lock = WORLD_LOCK.lock().await;
         let dir = TempDir::new().expect("tempdir");
         std::env::set_var("HOME", dir.path());
@@ -181,14 +204,19 @@ impl FredArchiveWorld {
             "refresh_token": "fake-rt",
             "expires_at": expires_at,
         });
-        let grant = json!({
-            "access_token": "fake-write-at",
-            "refresh_token": "fake-write-rt",
-            "expires_at": expires_at,
-            "scope": "Mail.ReadWrite Mail.Read Calendars.Read",
-        });
         std::fs::write(&token_cache, read_token.to_string()).unwrap();
-        if write_grant {
+        let grant_expires_in = match options.write_grant {
+            WriteGrant::None => None,
+            WriteGrant::Present => Some(3600),
+            WriteGrant::ExpiresIn(seconds) => Some(seconds),
+        };
+        if let Some(seconds) = grant_expires_in {
+            let grant = json!({
+                "access_token": "fake-write-at",
+                "refresh_token": "fake-write-rt",
+                "expires_at": Utc::now().timestamp() + seconds,
+                "scope": "Mail.ReadWrite Mail.Read Calendars.Read",
+            });
             std::fs::write(&grant_path, grant.to_string()).unwrap();
         }
         let fred_dir = dir.path().join("fred");
@@ -232,7 +260,7 @@ impl FredArchiveWorld {
             overlay,
             statusline: StatuslineRefresher::default(),
             activity_log: dir.path().join("activity.jsonl"),
-            timing: ArchiveTiming::default(),
+            timing: options.timing,
         });
 
         let session_mgr = Arc::new(Mutex::new(SessionManager::with_store_path(
@@ -244,7 +272,7 @@ impl FredArchiveWorld {
             Arc::clone(&session_mgr),
             dir.path().join("perri-state"),
             Arc::clone(&decisions),
-            Arc::new(verifier),
+            Arc::new(options.verifier),
             false,
             nostromo::terminal::TerminalManager::in_memory(),
         )

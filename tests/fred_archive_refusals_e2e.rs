@@ -12,7 +12,7 @@ mod fred_archive_world;
 
 use chrono::Utc;
 use fake_graph::{FakeGraph, FakeMail, Folder};
-use fred_archive_world::{App, FredArchiveWorld, WAIT};
+use fred_archive_world::{App, FredArchiveWorld, WorldOptions, WriteGrant, WAIT};
 use nostromo::ipc::codec::{read_frame, write_frame};
 use nostromo::ipc::peer_verify::testing::{app_info, script_info, FakePeerVerifier};
 use nostromo::ipc::peer_verify::MAC_APP_CLIENT_KIND;
@@ -228,7 +228,11 @@ async fn only_the_verified_app_with_its_own_nonce_can_archive_or_undo() {
         ],
         Some(app_info()),
     );
-    let world = FredArchiveWorld::build_with(fake_with(&SEEDS).await, 0, verifier, true).await;
+    let options = WorldOptions {
+        verifier,
+        ..Default::default()
+    };
+    let world = FredArchiveWorld::build_with(fake_with(&SEEDS).await, 0, options).await;
     let mut app = app_seeing_inbox(&world, &SEEDS).await;
     let real = app.nonce().to_owned();
 
@@ -365,13 +369,11 @@ async fn a_destination_named_by_the_caller_never_changes_where_or_what_moves() {
 #[tokio::test]
 async fn without_nostromos_own_write_grant_nothing_is_archived_and_polling_carries_on() {
     // Only the read token, as with one borrowed from the m365 CLI.
-    let world = FredArchiveWorld::build_with(
-        fake_with(&SEEDS).await,
-        0,
-        FakePeerVerifier::always_app(),
-        false,
-    )
-    .await;
+    let options = WorldOptions {
+        write_grant: WriteGrant::None,
+        ..Default::default()
+    };
+    let world = FredArchiveWorld::build_with(fake_with(&SEEDS).await, 0, options).await;
     let _app = app_seeing_inbox(&world, &SEEDS).await;
     let mut peer = local_peer(&world, Some(MAC_APP_CLIENT_KIND)).await;
     let nonce = peer.nonce.clone().expect("a nonce");
