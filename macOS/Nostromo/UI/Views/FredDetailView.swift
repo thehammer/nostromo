@@ -378,7 +378,7 @@ final class FredDetailView: NSView {
             || detail?.fields.contains { $0.label == "Status" && $0.value == "Cancelled" } == true
     }
 
-    private let subject: FredDetailSubject
+    let subject: FredDetailSubject
     private let actions: FredDetailActions
     private var detail: WorkItemDetail?
     private var isSending = false

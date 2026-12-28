@@ -240,7 +240,9 @@ The prompt (`src/perri_run/prompt.rs`, pinned by `tests/fixtures/perri_run/promp
   own config): `safe.bareRepository=explicit` (a bare repository inside a PR cannot supply config that runs a
   program), `core.fsmonitor=false`, `core.hooksPath=/dev/null`, `core.symlinks=false` (a checkout in the scratch
   directory makes no symlink out of it), `protocol.ext.allow=never`, `GIT_ALLOW_PROTOCOL=https:file`,
-  `GIT_TERMINAL_PROMPT=0`, and `GH_HOST=github.com`. The run policy refuses `env`, assignments and `$`, so the model cannot change them.
+  `GIT_TERMINAL_PROMPT=0`, and `GH_HOST=github.com`. The git-lfs filter is off (`filter.lfs.process`, `smudge` and
+  `clean` empty, `filter.lfs.required=false`, `GIT_LFS_SKIP_SMUDGE=1`): a PR's `.lfsconfig` could otherwise make a
+  checkout contact any host. An LFS file is checked out as its pointer. The run policy refuses `env`, assignments and `$`, so the model cannot change them.
 - `CLAUDE_CODE_DISABLE_CLAUDE_MDS=1` (`PERRI_RUN_CLI_ENV`): the CLI loads no `CLAUDE.md`, so a PR checked out under
   `./wt/pr<N>` cannot bring one (nested or not) that the CLI would treat as instructions.
 - `CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR=1` (`PERRI_RUN_CLI_ENV`): every Bash command starts in the scratch
@@ -294,7 +296,7 @@ The table (flags not listed are refused; long flags match exactly):
 | `gh api <path>` | one path, not `graphql`, not a full URL; `-X`/`--method` only `GET` (any case, any form); `--paginate`, `--jq`/`-q`, `--cache`, `-H 'Accept: …'` only; never `-f`, `-F`, `--field`, `--raw-field`, `--input` |
 | `git log`, `show`, `diff`, `grep`, `status`, `rev-parse`, `ls-files`, `blame`, `cat-file`, `merge-base`, `branch --list` | the read flags of each (no `--output`, `--ext-diff`, `--textconv`, `--open-files-in-pager`); global options only `-C <dir>` inside the scratch directory (git opens the whole repository around it, so not even the review rules), `--no-pager`; the operands of `diff` and `grep`, which read plain files outside a repository, are judged as paths; no flag value or operand starts with `-` (git could read it as a flag) |
 | `git fetch`, `git clone`, `git worktree add/remove/list` | every path argument and the `-C` directory inside the scratch directory; the repository is a remote name (fetch) or `https://github.com/…` (no local path or `file://`, which would copy a repository the run may not read; no other host, no `ssh`, scp-style or `ext::` source); no `--upload-pack`, `--template`, `-c` |
-| `jq`, `rg`, `grep`, `cat`, `head`, `tail`, `wc`, `sort`, `uniq` (one input), `cut`, `tr`, `ls`, `diff`, `date` (not `-s` or `-r`), `echo`, `printf` (no options), `basename`, `dirname`, `test`, `true` | the reviewed flags of each (`rg` never `--pre`; `sort` never `-o`; a `jq` program never `include`s or `import`s a module); every file they read is a readable one; never a flag that follows the symlinks found on the way (`rg -L`, `grep -R`, `ls -L`, `diff -r`) |
+| `jq`, `rg`, `grep`, `cat`, `head`, `tail`, `wc`, `sort`, `uniq` (one input), `cut`, `tr`, `ls`, `diff`, `date` (not `-s` or `-r`), `echo`, `printf` (no options), `basename`, `dirname`, `test`, `true` | the reviewed flags of each (`rg` never `--pre`; `sort` never `-o`; a `jq` program, `gh --jq` included, never `include`s or `import`s a module and never uses the `env` builtin, which prints the environment); every file they read is a readable one; never a flag that follows the symlinks found on the way (`rg -L`, `grep -R`, `ls -L`, `diff -r`) |
 | `cd` | into the scratch directory only, as an absolute path or a `./` path (a bare name could resolve through `CDPATH` or a zsh named directory); no options, `-`, `+N` or `~` |
 | `sed` | `-n` with a print-only script (`10,20p`, `/re/p`); never `-i`, `w`, `e` |
 | `find` | the reviewed tests and `-print`, `-print0`, `-printf`, `-ls`, `-prune`, `-quit`; never one that runs, deletes, writes or follows symlinks (`-exec`, `-delete`, `-fprint`, `-L`, `-follow`, ...) |
@@ -341,7 +343,8 @@ restarts on its own.
 session manager how the session stands (its state, the result that ended its latest turn, its background tasks)
 instead of waiting for `max_minutes`. A result that reached the spend cap ends the run as such, whatever the state. An
 idle session with no background task has ended its turn, as its result says: `done`, or failed with that result's cost.
-No live session (or a crashed one) is gone. An idle session whose latest turn has no result is still listened to.
+No live session (or a crashed one) is gone; if its latest turn ended in an error result, that error and its cost are
+still reported. An idle session whose latest turn has no result is still listened to.
 
 **Progress** is derived from the store and the snapshot on every change (never counted by hand), so it is true after
 a restart: `reviewed` (snapshot PRs with a decision from this run, any recommendation, or carried over), `decided` (of

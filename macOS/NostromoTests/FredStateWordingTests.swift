@@ -269,3 +269,146 @@ final class FredStateWordingTests: XCTestCase {
         XCTAssertEqual(words, "Paused by Microsoft until 3:15 pm")
     }
 }
+
+// Behavioural spec for the optional `archive` field of the Mac mailbox frame (permission to archive mail) and
+// the capability it gives the UI. JSON is written as the daemon sends it.
+
+final class FredArchiveConsentDecodeTests: XCTestCase {
+
+    private typealias Status = FredArchiveConsentState.Status
+
+    private static let writePrompt = """
+    {"verification_uri":"https://microsoft.com/devicelogin","user_code":"WRITE-123",\
+    "expires_at":"2026-12-10T21:15:00Z","kind":"device_code","account":"work","provider":"microsoft"}
+    """
+
+    private func mailbox(archive: String?, extra: String = #""state":"fresh""#) throws -> MailboxSnapshot {
+        let field = archive.map { #","archive":\#($0)"# } ?? ""
+        let json = """
+        {"unread_count":3,"items":[],"stale":false,"updated_at":"2026-12-10T20:30:00Z",\(extra)\(field)}
+        """
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return try decoder.decode(MailboxSnapshot.self, from: Data(json.utf8))
+    }
+
+    private func capability(archive: String?) throws -> FredArchiveCapability {
+        FredArchiveConsentState.capability(try mailbox(archive: archive).archive)
+    }
+
+    // MARK: - Every status
+
+    func testEveryStatusDecodesAndGivesItsCapability() throws {
+        let cases: [(wire: String, status: Status, capability: FredArchiveCapability)] = [
+            ("granted", .granted, .on),
+            ("needs_consent", .needsConsent, .off),
+            ("declined", .declined, .failed),
+            ("admin_approval_required", .adminApprovalRequired, .adminApprovalRequired),
+            ("off", .off, .off),
+        ]
+        for c in cases {
+            let archive = try mailbox(archive: #"{"status":"\#(c.wire)"}"#).archive
+            XCTAssertEqual(archive?.status, c.status, c.wire)
+            XCTAssertNil(archive?.prompt, c.wire)
+            XCTAssertEqual(FredArchiveConsentState.capability(archive), c.capability, c.wire)
+        }
+    }
+
+    func testAMessageFromTheDaemonDoesNotStopTheStatusDecoding() throws {
+        let archive = try mailbox(archive: #"{"status":"declined","message":"The sign-in code expired."}"#).archive
+        XCTAssertEqual(archive?.status, Status.declined)
+    }
+
+    // MARK: - The sign-in prompt
+
+    func testNeedsConsentWithAPromptIsSigningInAndCarriesThePrompt() throws {
+        let snapshot = try mailbox(archive: #"{"status":"needs_consent","prompt":\#(Self.writePrompt)}"#)
+        let prompt = try XCTUnwrap(snapshot.archive?.prompt)
+        XCTAssertEqual(prompt.verificationUri, "https://microsoft.com/devicelogin")
+        XCTAssertEqual(prompt.userCode, "WRITE-123")
+        XCTAssertEqual(prompt.expiresAt, ISO8601DateFormatter().date(from: "2026-12-10T21:15:00Z"))
+        XCTAssertEqual(prompt.kind, "device_code")
+        XCTAssertEqual(prompt.account, "work")
+        XCTAssertEqual(prompt.provider, "microsoft")
+        XCTAssertEqual(FredArchiveConsentState.capability(snapshot.archive), .signingIn)
+    }
+
+    func testAPromptDoesNotTurnAnotherStatusIntoSigningIn() throws {
+        let cases: [(String, FredArchiveCapability)] = [
+            ("granted", .on),
+            ("declined", .failed),
+            ("admin_approval_required", .adminApprovalRequired),
+            ("off", .off),
+            ("something_new", .unsupported),
+        ]
+        for (wire, expected) in cases {
+            XCTAssertEqual(try capability(archive: #"{"status":"\#(wire)","prompt":\#(Self.writePrompt)}"#),
+                           expected, wire)
+        }
+    }
+
+    // MARK: - Absent, unknown and malformed
+
+    func testADaemonThatSendsNoArchiveFieldIsUnsupported() throws {
+        for archive in [nil, "null"] {
+            let snapshot = try mailbox(archive: archive)
+            XCTAssertNil(snapshot.archive)
+            XCTAssertEqual(FredArchiveConsentState.capability(snapshot.archive), .unsupported)
+        }
+    }
+
+    func testAStatusThisAppDoesNotKnowIsUnrecognizedAndUnsupported() throws {
+        for wire in ["something_new", "GRANTED", ""] {
+            let archive = try mailbox(archive: #"{"status":"\#(wire)"}"#).archive
+            XCTAssertEqual(archive?.status, Status.unrecognized, wire)
+            XCTAssertEqual(FredArchiveConsentState.capability(archive), .unsupported, wire)
+        }
+    }
+
+    func testAMalformedArchiveValueIsDroppedAndTheRestOfTheMailboxStillDecodes() throws {
+        let malformed = [#""granted""#, "5", "true", "[]", "{}", #"{"status":3}"#, #"{"status":null}"#]
+        for value in malformed {
+            let snapshot = try mailbox(archive: value)
+            XCTAssertNil(snapshot.archive, value)
+            XCTAssertEqual(snapshot.unreadCount, 3, value)
+            XCTAssertEqual(snapshot.state, SourceState.fresh, value)
+            XCTAssertNotNil(snapshot.updatedAt, value)
+        }
+    }
+
+    func testAMalformedPromptNeverFailsTheMailboxOrLooksLikeASignIn() throws {
+        for prompt in [#""nope""#, "{}", #"{"user_code":"WRITE-123"}"#] {
+            let snapshot = try mailbox(archive: #"{"status":"needs_consent","prompt":\#(prompt)}"#)
+            XCTAssertEqual(snapshot.unreadCount, 3, prompt)
+            XCTAssertNil(snapshot.archive?.prompt, prompt)
+            XCTAssertNotEqual(FredArchiveConsentState.capability(snapshot.archive), .signingIn, prompt)
+        }
+    }
+
+    // MARK: - Separate from the read sign-in
+
+    func testAWriteSignInNeverBecomesTheMailboxSignInOrChangesItsState() throws {
+        let archive = #"{"status":"needs_consent","prompt":\#(Self.writePrompt)}"#
+        // With a wire state, and with the state derived as for an older daemon.
+        let cases: [(extra: String, state: SourceState)] = [
+            (#""state":"fresh""#, .fresh),
+            (#""state":"stale""#, .stale),
+            (#""error":null"#, .fresh),
+        ]
+        for c in cases {
+            let snapshot = try mailbox(archive: archive, extra: c.extra)
+            XCTAssertNotNil(snapshot.archive?.prompt, c.extra)
+            XCTAssertNil(snapshot.authPrompt, c.extra)
+            XCTAssertEqual(snapshot.state, c.state, c.extra)
+        }
+    }
+
+    func testTheReadSignInPromptAndTheWriteOneStayApart() throws {
+        let readPrompt = Self.writePrompt.replacingOccurrences(of: "WRITE-123", with: "READ-999")
+        let snapshot = try mailbox(archive: #"{"status":"needs_consent","prompt":\#(Self.writePrompt)}"#,
+                                   extra: #""auth_prompt":\#(readPrompt)"#)
+        XCTAssertEqual(snapshot.authPrompt?.userCode, "READ-999")
+        XCTAssertEqual(snapshot.archive?.prompt?.userCode, "WRITE-123")
+        XCTAssertEqual(snapshot.state, SourceState.unauthenticated)
+    }
+}

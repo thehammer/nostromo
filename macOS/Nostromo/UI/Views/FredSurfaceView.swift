@@ -344,6 +344,8 @@ final class FredSurfaceView: NSView {
     }
     private let noticeView = FredArchiveNoticeView()
     private let noticeHost = FredArchiveNoticeHost()
+    private let undoToastView = FredUndoToastView()
+    private let undoPermit: (NSEvent?, NSView) -> HumanGestureVerdict
     /// The notice whose row has already been scrolled into view.
     private var scrolledNotice: FredArchiveNotice?
 
@@ -364,9 +366,11 @@ final class FredSurfaceView: NSView {
          onRetry: (() -> Void)? = nil,
          onRetrySource: ((FredSourceKind) -> Void)? = nil,
          onOpened: (() -> Void)? = nil,
-         archive: FredArchiveStore? = nil) {
+         archive: FredArchiveStore? = nil,
+         undoPermit: ((NSEvent?, NSView) -> HumanGestureVerdict)? = nil) {
         self.model = model
         self.archive = archive
+        self.undoPermit = undoPermit ?? { HumanGesture.permit($0, control: $1) }
         self.detailActions = detail
         self.onRetry = onRetry
         self.onRetrySource = onRetrySource
@@ -498,7 +502,8 @@ final class FredSurfaceView: NSView {
         // A notice with no row takes the bottom of the left pane area, so it covers no row or composer.
         let bottomNotice = archiveNotice != nil && archiveNoticeRow == nil
             ? min(height, noticeView.height(forWidth: leftWidth)) : 0
-        let leftHeight = height - bottomNotice
+        let toastHeight = undoToastView.isHidden ? 0 : min(height, FredUndoToastView.height)
+        let leftHeight = height - bottomNotice - toastHeight
         if model.usesNeedsYouLayout {
             for pane in [needsYouPane, inboxPane, calendarPane, slackTab] as [NSView] {
                 pane.frame = NSRect(x: 0, y: top, width: leftWidth, height: leftHeight)
@@ -514,6 +519,7 @@ final class FredSurfaceView: NSView {
             let y = top + height + 1
             detailView.frame = NSRect(x: 0, y: y, width: bounds.width, height: max(0, bounds.height - y))
         }
+        undoToastView.frame = NSRect(x: 0, y: top + leftHeight, width: leftWidth, height: toastHeight)
         inboxPane.layoutSubtreeIfNeeded()
         placeArchiveNotice()
     }
@@ -538,7 +544,10 @@ final class FredSurfaceView: NSView {
         // `objectWillChange` fires before the change, so read the store on the next turn.
         archive.objectWillChange
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in self?.updateArchiveNotice() }
+            .sink { [weak self] _ in
+                self?.updateArchiveNotice()
+                self?.updateDetailArchiveAvailability()
+            }
             .store(in: &archiveSubscriptions)
         let clip = inboxPane.scroll.contentView
         clip.postsBoundsChangedNotifications = true
@@ -554,6 +563,7 @@ final class FredSurfaceView: NSView {
             scrolledNotice = nil
         }
         noticeHost.isHidden = archiveNotice == nil
+        updateUndoToast()
         needsLayout = true
     }
 
@@ -594,6 +604,26 @@ final class FredSurfaceView: NSView {
         case nil:
             break
         }
+    }
+
+    // MARK: - Undo toast
+
+    /// The store's live toast, when this window archived it.
+    private var undoToast: FredArchiveToast? {
+        guard let toast = archive?.toast, toast.windowId == archiveWindowId else { return nil }
+        return toast
+    }
+
+    private func updateUndoToast() {
+        let toast = undoToast
+        if let toast { undoToastView.show(toast) }
+        undoToastView.isHidden = toast == nil || isArchiveNoticeShown
+    }
+
+    /// Undo this window's archive, for a person's gesture only.
+    func requestUndo(_ event: NSEvent?) {
+        guard undoToast != nil, case .human = undoPermit(event, undoToastView.button) else { return }
+        archive?.undo()
     }
 
     /// Put the notice under its row, or at the bottom of the left pane area, and size that row to match.
@@ -651,6 +681,12 @@ final class FredSurfaceView: NSView {
               FredWebLink.buttonTitle(for: url) == "Open in Outlook" else { return .notOffered }
         if !model.isConnected || archive.availability == .disconnected { return .disconnected }
         return archive.availability == .needsConsent ? .needsConsent : .available
+    }
+
+    /// Updates the open detail's Archive button in place, for the message it shows (not the Inbox selection).
+    private func updateDetailArchiveAvailability() {
+        guard let detailView, case .mail(let message) = detailView.subject else { return }
+        detailView.archiveAvailability = archiveAvailability(for: message)
     }
 
     /// The one way any gesture archives a message, or asks for the permission to.
@@ -745,9 +781,10 @@ final class FredSurfaceView: NSView {
         // its loaded detail and any prompt the user is editing.
         if detailView != nil, selectedItemId == subject.itemId { return }
         detailView?.removeFromSuperview()
-        let view = FredDetailView(subject: subject, actions: reportingSeeds(actions))
+        let view = FredDetailView(subject: subject, actions: wiredToSurface(actions))
         addSubview(view)
         detailView = view
+        updateDetailArchiveAvailability()
         selectedItemId = subject.itemId
         needsLayout = true
     }
@@ -801,10 +838,13 @@ final class FredSurfaceView: NSView {
         }
     }
 
-    /// `actions` with every seed result also reported to the surface, which
-    /// outlives the detail view the user may have moved away from.
-    private func reportingSeeds(_ actions: FredDetailActions) -> FredDetailActions {
+    /// `actions` joined to the surface: Archive goes through `requestArchive`, and every seed result is also
+    /// reported here, since the surface outlives the detail view the user may have moved away from.
+    private func wiredToSurface(_ actions: FredDetailActions) -> FredDetailActions {
         var wrapped = actions
+        wrapped.archive = { [weak self] messageId, control in
+            self?.requestArchive(messageId: messageId, origin: .detail, event: NSApp.currentEvent, control: control)
+        }
         wrapped.seedFred = { [weak self] text, completion in
             actions.seedFred(text) { failure in
                 completion(failure)
@@ -890,6 +930,9 @@ final class FredSurfaceView: NSView {
         noticeHost.isHidden = true
         noticeHost.addSubview(noticeView)
         addSubview(noticeHost)
+        undoToastView.isHidden = true
+        undoToastView.onUndo = { [weak self] in self?.requestUndo(NSApp.currentEvent) }
+        addSubview(undoToastView)
 
         needsYouPane.table.dataSource = needsYouRows
         needsYouPane.table.delegate = needsYouRows
@@ -1019,6 +1062,7 @@ final class FredSurfaceView: NSView {
         restoreSelection()
         if let removal { advanceSelection(past: removal, from: previousIds) }
         updateArchiveNotice()
+        updateDetailArchiveAvailability()
     }
 
     /// The rows (indexes into `previousIds`) to take out of the Inbox table without reloading it: nil when the
@@ -1533,6 +1577,80 @@ private final class FredArchiveNoticeHost: NSView {
             super.scrollWheel(with: event)
         }
     }
+}
+
+// MARK: - Undo toast
+
+/// "Archived "<subject>" · Undo": one line on an opaque dark fill. The label truncates, never the button.
+/// The colours are fixed, so they read the same in a window that isn't key.
+final class FredUndoToastView: NSView {
+
+    static let height: CGFloat = 30
+
+    private static let fill = NSColor(srgbRed: 0.11, green: 0.12, blue: 0.15, alpha: 1)
+    private static let undoInk = NSColor(srgbRed: 0.66, green: 0.78, blue: 1, alpha: 1)
+    private static let inset: CGFloat = 10
+    private static let spacing: CGFloat = 6
+
+    var onUndo: (() -> Void)?
+
+    private let label = NSTextField(labelWithString: "")
+    let button = NSButton(title: "", target: nil, action: nil)
+
+    init() {
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.backgroundColor = Self.fill.cgColor
+        setAccessibilityIdentifier("fred.undo.toast")
+
+        label.font = .systemFont(ofSize: 12)
+        label.textColor = Theme.fg
+        label.lineBreakMode = .byTruncatingMiddle   // cuts into the subject, keeping its closing quote
+        label.maximumNumberOfLines = 1
+        label.setAccessibilityIdentifier("fred.undo.toast.text")
+        addSubview(label)
+
+        button.isBordered = false   // a system bezel dims in a window that isn't key
+        button.target = self
+        button.action = #selector(undoPressed)
+        button.setAccessibilityIdentifier("fred.undo.toast.button")
+        addSubview(button)
+    }
+
+    required init?(coder: NSCoder) { fatalError("FredUndoToastView is built in code") }
+
+    func show(_ toast: FredArchiveToast) {
+        label.stringValue = "\(toast.text) ·"
+        button.attributedTitle = NSAttributedString(string: toast.buttonTitle, attributes: [
+            .font: NSFont.systemFont(ofSize: 12, weight: .semibold),
+            .foregroundColor: Self.undoInk,
+        ])
+        needsLayout = true
+    }
+
+    override var isFlipped: Bool { true }
+
+    /// A narrower pane re-truncates the label.
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        needsLayout = true
+    }
+
+    override func layout() {
+        super.layout()
+        button.sizeToFit()
+        let buttonWidth = button.frame.width
+        let available = max(0, bounds.width - 2 * Self.inset - Self.spacing - buttonWidth)
+        let labelSize = label.intrinsicContentSize
+        let labelWidth = min(labelSize.width.rounded(.up), available)
+        label.frame = NSRect(x: Self.inset, y: ((bounds.height - labelSize.height) / 2).rounded(.down),
+                             width: labelWidth, height: labelSize.height)
+        button.frame = NSRect(x: label.frame.maxX + Self.spacing,
+                              y: ((bounds.height - button.frame.height) / 2).rounded(.down),
+                              width: buttonWidth, height: button.frame.height)
+    }
+
+    @objc private func undoPressed() { onUndo?() }
 }
 
 // MARK: - Inbox rows
