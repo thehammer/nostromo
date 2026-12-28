@@ -703,6 +703,30 @@ final class FredSurfaceView: NSView {
         }
     }
 
+    /// Fills the Inbox row menu for the right-clicked row. An empty menu is not shown.
+    private func fillInboxMenu(_ menu: NSMenu) {
+        menu.removeAllItems()
+        let row = inboxPane.table.menuRow
+        guard inboxRows.items.indices.contains(row) else { return }
+        let message = inboxRows.items[row]
+        let availability = archiveAvailability(for: message)
+        guard availability != .notOffered else { return }
+        let item = NSMenuItem(title: "Archive", action: #selector(archiveFromMenu(_:)), keyEquivalent: "a")
+        item.keyEquivalentModifierMask = [.control, .command]   // shown only: a context menu has no shortcuts
+        item.target = self
+        item.representedObject = message.id   // the table can reload while the menu is up
+        if availability == .disconnected {
+            item.isEnabled = false
+            item.toolTip = "Not connected to nostromd"
+        }
+        menu.addItem(item)
+    }
+
+    @objc private func archiveFromMenu(_ sender: NSMenuItem) {
+        guard let messageId = sender.representedObject as? String else { return }
+        requestArchive(messageId: messageId, origin: .menu, event: NSApp.currentEvent, control: inboxPane.table)
+    }
+
     /// The message ⌃⌘A means, from where the keyboard focus is, with the view holding that focus.
     private func shortcutArchiveTarget() -> (messageId: String, control: NSView)? {
         guard let focus = window?.firstResponder as? NSView, !focus.isHiddenOrHasHiddenAncestor else { return nil }
@@ -942,6 +966,10 @@ final class FredSurfaceView: NSView {
 
         inboxPane.table.dataSource = inboxRows
         inboxPane.table.delegate = inboxRows
+        let inboxMenu = NSMenu()
+        inboxMenu.autoenablesItems = false   // or AppKit re-enables Archive while disconnected
+        inboxMenu.delegate = self
+        inboxPane.table.menu = inboxMenu
         todayPane.table.dataSource = todayRows
         todayPane.table.delegate = todayRows
         for pane in [inboxPane, todayPane, calendarPane, needsYouPane] {
@@ -1094,11 +1122,23 @@ final class FredSurfaceView: NSView {
     }
 }
 
+// MARK: - Inbox row menu
+
+extension FredSurfaceView: NSMenuDelegate {
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        fillInboxMenu(menu)
+    }
+}
+
 // MARK: - Selectable table
 
 /// Reports selection changes and treats Return as "open this row's detail".
 final class FredTable: NSTableView {
     var onSelectionChange: ((FredTable) -> Void)?
+    /// Stands in for `clickedRow`, which is read-only, in tests.
+    var clickedRowOverride: Int?
+    /// The row a context menu is for, or -1.
+    var menuRow: Int { clickedRowOverride ?? clickedRow }
 
     override func keyDown(with event: NSEvent) {
         if event.keyCode == 36 || event.keyCode == 76, selectedRow >= 0 {
