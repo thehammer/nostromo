@@ -378,13 +378,11 @@ async fn a_429_is_throttled_with_the_servers_wait_and_is_not_retried() {
 }
 
 #[tokio::test]
-async fn a_503_with_retry_after_is_throttled() {
+async fn a_503_with_retry_after_is_a_server_error_as_the_move_may_have_happened() {
     let reply = ResponseTemplate::new(503).insert_header("Retry-After", "11");
     assert_eq!(
         move_answered_with(reply).await,
-        Err(MoveError::Throttled {
-            retry_after: Some(Duration::from_secs(11))
-        })
+        Err(MoveError::Server { status: 503 })
     );
 }
 
