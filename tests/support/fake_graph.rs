@@ -107,6 +107,8 @@ struct State {
     messages: Vec<Stored>,
     outcomes: VecDeque<MoveOutcome>,
     moves: u64,
+    /// How late every unscripted move and scripted refusal answers.
+    latency: Duration,
 }
 
 impl State {
@@ -172,22 +174,31 @@ impl Respond for FakeResponder {
         };
 
         let mut state = self.state.lock().unwrap();
+        let latency = state.latency;
         match state.outcomes.pop_front() {
-            None => state.apply_move(&id, to),
+            None => state.apply_move(&id, to).set_delay(latency),
             Some(MoveOutcome::Delay(d)) => state.apply_move(&id, to).set_delay(d),
-            Some(MoveOutcome::Unauthorized) => error(401, "InvalidAuthenticationToken"),
-            Some(MoveOutcome::Forbidden) => error(403, "ErrorAccessDenied"),
-            Some(MoveOutcome::NotFound(code)) => error(404, &code),
-            Some(MoveOutcome::Throttled(secs)) => {
-                let r = error(429, "TooManyRequests");
-                match secs {
-                    Some(s) => r.insert_header("Retry-After", s.to_string().as_str()),
-                    None => r,
-                }
-            }
-            Some(MoveOutcome::ServerError(status)) => error(status, "InternalServerError"),
             Some(MoveOutcome::Timeout) => error(504, "GatewayTimeout").set_delay(NEVER),
+            Some(refusal) => refuse(refusal).set_delay(latency),
         }
+    }
+}
+
+/// The answer of an outcome that refuses the move.
+fn refuse(outcome: MoveOutcome) -> ResponseTemplate {
+    match outcome {
+        MoveOutcome::Unauthorized => error(401, "InvalidAuthenticationToken"),
+        MoveOutcome::Forbidden => error(403, "ErrorAccessDenied"),
+        MoveOutcome::NotFound(code) => error(404, &code),
+        MoveOutcome::Throttled(secs) => {
+            let r = error(429, "TooManyRequests");
+            match secs {
+                Some(s) => r.insert_header("Retry-After", s.to_string().as_str()),
+                None => r,
+            }
+        }
+        MoveOutcome::ServerError(status) => error(status, "InternalServerError"),
+        MoveOutcome::Delay(_) | MoveOutcome::Timeout => unreachable!("not a refusal"),
     }
 }
 
@@ -261,6 +272,33 @@ impl FakeGraph {
     /// The id Graph knows the message seeded as `seed_id` by now.
     pub fn current_id(&self, seed_id: &str) -> String {
         self.state.lock().unwrap().seeded(seed_id).mail.id.clone()
+    }
+
+    /// Make unscripted moves and refusals answer this late from now on.
+    pub fn set_move_latency(&self, latency: Duration) {
+        self.state.lock().unwrap().latency = latency;
+    }
+
+    /// Move the message seeded as `seed_id` as another mail client would: it
+    /// gets a new id, and no write is recorded.
+    pub fn move_elsewhere(&self, seed_id: &str, to: Folder) {
+        let mut state = self.state.lock().unwrap();
+        let id = state.seeded(seed_id).mail.id.clone();
+        state.apply_move(&id, to);
+    }
+
+    /// Whether a message is known by a given id now, for a test's own read
+    /// mock. Holds the state only, like [`inbox_reader`](Self::inbox_reader).
+    pub fn id_reader(&self) -> impl Fn(&str) -> bool + Send + Sync + 'static {
+        let state = self.state.clone();
+        move |id| {
+            state
+                .lock()
+                .unwrap()
+                .messages
+                .iter()
+                .any(|m| m.mail.id == id)
+        }
     }
 
     /// Queue an outcome for an upcoming move; used in order, then moves are

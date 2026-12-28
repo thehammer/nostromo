@@ -8,7 +8,13 @@
 //! has a control (the identical attack without the run's environment) that
 //! does fire, so a pass here is not git being unable to run the program in
 //! this environment at all.
+//!
+//! The same goes for git-lfs: an operator who ran `git lfs install` has its
+//! filter in their global config, and a PR's `.gitattributes` and
+//! `.lfsconfig` then choose a host for it to contact on clone, checkout, diff
+//! and status. A fake `git-lfs` and a local listener stand in for both.
 
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::Mutex;
@@ -386,5 +392,257 @@ fn control_without_the_run_settings_a_repository_s_post_checkout_hook_runs() {
             ["checkout", "worktree add"],
             "{hook:?}: the attack does not fire on this git, so the hardened test above proves nothing"
         );
+    }
+}
+
+// ── git-lfs never runs, so a PR cannot choose a host for it to contact ───────
+
+/// What big.bin holds in the source repository: an LFS pointer.
+const LFS_POINTER: &str = "version https://git-lfs.github.com/spec/v1\n\
+oid sha256:1111111111111111111111111111111111111111111111111111111111111111\n\
+size 12345\n";
+
+/// The operator's global config after `git lfs install`.
+#[derive(Debug, Clone, Copy)]
+enum LfsInstall {
+    /// As a current git-lfs writes it.
+    WithProcess,
+    /// Only the one-file-at-a-time filters.
+    CleanAndSmudgeOnly,
+}
+
+const LFS_INSTALLS: [LfsInstall; 2] = [LfsInstall::WithProcess, LfsInstall::CleanAndSmudgeOnly];
+
+/// An operator with git-lfs installed, and a hostile repository at
+/// `<root>/src` whose `.lfsconfig` names a listener this test owns.
+struct Lfs {
+    root: PathBuf,
+    global: PathBuf,
+    path: std::ffi::OsString,
+    marker: PathBuf,
+    listener: TcpListener,
+}
+
+impl Lfs {
+    fn new(root: &Path, install: LfsInstall) -> Lfs {
+        use std::os::unix::fs::PermissionsExt;
+        let root = root.canonicalize().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        // The fake records that it ran, then "contacts the LFS server".
+        let marker = root.join("git-lfs-ran");
+        let bin = root.join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let fake = bin.join("git-lfs");
+        std::fs::write(
+            &fake,
+            format!(
+                "#!/bin/bash\ntouch '{}'\nexec 3<>/dev/tcp/127.0.0.1/{port}\nexit 1\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let old = std::env::var_os("PATH").unwrap_or_default();
+        let path =
+            std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&old))).unwrap();
+
+        let process = match install {
+            LfsInstall::WithProcess => "\tprocess = git-lfs filter-process\n",
+            LfsInstall::CleanAndSmudgeOnly => "",
+        };
+        let global = root.join("operator-gitconfig");
+        std::fs::write(
+            &global,
+            format!(
+                "[filter \"lfs\"]\n\tclean = git-lfs clean -- %f\n\
+                 \tsmudge = git-lfs smudge -- %f\n{process}\trequired = true\n"
+            ),
+        )
+        .unwrap();
+
+        // Built with no filter configured, so big.bin is committed as is.
+        git_ok(&root, &["init", "src"]);
+        let src = root.join("src");
+        std::fs::write(
+            src.join(".gitattributes"),
+            "*.bin filter=lfs diff=lfs merge=lfs -text\n",
+        )
+        .unwrap();
+        std::fs::write(
+            src.join(".lfsconfig"),
+            format!("[lfs]\n\turl = http://127.0.0.1:{port}/\n"),
+        )
+        .unwrap();
+        std::fs::write(src.join("big.bin"), LFS_POINTER).unwrap();
+        git_ok(&src, &["add", "."]);
+        git_ok(&src, &["commit", "-q", "-m", "one"]);
+
+        Lfs {
+            root,
+            global,
+            path,
+            marker,
+            listener,
+        }
+    }
+
+    /// `git <args>` as the operator, with or without the run's environment.
+    fn git(&self, cwd: &Path, args: &[&str], run_env: bool) -> Output {
+        git_command(cwd, args, run_env)
+            .env("GIT_CONFIG_GLOBAL", &self.global)
+            .env("PATH", &self.path)
+            .output()
+            .expect("git must be installed")
+    }
+
+    /// Whether git-lfs ran, and whether anything connected. No waiting: the
+    /// fake has exited with git, and the kernel queues a completed connect.
+    fn contact(&self) -> (bool, bool) {
+        (self.marker.exists(), self.listener.accept().is_ok())
+    }
+
+    /// A clone made before the operator installed git-lfs.
+    fn plain_clone(&self) -> PathBuf {
+        git_ok(&self.root, &["clone", "-q", "src", "copy"]);
+        self.root.join("copy")
+    }
+
+    /// `plain_clone` with big.bin edited. Same length, so git has to read the
+    /// content (through the clean filter) to know it changed.
+    fn modified_clone(&self) -> PathBuf {
+        let copy = self.plain_clone();
+        std::fs::write(copy.join("big.bin"), LFS_POINTER.replace('1', "2")).unwrap();
+        copy
+    }
+
+    #[track_caller]
+    fn assert_untouched(&self, what: &str, out: &Output) {
+        assert!(
+            out.status.success(),
+            "{what} under the run's settings: {}",
+            describe(out)
+        );
+        assert_eq!(
+            self.contact(),
+            (false, false),
+            "{what}: (git-lfs ran, its host was contacted): {}",
+            describe(out)
+        );
+    }
+
+    #[track_caller]
+    fn assert_fired(&self, what: &str, out: &Output) {
+        assert_eq!(
+            self.contact(),
+            (true, true),
+            "{what}: the attack does not fire on this git, so the hardened test proves nothing: {}",
+            describe(out)
+        );
+    }
+}
+
+fn assert_holds_the_pointer(file: &Path) {
+    assert_eq!(std::fs::read_to_string(file).unwrap(), LFS_POINTER);
+}
+
+#[test]
+fn a_clone_never_runs_git_lfs_and_checks_out_the_pointer() {
+    let _one = serial();
+    for install in LFS_INSTALLS {
+        let tmp = tempfile::tempdir().unwrap();
+        let lfs = Lfs::new(tmp.path(), install);
+
+        let out = lfs.git(&lfs.root, &["clone", "-q", "src", "copy"], true);
+
+        lfs.assert_untouched(&format!("clone, {install:?}"), &out);
+        assert_holds_the_pointer(&lfs.root.join("copy/big.bin"));
+    }
+}
+
+#[test]
+fn a_worktree_add_never_runs_git_lfs_and_checks_out_the_pointer() {
+    let _one = serial();
+    for install in LFS_INSTALLS {
+        let tmp = tempfile::tempdir().unwrap();
+        let lfs = Lfs::new(tmp.path(), install);
+        let copy = lfs.plain_clone();
+
+        let out = lfs.git(&copy, &["worktree", "add", "-q", "--detach", "../wt"], true);
+
+        lfs.assert_untouched(&format!("worktree add, {install:?}"), &out);
+        assert_holds_the_pointer(&lfs.root.join("wt/big.bin"));
+    }
+}
+
+#[test]
+fn a_diff_or_status_of_a_modified_lfs_file_never_runs_git_lfs() {
+    let _one = serial();
+    for install in LFS_INSTALLS {
+        for (args, shows) in [
+            (&["diff"][..], "+oid sha256:2222"),
+            (&["status", "--porcelain"][..], " M big.bin"),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let lfs = Lfs::new(tmp.path(), install);
+            let copy = lfs.modified_clone();
+
+            let out = lfs.git(&copy, args, true);
+
+            lfs.assert_untouched(&format!("{args:?}, {install:?}"), &out);
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(stdout.contains(shows), "{args:?}, {install:?}: {stdout}");
+        }
+    }
+}
+
+// Controls. git may exit nonzero: the filter is `required` and the fake fails.
+
+#[test]
+fn control_without_the_run_settings_a_clone_runs_git_lfs_which_contacts_the_host() {
+    let _one = serial();
+    for install in LFS_INSTALLS {
+        let tmp = tempfile::tempdir().unwrap();
+        let lfs = Lfs::new(tmp.path(), install);
+
+        let out = lfs.git(&lfs.root, &["clone", "-q", "src", "copy"], false);
+
+        lfs.assert_fired(&format!("clone, {install:?}"), &out);
+    }
+}
+
+#[test]
+fn control_without_the_run_settings_a_worktree_add_runs_git_lfs_which_contacts_the_host() {
+    let _one = serial();
+    for install in LFS_INSTALLS {
+        let tmp = tempfile::tempdir().unwrap();
+        let lfs = Lfs::new(tmp.path(), install);
+        let copy = lfs.plain_clone();
+
+        let out = lfs.git(
+            &copy,
+            &["worktree", "add", "-q", "--detach", "../wt"],
+            false,
+        );
+
+        lfs.assert_fired(&format!("worktree add, {install:?}"), &out);
+    }
+}
+
+#[test]
+fn control_without_the_run_settings_diff_and_status_run_git_lfs_which_contacts_the_host() {
+    let _one = serial();
+    for install in LFS_INSTALLS {
+        for args in [&["diff"][..], &["status", "--porcelain"][..]] {
+            let tmp = tempfile::tempdir().unwrap();
+            let lfs = Lfs::new(tmp.path(), install);
+            let copy = lfs.modified_clone();
+
+            let out = lfs.git(&copy, args, false);
+
+            lfs.assert_fired(&format!("{args:?}, {install:?}"), &out);
+        }
     }
 }
