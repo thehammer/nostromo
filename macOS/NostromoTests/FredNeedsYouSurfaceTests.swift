@@ -749,3 +749,376 @@ final class FredNeedsYouSurfaceTests: XCTestCase {
         return out
     }
 }
+
+// MARK: - Permission to archive mail: the grant tracker
+
+// The daemon sends no reply to a consent request; the outcome is a later `fred_state` frame, and ordinary polls
+// send frames too. Synthetic data only.
+
+private let archivePromptJSON = """
+{"verification_uri":"https://microsoft.com/devicelogin","user_code":"WRITE-123",\
+"expires_at":"2026-12-10T21:15:00Z","kind":"device_code","account":"work","provider":"microsoft"}
+"""
+
+private func archiveJSON(_ status: String, prompt: Bool = false) -> String {
+    #"{"status":"\#(status)""# + (prompt ? #","prompt":\#(archivePromptJSON)"# : "") + "}"
+}
+
+final class FredArchiveGrantTrackerTests: XCTestCase {
+
+    private var tracker = FredArchiveGrantTracker()
+
+    private func wire(_ status: String, prompt: Bool = false) throws -> FredArchiveConsentState {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return try decoder.decode(FredArchiveConsentState.self,
+                                  from: Data(archiveJSON(status, prompt: prompt).utf8))
+    }
+
+    private func frame(_ status: String, prompt: Bool = false) throws {
+        tracker.frame(try wire(status, prompt: prompt))
+    }
+
+    /// A fresh tracker that has seen `status` and then had a grant sent.
+    private func waiting(from status: String = "needs_consent") throws -> Int {
+        tracker = FredArchiveGrantTracker()
+        try frame(status)
+        let attempt = tracker.grant(send: { true })
+        return try XCTUnwrap(attempt, "a grant from \(status) waits for the prompt")
+    }
+
+    private func assertPublished(_ capability: FredArchiveCapability, code: String? = nil, _ message: String = "",
+                                 file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertEqual(tracker.capability, capability, message, file: file, line: line)
+        XCTAssertEqual(tracker.prompt?.userCode, code, message, file: file, line: line)
+    }
+
+    // MARK: No attempt running
+
+    func testWithNoAttemptRunningTheLatestFrameIsPublished() throws {
+        assertPublished(.unsupported, "before any frame")
+        let cases: [(status: String, capability: FredArchiveCapability)] = [
+            ("granted", .on), ("needs_consent", .off), ("declined", .failed),
+            ("admin_approval_required", .adminApprovalRequired), ("off", .off), ("something_new", .unsupported),
+        ]
+        for c in cases {
+            tracker = FredArchiveGrantTracker()
+            try frame(c.status)
+            assertPublished(c.capability, c.status)
+        }
+        try frame("granted")
+        tracker.frame(nil)
+        assertPublished(.unsupported, "the daemon stopped sending the state")
+    }
+
+    func testAPromptIsPublishedOnlyWhileSigningInEvenWhenThisAppDidNotAsk() throws {
+        try frame("needs_consent", prompt: true)
+        assertPublished(.signingIn, code: "WRITE-123")
+
+        try frame("granted", prompt: true)
+        assertPublished(.on, "a prompt beside another status is not published")
+    }
+
+    // MARK: Grant
+
+    func testAGrantDoesNothingWhenArchiveIsOnOrUnsupported() throws {
+        for (status, capability) in [("granted", FredArchiveCapability.on), ("something_new", .unsupported)] {
+            tracker = FredArchiveGrantTracker()
+            try frame(status)
+            var sends = 0
+            let attempt = tracker.grant(send: { sends += 1; return true })
+            XCTAssertNil(attempt, status)
+            XCTAssertEqual(sends, 0, status)
+            assertPublished(capability, status)
+        }
+    }
+
+    func testAGrantWhenTheDaemonSaysOffSendsNothingAndFails() throws {
+        try frame("off")
+        var sends = 0
+        let attempt = tracker.grant(send: { sends += 1; return true })
+        XCTAssertNil(attempt)
+        XCTAssertEqual(sends, 0)
+        assertPublished(.failed)
+    }
+
+    func testAGrantSendsEnableOnceAndSignsInWithNoPromptYet() throws {
+        for status in ["needs_consent", "declined", "admin_approval_required"] {
+            tracker = FredArchiveGrantTracker()
+            try frame(status)
+            var sends = 0
+            let attempt = tracker.grant(send: { sends += 1; return true })
+            XCTAssertNotNil(attempt, status)
+            XCTAssertEqual(sends, 1, status)
+            assertPublished(.signingIn, status)
+        }
+    }
+
+    func testAGrantThatCannotBeSentFailsAtOnce() throws {
+        try frame("needs_consent")
+        let attempt = tracker.grant(send: { false })
+        XCTAssertNil(attempt)
+        assertPublished(.failed)
+    }
+
+    // MARK: Waiting for the prompt
+
+    func testAPollThatRepeatsThePreviousStatusKeepsWaiting() throws {
+        for status in ["needs_consent", "declined", "admin_approval_required"] {
+            _ = try waiting(from: status)
+            try frame(status)
+            assertPublished(.signingIn, "repeated \(status) is not an answer")
+        }
+        _ = try waiting(from: "declined")
+        try frame("needs_consent")
+        assertPublished(.signingIn, "needs_consent without a prompt is not an answer")
+    }
+
+    func testThePromptArrivingEndsTheWaitAndTheTimerNoLongerApplies() throws {
+        let attempt = try waiting()
+        try frame("needs_consent", prompt: true)
+        assertPublished(.signingIn, code: "WRITE-123")
+
+        tracker.timedOut(attempt: attempt)
+        assertPublished(.signingIn, code: "WRITE-123")
+    }
+
+    func testAnAnswerEndsTheWaitAndTheTimerNoLongerApplies() throws {
+        let cases: [(status: String?, capability: FredArchiveCapability)] = [
+            ("granted", .on), ("declined", .failed), ("admin_approval_required", .adminApprovalRequired),
+            ("off", .off), ("something_new", .unsupported), (nil, .unsupported),
+        ]
+        for c in cases {
+            let attempt = try waiting()
+            tracker.frame(try c.status.map { try wire($0) })
+            assertPublished(c.capability, c.status ?? "missing")
+            tracker.timedOut(attempt: attempt)
+            assertPublished(c.capability, "after the timer: \(c.status ?? "missing")")
+        }
+    }
+
+    // MARK: Timeout
+
+    func testThePromptTimeoutIsThirtySeconds() {
+        XCTAssertEqual(FredArchiveGrantTracker.promptTimeout, 30)
+    }
+
+    func testTimingOutFailsUnlessTheLatestStatusIsAdminApprovalRequired() throws {
+        var attempt = try waiting()
+        tracker.timedOut(attempt: attempt)
+        assertPublished(.failed)
+
+        attempt = try waiting(from: "admin_approval_required")
+        try frame("admin_approval_required")
+        tracker.timedOut(attempt: attempt)
+        assertPublished(.adminApprovalRequired)
+
+        attempt = try waiting(from: "admin_approval_required")
+        try frame("needs_consent")
+        tracker.timedOut(attempt: attempt)
+        assertPublished(.failed, "the latest status decides, not the one at the grant")
+    }
+
+    func testAnOldTimerCannotEndANewerAttempt() throws {
+        let first = try waiting()
+        tracker.turnedOff()
+        let second = try XCTUnwrap(tracker.grant(send: { true }))
+        XCTAssertNotEqual(first, second)
+
+        tracker.timedOut(attempt: first)
+        assertPublished(.signingIn)
+
+        tracker.timedOut(attempt: second)
+        assertPublished(.failed)
+    }
+
+    // MARK: After the prompt
+
+    func testASignInThatEndsWithoutAGrantFails() throws {
+        for askedHere in [true, false] {
+            for status in ["needs_consent", "off"] {
+                tracker = FredArchiveGrantTracker()
+                if askedHere { _ = try waiting() }
+                try frame("needs_consent", prompt: true)
+                try frame(status)
+                assertPublished(.failed, "\(status), asked here: \(askedHere)")
+            }
+        }
+    }
+
+    func testAnyOtherStatusAfterThePromptPublishesItsOwnValue() throws {
+        let cases: [(status: String?, capability: FredArchiveCapability)] = [
+            ("granted", .on), ("declined", .failed), ("admin_approval_required", .adminApprovalRequired),
+            ("something_new", .unsupported), (nil, .unsupported),
+        ]
+        for c in cases {
+            tracker = FredArchiveGrantTracker()
+            try frame("needs_consent", prompt: true)
+            tracker.frame(try c.status.map { try wire($0) })
+            assertPublished(c.capability, c.status ?? "missing")
+        }
+    }
+
+    // MARK: A failure is remembered
+
+    func testAFailureSurvivesPollsThatSayNeedsConsentOrOff() throws {
+        let attempt = try waiting()
+        tracker.timedOut(attempt: attempt)
+        for status in ["needs_consent", "off", "needs_consent"] {
+            try frame(status)
+            assertPublished(.failed, status)
+        }
+    }
+
+    func testAFailureIsForgottenByANewGrantOrADifferentStatus() throws {
+        try frame("needs_consent")
+        _ = tracker.grant(send: { false })
+        let retry = tracker.grant(send: { true })
+        XCTAssertNotNil(retry)
+        assertPublished(.signingIn, "a new grant")
+
+        tracker = FredArchiveGrantTracker()
+        try frame("needs_consent")
+        _ = tracker.grant(send: { false })
+        try frame("granted")
+        assertPublished(.on, "a different status")
+        try frame("needs_consent")
+        assertPublished(.off, "the old failure does not come back")
+    }
+
+    // MARK: Turn off
+
+    func testTurningOffNeverShowsOffBeforeTheDaemonSaysSo() throws {
+        try frame("granted")
+        tracker.turnedOff()
+        assertPublished(.on)
+
+        try frame("off")
+        assertPublished(.off)
+    }
+
+    func testTurningOffForgetsARunningAttempt() throws {
+        let attempt = try waiting()
+        tracker.turnedOff()
+        assertPublished(.off, "the last wire state is needs_consent")
+
+        tracker.timedOut(attempt: attempt)
+        assertPublished(.off)
+    }
+
+    func testTurningOffForgetsAFailure() throws {
+        try frame("needs_consent")
+        _ = tracker.grant(send: { false })
+        tracker.turnedOff()
+        assertPublished(.off)
+
+        try frame("needs_consent")
+        assertPublished(.off)
+    }
+
+    // MARK: Disconnect
+
+    func testADisconnectFailsARunningAttemptOrSignIn() throws {
+        let attempt = try waiting()
+        tracker.disconnected()
+        assertPublished(.failed, "waiting for the prompt")
+        tracker.timedOut(attempt: attempt)
+        assertPublished(.failed)
+
+        tracker = FredArchiveGrantTracker()
+        try frame("needs_consent", prompt: true)
+        tracker.disconnected()
+        assertPublished(.failed, "signing in")
+        try frame("needs_consent")
+        assertPublished(.failed, "the next poll does not clear it")
+        try frame("granted")
+        assertPublished(.on)
+    }
+
+    func testADisconnectKeepsEveryOtherValue() throws {
+        tracker.disconnected()
+        assertPublished(.unsupported)
+
+        let cases: [(status: String, capability: FredArchiveCapability)] = [
+            ("granted", .on), ("needs_consent", .off), ("admin_approval_required", .adminApprovalRequired),
+        ]
+        for c in cases {
+            tracker = FredArchiveGrantTracker()
+            try frame(c.status)
+            tracker.disconnected()
+            assertPublished(c.capability, c.status)
+        }
+    }
+}
+
+// MARK: - Permission to archive mail: the store
+
+extension FredNeedsYouSurfaceTests {
+
+    /// The golden frame's mailbox and calendar with `archive` set and no sign-in prompts of their own.
+    private func applyArchiveFrame(_ status: String, prompt: Bool = false) throws {
+        let obj = try fixtureObject()
+        var mail = try XCTUnwrap(obj["mailbox"] as? [String: Any])
+        mail["auth_prompt"] = nil
+        mail["archive"] = try JSONSerialization.jsonObject(with: Data(archiveJSON(status, prompt: prompt).utf8))
+        var cal = try XCTUnwrap(obj["calendar"] as? [String: Any])
+        cal["auth_prompt"] = nil
+        AppStore.shared.applyForTesting(.fredState(
+            mailbox: try decode(MailboxSnapshot.self, mail),
+            calendar: try decode(CalendarSnapshot.self, cal),
+            needsYou: try decode(FredNeedsYouSnapshot.self, obj["needs_you"] as Any),
+            sources: try decode([FredSourceStatus].self, obj["sources"] ?? [])))
+    }
+
+    func testTheStorePublishesArchivePermissionAndKeepsItsPromptOutOfMailAndCalendar() throws {
+        let store = AppStore.shared
+        store.resetFredArchiveForTesting()
+        defer { store.resetFredArchiveForTesting() }
+        XCTAssertEqual(store.fredArchiveCapability, .unsupported)
+
+        try applyArchiveFrame("needs_consent", prompt: true)
+        XCTAssertEqual(store.fredArchiveCapability, .signingIn)
+        XCTAssertEqual(store.fredArchivePrompt?.userCode, "WRITE-123")
+        XCTAssertNil(store.fredMailbox?.authPrompt)
+        XCTAssertNil(store.fredCalendar?.authPrompt)
+
+        try applyArchiveFrame("granted")
+        XCTAssertEqual(store.fredArchiveCapability, .on)
+        XCTAssertNil(store.fredArchivePrompt)
+    }
+
+    func testAGrantWhileDisconnectedFails() throws {
+        let store = AppStore.shared
+        store.resetFredArchiveForTesting()
+        defer { store.resetFredArchiveForTesting() }
+        try applyArchiveFrame("needs_consent")
+
+        store.requestFredArchiveConsent()
+
+        XCTAssertEqual(store.fredArchiveCapability, .failed)
+        XCTAssertNil(store.fredArchivePrompt)
+    }
+
+    func testTurningArchiveOffWhileDisconnectedDoesNotClaimItIsOff() throws {
+        let store = AppStore.shared
+        store.resetFredArchiveForTesting()
+        defer { store.resetFredArchiveForTesting() }
+        try applyArchiveFrame("granted")
+
+        store.turnOffFredArchive()
+
+        XCTAssertEqual(store.fredArchiveCapability, .on)
+    }
+
+    func testADaemonDisconnectFailsTheStoresSignInAndDropsThePrompt() throws {
+        let store = AppStore.shared
+        store.resetFredArchiveForTesting()
+        defer { store.resetFredArchiveForTesting() }
+        try applyArchiveFrame("needs_consent", prompt: true)
+
+        store.daemonDisconnectedForTesting()
+
+        XCTAssertEqual(store.fredArchiveCapability, .failed)
+        XCTAssertNil(store.fredArchivePrompt)
+    }
+}
