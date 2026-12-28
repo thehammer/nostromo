@@ -563,6 +563,102 @@ struct SlackMarkReadRequest: Encodable, Equatable {
     }
 }
 
+/// `fred_archive`: move one message to the Archive folder.
+struct FredArchiveRequest: Encodable, Equatable {
+    let requestId: String
+    let messageId: String
+    /// This Mac's clock when the person committed, in ms.
+    let committedAtMs: Int64
+    var operatorNonce: String?
+
+    private enum K: String, CodingKey {
+        case type
+        case requestId     = "request_id"
+        case messageId     = "message_id"
+        case committedAtMs = "committed_at_ms"
+        case operatorNonce = "operator_nonce"
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: K.self)
+        try c.encode("fred_archive", forKey: .type)
+        try c.encode(requestId, forKey: .requestId)
+        try c.encode(messageId, forKey: .messageId)
+        try c.encode(committedAtMs, forKey: .committedAtMs)
+        try c.encodeIfPresent(operatorNonce, forKey: .operatorNonce)
+    }
+}
+
+/// `fred_undo_archive`: move an archived message back.
+struct FredUndoArchiveRequest: Encodable, Equatable {
+    let requestId: String
+    let messageId: String
+    /// This Mac's clock when the person asked, in ms.
+    let requestedAtMs: Int64
+    var operatorNonce: String?
+
+    private enum K: String, CodingKey {
+        case type
+        case requestId     = "request_id"
+        case messageId     = "message_id"
+        case requestedAtMs = "requested_at_ms"
+        case operatorNonce = "operator_nonce"
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: K.self)
+        try c.encode("fred_undo_archive", forKey: .type)
+        try c.encode(requestId, forKey: .requestId)
+        try c.encode(messageId, forKey: .messageId)
+        try c.encode(requestedAtMs, forKey: .requestedAtMs)
+        try c.encodeIfPresent(operatorNonce, forKey: .operatorNonce)
+    }
+}
+
+/// `fred_archive_result`: how an archive or undo request ended. A duplicate archive is `ok` with no reason.
+struct FredArchiveResult: Decodable, Equatable {
+    enum Op: String, Decodable {
+        case archive, undo, unknown
+
+        init(from decoder: Decoder) throws {
+            let word = try decoder.singleValueContainer().decode(String.self)
+            self = Op(rawValue: word) ?? .unknown
+        }
+    }
+
+    /// Why it did not happen. `unknown` is a newer daemon's word.
+    enum Reason: String, Decodable {
+        case notOperatorApp  = "not_operator_app"
+        case invalidRequest  = "invalid_request"
+        case notInInbox      = "not_in_inbox"
+        case notMicrosoft    = "not_microsoft"
+        case undoNotAllowed  = "undo_not_allowed"
+        case needsPermission = "needs_permission"
+        case alreadyGone     = "already_gone"
+        case throttled
+        case serverError     = "server_error"
+        case network
+        case signInExpired   = "sign_in_expired"
+        case inArchiveFolder = "in_archive_folder"
+        case unknown
+
+        init(from decoder: Decoder) throws {
+            let word = try decoder.singleValueContainer().decode(String.self)
+            self = Reason(rawValue: word) ?? .unknown
+        }
+    }
+
+    let requestId: String
+    let op: Op?
+    let ok: Bool
+    let reason: Reason?
+
+    private enum CodingKeys: String, CodingKey {
+        case requestId = "request_id"
+        case op, ok, reason
+    }
+}
+
 /// What a conversation request came back as: the messages, or the daemon's refusal.
 enum SlackConversationOutcome {
     case frame(SlackConversationFrame)

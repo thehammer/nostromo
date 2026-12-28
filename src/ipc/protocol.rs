@@ -4246,6 +4246,16 @@ pub struct TasksSnapshot {
     pub tasks: Vec<TaskMeta>,
 }
 
+impl TasksSnapshot {
+    /// Is a task still running that will start another turn when it finishes
+    /// (not the CLI's own housekeeping)?
+    pub fn work_running(&self) -> bool {
+        self.tasks
+            .iter()
+            .any(|t| !t.housekeeping && !t.status.is_terminal())
+    }
+}
+
 /// Output- or conversation-derived text of one task: the payload of
 /// `ServerMsg::SessionTaskDetail`, minus the tag. `LocalOnly`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -4464,9 +4474,13 @@ pub struct TerminalClosedInfo {
 
 // ── daemon → client messages ──────────────────────────────────────────────────
 
+// Why `large_enum_variant` is allowed: `FredState` carries whole snapshots
+// inline; boxing them would only add indirection at every place that builds or
+// matches the frame.
 /// Messages sent from the daemon to a TUI client.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum ServerMsg {
     Welcome {
         protocol_version: u32,

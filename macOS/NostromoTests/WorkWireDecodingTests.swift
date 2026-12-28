@@ -324,4 +324,116 @@ final class WorkWireDecodingTests: XCTestCase {
         XCTAssertNil(refresh["fred_source"])
         XCTAssertNil(refresh["fred_reason"])
     }
+
+    // MARK: - Fred archive requests
+
+    /// Asserts the frame's whole key set and values, and that the time went out as an integer.
+    private func assertFrame<T: Encodable>(_ request: T, is expected: [String: Any], timeKey: String,
+                                           file: StaticString = #filePath, line: UInt = #line) throws {
+        let data = try JSONEncoder().encode(request)
+        let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertEqual(NSDictionary(dictionary: obj), NSDictionary(dictionary: expected), file: file, line: line)
+        let text = String(decoding: data, as: UTF8.self)
+        XCTAssertTrue(text.contains("\"\(timeKey)\":1790000000123"), text, file: file, line: line)
+    }
+
+    func testFredArchiveRequestEncodesTheWireShape() throws {
+        try assertFrame(
+            FredArchiveRequest(requestId: "r1", messageId: "m1", committedAtMs: 1_790_000_000_123,
+                               operatorNonce: "n1"),
+            is: ["type": "fred_archive", "request_id": "r1", "message_id": "m1",
+                 "committed_at_ms": Int64(1_790_000_000_123), "operator_nonce": "n1"],
+            timeKey: "committed_at_ms")
+    }
+
+    func testFredArchiveRequestWithoutANonceOmitsIt() throws {
+        try assertFrame(
+            FredArchiveRequest(requestId: "r1", messageId: "m1", committedAtMs: 1_790_000_000_123),
+            is: ["type": "fred_archive", "request_id": "r1", "message_id": "m1",
+                 "committed_at_ms": Int64(1_790_000_000_123)],
+            timeKey: "committed_at_ms")
+    }
+
+    func testFredUndoArchiveRequestEncodesTheWireShape() throws {
+        try assertFrame(
+            FredUndoArchiveRequest(requestId: "r2", messageId: "m1", requestedAtMs: 1_790_000_000_123,
+                                   operatorNonce: "n1"),
+            is: ["type": "fred_undo_archive", "request_id": "r2", "message_id": "m1",
+                 "requested_at_ms": Int64(1_790_000_000_123), "operator_nonce": "n1"],
+            timeKey: "requested_at_ms")
+    }
+
+    func testFredUndoArchiveRequestWithoutANonceOmitsIt() throws {
+        try assertFrame(
+            FredUndoArchiveRequest(requestId: "r2", messageId: "m1", requestedAtMs: 1_790_000_000_123),
+            is: ["type": "fred_undo_archive", "request_id": "r2", "message_id": "m1",
+                 "requested_at_ms": Int64(1_790_000_000_123)],
+            timeKey: "requested_at_ms")
+    }
+
+    // MARK: - Fred archive result
+
+    private func archiveResult(_ json: String) throws -> FredArchiveResult {
+        try JSONDecoder().decode(FredArchiveResult.self, from: Data(json.utf8))
+    }
+
+    func testFredArchiveResultSuccessHasNoReason() throws {
+        let result = try archiveResult("""
+        {"type":"fred_archive_result","request_id":"r1","op":"archive","ok":true,"message_id":"m1"}
+        """)
+        XCTAssertEqual(result.requestId, "r1")
+        XCTAssertEqual(result.op, .archive)
+        XCTAssertTrue(result.ok)
+        XCTAssertNil(result.reason)
+    }
+
+    func testFredArchiveResultDecodesEveryReasonWord() throws {
+        let words: [(String, FredArchiveResult.Reason)] = [
+            ("not_operator_app", .notOperatorApp),
+            ("invalid_request", .invalidRequest),
+            ("not_in_inbox", .notInInbox),
+            ("not_microsoft", .notMicrosoft),
+            ("undo_not_allowed", .undoNotAllowed),
+            ("needs_permission", .needsPermission),
+            ("already_gone", .alreadyGone),
+            ("throttled", .throttled),
+            ("server_error", .serverError),
+            ("network", .network),
+            ("sign_in_expired", .signInExpired),
+            ("in_archive_folder", .inArchiveFolder),
+            ("unknown", .unknown),
+            ("a_newer_daemons_word", .unknown),
+        ]
+        for (word, reason) in words {
+            // No message_id: the daemon omits it when the request named no valid id.
+            let result = try archiveResult("""
+            {"type":"fred_archive_result","request_id":"r1","op":"archive","ok":false,"reason":"\(word)"}
+            """)
+            XCTAssertEqual(result.reason, reason, word)
+            XCTAssertFalse(result.ok, word)
+            XCTAssertEqual(result.requestId, "r1", word)
+        }
+    }
+
+    func testFredArchiveResultDecodesOpWords() throws {
+        let words: [(String, FredArchiveResult.Op)] = [
+            ("archive", .archive),
+            ("undo", .undo),
+            ("unknown", .unknown),
+            ("a_newer_daemons_word", .unknown),
+        ]
+        for (word, op) in words {
+            let result = try archiveResult("""
+            {"type":"fred_archive_result","request_id":"r1","op":"\(word)","ok":true}
+            """)
+            XCTAssertEqual(result.op, Optional(op), word)
+        }
+    }
+
+    func testFredArchiveResultWithoutAnOpStillDecodes() throws {
+        let result = try archiveResult(#"{"type":"fred_archive_result","request_id":"r1","ok":true}"#)
+        XCTAssertNil(result.op)
+        XCTAssertEqual(result.requestId, "r1")
+        XCTAssertTrue(result.ok)
+    }
 }

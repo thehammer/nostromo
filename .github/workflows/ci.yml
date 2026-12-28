@@ -177,7 +177,9 @@ jobs:
   #
   # `cargo build --all-targets` is gone: `clippy --all-targets` type-checks
   # every target (lib, bins, tests; the repo has no examples or benches) and
-  # `cargo nextest run` compiles and links the lib, the bins and every test binary.
+  # `cargo nextest run` compiles and links the lib, the bins and every test binary on
+  # a full run (pushes to `main`, dispatches, most pull requests); one that only changes
+  # test files may build and run fewer (`Select Rust tests` in `rust-test`).
   #
   # Docs-only gate. The three parts and `Python tooling tests (Linux)` are gated by the
   # `code` output of the `changes` job exactly the way the Swift jobs are gated by
@@ -254,7 +256,11 @@ jobs:
     timeout-minutes: 45
 
     steps:
+      # Depth 2 fetches both parents of a pull request's merge commit: `HEAD^1..HEAD`
+      # is exactly what the PR changes (`Select Rust tests`).
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 2
 
       - name: Install Rust toolchain
         if: needs.changes.outputs.code == 'true'
@@ -270,6 +276,28 @@ jobs:
         uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         with:
           tool: cargo-nextest@0.9.152
+
+      # A pull request that only changes test files under `tests/` builds and runs the test binaries
+      # it can affect, as cargo target flags (scripts/ci_rust_test_filter.py holds the rules; docs/ci.md,
+      # "Selecting Rust test binaries on a pull request"). Any other change runs everything.
+      # Any doubt means the full suite: `args` stays empty unless the script exits 0 and its whole
+      # output is one line of the accepted vocabulary, which `Test` then splits into words.
+      - name: Select Rust tests
+        if: needs.changes.outputs.code == 'true'
+        id: select
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -o pipefail
+          args=""
+          re='^(--lib|--bins|--test [A-Za-z0-9_]+)( (--lib|--bins|--test [A-Za-z0-9_]+))*$'
+          if [ "$EVENT_NAME" = pull_request ] && git rev-parse --verify --quiet 'HEAD^2' >/dev/null; then
+            if out=$(git diff -z --no-renames --name-only 'HEAD^1' HEAD | python3 -I scripts/ci_rust_test_filter.py --summary "$GITHUB_STEP_SUMMARY"); then
+              if [[ "$out" =~ $re ]]; then args=$out; fi
+            fi
+          fi
+          echo "args=$args" >> "$GITHUB_OUTPUT"
+          if [ -n "$args" ]; then echo "Selected: $args"; else echo "Full suite"; fi
 
       # A hung test must fail this step with its name, not leave a silent job
       # until the 45-minute limit cancels it (a cancelled job also hides which
@@ -291,7 +319,9 @@ jobs:
           # named-seed counterexample tests always run. Why 100 and not 400:
           # docs/test-time-audit.md section 4.3 (mutation table).
           TRACKER_FUZZ_COUNT: "100"
-        run: cargo nextest run --no-fail-fast 2>&1 | tee "$RUNNER_TEMP/nextest.log"
+          # Empty means every binary. Unquoted below on purpose: the words are separate flags.
+          RUST_TEST_ARGS: ${{ steps.select.outputs.args }}
+        run: cargo nextest run --no-fail-fast $RUST_TEST_ARGS 2>&1 | tee "$RUNNER_TEMP/nextest.log"
 
       # nextest does not run doc tests.
       - name: Doc tests
