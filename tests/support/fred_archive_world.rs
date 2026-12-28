@@ -6,8 +6,10 @@
 //!
 //! The one piece that is not the real thing is the Fred broadcaster, which is
 //! private to the `nostromd` binary: the world forwards `FredState` itself, the
-//! way `build_fred_state` builds it. `FredState.archive` is left empty, as
-//! `nostromd` leaves it today.
+//! way `build_fred_state` builds it. `nostromd` also puts the archive service's
+//! rows in `FredState.archive`; the world does so only with
+//! [`WorldOptions::archive_rows`], so that other tests can search whole frames
+//! for a message id.
 //!
 //! The archive service and `HOME` are process-wide, so every world holds a lock
 //! for its lifetime. `HOME` and the activity log point into the world's temp
@@ -38,7 +40,7 @@ use nostromo::data::graph_client::{GraphClient, GraphOptions};
 use nostromo::ipc::{
     codec::{read_frame, write_frame},
     decisions::DecisionRegistry,
-    fred_archive_verbs::{install_fred_archive_service, FredArchiveMessageId},
+    fred_archive_verbs::{install_fred_archive_service, FredArchiveMessageId, FredArchiveRow},
     peer_verify::testing::FakePeerVerifier,
     protocol::{ClientMsg, ServerMsg, Topic, PROTOCOL_VERSION},
     server::Server,
@@ -104,6 +106,8 @@ pub struct WorldOptions {
     /// The verdict on each Unix connection.
     pub verifier: FakePeerVerifier,
     pub write_grant: WriteGrant,
+    /// Carry the archive rows in `FredState.archive`, as `nostromd` does.
+    pub archive_rows: bool,
 }
 
 impl Default for WorldOptions {
@@ -112,6 +116,7 @@ impl Default for WorldOptions {
             timing: ArchiveTiming::default(),
             verifier: FakePeerVerifier::always_app(),
             write_grant: WriteGrant::Present,
+            archive_rows: false,
         }
     }
 }
@@ -253,7 +258,7 @@ impl FredArchiveWorld {
             },
             overlay.clone(),
         );
-        fred_archive::install(ArchiveDeps {
+        let archive = fred_archive::install(ArchiveDeps {
             config: config.clone(),
             client: Some(client),
             tokens: consent.clone(),
@@ -283,7 +288,8 @@ impl FredArchiveWorld {
         let tcp_addr = tcp.local_addr().expect("tcp local addr");
         server.bind_tcp(tcp, session_mgr, dir.path().join("perri-state"), decisions);
 
-        let forwarder = tokio::spawn(forward(server.tx.clone(), mailbox, consent));
+        let rows = options.archive_rows.then(|| archive.subscribe());
+        let forwarder = tokio::spawn(forward(server.tx.clone(), mailbox, consent, rows));
 
         Self {
             fake,
@@ -430,11 +436,12 @@ impl FredArchiveWorld {
 }
 
 /// What `run_fred_broadcaster` does: a `fred_state` frame on every change of
-/// the mailbox or the consent.
+/// the mailbox, the consent or (when given) the archive rows.
 async fn forward(
     tx: tokio::sync::broadcast::Sender<ServerMsg>,
     mut mailbox: watch::Receiver<Option<MailboxSnapshot>>,
     consent: Arc<FredWriteConsent>,
+    mut rows: Option<watch::Receiver<Vec<FredArchiveRow>>>,
 ) {
     let mut consent = consent.subscribe();
     loop {
@@ -452,16 +459,22 @@ async fn forward(
                 &Freshness::default(),
             );
             snapshot.archive = Some(archive);
-            let _ = tx.send(ServerMsg::fred_state(
-                snapshot,
-                Default::default(),
-                Some(needs_you),
-                sources,
-            ));
+            let mut frame =
+                ServerMsg::fred_state(snapshot, Default::default(), Some(needs_you), sources);
+            if let (ServerMsg::FredState { archive, .. }, Some(rows)) = (&mut frame, &mut rows) {
+                archive.clone_from(&rows.borrow_and_update());
+            }
+            let _ = tx.send(frame);
         }
         tokio::select! {
             r = mailbox.changed() => if r.is_err() { return },
             r = consent.changed() => if r.is_err() { return },
+            r = async {
+                match rows.as_mut() {
+                    Some(rows) => rows.changed().await,
+                    None => std::future::pending().await,
+                }
+            } => if r.is_err() { return },
         }
     }
 }
@@ -482,10 +495,16 @@ impl App {
 
     /// Ask to archive `message_id`, committed now.
     pub async fn archive(&mut self, request_id: &str, message_id: &str) {
+        let now = Utc::now().timestamp_millis();
+        self.archive_at(request_id, message_id, now).await;
+    }
+
+    /// Ask to archive `message_id`, committed at `committed_at_ms`.
+    pub async fn archive_at(&mut self, request_id: &str, message_id: &str, committed_at_ms: i64) {
         let msg = ClientMsg::FredArchive {
             request_id: request_id.into(),
             message_id: FredArchiveMessageId::Valid(message_id.into()),
-            committed_at_ms: Utc::now().timestamp_millis(),
+            committed_at_ms,
             operator_nonce: Some(self.nonce.clone()),
         };
         send(&mut self.write, &msg).await;
@@ -493,10 +512,16 @@ impl App {
 
     /// Ask to undo the archive of `message_id`.
     pub async fn undo(&mut self, request_id: &str, message_id: &str) {
+        let now = Utc::now().timestamp_millis();
+        self.undo_at(request_id, message_id, now).await;
+    }
+
+    /// Ask to undo, as requested at `requested_at_ms`.
+    pub async fn undo_at(&mut self, request_id: &str, message_id: &str, requested_at_ms: i64) {
         let msg = ClientMsg::FredUndoArchive {
             request_id: request_id.into(),
             message_id: FredArchiveMessageId::Valid(message_id.into()),
-            requested_at_ms: Utc::now().timestamp_millis(),
+            requested_at_ms,
             operator_nonce: Some(self.nonce.clone()),
         };
         send(&mut self.write, &msg).await;
