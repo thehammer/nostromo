@@ -1,7 +1,8 @@
 //! What `nostromd` assembles for archiving Fred mail, in process, against a
 //! fake Graph: the real Graph client, write consent, mailbox source with its
 //! archive overlay, archive service and IPC server. A [`FakePeerVerifier`]
-//! makes every Unix connection the operator app.
+//! makes every Unix connection the operator app, unless the test passes its own
+//! in [`WorldOptions`] to [`FredArchiveWorld::build_with`].
 //!
 //! The one piece that is not the real thing is the Fred broadcaster, which is
 //! private to the `nostromd` binary: the world forwards `FredState` itself, the
@@ -18,6 +19,8 @@
 #![allow(dead_code)]
 
 use std::collections::BTreeSet;
+use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -84,19 +87,31 @@ fn listing_item(m: &FakeMail) -> Value {
     })
 }
 
+/// Nostromo's own write grant, as the world finds it on disk.
+pub enum WriteGrant {
+    /// No write grant: only the read token.
+    None,
+    /// A grant whose access token is good for an hour.
+    Present,
+    /// A grant whose access token has this many seconds left; negative for one
+    /// already expired.
+    ExpiresIn(i64),
+}
+
 /// What a test may change about the world.
 pub struct WorldOptions {
     pub timing: ArchiveTiming,
-    /// How long the write grant's access token has left, in seconds; negative
-    /// for one already expired.
-    pub grant_expires_in: i64,
+    /// The verdict on each Unix connection.
+    pub verifier: FakePeerVerifier,
+    pub write_grant: WriteGrant,
 }
 
 impl Default for WorldOptions {
     fn default() -> Self {
         Self {
             timing: ArchiveTiming::default(),
-            grant_expires_in: 3600,
+            verifier: FakePeerVerifier::always_app(),
+            write_grant: WriteGrant::Present,
         }
     }
 }
@@ -110,6 +125,7 @@ pub struct FredArchiveWorld {
     inbox: Box<dyn Fn() -> Vec<FakeMail> + Send + Sync>,
     config: Config,
     forwarder: tokio::task::JoinHandle<()>,
+    tcp_addr: SocketAddr,
     dir: TempDir,
     _lock: tokio::sync::MutexGuard<'static, ()>,
 }
@@ -188,14 +204,21 @@ impl FredArchiveWorld {
             "refresh_token": "fake-rt",
             "expires_at": expires_at,
         });
-        let grant = json!({
-            "access_token": "fake-write-at",
-            "refresh_token": "fake-write-rt",
-            "expires_at": Utc::now().timestamp() + options.grant_expires_in,
-            "scope": "Mail.ReadWrite Mail.Read Calendars.Read",
-        });
         std::fs::write(&token_cache, read_token.to_string()).unwrap();
-        std::fs::write(&grant_path, grant.to_string()).unwrap();
+        let grant_expires_in = match options.write_grant {
+            WriteGrant::None => None,
+            WriteGrant::Present => Some(3600),
+            WriteGrant::ExpiresIn(seconds) => Some(seconds),
+        };
+        if let Some(seconds) = grant_expires_in {
+            let grant = json!({
+                "access_token": "fake-write-at",
+                "refresh_token": "fake-write-rt",
+                "expires_at": Utc::now().timestamp() + seconds,
+                "scope": "Mail.ReadWrite Mail.Read Calendars.Read",
+            });
+            std::fs::write(&grant_path, grant.to_string()).unwrap();
+        }
         let fred_dir = dir.path().join("fred");
         std::fs::create_dir_all(&fred_dir).unwrap();
         let config = Config {
@@ -249,7 +272,7 @@ impl FredArchiveWorld {
             Arc::clone(&session_mgr),
             dir.path().join("perri-state"),
             Arc::clone(&decisions),
-            Arc::new(FakePeerVerifier::always_app()),
+            Arc::new(options.verifier),
             false,
             nostromo::terminal::TerminalManager::in_memory(),
         )
@@ -257,6 +280,7 @@ impl FredArchiveWorld {
         let tcp = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind tcp listener");
+        let tcp_addr = tcp.local_addr().expect("tcp local addr");
         server.bind_tcp(tcp, session_mgr, dir.path().join("perri-state"), decisions);
 
         let forwarder = tokio::spawn(forward(server.tx.clone(), mailbox, consent));
@@ -270,14 +294,23 @@ impl FredArchiveWorld {
             inbox: Box::new(inbox),
             config,
             forwarder,
+            tcp_addr,
             dir,
             _lock: lock,
         }
     }
 
+    pub fn socket_path(&self) -> PathBuf {
+        self.dir.path().join("s")
+    }
+
+    pub fn tcp_addr(&self) -> SocketAddr {
+        self.tcp_addr
+    }
+
     /// A new connection from the operator app, subscribed to Fred.
     pub async fn connect_app(&self) -> App {
-        let mut stream = UnixStream::connect(self.dir.path().join("s"))
+        let mut stream = UnixStream::connect(self.socket_path())
             .await
             .expect("unix connect");
         send(
@@ -442,6 +475,11 @@ pub struct App {
 }
 
 impl App {
+    /// The `operator_nonce` this connection's `Welcome` carried.
+    pub fn nonce(&self) -> &str {
+        &self.nonce
+    }
+
     /// Ask to archive `message_id`, committed now.
     pub async fn archive(&mut self, request_id: &str, message_id: &str) {
         let msg = ClientMsg::FredArchive {

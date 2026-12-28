@@ -554,6 +554,109 @@ fn the_table_is_broad_enough_to_mean_something() {
     assert!(rows >= 60, "only {rows} rows");
 }
 
+// ── jq's `env` builtin prints the environment ────────────────────────────────
+
+/// `jq` and gh's own `--jq` (gojq, loaded with the process environment) both
+/// define `env`, so naming it hands the session's environment to the model.
+const JQ_ENV_BUILTIN: &[(&str, Want)] = &[
+    ("jq -n env", CNA),
+    ("jq -n env.HOME", CNA),
+    ("jq -n 'env|keys'", CNA),
+    ("jq '.[] | env' f.json", CNA),
+    (r#"jq -n '"\(env)"'"#, CNA),
+    ("jq -n '[env]'", CNA),
+    ("jq -n '{a:env}'", CNA),
+    (r#"jq -n 'env["HOME"]'"#, CNA),
+    ("jq -n '\tenv\t'", CNA),
+    ("jq -n '\nenv\n'", CNA),
+    ("jq -n ' env '", CNA),
+    ("jq -n '# x\nenv'", CNA),
+    ("jq -n 'env # x'", CNA),
+    ("jq -n 'e''nv'", CNA),
+    (r#"jq -n "env""#, CNA),
+    (r#"jq -n e"n"v"#, CNA),
+    (r"jq -n e\nv", CNA),
+    ("jq -rn env", CNA),
+    ("jq -n -- env", CNA),
+    ("cat f.json | jq env", CNA),
+    ("gh api repos/o/r --jq env", CNA),
+    ("gh api repos/o/r --jq=env", CNA),
+    ("gh api repos/o/r -q env", CNA),
+    ("gh api repos/o/r -qenv.HOME", CNA),
+    ("gh pr view 1 --repo o/r --json title --jq env", CNA),
+    ("gh pr view 1 --repo o/r --json title --jq='[env]'", CNA),
+    ("gh pr view 1 --repo o/r --json title -q env", CNA),
+    ("gh pr view 1 --repo o/r --json title -qenv", CNA),
+    ("gh run list --repo o/r --json name -q env", CNA),
+    ("gh repo view o/r --json name -q env", CNA),
+    ("gh pr list --repo o/r --json number -q env", CNA),
+    ("gh pr checks 1 --repo o/r --json name -q env", CNA),
+    ("gh run view 9 --repo o/r --json jobs -q env", CNA),
+];
+
+#[test]
+fn jq_s_env_builtin_is_denied_in_jq_and_in_gh_s_own_jq_flag() {
+    check("jq env builtin", JQ_ENV_BUILTIN);
+}
+
+/// The other ways jq names the environment all need a `$`.
+const JQ_ENV_VARIABLES: &[(&str, Want)] = &[
+    ("jq -n '$ENV'", EXP),
+    ("jq -n '$ENV.PATH'", EXP),
+    ("jq -n '$__prog_args'", EXP),
+    ("gh api repos/o/r --jq '$ENV'", EXP),
+    ("gh api repos/o/r -q '$ENV.PATH'", EXP),
+    (
+        "gh pr view 1 --repo o/r --json title --jq '$__prog_args'",
+        EXP,
+    ),
+];
+
+#[test]
+fn jq_s_environment_variables_are_denied_as_expansion() {
+    check("jq env variables", JQ_ENV_VARIABLES);
+}
+
+/// Field names that merely contain `env`, builtins that read only files the
+/// policy already judged, `env` outside the jq program, and the same gh
+/// commands as above with a harmless program (so those rows are denied for
+/// `env` and not for the command or its flags).
+const JQ_ENV_LOOKALIKES: &[(&str, Want)] = &[
+    ("jq '.env' f.json", ALLOW),
+    ("jq '.a.env.b' f.json", ALLOW),
+    (r#"jq '.["env"]' f.json"#, ALLOW),
+    ("jq '.environment, .my_env, .env2' f.json", ALLOW),
+    ("jq -n '[inputs]' f.json", ALLOW),
+    ("jq -n 'input' f.json", ALLOW),
+    ("jq 'input_filename' f.json", ALLOW),
+    ("gh api repos/o/r --jq .env", ALLOW),
+    ("gh api repos/o/env/contents/env.php --jq .name", ALLOW),
+    (
+        "gh pr list --repo o/env --search env --json title --jq '.[].title'",
+        ALLOW,
+    ),
+    ("gh api repos/o/r --jq=.name", ALLOW),
+    ("gh api repos/o/r -q .name", ALLOW),
+    ("gh api repos/o/r -q.name", ALLOW),
+    ("gh pr view 1 --repo o/r --json title --jq .title", ALLOW),
+    (
+        "gh pr view 1 --repo o/r --json title --jq='[.title]'",
+        ALLOW,
+    ),
+    ("gh pr view 1 --repo o/r --json title -q .title", ALLOW),
+    ("gh pr view 1 --repo o/r --json title -q.title", ALLOW),
+    ("gh run list --repo o/r --json name -q '.[].name'", ALLOW),
+    ("gh repo view o/r --json name -q .name", ALLOW),
+    ("gh pr list --repo o/r --json number -q '.[].number'", ALLOW),
+    ("gh pr checks 1 --repo o/r --json name -q '.[].name'", ALLOW),
+    ("gh run view 9 --repo o/r --json jobs -q .jobs", ALLOW),
+];
+
+#[test]
+fn field_names_and_arguments_that_merely_contain_env_are_allowed() {
+    check("jq env lookalikes", JQ_ENV_LOOKALIKES);
+}
+
 // ── tools other than Bash ─────────────────────────────────────────────────────
 
 #[test]

@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use chrono::Utc;
 use fake_graph::{FakeGraph, FakeMail, Folder, MoveOutcome};
-use fred_archive_world::{App, FredArchiveWorld, WorldOptions};
+use fred_archive_world::{App, FredArchiveWorld, WorldOptions, WriteGrant};
 use nostromo::data::fred_archive::ArchiveTiming;
 use nostromo::ipc::fred_archive_verbs::FredArchiveReason as Reason;
 use nostromo::ipc::protocol::ServerMsg;
@@ -160,7 +160,7 @@ async fn run(case: Case) {
             }
         }
         Graph::RefreshFails(status) => {
-            options.grant_expires_in = -60;
+            options.write_grant = WriteGrant::ExpiresIn(-60);
             Mock::given(method("POST"))
                 .and(path("/common/oauth2/v2.0/token"))
                 .respond_with(
