@@ -3,6 +3,10 @@
 //! accepted one out (one move to Archive, one audit entry, published state),
 //! and undoes it (one move back to the Inbox).
 //!
+//! A throttled move (429) is sent again when the wait fits the time left. A
+//! move that may have happened is never sent again: the original id is read
+//! back instead, in time reserved at the end of the commit window.
+//!
 //! The service makes the only Graph write here, through
 //! [`GraphClient::move_message`]. Graph failures are logged by closed class
 //! only.
@@ -28,7 +32,10 @@ use crate::data::fred_statusline::StatuslineRefresher;
 use crate::data::fred_write_consent::{
     fred_write_consent_service, FredArchiveConsentStatus, FredWriteConsent, WriteTokenError,
 };
-use crate::data::graph_client::{GraphClient, MoveDestination, MoveError, WriteToken};
+use crate::data::google_client::encode_segment;
+use crate::data::graph_client::{
+    GraphClient, GraphHttpError, MoveDestination, MoveError, ThrottleBackoff, WriteToken,
+};
 use crate::ipc::fred_archive_verbs::{
     install_fred_archive_service, FredArchiveOutcome, FredArchiveReason, FredArchiveRow,
     FredArchiveService, FredArchiveState,
@@ -48,6 +55,9 @@ pub struct ArchiveTiming {
     pub forget_after: Duration,
     /// Moves in flight at once.
     pub max_moves: usize,
+    /// How much of the commit window is kept for reading back a move that may
+    /// have happened.
+    pub check_reserve: Duration,
 }
 
 impl Default for ArchiveTiming {
@@ -56,6 +66,7 @@ impl Default for ArchiveTiming {
             commit_window: Duration::from_secs(10),
             forget_after: Duration::from_secs(30 * 60),
             max_moves: 2,
+            check_reserve: Duration::from_secs(2),
         }
     }
 }
@@ -108,9 +119,10 @@ pub enum LedgerPhase {
     MovingBack,
     /// Undone: back in the Inbox under `restored_id`.
     Restored,
-    /// Undone too late: the message no longer exists.
+    /// No longer exists, found out by the archive or by its undo: hidden, and
+    /// kept so a repeat stays a no-op.
     Gone,
-    /// The undo failed: the message is still in the Archive folder.
+    /// The undo failed: the message is, or may be, still in the Archive folder.
     LeftInArchive,
 }
 
@@ -132,7 +144,7 @@ pub struct LedgerEntry {
     /// Whether the move has been sent to Graph.
     pub move_sent: bool,
     pub phase: LedgerPhase,
-    /// When it was archived, or its undo ended.
+    /// When it was archived or found gone, or its undo ended.
     finished_at: Option<Instant>,
 }
 
@@ -160,17 +172,19 @@ struct Slot {
 
 type Entries = HashMap<String, Slot>;
 
-/// How an archive move ended.
+/// How an archive move ended. Made only by [`Settlement::into_end`].
 #[derive(Debug)]
 enum ArchiveEnd {
-    /// In the Archive folder, under this id.
+    /// In the Archive folder, under this id (never empty).
     Moved(String),
     /// Still in the Inbox.
     NotMoved,
-    /// No longer in the Inbox.
+    /// The message no longer exists.
     Gone,
-    /// Moved, but Graph's reply did not say to which id.
+    /// In the Archive folder, under an id Graph did not tell.
     IdUnknown,
+    /// In the Inbox or the Archive folder: nothing could tell which.
+    Unconfirmed,
 }
 
 /// What the end of an archive move means for its job.
@@ -187,6 +201,8 @@ enum UndoDecision {
     InProgress,
     /// Nothing had been sent, so nothing has to move.
     Cancelled,
+    /// Archived under an unknown id, so it cannot be moved back.
+    LeftInArchive,
     Accepted(u64, UndoFrom),
 }
 
@@ -388,7 +404,12 @@ impl ArchiveLedger {
                 self.overlay.move_back(native, now);
                 UndoFrom::Archived(new_id)
             }
-            (_, None) => return UndoDecision::Refused,
+            (_, None) => {
+                // Hidden and published as archived already, and it finished
+                // when the archive did.
+                slot.entry.phase = LedgerPhase::LeftInArchive;
+                return UndoDecision::LeftInArchive;
+            }
         };
         slot.entry.phase = LedgerPhase::MovingBack;
         // Not to be forgotten while the undo runs.
@@ -402,8 +423,8 @@ impl ArchiveLedger {
         self.lock().get(native_id).map(|s| s.entry.clone())
     }
 
-    /// `Pending` -> `Archived` under `new_id`, here and in the overlay. False if
-    /// there is no pending entry.
+    /// `Pending` -> `Archived` under `new_id` (empty if unknown), here and in the
+    /// overlay. False if there is no pending entry.
     pub fn archived(&self, native_id: &str, new_id: &str) -> bool {
         let Some(entry) = self
             .entry(native_id)
@@ -411,13 +432,14 @@ impl ArchiveLedger {
         else {
             return false;
         };
-        let end = ArchiveEnd::Moved(new_id.to_owned());
+        let (end, _) = Settlement::Moved(new_id.to_owned()).into_end();
         self.archive_ended(native_id, entry.serial, end);
         true
     }
 
-    /// Record that the move is about to be sent. False, so nothing may be
-    /// sent, if the entry was cancelled or its deadline has passed.
+    /// Record that the move is about to be sent, or sent again. False, so
+    /// nothing may be sent, if the entry was cancelled or is being undone, or
+    /// its deadline has passed.
     fn mark_sent(&self, native_id: &str, serial: u64) -> bool {
         let mut entries = self.lock();
         let Some(slot) = entries.get_mut(native_id).filter(|s| {
@@ -432,8 +454,9 @@ impl ArchiveLedger {
     }
 
     /// Settle the entry, here and in the overlay, once its archive move has
-    /// ended. A move that failed drops the entry, so the row and count return,
-    /// unless an undo is waiting and the message is not in the Inbox.
+    /// ended. A move that failed drops the entry, so the row and count return.
+    /// One that may have happened does too, unless an undo is waiting: that must
+    /// not be told the message never left the Inbox.
     fn archive_ended(&self, native_id: &str, serial: u64, end: ArchiveEnd) -> Settled {
         let mut entries = self.lock();
         let Some(slot) = entries
@@ -455,15 +478,20 @@ impl ArchiveLedger {
                     self.overlay.archived(native_id, new_id, now);
                 }
             }
-            ArchiveEnd::Gone if waiting.is_some() => {
+            ArchiveEnd::Gone => {
                 entry.finish(LedgerPhase::Gone);
                 self.overlay.gone(native_id, now);
             }
-            ArchiveEnd::IdUnknown if waiting.is_some() => {
+            ArchiveEnd::IdUnknown | ArchiveEnd::Unconfirmed if waiting.is_some() => {
                 entry.finish(LedgerPhase::LeftInArchive);
                 self.overlay.move_back_failed(native_id, now);
             }
-            ArchiveEnd::NotMoved | ArchiveEnd::Gone | ArchiveEnd::IdUnknown => {
+            ArchiveEnd::IdUnknown => {
+                entry.finish(LedgerPhase::Archived);
+                // The overlay only hides this id, and no row has an empty one.
+                self.overlay.archived(native_id, "", now);
+            }
+            ArchiveEnd::NotMoved | ArchiveEnd::Unconfirmed => {
                 self.overlay.archive_failed(native_id);
                 entries.remove(native_id);
             }
@@ -530,6 +558,7 @@ impl ArchiveLedger {
                         FredArchiveState::Archived
                     }
                     LedgerPhase::MovingBack => FredArchiveState::MovingBack,
+                    // The wire has no word for these: the replies say so.
                     LedgerPhase::Restored | LedgerPhase::Gone => return None,
                 };
                 Some(FredArchiveRow {
@@ -703,6 +732,83 @@ impl Failure {
     }
 }
 
+/// The least time another attempt is worth making in.
+const ATTEMPT_ALLOWANCE: Duration = Duration::from_secs(1);
+/// The least wait between attempts, so `Retry-After: 0` cannot spin.
+const MIN_RETRY_WAIT: Duration = Duration::from_millis(500);
+
+/// Make `attempt`, and make it again after each throttle for as long as the
+/// wait and another attempt fit before `deadline` and, once waited out, it is
+/// `still_wanted`. `attempt` is given the time left. Any other answer is
+/// returned as it is.
+async fn send_with_retry<T, F, Fut>(
+    deadline: Instant,
+    still_wanted: impl Fn() -> bool,
+    mut attempt: F,
+) -> Result<T, MoveError>
+where
+    F: FnMut(Duration) -> Fut,
+    Fut: std::future::Future<Output = Result<T, MoveError>>,
+{
+    // This job's own: the mailbox poll's counts different requests.
+    let mut backoff = ThrottleBackoff::default();
+    loop {
+        let answer = attempt(deadline.saturating_duration_since(Instant::now())).await;
+        let Some(wait) = answer
+            .as_ref()
+            .err()
+            .and_then(|e| e.backoff_wait(&mut backoff))
+        else {
+            return answer;
+        };
+        let wait = wait.max(MIN_RETRY_WAIT);
+        let left = deadline.saturating_duration_since(Instant::now());
+        if wait.saturating_add(ATTEMPT_ALLOWANCE) > left {
+            return answer;
+        }
+        tokio::time::sleep(wait).await;
+        if !still_wanted() {
+            return answer;
+        }
+    }
+}
+
+/// What reading a message's original id says about it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lookup {
+    /// Still under that id: it was not moved.
+    Present,
+    /// No longer under that id.
+    Absent,
+    /// No usable answer in time.
+    Unknown,
+}
+
+/// How an accepted move ended.
+enum Settlement {
+    /// Archived under this id; empty when the move is known only by its effect.
+    Moved(String),
+    /// The message no longer exists.
+    Gone,
+    /// Not archived: still in the Inbox.
+    Failed(Failure),
+    /// It may have been archived, and the check could not tell.
+    Unconfirmed(Failure),
+}
+
+impl Settlement {
+    /// What this means for the ledger, and the failure to report, if any.
+    fn into_end(self) -> (ArchiveEnd, Option<Failure>) {
+        match self {
+            Self::Moved(id) if id.is_empty() => (ArchiveEnd::IdUnknown, None),
+            Self::Moved(id) => (ArchiveEnd::Moved(id), None),
+            Self::Gone => (ArchiveEnd::Gone, None),
+            Self::Failed(failure) => (ArchiveEnd::NotMoved, Some(failure)),
+            Self::Unconfirmed(failure) => (ArchiveEnd::Unconfirmed, Some(failure)),
+        }
+    }
+}
+
 /// The audit outcome of a request `accept` refused.
 fn refusal_outcome(reason: FredArchiveReason) -> ArchiveOutcome {
     match reason {
@@ -749,9 +855,9 @@ impl Inner {
         );
     }
 
-    /// Send the one move for an accepted entry, all within its deadline.
-    /// Returns the new id.
-    async fn send_move(&self, entry: &LedgerEntry) -> Result<String, Failure> {
+    /// Send the move for an accepted entry, again only after a throttle, all
+    /// within `deadline`. Returns the new id.
+    async fn send_move(&self, entry: &LedgerEntry, deadline: Instant) -> Result<String, Failure> {
         let ready = async {
             let permit = self
                 .permits
@@ -761,19 +867,82 @@ impl Inner {
             let (client, token) = self.ready().await?;
             Ok::<_, Failure>((permit, client, token))
         };
-        let (_permit, client, token) = tokio::time::timeout_at(entry.deadline, ready)
+        let (_permit, client, token) = tokio::time::timeout_at(deadline, ready)
             .await
             .map_err(|_| Failure::TimedOut)??;
         let native = entry.original_id.as_str();
-        if !self.ledger.mark_sent(native, entry.serial) {
+        let mark_sent = || self.ledger.mark_sent(native, entry.serial);
+        // `timeout_at` lets work that is ready at once past its deadline.
+        if Instant::now() >= deadline || !mark_sent() {
             return Err(Failure::TimedOut);
         }
-        let limit = entry.deadline.saturating_duration_since(Instant::now());
-        client
-            .move_message(&token, native, MoveDestination::Archive, limit)
-            .await
-            .map(|moved| moved.id)
-            .map_err(Failure::Move)
+        send_with_retry(deadline, mark_sent, |limit| {
+            client.move_message(&token, native, MoveDestination::Archive, limit)
+        })
+        .await
+        .map(|moved| moved.id)
+        .map_err(Failure::Move)
+    }
+
+    /// Read `native` back by its id, giving up at `deadline`.
+    async fn look_up(&self, native: &str, deadline: Instant) -> Lookup {
+        let Ok(client) = self.client().await else {
+            return Lookup::Unknown;
+        };
+        let client = client.clone();
+        let url = format!("/me/messages/{}?$select=id", encode_segment(native));
+        // A task of its own: giving up must not cut off a token refresh.
+        let read =
+            tokio::spawn(async move { client.get_json::<serde::de::IgnoredAny>(&url).await });
+        match tokio::time::timeout_at(deadline, read).await {
+            Ok(Ok(Ok(_))) => Lookup::Present,
+            Ok(Ok(Err(e)))
+                if e.downcast_ref::<GraphHttpError>()
+                    .is_some_and(|h| h.status.as_u16() == 404) =>
+            {
+                Lookup::Absent
+            }
+            _ => Lookup::Unknown,
+        }
+    }
+
+    /// Send the move and, where its answer leaves the outcome open, read the
+    /// message back before the commit deadline.
+    async fn move_and_check(&self, entry: &LedgerEntry) -> Settlement {
+        let (native, deadline) = (entry.original_id.as_str(), entry.deadline);
+        let move_deadline = deadline
+            .checked_sub(self.timing.check_reserve)
+            .unwrap_or_else(Instant::now);
+        let failure = match self.send_move(entry, move_deadline).await {
+            Ok(new_id) => return Settlement::Moved(new_id),
+            Err(failure) => failure,
+        };
+        let Failure::Move(error) = failure else {
+            return Settlement::Failed(failure);
+        };
+        match error {
+            MoveError::Unreachable {
+                maybe_applied: true,
+            }
+            | MoveError::UnreadableReply
+            | MoveError::Server { .. } => match self.look_up(native, deadline).await {
+                Lookup::Absent => Settlement::Moved(String::new()),
+                Lookup::Present => Settlement::Failed(failure),
+                Lookup::Unknown => Settlement::Unconfirmed(failure),
+            },
+            // A 404: the message is gone, or there is no Archive folder.
+            MoveError::Gone | MoveError::DestinationMissing => {
+                match self.look_up(native, deadline).await {
+                    Lookup::Absent => Settlement::Gone,
+                    Lookup::Present => {
+                        Settlement::Failed(Failure::Move(MoveError::DestinationMissing))
+                    }
+                    Lookup::Unknown if error == MoveError::Gone => Settlement::Gone,
+                    Lookup::Unknown => Settlement::Failed(failure),
+                }
+            }
+            _ => Settlement::Failed(failure),
+        }
     }
 
     /// Move `archive_id` back to the Inbox. Returns the new id. An accepted
@@ -843,22 +1012,12 @@ impl Inner {
 
     /// Carry out an accepted move and settle its entry.
     async fn run_move(self: Arc<Self>, shown: String, entry: LedgerEntry) -> FredArchiveOutcome {
-        let (end, failure) = match self.send_move(&entry).await {
-            Ok(new_id) => (ArchiveEnd::Moved(new_id), None),
-            Err(failure) => {
-                let end = match failure {
-                    Failure::Move(MoveError::Gone) => ArchiveEnd::Gone,
-                    Failure::Move(MoveError::UnreadableReply) => ArchiveEnd::IdUnknown,
-                    _ => ArchiveEnd::NotMoved,
-                };
-                (end, Some(failure))
-            }
-        };
+        let (end, failure) = self.move_and_check(&entry).await.into_end();
         let new_id = match &end {
             ArchiveEnd::Moved(id) => self.ledger.shown_id(id),
             _ => None,
         };
-        let id_unknown = matches!(end, ArchiveEnd::IdUnknown);
+        let moved = matches!(end, ArchiveEnd::Moved(_) | ArchiveEnd::IdUnknown);
         let settled = self
             .ledger
             .archive_ended(&entry.original_id, entry.serial, end);
@@ -867,26 +1026,27 @@ impl Inner {
             return OK;
         }
         self.expire_later();
-        let undone = matches!(settled, Settled::Undo(..));
         let (reply, outcome) = match failure {
-            // With an undo waiting, an unreadable reply still means it moved.
-            Some(failure) if !(undone && id_unknown) => {
+            Some(failure) => {
                 let (reason, outcome) = self.note_failure(failure);
-                // The undo reports what became of the message.
-                (if undone { OK } else { not_ok(reason) }, outcome)
+                (not_ok(reason), outcome)
             }
-            _ => (OK, ArchiveOutcome::Ok),
+            None if moved => (OK, ArchiveOutcome::Ok),
+            None => (not_ok(FredArchiveReason::AlreadyGone), ArchiveOutcome::Gone),
         };
-        let moved = new_id.is_some();
         self.audit(ArchiveAction::Archive, outcome, &shown, new_id);
         if moved {
             self.statusline.request();
         }
-        // Told last, so the archive's audit entry precedes the undo's.
-        if let Settled::Undo(waiting, end) = settled {
-            let _ = waiting.send(end);
+        match settled {
+            // Told last, so the archive's audit entry precedes the undo's. The
+            // undo reports what became of the message, not the archive.
+            Settled::Undo(waiting, end) => {
+                let _ = waiting.send(end);
+                OK
+            }
+            _ => reply,
         }
-        reply
     }
 
     /// Carry out an accepted undo, writing its one audit entry.
@@ -911,7 +1071,7 @@ impl Inner {
                     audit(ArchiveOutcome::UndoGone, None);
                     return not_ok(FredArchiveReason::AlreadyGone);
                 }
-                Ok(ArchiveEnd::IdUnknown) | Err(_) => {
+                Ok(ArchiveEnd::IdUnknown | ArchiveEnd::Unconfirmed) | Err(_) => {
                     audit(ArchiveOutcome::UndoGaveUp, None);
                     return not_ok(FredArchiveReason::InArchiveFolder);
                 }
@@ -1023,6 +1183,15 @@ impl FredArchiveService for ArchiveHandle {
             UndoDecision::Cancelled => {
                 inner.audit(ArchiveAction::Undo, ArchiveOutcome::Ok, message_id, None);
                 OK
+            }
+            UndoDecision::LeftInArchive => {
+                inner.audit(
+                    ArchiveAction::Undo,
+                    ArchiveOutcome::UndoGaveUp,
+                    message_id,
+                    None,
+                );
+                not_ok(FredArchiveReason::InArchiveFolder)
             }
             UndoDecision::Accepted(serial, from) => {
                 let Some(native) = inner.ledger.native_id(message_id) else {
@@ -1296,6 +1465,170 @@ mod tests {
         assert_eq!(l.entry("b").unwrap().phase, LedgerPhase::Pending);
     }
 
+    // ── Waiting out a throttle ──────────────────────────────────────────────
+
+    /// The retry loop alone: a paused clock and a fake attempt, no sockets.
+    mod retry {
+        use super::*;
+
+        use std::collections::VecDeque;
+
+        const SECOND: Duration = Duration::from_secs(1);
+
+        type Answer = Result<&'static str, MoveError>;
+
+        fn throttled(retry_after: Option<Duration>) -> Answer {
+            Err(MoveError::Throttled { retry_after })
+        }
+
+        fn after(seconds: u64) -> Answer {
+            throttled(Some(Duration::from_secs(seconds)))
+        }
+
+        struct Run {
+            answer: Answer,
+            /// (time since the start, limit given) of every attempt.
+            attempts: Vec<(Duration, Duration)>,
+            took: Duration,
+        }
+
+        /// Run the loop with `window` left, answering from `script` at once.
+        async fn run(window: Duration, script: Vec<Answer>) -> Run {
+            let mut script = VecDeque::from(script);
+            let mut attempts = Vec::new();
+            let began = Instant::now();
+            let answer = send_with_retry(began + window, || true, |limit| {
+                attempts.push((began.elapsed(), limit));
+                std::future::ready(script.pop_front().expect("one attempt too many"))
+            })
+            .await;
+            Run {
+                answer,
+                attempts,
+                took: began.elapsed(),
+            }
+        }
+
+        /// The paused clock may round a sleep up by a millisecond.
+        fn about(actual: Duration, expected: Duration) -> bool {
+            actual >= expected && actual <= expected + Duration::from_millis(5)
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_first_answer_that_is_not_a_throttle_is_returned_after_one_attempt() {
+            let cases: [Answer; 9] = [
+                Ok("new-a"),
+                Err(MoveError::Server { status: 500 }),
+                Err(MoveError::Server { status: 503 }),
+                Err(MoveError::Unreachable {
+                    maybe_applied: true,
+                }),
+                Err(MoveError::Unreachable {
+                    maybe_applied: false,
+                }),
+                Err(MoveError::UnreadableReply),
+                Err(MoveError::Forbidden),
+                Err(MoveError::TokenRejected),
+                Err(MoveError::Gone),
+            ];
+            for answer in cases {
+                let run = run(8 * SECOND, vec![answer]).await;
+                assert_eq!(run.answer, answer);
+                assert_eq!(run.attempts, vec![(Duration::ZERO, 8 * SECOND)]);
+                assert_eq!(run.took, Duration::ZERO, "{answer:?}");
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_throttle_is_retried_after_the_servers_retry_after_with_the_time_left() {
+            let run = run(8 * SECOND, vec![after(3), Ok("new-a")]).await;
+
+            assert_eq!(run.answer, Ok("new-a"));
+            assert_eq!(run.attempts.len(), 2);
+            let (at, limit) = run.attempts[1];
+            assert!(about(at, 3 * SECOND), "{at:?}");
+            assert_eq!(limit, 8 * SECOND - at);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_wait_that_leaves_a_second_for_another_attempt_is_taken() {
+            let run = run(8 * SECOND, vec![after(7), Ok("new-a")]).await;
+
+            assert_eq!(run.answer, Ok("new-a"));
+            assert_eq!(run.attempts.len(), 2);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_wait_that_leaves_no_room_for_another_attempt_gives_up_at_once() {
+            for wait in [
+                Duration::from_millis(7_500),
+                8 * SECOND,
+                Duration::from_secs(900),
+            ] {
+                let run = run(8 * SECOND, vec![throttled(Some(wait))]).await;
+
+                assert_eq!(run.answer, throttled(Some(wait)), "{wait:?}");
+                assert_eq!(run.attempts.len(), 1, "{wait:?}");
+                assert_eq!(run.took, Duration::ZERO, "{wait:?}: no pointless wait");
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn time_spent_on_earlier_attempts_counts_against_the_room_left() {
+            let began = Instant::now();
+            let mut attempts = 0;
+            let answer: Answer = send_with_retry(began + 8 * SECOND, || true, |_| {
+                attempts += 1;
+                async {
+                    tokio::time::sleep(6 * SECOND).await;
+                    after(2)
+                }
+            })
+            .await;
+
+            assert_eq!(answer, after(2));
+            assert_eq!(attempts, 1);
+            assert!(about(began.elapsed(), 6 * SECOND));
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn throttles_without_retry_after_back_off_two_then_four_seconds_until_no_room() {
+            let none = throttled(None);
+            let run = run(10 * SECOND, vec![none, none, none]).await;
+
+            assert_eq!(run.answer, none);
+            assert_eq!(run.attempts.len(), 3);
+            let first = run.attempts[1].0;
+            let second = run.attempts[2].0 - first;
+            // The shared backoff: 2 s then 4 s, each with up to 25 % jitter.
+            assert!(
+                (2 * SECOND..=Duration::from_millis(2_505)).contains(&first),
+                "{first:?}"
+            );
+            assert!(
+                (4 * SECOND..=Duration::from_millis(5_005)).contains(&second),
+                "{second:?}"
+            );
+            assert_eq!(run.took, run.attempts[2].0, "no wait after the last");
+            assert!(run.took < 10 * SECOND);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn each_job_starts_its_own_backoff_at_the_first_step() {
+            let script = || vec![throttled(None), Ok("new")];
+            let (one, two) = tokio::join!(run(10 * SECOND, script()), run(10 * SECOND, script()));
+            let later = run(10 * SECOND, script()).await;
+
+            for run in [one, two, later] {
+                let wait = run.attempts[1].0;
+                assert!(
+                    (2 * SECOND..=Duration::from_millis(2_505)).contains(&wait),
+                    "{wait:?}"
+                );
+            }
+        }
+    }
+
     // ── The service ─────────────────────────────────────────────────────────
 
     /// The service against a fake Graph, a temporary activity log and a fake
@@ -1310,7 +1643,7 @@ mod tests {
 
         use serde_json::{json, Value};
         use tempfile::TempDir;
-        use wiremock::matchers::{method, path};
+        use wiremock::matchers::{method, path, query_param};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
         use crate::data::graph_client::GraphOptions;
@@ -1405,9 +1738,12 @@ mod tests {
                 let overlay = ArchiveOverlay::new();
                 let read_at = std::time::Instant::now() - Duration::from_secs(60);
                 overlay.apply(&mail(), read_at);
+                let dir = TempDir::new().unwrap();
+                // The check after an unclear move uses the read sign-in.
+                write_token_file(dir.path().join("graph-token.json"), "read-token");
                 Fx {
                     server: MockServer::start().await,
-                    dir: TempDir::new().unwrap(),
+                    dir,
                     overlay,
                 }
             }
@@ -1458,7 +1794,55 @@ mod tests {
             ) -> ArchiveHandle {
                 let mut deps = self.deps(tokens.clone()).await;
                 deps.timing.commit_window = commit_window;
+                // No time held back: these are about the deadline itself.
+                deps.timing.check_reserve = Duration::ZERO;
                 build(deps)
+            }
+
+            /// A service whose move attempts stop `reserve` before the commit
+            /// window ends, leaving that long to check what happened.
+            async fn service_reserving(
+                &self,
+                commit_window: Duration,
+                reserve: Duration,
+            ) -> ArchiveHandle {
+                let mut deps = self.deps(Arc::new(FakeTokens::granted())).await;
+                deps.timing.commit_window = commit_window;
+                deps.timing.check_reserve = reserve;
+                build(deps)
+            }
+
+            /// Answer the first move of `id` with `response`; later ones fall
+            /// through to whatever [`on_move`](Self::on_move) mounted.
+            async fn on_first_move(&self, id: &str, response: ResponseTemplate) {
+                Mock::given(method("POST"))
+                    .and(path(format!("/me/messages/{id}/move")))
+                    .respond_with(response)
+                    .up_to_n_times(1)
+                    .with_priority(1)
+                    .mount(&self.server)
+                    .await;
+            }
+
+            /// Answer the check of whether `id` is still there.
+            async fn on_check(&self, id: &str, response: ResponseTemplate) {
+                Mock::given(method("GET"))
+                    .and(path(format!("/me/messages/{id}")))
+                    .and(query_param("$select", "id"))
+                    .respond_with(response)
+                    .mount(&self.server)
+                    .await;
+            }
+
+            /// (moves sent, checks made).
+            async fn traffic(&self) -> (usize, usize) {
+                let sent = self.server.received_requests().await.unwrap();
+                let moves = sent
+                    .iter()
+                    .filter(|r| r.method.as_str() == "POST" && r.url.path().ends_with("/move"))
+                    .count();
+                let checks = sent.iter().filter(|r| r.method.as_str() == "GET").count();
+                (moves, checks)
             }
 
             /// Answer the move of `id` with `response`.
@@ -1533,6 +1917,39 @@ mod tests {
             ResponseTemplate::new(201).set_body_json(json!({ "id": new_id }))
         }
 
+        /// The check's answer for a message that did not move.
+        fn still_there() -> ResponseTemplate {
+            ResponseTemplate::new(200).set_body_json(json!({ "id": "a" }))
+        }
+
+        /// The check's answer for a message no longer under its old id.
+        fn not_found() -> ResponseTemplate {
+            ResponseTemplate::new(404)
+                .set_body_json(json!({ "error": { "code": "ErrorItemNotFound" } }))
+        }
+
+        fn secs(seconds: u64) -> Duration {
+            Duration::from_secs(seconds)
+        }
+
+        /// `a` was archived, found out by the check: its new id is unknown.
+        async fn assert_archived_unseen(fx: &Fx, handle: &ArchiveHandle) {
+            assert_eq!(rows(handle), vec![row("a", FredArchiveState::Archived)]);
+            let entry = handle.inner.ledger.entry("a").unwrap();
+            assert_eq!(entry.phase, LedgerPhase::Archived);
+            assert_eq!(entry.new_id.as_deref().unwrap_or_default(), "");
+            let kept = fx.overlay.entry("a").unwrap();
+            assert_eq!(kept.state, EntryState::Archived);
+            assert_eq!(kept.archive_id.as_deref().unwrap_or_default(), "");
+            assert!(kept.confirmed_at.is_some(), "the overlay is confirmed");
+            assert_eq!(fx.pane(), (vec!["b".into(), "c".into()], 2));
+            assert_eq!(fx.audited(), entries(&[("archive", "ok")]));
+            let line = &fx.audit()[0];
+            assert_eq!(line["message_id"], "a");
+            assert_eq!(line.get("new_message_id"), None);
+            eventually("the statusline refresh", || fx.refresh_runs() == 1).await;
+        }
+
         fn rows(handle: &ArchiveHandle) -> Vec<(String, FredArchiveState)> {
             handle
                 .subscribe()
@@ -1591,6 +2008,7 @@ mod tests {
         fn production_allows_ten_seconds_and_two_moves_at_once() {
             let timing = ArchiveTiming::default();
             assert_eq!(timing.commit_window, Duration::from_secs(10));
+            assert_eq!(timing.check_reserve, Duration::from_secs(2));
             assert_eq!(timing.max_moves, 2);
             assert_eq!(timing.forget_after, Duration::from_secs(30 * 60));
         }
@@ -1904,26 +2322,16 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn each_graph_failure_restores_the_row_and_names_the_reason() {
-            let not_found = || {
-                ResponseTemplate::new(404)
-                    .set_body_json(json!({ "error": { "code": "ErrorItemNotFound" } }))
-            };
+        async fn a_refused_move_restores_the_row_without_a_retry_or_a_check() {
             let cases = [
                 (403, Reason::NeedsPermission, "permission", 1),
-                (429, Reason::Throttled, "throttled", 0),
-                (500, Reason::ServerError, "server", 0),
-                (503, Reason::ServerError, "server", 0),
                 (401, Reason::SignInExpired, "token_expired", 0),
-                (404, Reason::AlreadyGone, "gone", 0),
             ];
             for (status, reason, outcome, lost) in cases {
                 let fx = Fx::new().await;
-                let answer = match status {
-                    404 => not_found(),
-                    _ => ResponseTemplate::new(status),
-                };
-                fx.on_move("a", answer).await;
+                fx.on_move("a", ResponseTemplate::new(status)).await;
+                // Were it checked, this would claim the message had moved.
+                fx.on_check("a", not_found()).await;
                 let tokens = Arc::new(FakeTokens::granted());
                 let handle = fx.service(&tokens).await;
 
@@ -1931,7 +2339,7 @@ mod tests {
 
                 assert_failed(&fx, &handle, outcome);
                 assert_eq!(tokens.lost.load(Ordering::SeqCst), lost, "{status}");
-                assert_eq!(fx.requests().await.len(), 1, "{status}: no retry");
+                assert_eq!(fx.traffic().await, (1, 0), "{status}");
             }
         }
 
@@ -1948,17 +2356,38 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn a_move_unanswered_by_the_deadline_is_a_network_failure() {
+        async fn a_move_unanswered_by_the_deadline_that_did_not_happen_is_a_network_failure() {
             let fx = Fx::new().await;
             fx.on_move("a", moved_to("new-a").set_delay(Duration::from_secs(30)))
                 .await;
-            let tokens = Arc::new(FakeTokens::granted());
-            let handle = fx.service_within(&tokens, Duration::from_secs(1)).await;
+            // Answered slowly: only the time held back makes room for it.
+            fx.on_check("a", still_there().set_delay(Duration::from_millis(500)))
+                .await;
+            let handle = fx.service_reserving(secs(4), secs(2)).await;
+            let began = std::time::Instant::now();
 
             assert_eq!(archive(&handle, "a").await, not_ok(Reason::Network));
 
+            let took = began.elapsed();
+            assert!(took >= Duration::from_millis(2_400), "{took:?}");
+            assert!(took < secs(4), "over the commit window: {took:?}");
             assert_failed(&fx, &handle, "network");
-            assert_eq!(fx.requests().await.len(), 1);
+            assert_eq!(fx.traffic().await, (1, 1));
+        }
+
+        #[tokio::test]
+        async fn a_move_unanswered_by_the_deadline_that_did_happen_is_a_success() {
+            let fx = Fx::new().await;
+            fx.on_move("a", moved_to("new-a").set_delay(Duration::from_secs(30)))
+                .await;
+            fx.on_check("a", not_found()).await;
+            let handle = fx.service_reserving(secs(3), secs(1)).await;
+            let began = std::time::Instant::now();
+
+            assert_eq!(archive(&handle, "a").await, OK);
+
+            assert!(began.elapsed() < secs(3), "{:?}", began.elapsed());
+            assert_archived_unseen(&fx, &handle).await;
         }
 
         #[tokio::test]
@@ -1995,23 +2424,462 @@ mod tests {
         #[tokio::test]
         async fn a_failed_archive_can_be_asked_for_again() {
             let fx = Fx::new().await;
-            Mock::given(method("POST"))
-                .respond_with(ResponseTemplate::new(500))
-                .up_to_n_times(1)
-                .with_priority(1)
-                .mount(&fx.server)
-                .await;
+            fx.on_first_move("a", ResponseTemplate::new(500)).await;
             fx.on_move("a", moved_to("new-a")).await;
+            fx.on_check("a", still_there()).await;
             let handle = fx.service(&Arc::new(FakeTokens::granted())).await;
 
             assert_eq!(archive(&handle, "a").await, not_ok(Reason::ServerError));
             assert_eq!(archive(&handle, "a").await, OK);
 
-            assert_eq!(fx.requests().await.len(), 2);
+            assert_eq!(fx.traffic().await, (2, 1));
             assert_eq!(
                 fx.audited(),
                 entries(&[("archive", "server"), ("archive", "ok")])
             );
+        }
+
+        // ── Throttling ──────────────────────────────────────────────────────
+
+        fn throttled(retry_after: Option<u64>) -> ResponseTemplate {
+            let answer = ResponseTemplate::new(429);
+            match retry_after {
+                Some(wait) => answer.insert_header("Retry-After", wait.to_string().as_str()),
+                None => answer,
+            }
+        }
+
+        #[tokio::test]
+        async fn a_throttled_move_is_sent_again_after_retry_after_and_shows_no_failure() {
+            let fx = Fx::new().await;
+            fx.on_first_move("a", throttled(Some(1))).await;
+            fx.on_move("a", moved_to("new-a")).await;
+            let handle = fx.service(&Arc::new(FakeTokens::granted())).await;
+            let began = std::time::Instant::now();
+
+            let request = start(&handle, "a");
+            wait_for_requests(&fx, 1).await;
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            // Waiting: still hidden, still pending, nothing recorded.
+            assert!(!request.is_finished());
+            assert_eq!(fx.pane(), (vec!["b".into(), "c".into()], 2));
+            assert_eq!(rows(&handle), vec![row("a", FredArchiveState::Pending)]);
+            assert!(fx.audit().is_empty());
+
+            assert_eq!(request.await.unwrap(), OK);
+            assert!(began.elapsed() >= secs(1), "{:?}", began.elapsed());
+            assert_eq!(rows(&handle), vec![row("a", FredArchiveState::Archived)]);
+            assert_eq!(fx.pane(), (vec!["b".into(), "c".into()], 2));
+            assert_eq!(fx.audited(), entries(&[("archive", "ok")]));
+            assert_eq!(fx.audit()[0]["new_message_id"], "new-a");
+            assert_eq!(fx.traffic().await, (2, 0));
+        }
+
+        #[tokio::test]
+        async fn a_throttle_without_retry_after_is_sent_again_after_the_backoff() {
+            let fx = Fx::new().await;
+            fx.on_first_move("a", throttled(None)).await;
+            fx.on_move("a", moved_to("new-a")).await;
+            let handle = fx.service(&Arc::new(FakeTokens::granted())).await;
+            let began = std::time::Instant::now();
+
+            assert_eq!(archive(&handle, "a").await, OK);
+
+            assert!(began.elapsed() >= secs(2), "{:?}", began.elapsed());
+            assert_eq!(fx.audited(), entries(&[("archive", "ok")]));
+            assert_eq!(fx.traffic().await, (2, 0));
+        }
+
+        #[tokio::test]
+        async fn a_throttle_that_outlasts_the_time_left_fails_as_throttled_at_once() {
+            // (window, reserve, Retry-After): too long for the window, and short
+            // enough for the window but not once the reserve is taken off.
+            for (window, reserve, wait) in [(10, 2, 30), (10, 7, 3)] {
+                let fx = Fx::new().await;
+                fx.on_move("a", throttled(Some(wait))).await;
+                let handle = fx.service_reserving(secs(window), secs(reserve)).await;
+                let began = std::time::Instant::now();
+
+                assert_eq!(
+                    archive(&handle, "a").await,
+                    not_ok(Reason::Throttled),
+                    "{wait}"
+                );
+
+                assert!(began.elapsed() < secs(2), "{:?}", began.elapsed());
+                assert_failed(&fx, &handle, "throttled");
+                assert_eq!(fx.traffic().await, (1, 0), "{wait}");
+            }
+        }
+
+        #[tokio::test]
+        async fn an_unclear_answer_to_a_retried_move_is_checked_and_not_sent_a_third_time() {
+            let fx = Fx::new().await;
+            fx.on_first_move("a", throttled(Some(0))).await;
+            fx.on_move("a", ResponseTemplate::new(500)).await;
+            fx.on_check("a", not_found()).await;
+            let handle = fx.service(&Arc::new(FakeTokens::granted())).await;
+
+            assert_eq!(archive(&handle, "a").await, OK);
+
+            assert_eq!(fx.traffic().await, (2, 1));
+            assert_eq!(fx.audited(), entries(&[("archive", "ok")]));
+        }
+
+        // ── Unclear results ─────────────────────────────────────────────────
+
+        /// Every kind of answer that leaves it unknown whether the move happened.
+        fn unclear_answers() -> Vec<(&'static str, ResponseTemplate)> {
+            vec![
+                ("500", ResponseTemplate::new(500)),
+                ("502", ResponseTemplate::new(502)),
+                ("503", ResponseTemplate::new(503)),
+                (
+                    "503 with Retry-After",
+                    ResponseTemplate::new(503).insert_header("Retry-After", "1"),
+                ),
+                ("504", ResponseTemplate::new(504)),
+                (
+                    "unreadable success",
+                    ResponseTemplate::new(201).set_body_string("not json"),
+                ),
+                (
+                    "success without an id",
+                    ResponseTemplate::new(201).set_body_json(json!({})),
+                ),
+            ]
+        }
+
+        #[tokio::test]
+        async fn an_unclear_move_of_a_message_still_there_restores_the_row() {
+            for (name, answer) in unclear_answers() {
+                let fx = Fx::new().await;
+                fx.on_move("a", answer).await;
+                fx.on_check("a", still_there()).await;
+                let tokens = Arc::new(FakeTokens::granted());
+                let handle = fx.service(&tokens).await;
+
+                assert_eq!(
+                    archive(&handle, "a").await,
+                    not_ok(Reason::ServerError),
+                    "{name}"
+                );
+
+                assert_failed(&fx, &handle, "server");
+                assert_eq!(fx.traffic().await, (1, 1), "{name}: never resent");
+                assert_eq!(fx.requests().await[1].1, "Bearer read-token");
+                assert_eq!(tokens.lost.load(Ordering::SeqCst), 0, "{name}");
+            }
+        }
+
+        #[tokio::test]
+        async fn an_unclear_move_of_a_message_no_longer_there_is_a_success() {
+            for (name, answer) in unclear_answers() {
+                let fx = Fx::new().await;
+                fx.on_move("a", answer).await;
+                fx.on_check("a", not_found()).await;
+                let handle = fx.service(&Arc::new(FakeTokens::granted())).await;
+
+                assert_eq!(archive(&handle, "a").await, OK, "{name}");
+
+                assert_archived_unseen(&fx, &handle).await;
+                // And it is not moved again when asked again.
+                assert_eq!(archive(&handle, "a").await, OK, "{name}");
+                assert_eq!(fx.traffic().await, (1, 1), "{name}");
+                assert_eq!(fx.audit().len(), 1, "{name}");
+            }
+        }
+
+        #[tokio::test]
+        async fn a_check_that_fails_restores_the_row_and_reports_the_original_failure() {
+            for status in [403, 429, 500, 503] {
+                let fx = Fx::new().await;
+                fx.on_move("a", ResponseTemplate::new(500)).await;
+                fx.on_check("a", ResponseTemplate::new(status)).await;
+                let tokens = Arc::new(FakeTokens::granted());
+                let handle = fx.service(&tokens).await;
+
+                assert_eq!(
+                    archive(&handle, "a").await,
+                    not_ok(Reason::ServerError),
+                    "{status}"
+                );
+
+                assert_failed(&fx, &handle, "server");
+                assert_eq!(fx.traffic().await.0, 1, "{status}");
+                // A failed read says nothing about the write grant.
+                assert_eq!(tokens.lost.load(Ordering::SeqCst), 0, "{status}");
+            }
+        }
+
+        #[tokio::test]
+        async fn a_check_out_of_time_restores_the_row_within_the_commit_window() {
+            let cases = [
+                (ResponseTemplate::new(500), Reason::ServerError, "server"),
+                (
+                    moved_to("new-a").set_delay(secs(30)),
+                    Reason::Network,
+                    "network",
+                ),
+            ];
+            for (answer, reason, outcome) in cases {
+                let fx = Fx::new().await;
+                fx.on_move("a", answer).await;
+                fx.on_check("a", not_found().set_delay(secs(30))).await;
+                let handle = fx.service_reserving(secs(3), secs(1)).await;
+                let began = std::time::Instant::now();
+
+                assert_eq!(archive(&handle, "a").await, not_ok(reason), "{outcome}");
+
+                let took = began.elapsed();
+                assert!(took < secs(4), "{outcome}: {took:?}");
+                assert_failed(&fx, &handle, outcome);
+                assert_eq!(fx.traffic().await, (1, 1), "{outcome}");
+            }
+        }
+
+        /// A Graph that takes a move and hangs up without answering, and answers
+        /// any GET with `check_status`. Returns its base and the request lines.
+        async fn hang_up_on_moves(check_status: u16) -> (String, Arc<Mutex<Vec<String>>>) {
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let log = seen.clone();
+            tokio::spawn(async move {
+                while let Ok((mut socket, _)) = listener.accept().await {
+                    let mut request = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    // The whole request, so the client has certainly sent it.
+                    loop {
+                        let read = socket.read(&mut chunk).await.unwrap_or(0);
+                        request.extend_from_slice(&chunk[..read]);
+                        let text = String::from_utf8_lossy(&request).to_ascii_lowercase();
+                        let complete = text.split_once("\r\n\r\n").is_some_and(|(head, body)| {
+                            let length = head
+                                .lines()
+                                .find_map(|l| l.strip_prefix("content-length:"))
+                                .and_then(|v| v.trim().parse::<usize>().ok())
+                                .unwrap_or(0);
+                            body.len() >= length
+                        });
+                        if read == 0 || complete {
+                            break;
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&request);
+                    let line = text.lines().next().unwrap_or_default().to_owned();
+                    let is_get = line.starts_with("GET ");
+                    log.lock().unwrap().push(line);
+                    if is_get {
+                        let body = r#"{"id":"a"}"#;
+                        let answer = format!(
+                            "HTTP/1.1 {check_status} X\r\nContent-Type: application/json\r\n\
+                             Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = socket.write_all(answer.as_bytes()).await;
+                        let _ = socket.shutdown().await;
+                    }
+                }
+            });
+            (base, seen)
+        }
+
+        #[tokio::test]
+        async fn a_connection_lost_mid_move_is_checked_and_never_resent() {
+            for check_status in [200, 404] {
+                let fx = Fx::new().await;
+                let (base, seen) = hang_up_on_moves(check_status).await;
+                let mut deps = fx.deps(Arc::new(FakeTokens::granted())).await;
+                deps.client = Some(fx.client_at(base).await);
+                let handle = build(deps);
+
+                let answer = archive(&handle, "a").await;
+
+                if check_status == 200 {
+                    assert_eq!(answer, not_ok(Reason::Network));
+                    assert_failed(&fx, &handle, "network");
+                } else {
+                    assert_eq!(answer, OK);
+                    assert_archived_unseen(&fx, &handle).await;
+                }
+                let seen = seen.lock().unwrap().clone();
+                assert_eq!(seen.len(), 2, "{check_status}: {seen:?}");
+                assert!(seen[0].starts_with("POST /me/messages/a/move "), "{seen:?}");
+                assert!(seen[1].starts_with("GET /me/messages/a?"), "{seen:?}");
+            }
+        }
+
+        #[tokio::test]
+        async fn the_check_asks_for_that_very_message_even_when_its_id_has_a_slash() {
+            // A check of the wrong path would get a 404 and hide unmoved mail.
+            let fx = Fx::new().await;
+            let id = "AA/b+c=";
+            let snapshot = MailboxSnapshot {
+                unread_count: 1,
+                items: vec![item(id)],
+                ..inbox()
+            };
+            fx.overlay.apply(&snapshot, std::time::Instant::now());
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(500))
+                .mount(&fx.server)
+                .await;
+            Mock::given(method("GET"))
+                .respond_with(still_there())
+                .mount(&fx.server)
+                .await;
+            let handle = fx.service(&Arc::new(FakeTokens::granted())).await;
+
+            assert_eq!(archive(&handle, id).await, not_ok(Reason::ServerError));
+
+            let sent = fx.requests().await;
+            assert_eq!(sent.len(), 2);
+            let moved = sent[0].0.strip_suffix("/move").unwrap();
+            assert_eq!(sent[1].0, moved);
+        }
+
+        // ── A 404 on the move ───────────────────────────────────────────────
+
+        fn not_found_as(code: &str) -> ResponseTemplate {
+            ResponseTemplate::new(404)
+                .set_body_json(json!({ "error": { "code": code, "message": "SECRET-SUBJECT" } }))
+        }
+
+        /// Hidden for good, recorded as gone, and never moved again.
+        async fn assert_already_gone(fx: &Fx, handle: &ArchiveHandle) {
+            assert_eq!(fx.pane(), (vec!["b".into(), "c".into()], 2));
+            assert!(handle.inner.ledger.entry("a").is_some(), "entry kept");
+            assert!(
+                rows(handle)
+                    .iter()
+                    .all(|(_, state)| *state != FredArchiveState::Pending),
+                "nothing is left pending"
+            );
+            assert_ne!(
+                fx.overlay.entry("a").map(|e| e.state),
+                Some(EntryState::Pending)
+            );
+            assert_eq!(fx.audited(), entries(&[("archive", "gone")]));
+            assert_eq!(fx.audit()[0].get("new_message_id"), None);
+
+            assert_eq!(archive(handle, "a").await, OK, "a repeat is a no-op");
+            assert_eq!(fx.traffic().await, (1, 1));
+            assert_eq!(fx.audit().len(), 1);
+        }
+
+        #[tokio::test]
+        async fn a_404_on_the_move_with_the_message_gone_hides_it_as_already_gone() {
+            for code in ["ErrorItemNotFound", "ErrorFolderNotFound"] {
+                let fx = Fx::new().await;
+                fx.on_move("a", not_found_as(code)).await;
+                fx.on_check("a", not_found()).await;
+                let handle = fx.service(&Arc::new(FakeTokens::granted())).await;
+
+                assert_eq!(
+                    archive(&handle, "a").await,
+                    not_ok(Reason::AlreadyGone),
+                    "{code}"
+                );
+
+                assert_already_gone(&fx, &handle).await;
+            }
+        }
+
+        #[tokio::test]
+        async fn a_404_on_the_move_with_the_message_still_there_means_no_archive_folder() {
+            for code in ["ErrorItemNotFound", "ErrorFolderNotFound"] {
+                let fx = Fx::new().await;
+                fx.on_move("a", not_found_as(code)).await;
+                fx.on_check("a", still_there()).await;
+                let handle = fx.service(&Arc::new(FakeTokens::granted())).await;
+
+                assert_eq!(
+                    archive(&handle, "a").await,
+                    not_ok(Reason::ServerError),
+                    "{code}"
+                );
+
+                assert_failed(&fx, &handle, "no_archive_folder");
+                assert_eq!(fx.traffic().await, (1, 1), "{code}");
+            }
+        }
+
+        #[tokio::test]
+        async fn a_404_that_names_the_item_counts_as_gone_when_the_check_fails() {
+            for check in [
+                ResponseTemplate::new(500),
+                still_there().set_delay(secs(30)),
+            ] {
+                let fx = Fx::new().await;
+                fx.on_move("a", not_found_as("ErrorItemNotFound")).await;
+                fx.on_check("a", check).await;
+                let handle = fx.service_reserving(secs(3), secs(1)).await;
+                let began = std::time::Instant::now();
+
+                assert_eq!(archive(&handle, "a").await, not_ok(Reason::AlreadyGone));
+
+                assert!(began.elapsed() < secs(4), "{:?}", began.elapsed());
+                assert_already_gone(&fx, &handle).await;
+            }
+        }
+
+        #[tokio::test]
+        async fn a_404_that_does_not_name_the_item_restores_the_row_when_the_check_fails() {
+            for check in [ResponseTemplate::new(500), not_found().set_delay(secs(30))] {
+                let fx = Fx::new().await;
+                fx.on_move("a", not_found_as("ErrorFolderNotFound")).await;
+                fx.on_check("a", check).await;
+                let handle = fx.service_reserving(secs(3), secs(1)).await;
+                let began = std::time::Instant::now();
+
+                assert_eq!(archive(&handle, "a").await, not_ok(Reason::ServerError));
+
+                assert!(began.elapsed() < secs(4), "{:?}", began.elapsed());
+                assert_failed(&fx, &handle, "no_archive_folder");
+                assert_eq!(fx.traffic().await, (1, 1));
+            }
+        }
+
+        /// Everything logged on this thread while the guard lives.
+        fn capture_logs() -> (Arc<Mutex<Vec<u8>>>, tracing::subscriber::DefaultGuard) {
+            #[derive(Clone)]
+            struct Sink(Arc<Mutex<Vec<u8>>>);
+            impl std::io::Write for Sink {
+                fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                    self.0.lock().unwrap().extend_from_slice(bytes);
+                    Ok(bytes.len())
+                }
+                fn flush(&mut self) -> std::io::Result<()> {
+                    Ok(())
+                }
+            }
+            let sink = Sink(Arc::default());
+            let written = sink.0.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::TRACE)
+                .with_writer(move || sink.clone())
+                .finish();
+            (written, tracing::subscriber::set_default(subscriber))
+        }
+
+        #[tokio::test]
+        async fn a_404_body_is_never_logged_or_audited() {
+            for check in [still_there(), not_found(), ResponseTemplate::new(500)] {
+                let fx = Fx::new().await;
+                fx.on_move("a", not_found_as("ErrorItemNotFound")).await;
+                fx.on_check("a", check).await;
+                let handle = fx.service(&Arc::new(FakeTokens::granted())).await;
+                let (logs, _guard) = capture_logs();
+
+                archive(&handle, "a").await;
+
+                let logs = String::from_utf8_lossy(&logs.lock().unwrap()).into_owned();
+                assert!(!logs.contains("SECRET-SUBJECT"), "{logs}");
+                assert!(!fx.audit()[0].to_string().contains("SECRET-SUBJECT"));
+            }
         }
 
         // ── The deadline ────────────────────────────────────────────────────
@@ -2139,11 +3007,6 @@ mod tests {
         /// Graph moves `arch-a` back to the Inbox as `inbox-a`.
         async fn move_back_answers(fx: &Fx) {
             fx.on_move("arch-a", moved_to("inbox-a")).await;
-        }
-
-        fn item_not_found() -> ResponseTemplate {
-            ResponseTemplate::new(404)
-                .set_body_json(json!({ "error": { "code": "ErrorItemNotFound" } }))
         }
 
         async fn undo_at(handle: &ArchiveHandle, id: &str, requested: i64) -> FredArchiveOutcome {
@@ -2585,13 +3448,14 @@ mod tests {
         #[tokio::test]
         async fn an_archive_that_fails_under_a_waiting_undo_restores_the_row_without_a_notice() {
             let fx = mailbox().await;
+            fx.on_check("a", still_there()).await;
             let (handle, request, undoing) = undo_in_flight(&fx, ResponseTemplate::new(500)).await;
 
             assert_eq!(undoing.await.unwrap(), OK);
             assert_eq!(request.await.unwrap(), OK, "no failure notice");
 
             tokio::time::sleep(GRACE).await;
-            assert_eq!(fx.requests().await.len(), 1);
+            assert_eq!(fx.traffic().await, (1, 1));
             assert_eq!(rows(&handle), vec![]);
             assert_eq!(showing(&fx, letters()), view(&["a", "b", "c"], 3));
             assert_eq!(
@@ -2604,13 +3468,14 @@ mod tests {
         #[tokio::test]
         async fn an_archive_404_under_a_waiting_undo_ends_as_already_gone() {
             let fx = mailbox().await;
-            let (_handle, request, undoing) = undo_in_flight(&fx, item_not_found()).await;
+            fx.on_check("a", not_found()).await;
+            let (_handle, request, undoing) = undo_in_flight(&fx, not_found()).await;
 
             assert_eq!(undoing.await.unwrap(), not_ok(Reason::AlreadyGone));
             assert_eq!(request.await.unwrap(), OK, "no failure notice");
 
             tokio::time::sleep(GRACE).await;
-            assert_eq!(fx.requests().await.len(), 1);
+            assert_eq!(fx.traffic().await, (1, 1));
             assert_eq!(showing(&fx, letters()), view(&["b", "c"], 2));
             assert_eq!(
                 fx.audited(),
@@ -2621,6 +3486,7 @@ mod tests {
         #[tokio::test]
         async fn an_unknown_new_id_under_a_waiting_undo_reports_in_archive_folder() {
             let fx = mailbox().await;
+            fx.on_check("a", not_found()).await;
             let unreadable = ResponseTemplate::new(201).set_body_json(json!({}));
             let (_handle, request, undoing) = undo_in_flight(&fx, unreadable).await;
 
@@ -2628,7 +3494,7 @@ mod tests {
             request.await.unwrap();
 
             tokio::time::sleep(GRACE).await;
-            assert_eq!(fx.requests().await.len(), 1);
+            assert_eq!(fx.traffic().await, (1, 1));
             assert_eq!(showing(&fx, letters_without_a()), view(&["b", "c"], 2));
             assert_eq!(showing(&fx, letters()), view(&["b", "c"], 2));
             assert_eq!(
@@ -2644,7 +3510,7 @@ mod tests {
         async fn a_move_back_404_ends_as_already_gone_with_the_row_hidden() {
             let fx = mailbox().await;
             archive_answers(&fx).await;
-            fx.on_move("arch-a", item_not_found()).await;
+            fx.on_move("arch-a", not_found()).await;
             let handle = archived_a(&fx).await;
 
             assert_eq!(undo(&handle, "a").await, not_ok(Reason::AlreadyGone));

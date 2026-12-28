@@ -218,6 +218,11 @@ fn git_in_the_run_session_ignores_repo_hooks_fsmonitor_symlinks_and_non_https_tr
         ("core.symlinks", "false"),
         ("safe.bareRepository", "explicit"),
         ("protocol.ext.allow", "never"),
+        // git-lfs contacts whatever host the PR's `.lfsconfig` names.
+        ("filter.lfs.process", ""),
+        ("filter.lfs.smudge", ""),
+        ("filter.lfs.clean", ""),
+        ("filter.lfs.required", "false"),
     ] {
         assert!(
             pairs.contains(&(key.to_string(), value.to_string())),
@@ -226,6 +231,7 @@ fn git_in_the_run_session_ignores_repo_hooks_fsmonitor_symlinks_and_non_https_tr
     }
     assert_eq!(env.get("GIT_ALLOW_PROTOCOL"), Some(&"https:file"));
     assert_eq!(env.get("GIT_TERMINAL_PROMPT"), Some(&"0"));
+    assert_eq!(env.get("GIT_LFS_SKIP_SMUDGE"), Some(&"1"));
     assert_eq!(env.get("GH_HOST"), Some(&"github.com"));
 }
 
