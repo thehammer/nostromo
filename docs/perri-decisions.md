@@ -223,8 +223,9 @@ The prompt (`src/perri_run/prompt.rs`, pinned by `tests/fixtures/perri_run/promp
   scratch directory and its transcript directory (`Read(//<dir>/**)`, which also covers a large tool result the CLI
   saved there) and the review rules (`Read(~/.claude/layers/*/knowledge/review/**)`, the files the prompt points
   at). The CLI applies `Read(...)` rules to `Grep` and `Glob` too. A bare `Read`, `Grep` or `Glob` is never
-  pre-approved: a read anywhere else reaches the run policy, which allows the same scope and refuses the rest
-  (`~/.aws`, `~/.ssh`, `~/.claude/settings.json`, ...). **`Bash` is never pre-approved** in any form.
+  pre-approved: a read anywhere else reaches the run policy, which knows the same three places and refuses the rest
+  (`~/.aws`, `~/.ssh`, `~/.claude/settings.json`, ...). **`Bash` is never pre-approved** in any form; the policy holds
+  its readers to the same places (see "What it may read" below).
 - The tag is restricted from the moment the session manager exists (like Teri's picks and Huey's run), so a
   `perri-run` session started before any run, or respawned, never gets `--dangerously-skip-permissions`; each run
   registers it again with its config and its own directories.
@@ -242,12 +243,15 @@ The prompt (`src/perri_run/prompt.rs`, pinned by `tests/fixtures/perri_run/promp
   `GIT_TERMINAL_PROMPT=0`, and `GH_HOST=github.com`. The run policy refuses `env`, assignments and `$`, so the model cannot change them.
 - `CLAUDE_CODE_DISABLE_CLAUDE_MDS=1` (`PERRI_RUN_CLI_ENV`): the CLI loads no `CLAUDE.md`, so a PR checked out under
   `./wt/pr<N>` cannot bring one (nested or not) that the CLI would treat as instructions.
+- `CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR=1` (`PERRI_RUN_CLI_ENV`): every Bash command starts in the scratch
+  directory, not where the last one's `cd` left it, so the run policy knows where a relative path is read from.
 - `perri-run` is a built-in focus (Rust `is_builtin_focus`, Swift `isBuiltInFocus`): never listed or attachable on a
   device; its transcript never leaves the Mac.
 
 ### The run policy
 
-`src/perri_run/policy.rs`, one pure function `decide`, called by the broker for the `perri-run` tag only, after the
+`src/perri_run/policy.rs` (the table) and `src/perri_run/scope.rs` (the paths): one function `decide`, which keeps no
+state and touches the file system only to resolve symlinks, called by the broker for the `perri-run` tag only, after the
 production-shell guard and before any rule, card, pending count or presenter. It answers at once: allow once, or deny
 with `Not allowed in an unattended Perri review run (<why>). Use read-only commands; never post to GitHub.` The audit
 row says `by_window = "perri-run-policy"`; a denial also records `rule: { "run_policy": <why> }` and is counted for the
@@ -255,13 +259,32 @@ run's `denied_commands`.
 
 | Check | Deny reason |
 |---|---|
-| `Read`, `Grep` or `Glob` aimed outside the scratch directory (relative paths are inside it) and `~/.claude/layers/<layer>/knowledge/review/`; or a path with `..`, `~user`, a brace or bracket, a component like `.*` that a glob could turn into `..`, surrounding whitespace or a control character | `path_not_allowed` |
+| `Read`, `Grep` or `Glob`, or a Bash reader (its operands and its `<` redirections), aimed outside what the run may read (below) | `path_not_allowed` |
 | Any other tool than `Bash`, `Read`, `Grep`, `Glob` | `tool_not_allowed` |
 | A `$`, backtick, `<(` or `>(` anywhere (quoted or not) | `expansion` |
 | Does not parse whole (line continuations are joined as the shell joins them), has a here-doc, or an unquoted `#` | `unparsed` |
-| An output redirection to anything but `/dev/null` (`>&word` counts as one unless the word is a descriptor number or `-`) | `redirect` |
-| Unquoted `(` or `)` (a subshell, or a zsh glob qualifier or `=( )`, both of which run commands) | `command_not_allowed` |
+| A redirection with no command (`> f`, `< f`), or an output redirection to anything but `/dev/null` (`>&word` counts as one unless the word is a descriptor number or `-`) | `redirect` |
+| Unquoted `(` or `)` (a subshell, or a zsh glob qualifier or `=( )`, both of which run commands), or a zsh numeric glob (`<1-9>`) | `command_not_allowed` |
 | Any simple command (in every pipeline, list, group, subshell) not on the table, not by bare name, with a flag not listed, an unquoted brace, or an unquoted glob in a word whose first character is not a plain letter, digit, `.`, `/` or `_` (`""*` or `-*` could expand to a checked-out file named `--pre=…`), except a `~/.claude/layers/<layer>/knowledge/review/…` word (the review rules). Globs at all only for `ls`, `cat`, `rg`, `grep`, `wc`, `head`, `tail` (every operand is read), and a `?` in a `gh api` endpoint: elsewhere one word could become several and defeat an operand count, a host or a path check | `command_not_allowed` |
+
+**What it may read.** Three places, for the read tools and for Bash alike:
+
+- the run's scratch directory (a relative path is inside it);
+- the run's transcript directory (`~/.claude/projects/<the scratch directory, spelled>`), where the CLI saves a large
+  tool result;
+- the review rules, `~/.claude/layers/<layer>/knowledge/review/`.
+
+A path is judged twice. As written: under one of those places, no `..`, no `~user`; for a read tool or a shell glob
+also no brace or bracket, no component like `.*` that a glob could turn into `..`, no surrounding whitespace or control
+character. Then with symlinks resolved: a link inside a place that leads out of it is refused, and so are a dangling
+link and a loop. A path that does not exist yet is judged by its nearest existing ancestor. A layer may itself be the
+operator's link to a directory kept elsewhere.
+
+For Bash, every word that could name a file is judged, in any quoting, and so is every file a glob could expand to
+(`**` is refused). What is text is not a path: the pattern of `rg`, `grep` and `git grep`, a `jq` filter, a `sed`
+script, a delimiter, the value of `find -name`. Where GNU and BSD tools read a line differently, both readings must
+pass. After a `cd`, a relative path is judged from every directory the command could be in. `/dev/null` and `-` are
+always fine.
 
 The table (flags not listed are refused; long flags match exactly):
 
@@ -269,23 +292,21 @@ The table (flags not listed are refused; long flags match exactly):
 |---|---|
 | `gh pr view`, `diff`, `checks`, `list`; `gh run view`, `list`; `gh repo view`; `gh auth status` | read flags only (`--repo`, `--json`, `--jq`, ...; never `--web`, `--show-token`); every `-R`/`--repo` is `OWNER/NAME` or `https://github.com/…`, and no positional is a URL on another host |
 | `gh api <path>` | one path, not `graphql`, not a full URL; `-X`/`--method` only `GET` (any case, any form); `--paginate`, `--jq`/`-q`, `--cache`, `-H 'Accept: …'` only; never `-f`, `-F`, `--field`, `--raw-field`, `--input` |
-| `git log`, `show`, `diff`, `grep`, `status`, `rev-parse`, `ls-files`, `blame`, `cat-file`, `merge-base`, `branch --list` | the read flags of each (no `--output`, `--ext-diff`, `--textconv`, `--open-files-in-pager`); global options only `-C <dir>`, `--no-pager` |
-| `git fetch`, `git clone`, `git worktree add/remove/list` | every path argument and the `-C` directory inside the scratch directory; the repository is a remote name, a local path or `https://github.com/…` (no other host, no `ssh`, scp-style or `ext::` source); no `--upload-pack`, `--template`, `-c` |
-| `jq`, `rg`, `grep`, `cat`, `head`, `tail`, `wc`, `sort`, `uniq` (one input), `cut`, `tr`, `ls`, `diff`, `date` (not `-s`), `echo`, `printf` (no options), `basename`, `dirname`, `test`, `true` | the reviewed flags of each (`rg` never `--pre`; `sort` never `-o`) |
+| `git log`, `show`, `diff`, `grep`, `status`, `rev-parse`, `ls-files`, `blame`, `cat-file`, `merge-base`, `branch --list` | the read flags of each (no `--output`, `--ext-diff`, `--textconv`, `--open-files-in-pager`); global options only `-C <dir>` inside the scratch directory (git opens the whole repository around it, so not even the review rules), `--no-pager`; the operands of `diff` and `grep`, which read plain files outside a repository, are judged as paths; no flag value or operand starts with `-` (git could read it as a flag) |
+| `git fetch`, `git clone`, `git worktree add/remove/list` | every path argument and the `-C` directory inside the scratch directory; the repository is a remote name (fetch) or `https://github.com/…` (no local path or `file://`, which would copy a repository the run may not read; no other host, no `ssh`, scp-style or `ext::` source); no `--upload-pack`, `--template`, `-c` |
+| `jq`, `rg`, `grep`, `cat`, `head`, `tail`, `wc`, `sort`, `uniq` (one input), `cut`, `tr`, `ls`, `diff`, `date` (not `-s` or `-r`), `echo`, `printf` (no options), `basename`, `dirname`, `test`, `true` | the reviewed flags of each (`rg` never `--pre`; `sort` never `-o`; a `jq` program never `include`s or `import`s a module); every file they read is a readable one; never a flag that follows the symlinks found on the way (`rg -L`, `grep -R`, `ls -L`, `diff -r`) |
 | `cd` | into the scratch directory only, as an absolute path or a `./` path (a bare name could resolve through `CDPATH` or a zsh named directory); no options, `-`, `+N` or `~` |
 | `sed` | `-n` with a print-only script (`10,20p`, `/re/p`); never `-i`, `w`, `e` |
-| `find` | never `-exec`, `-execdir`, `-ok`, `-okdir`, `-delete`, `-fprint*`, `-fls` |
+| `find` | the reviewed tests and `-print`, `-print0`, `-printf`, `-ls`, `-prune`, `-quit`; never one that runs, deletes, writes or follows symlinks (`-exec`, `-delete`, `-fprint`, `-L`, `-follow`, ...) |
 
 Everything else is refused: `curl`, `wget`, `nc`, `ssh`, every interpreter and shell, `eval`, `source`, `exec`,
 `xargs`, `env`, `sudo`, `command`, a path to a script, `gh pr review|merge|comment|edit|close|ready|create`, `gh run
 rerun|cancel`, `gh workflow`, `gh issue`, `gh release`, `gh alias`, `gh extension`, and every `git` write.
 
 **Limits.** It is a tokenizer allowlist: best effort like every such rule, deny by default, never a reason to
-pre-approve Bash. A command it wrongly allows can only read, if it matches the table. The read scope above binds the
-`Read`, `Grep` and `Glob` tools only: the Bash readers on the table (`cat`, `head`, `rg`, `git -C <dir> show`, ...)
-still take any path. A relative path counts as inside
-the scratch directory because the session starts there and `cd` cannot leave it, and checkouts make no symlinks
-(`core.symlinks=false`). The operator's answer is still the gate for posting:
+pre-approve Bash. Symlinks are resolved when the command is judged, not when it runs: a link created in between would
+not be seen, but nothing the run may do creates one (a checkout does not either, `core.symlinks=false`). A program's
+own configuration files (`~/.gitconfig`, `~/.jq`) are not judged. The operator's answer is still the gate for posting:
 the run cannot post (no write tools, the MCP fence, this policy), and its drafts are posted only after a person's
 answer that shows them.
 
@@ -317,8 +338,10 @@ session went with the old daemon (its process group); its decisions stay in the 
 restarts on its own.
 
 **Lost events.** When the daemon's event stream for the session falls behind (events dropped), the runner asks the
-session manager for the session's state instead of waiting for `max_minutes`: no live session (or a crashed one) is
-gone; an idle one with no background task has ended its turn (`done`).
+session manager how the session stands (its state, the result that ended its latest turn, its background tasks)
+instead of waiting for `max_minutes`. A result that reached the spend cap ends the run as such, whatever the state. An
+idle session with no background task has ended its turn, as its result says: `done`, or failed with that result's cost.
+No live session (or a crashed one) is gone. An idle session whose latest turn has no result is still listened to.
 
 **Progress** is derived from the store and the snapshot on every change (never counted by hand), so it is true after
 a restart: `reviewed` (snapshot PRs with a decision from this run, any recommendation, or carried over), `decided` (of

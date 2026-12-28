@@ -49,6 +49,8 @@ final class FakeDaemon {
         /// `welcome.operator_nonce`, issued when the daemon verified the peer as the operator
         /// app; `nil` omits the key (an unverified peer, or an older daemon).
         var operatorNonce: String? = nil
+        /// Frames written, in order, right after the connection's first `subscribe`.
+        var framesAfterFirstSubscribe: [[String: Any]] = []
 
         enum End {
             case never
@@ -171,6 +173,7 @@ final class FakeDaemon {
         var closeAt: Date?
         // What this connection is subscribed to now: each `subscribe` replaces the list.
         var subscribedTopics: [String] = []
+        var sentAfterSubscribe = false
 
         while !isStopped {
             if let at = closeAt, Date() >= at { return }
@@ -198,6 +201,10 @@ final class FakeDaemon {
                 if !script.rejectsTopics.isDisjoint(with: topics) {
                     lock.lock(); rejected += 1; lock.unlock()
                     return
+                }
+                if !sentAfterSubscribe {
+                    sentAfterSubscribe = true
+                    for extra in script.framesAfterFirstSubscribe { writeFrame(conn, extra) }
                 }
                 switch script.end {
                 case .never: break
@@ -932,6 +939,96 @@ final class NostromodClientHandshakeTests: XCTestCase {
 
         XCTAssertEqual(consentFrames(connection: 0).count, 0)
         XCTAssertEqual(consentFrames(connection: 1).count, 0, "a refused consent was retried after the reconnect")
+    }
+
+    // MARK: - Fred archive updates
+    //
+    // `fredArchiveUpdates` carries what this daemon says about archiving. A `fred_state` frame carries
+    // nothing about it yet, so each one that decodes reports `.unsupported` with no prompt: once per
+    // frame, on the main queue. No other frame, and no `fred_state` that fails to decode, reports anything.
+
+    private func fredStateFrame(unread: Int, mailboxExtra: [String: Any] = [:]) -> [String: Any] {
+        var mailbox: [String: Any] = ["unread_count": unread, "items": [Any](), "stale": false]
+        mailbox.merge(mailboxExtra) { _, new in new }
+        return ["type": "fred_state", "mailbox": mailbox,
+                "calendar": ["events": [Any](), "sweater": "sage", "stale": false] as [String: Any]]
+    }
+
+    private final class FredRecorder {
+        /// One entry per update: `nil` for anything but `.state`.
+        var states: [(capability: FredArchiveCapability, hasPrompt: Bool)?] = []
+        /// The unread count of each `.fredState` that reached `messages`, to tell the frames apart.
+        var unreadCounts: [Int] = []
+        var offMainDeliveries = 0
+        var bag = Set<AnyCancellable>()
+    }
+
+    /// Start a client against a daemon that writes `frames`, listening before it connects.
+    private func recordFred(_ frames: [[String: Any]]) throws -> FredRecorder {
+        daemon = FakeDaemon(scripts: [.init(features: nil, framesAfterFirstSubscribe: frames)])
+        try daemon.start()
+        let c = NostromodClient(socketPath: daemon.path)
+        client = c
+        let recorder = FredRecorder()
+        c.fredArchiveUpdates.sink { [unowned recorder] update in
+            if !Thread.isMainThread { recorder.offMainDeliveries += 1 }
+            if case .state(let capability, let prompt) = update {
+                recorder.states.append((capability, prompt != nil))
+            } else {
+                recorder.states.append(nil)
+            }
+        }.store(in: &recorder.bag)
+        c.messages.sink { [unowned recorder] msg in
+            if case .fredState(let mailbox, _, _, _) = msg { recorder.unreadCounts.append(mailbox.unreadCount) }
+        }.store(in: &recorder.bag)
+        c.start()
+        return recorder
+    }
+
+    private func assertUnsupportedWithNoPrompt(_ recorder: FredRecorder, count: Int,
+                                               file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertEqual(recorder.states.count, count, "one update per decodable fred_state frame", file: file, line: line)
+        for state in recorder.states {
+            XCTAssertEqual(state?.capability, .unsupported, file: file, line: line)
+            XCTAssertEqual(state?.hasPrompt, false, file: file, line: line)
+        }
+        XCTAssertEqual(recorder.offMainDeliveries, 0, "updates are delivered on the main queue", file: file, line: line)
+    }
+
+    func testEveryFredStateFrameReportsArchivingUnsupportedOnceWithNoPrompt() throws {
+        // The last frame has a mailbox sign-in pending: that is not an archive grant, so still no prompt.
+        let signIn: [String: Any] = ["auth_prompt": ["verification_uri": "https://example.test/device",
+                                                     "user_code": "FAKE-CODE",
+                                                     "expires_at": "2030-01-01T00:00:00Z"]]
+        // Two identical frames first: each still reports.
+        let recorder = try recordFred([fredStateFrame(unread: 1), fredStateFrame(unread: 1),
+                                       fredStateFrame(unread: 3, mailboxExtra: signIn)])
+
+        XCTAssertTrue(pumpUntil(5) { recorder.unreadCounts.count >= 3 && recorder.states.count >= 3 },
+                      "messages: \(recorder.unreadCounts), updates: \(recorder.states.count)")
+        _ = pumpUntil(0.3) { false }   // let an extra update show up if there is going to be one
+
+        XCTAssertEqual(recorder.unreadCounts, [1, 1, 3], "`.fredState` still arrives on `messages`, once per frame")
+        assertUnsupportedWithNoPrompt(recorder, count: 3)
+    }
+
+    func testAMalformedFredStateOrAnyOtherFrameReportsNothingAboutArchiving() throws {
+        var badMailbox = fredStateFrame(unread: 1)
+        badMailbox["mailbox"] = "not an object"
+        var noCalendar = fredStateFrame(unread: 2)
+        noCalendar["calendar"] = nil
+        // The valid frame is last: frames are handled in order, so once it is through, all the others were too.
+        let recorder = try recordFred([badMailbox, noCalendar,
+                                       ["type": "pong"],
+                                       ["type": "some_future_frame"],
+                                       fredStateFrame(unread: 9)])
+
+        XCTAssertTrue(pumpUntil(5) { !recorder.unreadCounts.isEmpty && !recorder.states.isEmpty },
+                      "messages: \(recorder.unreadCounts), updates: \(recorder.states.count)")
+        _ = pumpUntil(0.3) { false }
+
+        XCTAssertEqual(recorder.unreadCounts, [9], "only the valid frame decodes to `.fredState`")
+        assertUnsupportedWithNoPrompt(recorder, count: 1)
     }
 
     // MARK: - Background task verbs (BA1)

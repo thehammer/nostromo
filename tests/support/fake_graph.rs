@@ -220,6 +220,22 @@ impl FakeGraph {
         &self.server
     }
 
+    /// The messages in the Inbox now, under their current ids, for a test's own
+    /// read mocks. Holds the state only, so a mock mounted on
+    /// [`server`](Self::server) may own it.
+    pub fn inbox_reader(&self) -> impl Fn() -> Vec<FakeMail> + Clone + Send + Sync + 'static {
+        let state = self.state.clone();
+        move || {
+            let state = state.lock().unwrap();
+            state
+                .messages
+                .iter()
+                .filter(|m| m.folder == Folder::Inbox)
+                .map(|m| m.mail.clone())
+                .collect()
+        }
+    }
+
     pub fn seed(&self, folder: Folder, mail: FakeMail) {
         let mut state = self.state.lock().unwrap();
         assert!(

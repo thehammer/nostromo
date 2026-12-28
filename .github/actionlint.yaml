@@ -1,0 +1,9 @@
+# actionlint configuration (read automatically when actionlint runs inside this repo).
+paths:
+  .github/workflows/ci.yml:
+    ignore:
+      # The `Test` step of `rust-test` leaves $RUST_TEST_ARGS unquoted on purpose: it holds
+      # separate cargo flags that must be split into words (empty means none). `Select Rust tests`
+      # only passes on `--lib`, `--bins` and `--test <[A-Za-z0-9_]+>`, so nothing can glob or inject.
+      # Only that position (line 1, column 34 of a one-line script) is ignored.
+      - 'shellcheck reported issue in this script: SC2086:info:1:34:'

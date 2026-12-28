@@ -2165,6 +2165,8 @@ pub struct SessionTranscript {
     /// A manual compaction (or a failed one) the CLI reported, waiting for the
     /// `/compact` record that shows it. Any other turn starting clears it.
     pending_compact: Option<CompactInfo>,
+    /// The newest `result` line and the turn it ended (see [`Self::latest_result`]).
+    last_result: Option<(String, ResultSummary)>,
 }
 
 /// A harness line of a typed slash command, held by [`SessionTranscript`].
@@ -2201,6 +2203,13 @@ impl SessionTranscript {
 
     pub fn session_id(&self) -> Option<&str> {
         self.session_id.as_deref()
+    }
+
+    /// The result that ended the latest turn; `None` while that turn runs, or when
+    /// it ended without one.
+    pub fn latest_result(&self) -> Option<&ResultSummary> {
+        let (turn_id, summary) = self.last_result.as_ref()?;
+        (self.turns.last()?.id == *turn_id).then_some(summary)
     }
 
     pub fn snapshot(&self) -> Vec<Turn> {
@@ -2696,6 +2705,7 @@ impl SessionTranscript {
                     self.retained_bytes += block_bytes(&block);
                     turn.blocks.push(block);
                     turn.is_complete = true;
+                    self.last_result = Some((turn_id.clone(), summary.clone()));
                     let context_tokens = self.last_context_tokens;
                     vec![TurnDelta::TurnCompleted {
                         turn_id,

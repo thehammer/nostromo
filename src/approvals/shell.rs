@@ -60,6 +60,13 @@ pub struct ShellParse {
     /// A bare `(` anywhere in the input (nested text and payloads too): a
     /// subshell, a `name()` function definition, an extglob. Not `$(`, `<(` or `>(`.
     pub subshell: bool,
+    /// The files the input's redirections open for reading (`< file`), in source
+    /// order. Not those inside backticks or payloads.
+    pub file_reads: Vec<Word>,
+    /// A redirection with no command (`> file`, `< file`), which [`Self::commands`]
+    /// does not list: the shell still opens (and truncates) the file, and zsh prints
+    /// one that is read.
+    pub bare_redirect: bool,
     /// Steps the parse took (never more than [`work_limit`] of the input, plus one
     /// step's overrun).
     pub work: usize,
@@ -590,11 +597,14 @@ impl<'a> Parser<'a> {
     }
 
     /// The word after a redirection operator: parsed (it may hold `$( )`) and
-    /// dropped, but kept in [`SimpleCommand::file_writes`] when it names a file written.
+    /// kept in [`SimpleCommand::file_writes`] when it names a file written, else
+    /// in [`ShellParse::file_reads`].
     fn redirect_target(&mut self, cmd: &mut Builder, write: bool) -> Step<()> {
         if let Some(word) = self.optional_word(cmd)? {
             if write {
                 cmd.file_writes.push(word);
+            } else {
+                self.out.file_reads.push(word);
             }
         }
         Ok(())
@@ -1014,6 +1024,7 @@ impl<'a> Parser<'a> {
         let Some(start) = cmd.start else { return };
         if cmd.words.is_empty() {
             // Redirections only (`> file`): nothing runs, but here-docs still need reading.
+            self.out.bare_redirect = true;
             return;
         }
         let span = start..cmd.end;

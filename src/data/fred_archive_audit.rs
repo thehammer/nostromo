@@ -44,6 +44,8 @@ pub enum ArchiveOutcome {
     MalformedId,
     NotInInbox,
     UnknownRequest,
+    /// The request's commit was too long ago to still be sent.
+    CommitTooOld,
     UndoWindowClosed,
     RefusedNetwork,
     NotOperatorApp,
@@ -143,6 +145,7 @@ fn summary(action: ArchiveAction, outcome: ArchiveOutcome) -> String {
         ArchiveOutcome::MalformedId => "malformed message id",
         ArchiveOutcome::NotInInbox => "message not in inbox",
         ArchiveOutcome::UnknownRequest => "unknown request",
+        ArchiveOutcome::CommitTooOld => "request too old",
         ArchiveOutcome::UndoWindowClosed => "undo window closed",
         ArchiveOutcome::RefusedNetwork => "network caller not allowed",
         ArchiveOutcome::NotOperatorApp => "not the operator app",
@@ -173,7 +176,7 @@ mod tests {
         (ArchiveAction::Refused, "refused"),
     ];
 
-    const OUTCOMES: [(ArchiveOutcome, &str); 17] = [
+    const OUTCOMES: [(ArchiveOutcome, &str); 18] = [
         (ArchiveOutcome::Ok, "ok"),
         (ArchiveOutcome::Permission, "permission"),
         (ArchiveOutcome::Gone, "gone"),
@@ -188,6 +191,7 @@ mod tests {
         (ArchiveOutcome::MalformedId, "malformed_id"),
         (ArchiveOutcome::NotInInbox, "not_in_inbox"),
         (ArchiveOutcome::UnknownRequest, "unknown_request"),
+        (ArchiveOutcome::CommitTooOld, "commit_too_old"),
         (ArchiveOutcome::UndoWindowClosed, "undo_window_closed"),
         (ArchiveOutcome::RefusedNetwork, "refused_network"),
         (ArchiveOutcome::NotOperatorApp, "not_operator_app"),
