@@ -101,6 +101,42 @@ struct GraphMessage {
     removed: Option<serde_json::Value>,
 }
 
+/// A sender as a row shows it: `Name <address>`, or the address alone.
+fn sender_line(from: Option<&GraphEmailAddress>) -> String {
+    let part = |value: Option<&String>| value.cloned().unwrap_or_default();
+    let name = part(from.and_then(|f| f.email_address.name.as_ref()));
+    let address = part(from.and_then(|f| f.email_address.address.as_ref()));
+    if name.is_empty() {
+        address
+    } else {
+        format!("{name} <{address}>")
+    }
+}
+
+/// An Inbox message, read only to tell whether it is one that was moved there.
+/// Deliberately not `Debug`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct InboxCandidate {
+    id: String,
+    subject: Option<String>,
+    received_date_time: Option<DateTime<Utc>>,
+    from: Option<GraphEmailAddress>,
+}
+
+impl InboxCandidate {
+    /// The parts a row is told apart by, as [`MailboxItem`] carries them.
+    pub(crate) fn into_item(self) -> MailboxItem {
+        MailboxItem {
+            from: sender_line(self.from.as_ref()),
+            subject: self.subject.unwrap_or_default(),
+            received_at: self.received_date_time,
+            id: self.id,
+            ..MailboxItem::default()
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct GraphEmailAddress {
     #[serde(rename = "emailAddress")]
@@ -657,21 +693,12 @@ fn build_snapshot(
     let mut items: Vec<MailboxItem> = store
         .values()
         .map(|msg| {
-            let from_name = msg
-                .from
-                .as_ref()
-                .and_then(|f| f.email_address.name.clone())
-                .unwrap_or_default();
             let from_addr = msg
                 .from
                 .as_ref()
                 .and_then(|f| f.email_address.address.clone())
                 .unwrap_or_default();
-            let from = if from_name.is_empty() {
-                from_addr.clone()
-            } else {
-                format!("{from_name} <{from_addr}>")
-            };
+            let from = sender_line(msg.from.as_ref());
             let subject = msg.subject.clone().unwrap_or_default();
             let is_read = msg.is_read.unwrap_or(false);
             let is_invite = subject.starts_with("Invitation:");

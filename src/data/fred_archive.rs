@@ -7,6 +7,10 @@
 //! move that may have happened is never sent again: the original id is read
 //! back instead, in time reserved at the end of the commit window.
 //!
+//! A move back is different: it is retried until
+//! [`ArchiveTiming::undo_limit`], and one that may have happened is sent again
+//! only once a read shows the message has not moved.
+//!
 //! The service makes the only Graph write here, through
 //! [`GraphClient::move_message`]. Graph failures are logged by closed class
 //! only.
@@ -27,7 +31,7 @@ use crate::data::fred_archive_audit::{
 };
 use crate::data::fred_archive_overlay::ArchiveOverlay;
 use crate::data::fred_mailbox::MailboxItem;
-use crate::data::fred_mailbox_native::{shared_graph_client, UnavailableGraph};
+use crate::data::fred_mailbox_native::{shared_graph_client, InboxCandidate, UnavailableGraph};
 use crate::data::fred_statusline::StatuslineRefresher;
 use crate::data::fred_write_consent::{
     fred_write_consent_service, FredArchiveConsentStatus, FredWriteConsent, WriteTokenError,
@@ -36,6 +40,7 @@ use crate::data::google_client::encode_segment;
 use crate::data::graph_client::{
     GraphClient, GraphHttpError, MoveDestination, MoveError, ThrottleBackoff, WriteToken,
 };
+use crate::data::http_backoff::BACKOFF_BASE;
 use crate::ipc::fred_archive_verbs::{
     install_fred_archive_service, FredArchiveOutcome, FredArchiveReason, FredArchiveRow,
     FredArchiveService, FredArchiveState,
@@ -58,6 +63,10 @@ pub struct ArchiveTiming {
     /// How much of the commit window is kept for reading back a move that may
     /// have happened.
     pub check_reserve: Duration,
+    /// How long after an undo is accepted the move back is kept trying.
+    pub undo_limit: Duration,
+    /// The first delay between those tries; it grows from there.
+    pub retry_base: Duration,
 }
 
 impl Default for ArchiveTiming {
@@ -67,6 +76,8 @@ impl Default for ArchiveTiming {
             forget_after: Duration::from_secs(30 * 60),
             max_moves: 2,
             check_reserve: Duration::from_secs(2),
+            undo_limit: Duration::from_secs(30),
+            retry_base: BACKOFF_BASE,
         }
     }
 }
@@ -732,6 +743,70 @@ impl Failure {
     }
 }
 
+/// What a failed move back leaves to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AfterFailure {
+    /// The message was not moved: send it again.
+    Resend,
+    /// It may have been moved: find out before sending it again.
+    Check,
+    /// The message no longer exists.
+    Gone,
+    /// No retry can succeed.
+    Refused,
+}
+
+impl Failure {
+    /// `doubted` is whether an earlier attempt may have moved the message.
+    fn after_move_back(self, doubted: bool) -> AfterFailure {
+        match self {
+            Self::TimedOut | Self::NoClient | Self::Token(WriteTokenError::Unavailable) => {
+                AfterFailure::Resend
+            }
+            Self::Move(
+                MoveError::Throttled { .. }
+                | MoveError::Unreachable {
+                    maybe_applied: false,
+                },
+            ) => AfterFailure::Resend,
+            Self::Move(
+                MoveError::Unreachable {
+                    maybe_applied: true,
+                }
+                | MoveError::Server { .. }
+                | MoveError::UnreadableReply,
+            ) => AfterFailure::Check,
+            // An earlier attempt may be why it is no longer under that id.
+            Self::Move(MoveError::Gone) if doubted => AfterFailure::Check,
+            Self::Move(MoveError::Gone) => AfterFailure::Gone,
+            _ => AfterFailure::Refused,
+        }
+    }
+}
+
+/// Wait out the next step of `backoff`, or the `Retry-After` of `failure`.
+async fn back_off(backoff: &mut ThrottleBackoff, failure: Option<Failure>) {
+    let retry_after = match failure {
+        Some(Failure::Move(MoveError::Throttled { retry_after })) => retry_after,
+        _ => None,
+    };
+    // The one growing delay there is: a throttle's, whatever failed.
+    let wait = MoveError::Throttled { retry_after }
+        .backoff_wait(backoff)
+        .unwrap_or_default();
+    tokio::time::sleep(wait.max(MIN_RETRY_WAIT)).await;
+}
+
+/// How trying to move a message back ended.
+enum Undone {
+    /// In the Inbox under this id.
+    Restored(String),
+    /// The message no longer exists.
+    Gone,
+    /// Still, or maybe still, in the Archive folder.
+    GaveUp,
+}
+
 /// The least time another attempt is worth making in.
 const ATTEMPT_ALLOWANCE: Duration = Duration::from_secs(1);
 /// The least wait between attempts, so `Retry-After: 0` cannot spin.
@@ -945,8 +1020,9 @@ impl Inner {
         }
     }
 
-    /// Move `archive_id` back to the Inbox. Returns the new id. An accepted
-    /// undo is not held to any window: its limit starts when its turn comes.
+    /// Send one move of `archive_id` back to the Inbox. Returns the new id.
+    /// An accepted undo is not held to the commit window: the attempt is only
+    /// as long as one, counted from when its turn comes.
     async fn send_move_back(&self, archive_id: &str) -> Result<String, Failure> {
         let _permit = self
             .permits
@@ -963,6 +1039,87 @@ impl Inner {
             .await
             .map(|moved| moved.id)
             .map_err(Failure::Move)
+    }
+
+    /// The ids in the Inbox that could be `original_id` moved back, or `None`
+    /// if that could not be told. Only the received time goes in the URL.
+    async fn find_in_inbox(&self, original_id: &str, deadline: Instant) -> Option<Vec<String>> {
+        #[derive(serde::Deserialize)]
+        struct Page {
+            value: Vec<InboxCandidate>,
+        }
+
+        let received = self.ledger.overlay.entry(original_id)?.item.received_at?;
+        let second = |at: chrono::DateTime<chrono::Utc>| {
+            at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        };
+        let url = format!(
+            "/me/mailFolders/inbox/messages?$filter=receivedDateTime ge {} and \
+             receivedDateTime lt {}&$select=id,from,subject,receivedDateTime&$top=50",
+            second(received),
+            second(received + chrono::Duration::seconds(1)),
+        );
+        let client = self.client().await.ok()?.clone();
+        // A task of its own: giving up must not cut off a token refresh.
+        let read = tokio::spawn(async move { client.get_json::<Page>(&url).await });
+        let page = tokio::time::timeout_at(deadline, read)
+            .await
+            .ok()?
+            .ok()?
+            .ok()?;
+        let listed: Vec<_> = page
+            .value
+            .into_iter()
+            .map(InboxCandidate::into_item)
+            .collect();
+        Some(self.ledger.overlay.arrivals(original_id, &listed))
+    }
+
+    /// Move `archive_id` back to the Inbox, however many attempts it takes.
+    /// Never ends while a retry could still succeed: the caller sets the limit.
+    async fn keep_moving_back(&self, original_id: &str, archive_id: &str) -> Undone {
+        // This job's own: the mailbox poll's counts different requests.
+        let mut backoff = ThrottleBackoff::with_base(self.timing.retry_base);
+        // Whether any attempt may have moved the message, and whether that has
+        // yet to be looked into.
+        let (mut doubted, mut check) = (false, false);
+        // Checks in a row that found the message in neither folder.
+        let mut misses = 0;
+        loop {
+            if !check {
+                let failure = match self.send_move_back(archive_id).await {
+                    Ok(inbox_id) => return Undone::Restored(inbox_id),
+                    Err(failure) => failure,
+                };
+                self.note_failure(failure);
+                match failure.after_move_back(doubted) {
+                    AfterFailure::Gone => return Undone::Gone,
+                    AfterFailure::Refused => return Undone::GaveUp,
+                    AfterFailure::Check => (doubted, check) = (true, true),
+                    AfterFailure::Resend => {}
+                }
+                back_off(&mut backoff, Some(failure)).await;
+                continue;
+            }
+            let deadline = Instant::now() + self.timing.commit_window;
+            match self.look_up(archive_id, deadline).await {
+                Lookup::Present => {
+                    (check, misses) = (false, 0);
+                    continue;
+                }
+                Lookup::Unknown => misses = 0,
+                Lookup::Absent => match self.find_in_inbox(original_id, deadline).await {
+                    Some(found) => match found.as_slice() {
+                        [inbox_id] => return Undone::Restored(inbox_id.clone()),
+                        [] if misses > 0 => return Undone::Gone,
+                        [] => misses += 1,
+                        _ => misses = 0,
+                    },
+                    None => misses = 0,
+                },
+            }
+            back_off(&mut backoff, None).await;
+        }
     }
 
     /// What a move needs: the client and a write token.
@@ -1057,6 +1214,8 @@ impl Inner {
         serial: u64,
         from: UndoFrom,
     ) -> FredArchiveOutcome {
+        // From when the undo was accepted: waiting for the archive counts.
+        let limit = Instant::now() + self.timing.undo_limit;
         let audit = |outcome, new_id| self.audit(ArchiveAction::Undo, outcome, &shown, new_id);
         let archive_id = match from {
             UndoFrom::Archived(id) => id,
@@ -1077,25 +1236,30 @@ impl Inner {
                 }
             },
         };
-        // The one place a move back's result is handled.
-        let result = self.send_move_back(&archive_id).await;
-        if let Err(failure) = &result {
-            self.note_failure(*failure);
-        }
-        let (end, outcome, new_id, reply) = match &result {
-            Ok(inbox_id) => (
+        // The limit cuts off whatever is open. `timeout_at` would still let an
+        // attempt start after it.
+        let undone = if Instant::now() < limit {
+            let retries = self.keep_moving_back(&native, &archive_id);
+            tokio::time::timeout_at(limit, retries)
+                .await
+                .unwrap_or(Undone::GaveUp)
+        } else {
+            Undone::GaveUp
+        };
+        let (end, outcome, new_id, reply) = match &undone {
+            Undone::Restored(inbox_id) => (
                 MovedBack::Restored(inbox_id),
                 ArchiveOutcome::Ok,
                 self.ledger.shown_id(inbox_id),
                 OK,
             ),
-            Err(Failure::Move(MoveError::Gone)) => (
+            Undone::Gone => (
                 MovedBack::Gone,
                 ArchiveOutcome::UndoGone,
                 None,
                 not_ok(FredArchiveReason::AlreadyGone),
             ),
-            Err(_) => (
+            Undone::GaveUp => (
                 MovedBack::LeftInArchive,
                 ArchiveOutcome::UndoGaveUp,
                 self.ledger.shown_id(&archive_id),
@@ -1105,7 +1269,7 @@ impl Inner {
         self.ledger.moved_back(&native, serial, end);
         self.expire_later();
         audit(outcome, new_id);
-        if result.is_ok() {
+        if matches!(undone, Undone::Restored(_)) {
             self.statusline.request();
         }
         reply
@@ -1725,6 +1889,8 @@ mod tests {
             granted: bool,
             delay: Duration,
             error: Option<WriteTokenError>,
+            /// Which fetches, counted from 0, find the refresh unavailable.
+            outage: std::ops::Range<usize>,
             fetched: AtomicUsize,
             lost: AtomicUsize,
         }
@@ -1735,6 +1901,7 @@ mod tests {
                     granted: true,
                     delay: Duration::ZERO,
                     error: None,
+                    outage: 0..0,
                     fetched: AtomicUsize::new(0),
                     lost: AtomicUsize::new(0),
                 }
@@ -1749,8 +1916,12 @@ mod tests {
 
             async fn write_token(&self) -> Result<WriteToken, WriteTokenError> {
                 tokio::time::sleep(self.delay).await;
-                self.fetched.fetch_add(1, Ordering::SeqCst);
-                match self.error {
+                let fetch = self.fetched.fetch_add(1, Ordering::SeqCst);
+                let outage = self.outage.contains(&fetch);
+                match self
+                    .error
+                    .or(outage.then_some(WriteTokenError::Unavailable))
+                {
                     Some(error) => Err(error),
                     None => {
                         Ok(WriteToken::from_grant("fake-write-token".into(), WRITE_SCOPE).unwrap())
@@ -2075,6 +2246,8 @@ mod tests {
             assert_eq!(timing.check_reserve, Duration::from_secs(2));
             assert_eq!(timing.max_moves, 2);
             assert_eq!(timing.forget_after, Duration::from_secs(30 * 60));
+            assert_eq!(timing.undo_limit, Duration::from_secs(30));
+            assert_eq!(timing.retry_base, Duration::from_secs(2));
         }
 
         // ── Success ─────────────────────────────────────────────────────────
@@ -2705,6 +2878,15 @@ mod tests {
         /// A Graph that takes a move and hangs up without answering, and answers
         /// any GET with `check_status`. Returns its base and the request lines.
         async fn hang_up_on_moves(check_status: u16) -> (String, Arc<Mutex<Vec<String>>>) {
+            hang_up_after(0, check_status).await
+        }
+
+        /// [`hang_up_on_moves`], but the first `answered` moves succeed, giving
+        /// the id `arch-a`.
+        async fn hang_up_after(
+            answered: usize,
+            check_status: u16,
+        ) -> (String, Arc<Mutex<Vec<String>>>) {
             use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2712,6 +2894,7 @@ mod tests {
             let seen = Arc::new(Mutex::new(Vec::new()));
             let log = seen.clone();
             tokio::spawn(async move {
+                let mut moves = 0;
                 while let Ok((mut socket, _)) = listener.accept().await {
                     let mut request = Vec::new();
                     let mut chunk = [0u8; 1024];
@@ -2736,10 +2919,15 @@ mod tests {
                     let line = text.lines().next().unwrap_or_default().to_owned();
                     let is_get = line.starts_with("GET ");
                     log.lock().unwrap().push(line);
-                    if is_get {
-                        let body = r#"{"id":"a"}"#;
+                    moves += usize::from(!is_get);
+                    if is_get || moves <= answered {
+                        let (status, body) = if is_get {
+                            (check_status, r#"{"id":"a"}"#)
+                        } else {
+                            (201, r#"{"id":"arch-a"}"#)
+                        };
                         let answer = format!(
-                            "HTTP/1.1 {check_status} X\r\nContent-Type: application/json\r\n\
+                            "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n\
                              Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                             body.len()
                         );
@@ -3590,14 +3778,16 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn any_other_move_back_failure_leaves_the_message_in_the_archive_folder() {
+        async fn a_refused_move_back_is_not_retried_and_leaves_the_message_in_the_archive_folder() {
             let fx = mailbox().await;
             archive_answers(&fx).await;
-            fx.on_move("arch-a", ResponseTemplate::new(500)).await;
+            fx.on_move("arch-a", ResponseTemplate::new(403)).await;
             let handle = archived_a(&fx).await;
+            let began = std::time::Instant::now();
 
             assert_eq!(undo(&handle, "a").await, not_ok(Reason::InArchiveFolder));
 
+            assert!(began.elapsed() < secs(2), "{:?}", began.elapsed());
             tokio::time::sleep(GRACE).await;
             assert_eq!(fx.requests().await.len(), 2, "no retry");
             assert_eq!(rows(&handle), vec![row("a", ARCHIVED)]);
@@ -3607,6 +3797,348 @@ mod tests {
                 entries(&[("archive", "ok"), ("undo", "undo_gave_up")])
             );
             assert_eq!(fx.refresh_runs(), 1, "nothing moved back");
+        }
+
+        // ── Undo: trying again ──────────────────────────────────────────────
+
+        /// `a` archived by a service that keeps trying an undo for `limit`.
+        async fn archived_retrying(
+            fx: &Fx,
+            tokens: FakeTokens,
+            limit: Duration,
+            retry_base: Duration,
+        ) -> ArchiveHandle {
+            let mut deps = fx.deps(Arc::new(tokens)).await;
+            deps.timing.undo_limit = limit;
+            deps.timing.retry_base = retry_base;
+            let handle = build(deps);
+            assert_eq!(archive(&handle, "a").await, OK);
+            eventually("the archive's refresh", || fx.refresh_runs() == 1).await;
+            handle
+        }
+
+        /// The defaults for these tests: a short limit and a short first delay.
+        async fn archived_quick(fx: &Fx) -> ArchiveHandle {
+            let delay = Duration::from_millis(200);
+            archived_retrying(fx, FakeTokens::granted(), secs(3), delay).await
+        }
+
+        /// The undo ran out of time: the row is hidden again and it is logged once.
+        async fn assert_gave_up(fx: &Fx, handle: &ArchiveHandle) {
+            tokio::time::sleep(GRACE).await;
+            assert_eq!(rows(handle), vec![row("a", ARCHIVED)]);
+            assert_eq!(showing(fx, letters_without_a()), view(&["b", "c"], 2));
+            assert_eq!(
+                fx.audited(),
+                entries(&[("archive", "ok"), ("undo", "undo_gave_up")])
+            );
+            assert_eq!(fx.refresh_runs(), 1, "nothing moved back");
+        }
+
+        /// How often the move of `arch-a` and the listing of the Inbox were asked.
+        async fn move_backs_and_listings(fx: &Fx) -> (usize, usize) {
+            let sent = paths(fx).await;
+            let count = |p: &str| sent.iter().filter(|s| *s == p).count();
+            (
+                count("/me/messages/arch-a/move"),
+                count("/me/mailFolders/inbox/messages"),
+            )
+        }
+
+        /// A message as Graph lists it, received when [`letter`] `a` was.
+        fn listed(id: &str, subject: &str, name: &str, address: &str) -> Value {
+            let received = letter("a", 1).received_at.unwrap();
+            json!({
+                "id": id,
+                "subject": subject,
+                "receivedDateTime": received.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+                "from": { "emailAddress": { "name": name, "address": address } },
+            })
+        }
+
+        /// [`letter`] `a` as Graph lists it under `id`: a sender with no name.
+        fn listed_a(id: &str) -> Value {
+            listed(id, "SECRET-SUBJECT-a", "", "SECRET-SENDER-a")
+        }
+
+        fn listing(items: Vec<Value>) -> ResponseTemplate {
+            ResponseTemplate::new(200).set_body_json(json!({ "value": items }))
+        }
+
+        async fn on_listing(fx: &Fx, response: ResponseTemplate) {
+            Mock::given(method("GET"))
+                .and(path("/me/mailFolders/inbox/messages"))
+                .respond_with(response)
+                .mount(&fx.server)
+                .await;
+        }
+
+        /// The move back fails with a 500 and `arch-a` is no longer there.
+        async fn move_back_lost(fx: &Fx) {
+            archive_answers(fx).await;
+            fx.on_move("arch-a", ResponseTemplate::new(500)).await;
+            fx.on_check("arch-a", not_found()).await;
+        }
+
+        #[tokio::test]
+        async fn a_move_back_failing_with_5xx_is_retried_with_growing_delays_until_the_limit() {
+            let fx = mailbox().await;
+            archive_answers(&fx).await;
+            fx.on_move("arch-a", ResponseTemplate::new(503)).await;
+            fx.on_check("arch-a", still_there()).await;
+            let delay = Duration::from_millis(500);
+            let handle = archived_retrying(&fx, FakeTokens::granted(), secs(4), delay).await;
+            let began = std::time::Instant::now();
+
+            let request = start_undo(&handle, "a");
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            assert!(!request.is_finished());
+            assert_eq!(rows(&handle), vec![row("a", MOVING_BACK)]);
+            assert_eq!(showing(&fx, letters_without_a()), view(&["a", "b", "c"], 3));
+            assert_eq!(fx.audit().len(), 1, "the undo has not ended");
+
+            assert_eq!(request.await.unwrap(), not_ok(Reason::InArchiveFolder));
+
+            let took = began.elapsed();
+            assert!(took >= secs(2) && took < secs(6), "{took:?}");
+            let (moves, _) = move_backs_and_listings(&fx).await;
+            // A flat delay would fit about eight.
+            assert!((3..=5).contains(&moves), "{moves} move backs");
+            // Never sent again without first reading the message.
+            let after_archive = &paths(&fx).await[1..];
+            for pair in after_archive.windows(2) {
+                assert!(
+                    !pair.iter().all(|p| p.ends_with("/move")),
+                    "{after_archive:?}"
+                );
+            }
+            assert_gave_up(&fx, &handle).await;
+        }
+
+        #[tokio::test]
+        async fn a_move_back_that_loses_the_connection_is_retried_until_the_limit() {
+            let fx = mailbox().await;
+            let (base, seen) = hang_up_after(1, 200).await;
+            let mut deps = fx.deps(Arc::new(FakeTokens::granted())).await;
+            deps.client = Some(fx.client_at(base).await);
+            deps.timing.undo_limit = secs(3);
+            deps.timing.retry_base = Duration::from_millis(200);
+            let handle = build(deps);
+            assert_eq!(archive(&handle, "a").await, OK);
+            eventually("the archive's refresh", || fx.refresh_runs() == 1).await;
+
+            assert_eq!(undo(&handle, "a").await, not_ok(Reason::InArchiveFolder));
+
+            let seen = seen.lock().unwrap().clone();
+            let move_backs = seen
+                .iter()
+                .filter(|l| l.starts_with("POST /me/messages/arch-a/move "))
+                .count();
+            assert!(move_backs >= 2, "{seen:?}");
+            assert_gave_up(&fx, &handle).await;
+        }
+
+        #[tokio::test]
+        async fn a_throttled_move_back_is_sent_again_after_retry_after() {
+            let fx = mailbox().await;
+            archive_answers(&fx).await;
+            fx.on_first_move("arch-a", throttled(Some(1))).await;
+            move_back_answers(&fx).await;
+            let handle = archived_quick(&fx).await;
+            let began = std::time::Instant::now();
+
+            assert_eq!(undo(&handle, "a").await, OK);
+
+            assert!(began.elapsed() >= secs(1), "{:?}", began.elapsed());
+            // A throttle moved nothing, so there is nothing to check.
+            assert_eq!(fx.traffic().await, (3, 0));
+            assert_eq!(rows(&handle), vec![]);
+            assert_eq!(fx.audited(), entries(&[("archive", "ok"), ("undo", "ok")]));
+        }
+
+        #[tokio::test]
+        async fn a_token_that_cannot_be_refreshed_is_tried_again_until_it_can() {
+            let fx = mailbox().await;
+            archive_answers(&fx).await;
+            move_back_answers(&fx).await;
+            // The archive's fetch works; the undo's first two do not.
+            let tokens = FakeTokens {
+                outage: 1..3,
+                ..FakeTokens::granted()
+            };
+            let delay = Duration::from_millis(200);
+            let handle = archived_retrying(&fx, tokens, secs(5), delay).await;
+
+            assert_eq!(undo(&handle, "a").await, OK);
+
+            assert_eq!(fx.traffic().await, (2, 0), "nothing was sent meanwhile");
+            assert_eq!(fx.audited(), entries(&[("archive", "ok"), ("undo", "ok")]));
+        }
+
+        #[tokio::test]
+        async fn a_move_back_that_happened_despite_a_5xx_is_found_and_restored_under_its_new_id() {
+            let fx = Fx::new().await;
+            let a = MailboxItem {
+                from: "SECRET-NAME <secret@example.com>".into(),
+                ..letter("a", 1)
+            };
+            let raw = snapshot_of(vec![a, letter("b", 2), letter("c", 3)]);
+            fx.overlay
+                .apply(&raw, std::time::Instant::now() - Duration::from_secs(30));
+            move_back_lost(&fx).await;
+            let ours = listed(
+                "found-a",
+                "SECRET-SUBJECT-a",
+                "SECRET-NAME",
+                "secret@example.com",
+            );
+            let other = listed("other", "Another", "SECRET-NAME", "secret@example.com");
+            // The Inbox does not list it at once.
+            Mock::given(method("GET"))
+                .and(path("/me/mailFolders/inbox/messages"))
+                .respond_with(listing(vec![]))
+                .up_to_n_times(1)
+                .with_priority(1)
+                .mount(&fx.server)
+                .await;
+            on_listing(&fx, listing(vec![other, ours])).await;
+            let handle = archived_quick(&fx).await;
+            let (logs, _guard) = capture_logs();
+
+            assert_eq!(undo(&handle, "a").await, OK);
+
+            assert_eq!(move_backs_and_listings(&fx).await, (1, 2));
+            assert_eq!(rows(&handle), vec![]);
+            assert_eq!(
+                showing(&fx, letters_without_a()),
+                view(&["found-a", "b", "c"], 3)
+            );
+            assert_eq!(fx.audited(), entries(&[("archive", "ok"), ("undo", "ok")]));
+            assert_eq!(fx.audit()[1]["new_message_id"], "found-a");
+            eventually("the undo's refresh", || fx.refresh_runs() == 2).await;
+
+            for request in fx.server.received_requests().await.unwrap() {
+                let url = request.url.to_string();
+                assert!(!url.contains("SECRET"), "{url}");
+                if url.contains("/mailFolders/") {
+                    let filter = request
+                        .url
+                        .query_pairs()
+                        .find(|(name, _)| name == "$filter")
+                        .expect("a filtered listing")
+                        .1
+                        .into_owned();
+                    assert!(filter.contains("receivedDateTime"), "{filter}");
+                    assert!(!filter.contains("subject"), "{filter}");
+                    assert!(!filter.contains("from"), "{filter}");
+                }
+            }
+            let logs = String::from_utf8_lossy(&logs.lock().unwrap()).into_owned();
+            assert!(!logs.contains("SECRET"), "{logs}");
+        }
+
+        #[tokio::test]
+        async fn a_look_alike_already_in_the_inbox_is_not_taken_for_the_moved_message() {
+            let fx = mailbox().await;
+            let twin = MailboxItem {
+                id: "twin".into(),
+                ..letter("a", 1)
+            };
+            let read_at = std::time::Instant::now() - Duration::from_secs(20);
+            fx.overlay.apply(
+                &snapshot_of(vec![letter("a", 1), twin, letter("b", 2), letter("c", 3)]),
+                read_at,
+            );
+            move_back_lost(&fx).await;
+            on_listing(&fx, listing(vec![listed_a("twin"), listed_a("found-a")])).await;
+            let handle = archived_quick(&fx).await;
+
+            assert_eq!(undo(&handle, "a").await, OK);
+
+            assert_eq!(fx.audit()[1]["new_message_id"], "found-a");
+        }
+
+        #[tokio::test]
+        async fn an_uncertain_move_back_of_a_message_in_neither_place_ends_as_already_gone() {
+            let fx = mailbox().await;
+            move_back_lost(&fx).await;
+            on_listing(&fx, listing(vec![])).await;
+            let handle = archived_quick(&fx).await;
+            let began = std::time::Instant::now();
+
+            assert_eq!(undo(&handle, "a").await, not_ok(Reason::AlreadyGone));
+
+            // Two looks, a delay apart, and well before the limit.
+            let took = began.elapsed();
+            assert!(took >= Duration::from_millis(200), "{took:?}");
+            assert!(took < secs(3), "{took:?}");
+            tokio::time::sleep(GRACE).await;
+            assert_eq!(move_backs_and_listings(&fx).await, (1, 2));
+            assert_eq!(rows(&handle), vec![]);
+            assert_eq!(showing(&fx, letters_without_a()), view(&["b", "c"], 2));
+            assert_eq!(
+                fx.audited(),
+                entries(&[("archive", "ok"), ("undo", "undo_gone")])
+            );
+            assert_eq!(fx.refresh_runs(), 1, "nothing moved back");
+        }
+
+        #[tokio::test]
+        async fn two_possible_matches_are_checked_until_the_limit_without_choosing_or_resending() {
+            let fx = mailbox().await;
+            move_back_lost(&fx).await;
+            on_listing(&fx, listing(vec![listed_a("one"), listed_a("two")])).await;
+            let handle = archived_quick(&fx).await;
+
+            assert_eq!(undo(&handle, "a").await, not_ok(Reason::InArchiveFolder));
+
+            let (moves, listings) = move_backs_and_listings(&fx).await;
+            assert_eq!(moves, 1);
+            assert!(listings >= 2, "{listings}");
+            assert_gave_up(&fx, &handle).await;
+        }
+
+        #[tokio::test]
+        async fn a_move_back_is_never_resent_while_the_message_cannot_be_read() {
+            let fx = mailbox().await;
+            archive_answers(&fx).await;
+            fx.on_move("arch-a", ResponseTemplate::new(500)).await;
+            fx.on_check("arch-a", ResponseTemplate::new(500)).await;
+            let handle = archived_quick(&fx).await;
+
+            assert_eq!(undo(&handle, "a").await, not_ok(Reason::InArchiveFolder));
+
+            let (moves, checks) = fx.traffic().await;
+            assert_eq!(moves, 2, "the archive and one move back");
+            assert!(checks >= 2, "read again: {checks}");
+            assert_gave_up(&fx, &handle).await;
+        }
+
+        #[tokio::test]
+        async fn the_limit_runs_from_acceptance_and_cuts_off_a_request_still_open() {
+            let fx = mailbox().await;
+            fx.on_move("arch-a", moved_to("inbox-a").set_delay(secs(30)))
+                .await;
+            fx.on_move(
+                "a",
+                moved_to("arch-a").set_delay(Duration::from_millis(1500)),
+            )
+            .await;
+            let mut deps = fx.deps(Arc::new(FakeTokens::granted())).await;
+            deps.timing.undo_limit = secs(3);
+            let handle = build(deps);
+            let request = start(&handle, "a");
+            wait_for_requests(&fx, 1).await;
+            let began = std::time::Instant::now();
+
+            assert_eq!(undo(&handle, "a").await, not_ok(Reason::InArchiveFolder));
+
+            // The wait for the archive counts: not 1.5 s and then 3 s more.
+            let took = began.elapsed();
+            assert!(took >= Duration::from_millis(2_800), "{took:?}");
+            assert!(took < Duration::from_millis(4_200), "{took:?}");
+            assert_eq!(request.await.unwrap(), OK);
+            assert_gave_up(&fx, &handle).await;
         }
 
         // ── Undo: privacy ───────────────────────────────────────────────────
