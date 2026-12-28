@@ -73,6 +73,7 @@ _SOURCE_SCANNING_CLASSES = frozenset((
     "DeviceAdminClientTests", "DeviceAdminModelTests", "DeviceAdminQ2SourceTests",
     "DeviceApprovalsActivityWordsTests", "DeviceApprovalsModelTests", "DeviceApprovalsWireTests",
     "DeviceSharingStoreTests", "DeviceWindowHygieneTests", "DeviceWireDecodingTests",
+    "TvWireDecodingTests",
     "DeviceWireFixtureTests", "DevicesSettingsSwitchTests", "Entry", "EnvAccessChangeWordingTests",
     "EnvAccessPlainTextTests", "EnvAccessReviewFixTests", "EnvAccessSheetFitnessTests",
     "EnvAccessStoreTests", "EnvAccessWireTests", "EnvAccessWordingTests",
