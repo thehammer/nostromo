@@ -94,7 +94,8 @@ enum ModelPresentation {
         let version = model.split(separator: "-").filter { $0.count < 8 && $0.allSatisfy(\.isNumber) }
         let family = familyName(forModel: model)
         // `String` first: on `[Substring]`, interpolation picks the lazy `joined` and prints the sequence type.
-        return version.isEmpty ? family : "\(family) \(version.map(String.init).joined(separator: "."))"
+        let joined: String = version.map { String($0) }.joined(separator: ".")
+        return version.isEmpty ? family : "\(family) \(joined)"
     }
 
     /// Is this a switch to or from a newer version, rather than the same model with a new effort?
