@@ -3717,20 +3717,35 @@ extension FredSurfaceViewTests {
         }
     }
 
+    /// Hands the Inbox delegate `recycled` as its reusable cell, so reuse does not depend on AppKit's queue.
+    private final class RecyclingTable: NSTableView {
+        var recycled: NSView?
+        override func makeView(withIdentifier identifier: NSUserInterfaceItemIdentifier, owner: Any?) -> NSView? {
+            recycled?.identifier == identifier ? recycled : nil
+        }
+    }
+
     func testAReusedRowsArchiveActionArchivesTheMessageItShowsNow() throws {
         let log = ArchiveLog()
         try voiceOverRig(log)
-        let before = [try rowView(inboxTable, 0), try rowView(inboxTable, 1)]
-        _ = try archiveAction(0)
+        let cells = [try rowView(inboxTable, 0), try rowView(inboxTable, 1)]
+        let heldActions = [try archiveAction(0), try archiveAction(1)]
 
+        // New mail arrives on top. The old messages stay below, so archiving one of them would go through.
         render(mailbox: try mailbox(items: [Mail(from: "Carol", subject: "third", id: "n-0"),
-                                            Mail(from: "Dan", subject: "fourth", id: "n-1")]))
-        let after = [try rowView(inboxTable, 0), try rowView(inboxTable, 1)]
-        XCTAssertTrue(after.contains { cell in before.contains { $0 === cell } },
-                      "harness: the re-render must reuse a cell for this test to mean anything")
+                                            Mail(from: "Dan", subject: "fourth", id: "n-1"),
+                                            Mail(from: "Alice", subject: "first", id: "m-0"),
+                                            Mail(from: "Bob", subject: "second", id: "m-1")]))
+        let table: NSTableView = try requireView(inboxTable)
+        let recycling = RecyclingTable()
+        for row in 0..<2 {
+            recycling.recycled = cells[row]
+            let reused = table.delegate?.tableView?(recycling, viewFor: nil, row: row)
+            XCTAssertTrue(reused === cells[row], "harness: the delegate must reconfigure the same cell")
 
-        try invoke(try archiveAction(0))
-        try invoke(try archiveAction(1))
+            try invoke(heldActions[row])
+        }
+
         XCTAssertEqual(log.ids, ["n-0", "n-1"])
     }
 
