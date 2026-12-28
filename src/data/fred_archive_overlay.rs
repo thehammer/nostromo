@@ -360,13 +360,16 @@ impl ArchiveOverlay {
         })
     }
 
-    /// The archive failed: drop a `Pending` entry.
+    /// The archive failed: drop a `Pending` entry, or one already asked to
+    /// move back that never reached Archive.
     pub fn archive_failed(&self, original_id: &str) -> bool {
         let mut inner = self.lock();
         let before = inner.entries.len();
-        inner
-            .entries
-            .retain(|e| e.original_id != original_id || e.state != EntryState::Pending);
+        inner.entries.retain(|e| {
+            let unmoved = e.state == EntryState::Pending
+                || (e.state == EntryState::MovingBack && e.archive_id.is_none());
+            e.original_id != original_id || !unmoved
+        });
         let removed = inner.entries.len() != before;
         drop(inner);
         if removed {
@@ -377,9 +380,26 @@ impl ArchiveOverlay {
 
     /// `Archived` -> `MovingBack`.
     pub fn move_back(&self, original_id: &str, at: Instant) -> bool {
+        self.start_moving_back(original_id, EntryState::Archived, at)
+    }
+
+    /// `Pending` -> `MovingBack`: undone while the archive is still in flight.
+    pub fn move_back_in_flight(&self, original_id: &str, at: Instant) -> bool {
+        self.start_moving_back(original_id, EntryState::Pending, at)
+    }
+
+    /// The archive of an entry already `MovingBack` landed under `archive_id`.
+    pub fn archive_landed(&self, original_id: &str, archive_id: &str) -> bool {
+        self.update(original_id, |e| {
+            (e.state == EntryState::MovingBack && e.archive_id.is_none())
+                .then(|| e.archive_id = Some(archive_id.to_owned()))
+        })
+    }
+
+    fn start_moving_back(&self, original_id: &str, from: EntryState, at: Instant) -> bool {
         let raw_items = self.raw_items();
         self.update(original_id, |e| {
-            (e.state == EntryState::Archived).then(|| {
+            (e.state == from).then(|| {
                 e.lookalikes = raw_items
                     .iter()
                     .filter(|i| e.looks_like(i))
