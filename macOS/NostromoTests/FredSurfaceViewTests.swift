@@ -4051,3 +4051,192 @@ extension FredSurfaceViewTests {
         XCTAssertEqual(log.ids, ["m-0"])
     }
 }
+
+// MARK: - Inbox context menu
+//
+// Right-clicking an Inbox row offers "Archive" for that row. Tests stand in for the right click with
+// `clickedRowOverride`, open the menu through its delegate and choose from it as AppKit would.
+
+@MainActor
+extension FredSurfaceViewTests {
+
+    /// Right-click `row` of the Inbox (-1 is empty space) and return the menu as it would be shown.
+    @discardableResult
+    private func openInboxMenu(onRow row: Int, file: StaticString = #filePath, line: UInt = #line) throws -> NSMenu {
+        let table: FredTable = try requireView(inboxTable, file: file, line: line)
+        let menu = try XCTUnwrap(table.menu, "the Inbox table has no context menu", file: file, line: line)
+        table.clickedRowOverride = row
+        menu.delegate?.menuNeedsUpdate?(menu)
+        return menu
+    }
+
+    private func onlyItem(_ menu: NSMenu, file: StaticString = #filePath, line: UInt = #line) throws -> NSMenuItem {
+        XCTAssertEqual(menu.items.map(\.title), ["Archive"], file: file, line: line)
+        return try XCTUnwrap(menu.items.first, file: file, line: line)
+    }
+
+    func testRightClickingAnInboxRowOffersArchiveWithItsShortcut() throws {
+        _ = try archiveRig(ArchiveLog())
+
+        let menu = try openInboxMenu(onRow: 0)
+
+        let item = try onlyItem(menu)
+        XCTAssertTrue(item.isEnabled)
+        XCTAssertFalse(menu.autoenablesItems)
+        XCTAssertEqual(item.keyEquivalent, "a")
+        XCTAssertEqual(item.keyEquivalentModifierMask, [.control, .command])
+    }
+
+    func testArchiveFromTheMenuArchivesTheClickedRowNotTheSelectedOneAndLeavesSelectionAndDetailAlone() throws {
+        let log = ArchiveLog()
+        _ = try archiveRig(log)
+        sut.selectInboxRow(0)
+        let detail = try XCTUnwrap(sut.detailView)
+        let table: NSTableView = try requireView(inboxTable)
+
+        let menu = try openInboxMenu(onRow: 1)
+        XCTAssertEqual(table.selectedRow, 0, "opening the menu does not move the selection")
+        XCTAssertTrue(sut.detailView === detail, "opening the menu does not change the detail")
+        XCTAssertEqual(log.ids, [], "opening the menu archives nothing")
+
+        menu.performActionForItem(at: 0)
+
+        XCTAssertEqual(log.ids, ["m-1"])
+        XCTAssertEqual(log.origins, [.menu])
+    }
+
+    func testRightClickingARowWithNothingSelectedOpensNoDetail() throws {
+        let log = ArchiveLog()
+        _ = try archiveRig(log)
+        let table: NSTableView = try requireView(inboxTable)
+
+        let menu = try openInboxMenu(onRow: 1)
+
+        XCTAssertEqual(table.selectedRow, -1)
+        XCTAssertNil(sut.detailView)
+        menu.performActionForItem(at: 0)
+        XCTAssertEqual(log.ids, ["m-1"])
+    }
+
+    func testTheMenuArchivesTheMessageThatWasClickedEvenIfTheListChangesBeforeTheChoice() throws {
+        let log = ArchiveLog()
+        _ = try archiveRig(log)
+        let menu = try openInboxMenu(onRow: 1)
+
+        sut.model = FredSurfaceModel(
+            mailbox: try mailbox(items: [Mail(from: "Carol", subject: "newest", ago: 10, id: "m-new"),
+                                         Mail(from: "Alice", subject: "first", ago: 60, id: "m-0"),
+                                         Mail(from: "Bob", subject: "second", ago: 120, id: "m-1")]),
+            calendar: sut.model.calendar)
+        settle()
+        menu.performActionForItem(at: 0)
+
+        XCTAssertEqual(log.ids, ["m-1"])
+    }
+
+    func testChoosingArchiveIsJudgedAsAMenuPickOfTheAppsCurrentEventOnTheInboxTable() throws {
+        let log = ArchiveLog()
+        let w = try archiveRig(log)
+        var judged: [(event: NSEvent?, control: NSView, origin: FredArchiveOrigin)] = []
+        sut.archivePermit = { event, control, origin in
+            judged.append((event, control, origin))
+            return .human(sourcePid: nil, sourceState: nil)
+        }
+        let table: NSTableView = try requireView(inboxTable)
+        let menu = try openInboxMenu(onRow: 1)
+
+        // Give the app a current event, as releasing the mouse over the item would.
+        let app = NSApplication.shared
+        app.postEvent(GestureFixtures.mouse(.rightMouseUp, in: w), atStart: true)
+        XCTAssertNotNil(app.nextEvent(matching: .rightMouseUp, until: Date().addingTimeInterval(1),
+                                      inMode: .default, dequeue: true))
+        let current = try XCTUnwrap(app.currentEvent)
+        menu.performActionForItem(at: 0)
+
+        XCTAssertEqual(judged.count, 1)
+        XCTAssertTrue(judged.first?.event === current)
+        XCTAssertTrue(judged.first?.control === table)
+        XCTAssertEqual(judged.first?.origin, .menu)
+    }
+
+    func testARefusedMenuChoiceArchivesNothing() throws {
+        let log = ArchiveLog()
+        _ = try archiveRig(log)
+        sut.archivePermit = { _, _, _ in .refused(reason: .appControl) }
+
+        try openInboxMenu(onRow: 0).performActionForItem(at: 0)
+
+        XCTAssertEqual(log.ids, [])
+        XCTAssertEqual(log.consents, 0)
+    }
+
+    func testChoosingArchiveWithoutPermissionAsksForItAndSendsNothing() throws {
+        let log = ArchiveLog()
+        _ = try archiveRig(log, availability: .needsConsent)
+
+        let menu = try openInboxMenu(onRow: 0)
+        XCTAssertTrue(try onlyItem(menu).isEnabled)
+        XCTAssertEqual(log.consents, 0, "opening the menu asks for nothing")
+        menu.performActionForItem(at: 0)
+
+        XCTAssertEqual(log.consents, 1)
+        XCTAssertEqual(log.ids, [])
+    }
+
+    func testArchiveIsShownDisabledAndSaysWhyWhileDisconnected() throws {
+        let setups: [(String, Bool, FredArchiveStoreAvailability)] = [
+            ("app disconnected", false, .ready),
+            ("store disconnected", true, .disconnected),
+        ]
+        for (name, connected, state) in setups {
+            let log = ArchiveLog()
+            _ = try archiveRig(log, availability: state, isConnected: connected)
+
+            let menu = try openInboxMenu(onRow: 0)
+
+            let item = try onlyItem(menu)
+            XCTAssertFalse(item.isEnabled, name)
+            XCTAssertEqual(item.toolTip, "Not connected to nostromd", name)
+            menu.performActionForItem(at: 0)
+            XCTAssertEqual(log.ids, [], name)
+        }
+    }
+
+    func testTheMenuIsEmptiedForAGmailRowAndForAClickBelowTheRows() throws {
+        let log = ArchiveLog()
+        _ = try detailButtonRig(log, .needsConsent) // row 0 is Outlook, row 1 is Gmail
+
+        for (name, row) in [("Gmail row", 1), ("no row", -1)] {
+            XCTAssertEqual(try openInboxMenu(onRow: 0).items.count, 1, "precondition: filled, before \(name)")
+            XCTAssertEqual(try openInboxMenu(onRow: row).items.map(\.title), [], name)
+        }
+    }
+
+    func testTheMenuIsEmptyForAMessageWithNoLinkOrWithoutAStore() throws {
+        _ = try archiveRig(ArchiveLog(), link: .absent)
+        XCTAssertEqual(try openInboxMenu(onRow: 0).items.map(\.title), [], "no link")
+
+        makeView(mailbox: try numberedInbox(1))
+        XCTAssertEqual(try openInboxMenu(onRow: 0).items.map(\.title), [], "no store")
+    }
+
+    func testOnlyTheInboxTableHasAContextMenu() throws {
+        _ = try archiveRig(ArchiveLog())
+        for id in [todayTable, "fred.calendar.table", "fred.needs.table", "fred.slack.table"] {
+            let table: NSTableView = try requireView(id)
+            XCTAssertNil(table.menu, id)
+        }
+    }
+
+    func testAFilledInboxMenuDoesNotMakeControlCommandAWorkFromToday() throws {
+        let log = ArchiveLog()
+        let w = try archiveRig(log)
+        sut.selectInboxRow(0)
+        try openInboxMenu(onRow: 1)
+        try focus(todayTable)
+
+        _ = w.performKeyEquivalent(with: archiveKey(in: w))
+
+        XCTAssertEqual(log.ids, [])
+    }
+}
