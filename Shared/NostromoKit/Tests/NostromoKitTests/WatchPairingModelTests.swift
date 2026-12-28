@@ -104,6 +104,14 @@ final class WatchPairingModelTests: XCTestCase {
         XCTAssertNoThrow(try WatchRelay.validate(request), "the phone would relay it")
     }
 
+    func testThePairRequestBodyIsByteIdenticalEveryTime() {
+        let first = WatchPairingModel.pairRequest(code: "483920").body
+        XCTAssertFalse(first.isEmpty)
+        for _ in 0..<200 {
+            XCTAssertEqual(WatchPairingModel.pairRequest(code: "483920").body, first)
+        }
+    }
+
     // MARK: - A good answer
 
     func testAGoodAnswerStoresTheDeviceIdTheTokenAndThePrimarysNameAndPairsTheWatch() async throws {
