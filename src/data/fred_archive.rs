@@ -1497,10 +1497,14 @@ mod tests {
             let mut script = VecDeque::from(script);
             let mut attempts = Vec::new();
             let began = Instant::now();
-            let answer = send_with_retry(began + window, || true, |limit| {
-                attempts.push((began.elapsed(), limit));
-                std::future::ready(script.pop_front().expect("one attempt too many"))
-            })
+            let answer = send_with_retry(
+                began + window,
+                || true,
+                |limit| {
+                    attempts.push((began.elapsed(), limit));
+                    std::future::ready(script.pop_front().expect("one attempt too many"))
+                },
+            )
             .await;
             Run {
                 answer,
@@ -1577,13 +1581,17 @@ mod tests {
         async fn time_spent_on_earlier_attempts_counts_against_the_room_left() {
             let began = Instant::now();
             let mut attempts = 0;
-            let answer: Answer = send_with_retry(began + 8 * SECOND, || true, |_| {
-                attempts += 1;
-                async {
-                    tokio::time::sleep(6 * SECOND).await;
-                    after(2)
-                }
-            })
+            let answer: Answer = send_with_retry(
+                began + 8 * SECOND,
+                || true,
+                |_| {
+                    attempts += 1;
+                    async {
+                        tokio::time::sleep(6 * SECOND).await;
+                        after(2)
+                    }
+                },
+            )
             .await;
 
             assert_eq!(answer, after(2));
