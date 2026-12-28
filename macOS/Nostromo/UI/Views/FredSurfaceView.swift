@@ -337,10 +337,16 @@ final class FredSurfaceView: NSView {
         didSet { updateArchiveNotice() }
     }
     private var archiveSubscriptions = Set<AnyCancellable>()
+    /// Read by the default `archivePermit`. Replaced by tests.
+    var voiceOverEnabled: () -> Bool = { NSWorkspace.shared.isVoiceOverEnabled }
     /// Whether a person asked for this archive. Replaced by tests.
-    var archivePermit: (NSEvent?, NSView, FredArchiveOrigin) -> HumanGestureVerdict = { event, control, origin in
-        HumanGesture.permit(event, control: control, menuSelection: origin == .menu,
-                            contextMenuPick: origin == .menu, rowSwipe: origin == .swipe)
+    lazy var archivePermit: (NSEvent?, NSView, FredArchiveOrigin) -> HumanGestureVerdict = { [unowned self] event, control, origin in
+        // A VoiceOver action has no event of its own, and AppKit may still hold an old one that would be
+        // refused as stale. A synthetic one is passed on so app-control input is refused.
+        let ignoresEvent = origin == .accessibility && !SyntheticInputGate.isSynthetic(event)
+        return HumanGesture.permit(ignoresEvent ? nil : event, control: control, menuSelection: origin == .menu,
+                                   contextMenuPick: origin == .menu, rowSwipe: origin == .swipe,
+                                   voiceOverEnabled: voiceOverEnabled)
     }
     private let noticeView = FredArchiveNoticeView()
     private let noticeHost = FredArchiveNoticeHost()
@@ -400,6 +406,15 @@ final class FredSurfaceView: NSView {
         slackTab.onRetry = { [weak self] in self?.pressRetry(.slack) }
         slackTab.onSeedResult = { [weak self] failure in self?.showSeedResult(failure) }
         buildHierarchy()
+        inboxRows.offersArchive = { [weak self] item in
+            guard let self, item.canArchive else { return false }
+            let availability = archiveAvailability(for: item)
+            return availability == .available || availability == .needsConsent
+        }
+        inboxRows.onArchive = { [weak self] messageId, control in
+            self?.requestArchive(messageId: messageId, origin: .accessibility,
+                                 event: NSApp.currentEvent, control: control)
+        }
         noticeView.onAction = { [weak self] in self?.performNoticeAction() }
         observeArchive()
         render()
@@ -1668,6 +1683,9 @@ private final class FredInboxRows: NSObject, NSTableViewDataSource, NSTableViewD
     private var now = Date()
     /// The one row made taller to leave room for the archive notice under it.
     var notice: (messageId: String, height: CGFloat)?
+    /// Whether a row offers the VoiceOver Archive action, and what that action does.
+    var offersArchive: (MailboxItem) -> Bool = { _ in false }
+    var onArchive: (String, NSView) -> Void = { _, _ in }
 
     func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
         guard let notice, items.indices.contains(row), items[row].id == notice.messageId else { return Self.rowHeight }
@@ -1689,6 +1707,8 @@ private final class FredInboxRows: NSObject, NSTableViewDataSource, NSTableViewD
         guard items.indices.contains(row) else { return nil }
         let cell = (tableView.makeView(withIdentifier: FredInboxCell.reuseID, owner: nil) as? FredInboxCell)
             ?? FredInboxCell()
+        cell.offersArchive = offersArchive
+        cell.onArchive = onArchive
         cell.configure(items[row], now: now)
         return cell
     }
@@ -1703,6 +1723,10 @@ private final class FredInboxCell: NSTableCellView {
     private let time = NSTextField(labelWithString: "")
     private let vip = NSTextField(labelWithString: "VIP")
     private let invite = NSTextField(labelWithString: "Invite")
+    /// The message the cell shows now; cells are reused.
+    private var item: MailboxItem?
+    var offersArchive: (MailboxItem) -> Bool = { _ in false }
+    var onArchive: (String, NSView) -> Void = { _, _ in }
 
     init() {
         super.init(frame: .zero)
@@ -1766,7 +1790,17 @@ private final class FredInboxCell: NSTableCellView {
 
     required init?(coder: NSCoder) { fatalError("FredInboxCell is built in code") }
 
+    override func accessibilityCustomActions() -> [NSAccessibilityCustomAction]? {
+        guard let item, offersArchive(item) else { return nil }
+        return [NSAccessibilityCustomAction(name: "Archive") { [weak self] in
+            guard let self, let current = self.item else { return false }
+            onArchive(current.id, self)
+            return true
+        }]
+    }
+
     func configure(_ item: MailboxItem, now: Date) {
+        self.item = item
         dot.isHidden = item.isRead
         sender.stringValue = FredPresentation.senderName(item.from)
         sender.font = item.isRead ? .systemFont(ofSize: 12) : .systemFont(ofSize: 12, weight: .semibold)
