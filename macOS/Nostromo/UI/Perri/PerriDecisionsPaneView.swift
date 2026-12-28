@@ -132,10 +132,6 @@ final class PerriDecisionsPaneView: NSStackView {
         invalidateIntrinsicContentSize()
         onSizeChange?()
     }
-
-    override var intrinsicContentSize: NSSize {
-        NSSize(width: NSView.noIntrinsicMetric, height: fittingSize.height)
-    }
 }
 
 /// The pane inside the SwiftUI queue: sized to its content at the width SwiftUI offers.
