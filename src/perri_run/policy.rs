@@ -3,31 +3,38 @@
 //! Every permission request of the [`super::PERRI_RUN_TAG`] session reaches the
 //! approval broker (Bash is never pre-approved), and the broker hands it to
 //! [`decide`] before anything else sees it: no card, no pending count, no
-//! presenter, no device. [`decide`] is a pure function: a reviewed, read-only
-//! allowlist, deny by default.
+//! presenter, no device. [`decide`] is a reviewed, read-only allowlist, deny by
+//! default. It keeps no state and changes nothing; it looks at the file system
+//! only to resolve symlinks.
 //!
-//! `Read`, `Grep` and `Glob` are allowed on the run's scratch directory and the
-//! review rules (`~/.claude/layers/<layer>/knowledge/review/`) only; every
-//! other tool is refused.
+//! `Read`, `Grep`, `Glob` and every Bash reader read the run's scratch
+//! directory, its transcript directory and the review rules
+//! (`~/.claude/layers/<layer>/knowledge/review/`) only (see [`super::scope`]);
+//! every other tool is refused.
 //!
 //! A Bash command is allowed only when
 //!
 //! 1. it parses whole ([`crate::approvals::shell::parse`], which joins line
 //!    continuations as the shell does), with no here-doc and no unquoted `#`;
 //! 2. it holds no `$`, backtick, `<(` or `>(` anywhere (not even quoted);
-//! 3. no output redirection writes anything but `/dev/null`;
+//! 3. no output redirection writes anything but `/dev/null`, and every input
+//!    redirection reads a readable file;
 //! 4. **every** simple command (in every pipeline, list, group and subshell) is
 //!    on the table below, called by bare name, with only the flags its entry
-//!    lists (long flags match exactly, no abbreviations), and every path a
-//!    writing `git` command or a `cd` names is inside the run's scratch
-//!    directory.
+//!    lists (long flags match exactly, no abbreviations), every file or
+//!    directory it reads is a readable one, and every path a writing `git`
+//!    command, `git -C` or a `cd` names is inside the run's scratch directory.
+//!
+//! A relative path is judged from the scratch directory, where every Bash
+//! command starts (`CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR`), and from every
+//! directory a `cd` earlier in the same command could have moved to.
 //!
 //! The table follows the strictness of [`crate::approvals::inert`] and reuses
 //! its flag lists. It is best effort like every tokenizer rule; the operator's
 //! answer is still the gate for posting (the run itself cannot post: no write
 //! tools, the MCP fence, and this policy).
 
-use std::path::{Component, Path};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::Value;
@@ -35,13 +42,15 @@ use serde_json::Value;
 use crate::approvals::inert::{self, Flags};
 use crate::approvals::shell::{self, SimpleCommand};
 
+use super::scope::{self, Operand, Scope};
+
 /// The `by_window` the audit records for every verdict of this policy.
 pub const POLICY_WINDOW: &str = "perri-run-policy";
 
 /// Why the policy refused a request (a closed code, safe to log).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DenyWhy {
-    /// A tool other than Bash reached the broker.
+    /// A tool other than Bash, `Read`, `Grep` or `Glob` reached the broker.
     ToolNotAllowed,
     /// The command did not parse whole (or had a here-doc).
     Unparsed,
@@ -51,7 +60,8 @@ pub enum DenyWhy {
     Redirect,
     /// A command, subcommand, flag or path not on the table.
     CommandNotAllowed,
-    /// A read tool (`Read`, `Grep`, `Glob`) aimed outside what the run may read.
+    /// A read tool (`Read`, `Grep`, `Glob`) or a Bash reader aimed outside what
+    /// the run may read.
     PathNotAllowed,
 }
 
@@ -133,21 +143,30 @@ pub fn decide(tool_name: &str, input: &Value, scratch: &Path) -> RunVerdict {
     decide_for_home(tool_name, input, scratch, dirs_next::home_dir().as_deref())
 }
 
-/// [`decide`] with the home directory given (`~` in a read tool's path, and
-/// the review rules under it).
+/// Decide one Bash command line (this process's home directory).
+pub fn decide_bash(command: &str, scratch: &Path) -> RunVerdict {
+    decide("Bash", &serde_json::json!({ "command": command }), scratch)
+}
+
+/// [`decide`] with the home directory given (`~` in a path, and the review
+/// rules and transcripts under it).
 pub fn decide_for_home(
     tool_name: &str,
     input: &Value,
     scratch: &Path,
     home: Option<&Path>,
 ) -> RunVerdict {
+    let scope = Scope { scratch, home };
     match tool_name {
         "Bash" => match input.get("command").and_then(Value::as_str) {
-            Some(command) => decide_bash(command, scratch),
+            Some(command) => match bash_allowed(command, scope) {
+                Ok(()) => RunVerdict::Allow,
+                Err(why) => RunVerdict::Deny(why),
+            },
             None => RunVerdict::Deny(DenyWhy::Unparsed),
         },
         "Read" | "Grep" | "Glob" => {
-            if read_tool_allowed(tool_name, input, scratch, home) {
+            if read_tool_allowed(tool_name, input, scope) {
                 RunVerdict::Allow
             } else {
                 RunVerdict::Deny(DenyWhy::PathNotAllowed)
@@ -160,18 +179,16 @@ pub fn decide_for_home(
 // ── the read tools ────────────────────────────────────────────────────────────
 
 /// `Read` (`file_path`), `Grep` (`path`, its `glob` filter) and `Glob`
-/// (`pattern` under `path`) read only the run's scratch directory (relative
-/// paths are inside it: the session starts there) and the repositories'
-/// review rules, `~/.claude/layers/<layer>/knowledge/review/`. Nothing else
-/// under the home directory (credentials, keys, settings) and nothing
-/// outside it.
-fn read_tool_allowed(tool: &str, input: &Value, scratch: &Path, home: Option<&Path>) -> bool {
+/// (`pattern` under `path`) read only what the run may read ([`Scope`]).
+/// Nothing else under the home directory (credentials, keys, settings) and
+/// nothing outside it.
+fn read_tool_allowed(tool: &str, input: &Value, scope: Scope) -> bool {
     let field = |key: &str| input.get(key).and_then(Value::as_str);
     match tool {
-        "Read" => field("file_path").is_some_and(|p| readable(p, scratch, home)),
+        "Read" => field("file_path").is_some_and(|p| scope.tool_may_read(p)),
         "Grep" => {
-            field("path").is_none_or(|p| readable(p, scratch, home))
-                && field("glob").is_none_or(relative_pattern)
+            field("path").is_none_or(|p| scope.tool_may_read(p))
+                && field("glob").is_none_or(scope::relative_pattern)
         }
         "Glob" => {
             let Some(pattern) = field("pattern") else {
@@ -183,178 +200,181 @@ fn read_tool_allowed(tool: &str, input: &Value, scratch: &Path, home: Option<&Pa
                 // may be above it: `*/knowledge/review/<repo>.md` under
                 // `~/.claude/layers` lists review rules and nothing else).
                 Some(dir) => {
-                    untrimmed_free(dir)
-                        && relative_pattern(pattern)
-                        && readable(
-                            &format!("{}/{pattern}", dir.trim_end_matches('/')),
-                            scratch,
-                            home,
-                        )
+                    scope::untrimmed_free(dir)
+                        && scope::relative_pattern(pattern)
+                        && scope.tool_may_read(&format!("{}/{pattern}", dir.trim_end_matches('/')))
                 }
-                None => readable(pattern, scratch, home),
+                None => scope.tool_may_read(pattern),
             }
         }
         _ => false,
     }
 }
 
-/// A pattern or path that names nothing above where it is read: not
-/// absolute, not `~`, no `..`, nothing a glob could turn into `..`.
-fn relative_pattern(pattern: &str) -> bool {
-    untrimmed_free(pattern) && !pattern.starts_with(['/', '~']) && plain_path(Path::new(pattern))
+// ── Bash ──────────────────────────────────────────────────────────────────────
+
+/// Why a command is refused, or nothing.
+type Checked = Result<(), DenyWhy>;
+
+fn on_table(allowed: bool) -> Checked {
+    allowed.then_some(()).ok_or(DenyWhy::CommandNotAllowed)
 }
 
-/// No surrounding whitespace and no control or invisible format character:
-/// what is checked is what the CLI opens, whether or not it trims
-/// (` /etc/passwd` is relative here, absolute once trimmed; JavaScript's
-/// `trim` also strips U+FEFF, which Rust's does not).
-fn untrimmed_free(path: &str) -> bool {
-    path == path.trim() && !path.chars().any(hidden)
+fn in_scope(readable: bool) -> Checked {
+    readable.then_some(()).ok_or(DenyWhy::PathNotAllowed)
 }
 
-/// A control character or an invisible format character (byte order mark,
-/// zero-width space and joiners, direction marks, word joiner).
-fn hidden(c: char) -> bool {
-    c.is_control() || matches!(c, '\u{feff}' | '\u{200b}'..='\u{200f}' | '\u{2060}')
-}
+/// The most directories one command line's `cd`s may leave it in.
+const MAX_BASES: usize = 16;
 
-/// No `..`, no brace or bracket (`{a,..}` and `[.][.]` can become `..`), and
-/// no component made only of `.`, `?` and `*` (`.?` or `.*` can match `..`)
-/// other than `*` and `**`.
-fn plain_path(path: &Path) -> bool {
-    path.components().all(|c| match c {
-        Component::RootDir | Component::CurDir => true,
-        Component::Normal(name) => name.to_str().is_some_and(|n| {
-            // `.. ` is `..` to anything that trims.
-            n == n.trim()
-                && !n.chars().any(hidden)
-                && !n.contains(['{', '}', '[', ']'])
-                && (matches!(n, "*" | "**") || !n.chars().all(|ch| matches!(ch, '.' | '?' | '*')))
-        }),
-        Component::ParentDir | Component::Prefix(_) => false,
-    })
-}
-
-/// May a read tool read `path` (a file, a directory to search, a pattern)?
-fn readable(path: &str, scratch: &Path, home: Option<&Path>) -> bool {
-    if !untrimmed_free(path) {
-        return false;
-    }
-    let expanded = if path == "~" || path.starts_with("~/") {
-        match home {
-            Some(home) => home.join(path[1..].trim_start_matches('/')),
-            None => return false,
-        }
-    } else if path.is_empty() || path.starts_with('~') {
-        // `~user`, `~+`, `~-`: someone else's home or the shell's directories.
-        return false;
-    } else {
-        Path::new(path).to_path_buf()
-    };
-    if !plain_path(&expanded) {
-        return false;
-    }
-    if expanded.is_relative() {
-        return true;
-    }
-    (scratch.is_absolute() && expanded.starts_with(scratch))
-        || home.is_some_and(|home| in_review_rules(&expanded, home))
-}
-
-/// `<home>/.claude/layers/<layer>/knowledge/review` or below it.
-fn in_review_rules(path: &Path, home: &Path) -> bool {
-    let Ok(rest) = path.strip_prefix(home.join(".claude").join("layers")) else {
-        return false;
-    };
-    let mut parts = rest.components();
-    matches!(
-        (parts.next(), parts.next(), parts.next()),
-        (Some(Component::Normal(_)), Some(Component::Normal(k)), Some(Component::Normal(r)))
-            if k == "knowledge" && r == "review"
-    )
-}
-
-/// Decide one Bash command line.
-pub fn decide_bash(command: &str, scratch: &Path) -> RunVerdict {
+fn bash_allowed(command: &str, scope: Scope) -> Checked {
     // `$`, backticks and process substitution anywhere, quoted or not: the
     // tokenizer keeps them verbatim, and `$'…'` or `${…}` can build anything.
     if command.contains(['$', '`']) || command.contains("<(") || command.contains(">(") {
-        return RunVerdict::Deny(DenyWhy::Expansion);
+        return Err(DenyWhy::Expansion);
     }
     // The original text is parsed: the tokenizer joins line continuations the
     // way the shell does (outside single quotes only). Rewriting the text first
     // would not: `a \\<newline>b` is two commands to the shell.
     let parsed = shell::parse(command);
+    let bare = unquoted(command);
     // An unquoted `#` is a comment to the tokenizer in places the shell may not
     // agree (`2>&1#`): refused, so nothing it skips can run.
     if parsed.unparsed
-        || unquoted(command).contains('#')
+        || bare.contains('#')
         || parsed.expanding_heredoc
         || !parsed.heredocs.is_empty()
         || parsed.commands.is_empty()
     {
-        return RunVerdict::Deny(DenyWhy::Unparsed);
+        return Err(DenyWhy::Unparsed);
     }
-    if parsed
-        .commands
-        .iter()
-        .any(|c| c.file_writes.iter().any(|w| w.text != "/dev/null"))
+    // A redirection with no command still truncates its file.
+    if parsed.bare_redirect
+        || parsed
+            .commands
+            .iter()
+            .any(|c| c.file_writes.iter().any(|w| w.text != "/dev/null"))
     {
-        return RunVerdict::Deny(DenyWhy::Redirect);
+        return Err(DenyWhy::Redirect);
     }
     // Unquoted parentheses: a subshell to bash, a glob qualifier (which can
     // run a command) or `=( )` to zsh. A review needs none of them.
-    if !unquoted(command).contains(['(', ')'])
-        && parsed
-            .commands
-            .iter()
-            .all(|c| command_allowed(command, c, scratch))
-    {
-        RunVerdict::Allow
-    } else {
-        RunVerdict::Deny(DenyWhy::CommandNotAllowed)
+    on_table(!bare.contains(['(', ')']) && !has_numeric_glob(&bare))?;
+    // Every directory the shell could be in: a `cd` may fail, be skipped or run
+    // in a pipeline's subshell, so the ones before it stay possible.
+    let mut bases = vec![scope.scratch.to_path_buf()];
+    for cmd in &parsed.commands {
+        command_allowed(command, cmd, scope, &mut bases)?;
+    }
+    for file in &parsed.file_reads {
+        let file = operand(command, file)?;
+        in_scope(scope.operand_may_be_read(&file, &bases))?;
+    }
+    Ok(())
+}
+
+/// `<1-9>`, `<->`: a glob to zsh, two redirections to the tokenizer (`< 1-9 >`).
+fn has_numeric_glob(bare: &str) -> bool {
+    bare.split('<').skip(1).any(|rest| {
+        rest.split_once('>').is_some_and(|(range, _)| {
+            range.contains('-') && range.chars().all(|c| c.is_ascii_digit() || c == '-')
+        })
+    })
+}
+
+/// One command of the table, as its entry judges it.
+#[derive(Clone, Copy)]
+struct Call<'a> {
+    args: &'a [&'a str],
+    /// The same words, as paths.
+    operands: &'a [Operand<'a>],
+    scope: Scope<'a>,
+    /// Every directory it could be running in.
+    bases: &'a [PathBuf],
+}
+
+impl Call<'_> {
+    /// May the command read the file or directory argument `at` names?
+    fn may_read(&self, at: usize) -> bool {
+        self.scope
+            .operand_may_be_read(&self.operands[at], self.bases)
+    }
+
+    /// Without its first `n` arguments.
+    fn skip(self, n: usize) -> Self {
+        Call {
+            args: &self.args[n..],
+            operands: &self.operands[n..],
+            ..self
+        }
     }
 }
 
-fn command_allowed(raw: &str, cmd: &SimpleCommand, scratch: &Path) -> bool {
+/// `word` as the path the program would open. Refused when a brace, comment or
+/// glob character outside quotes can build a flag or a path the table never saw
+/// (`--pre=…` from a file name).
+fn operand<'a>(raw: &str, word: &'a shell::Word) -> Result<Operand<'a>, DenyWhy> {
+    on_table(!word.dynamic && !not_plain(raw, word))?;
+    let written = raw.get(word.span.clone()).unwrap_or_default();
+    Ok(Operand {
+        text: &word.text,
+        globbed: has_glob(raw, word),
+        home: written == "~" || written.starts_with("~/"),
+    })
+}
+
+fn command_allowed(
+    raw: &str,
+    cmd: &SimpleCommand,
+    scope: Scope,
+    bases: &mut Vec<PathBuf>,
+) -> Checked {
     // A `-c` / `eval` payload or a here-doc fed to a shell: never.
-    if cmd.depth > 0 || !cmd.herestrings.is_empty() {
-        return false;
-    }
+    on_table(cmd.depth == 0 && cmd.herestrings.is_empty())?;
     let mut words = cmd.words.as_slice();
     // `{ a; b; }`: the group's braces are not commands.
     if words.first().is_some_and(|w| w.text == "{") {
         words = &words[1..];
     }
     if words.len() == 1 && words[0].text == "}" {
-        return true;
+        return Ok(());
     }
-    let Some(first) = words.first() else {
-        return false;
+    let Some((first, rest)) = words.split_first() else {
+        return Err(DenyWhy::CommandNotAllowed);
     };
-    if first.dynamic || first.text.contains('/') || shell::is_assignment(&first.text) {
-        return false;
-    }
-    // A brace, comment or glob character outside quotes can build a flag or a
-    // path the table never saw (`--pre=…` from a file name).
-    let mut args: Vec<&str> = Vec::with_capacity(words.len());
-    let mut globbed: Vec<&str> = Vec::new();
-    for w in &words[1..] {
-        if w.dynamic || not_plain(raw, w) {
-            return false;
-        }
-        // A `}` here is an argument (the shell closes a group only in a
-        // command's position, the one-word case above), so it is kept.
-        if has_glob(raw, w) {
-            globbed.push(w.text.as_str());
-        }
-        args.push(w.text.as_str());
-    }
-    if not_plain(raw, first) || has_glob(raw, first) {
-        return false;
-    }
     let name = first.text.as_str();
-    globs_allowed(name, &args, &globbed) && program_allowed(name, &args, scratch)
+    on_table(!name.contains('/') && !shell::is_assignment(name))?;
+    on_table(!operand(raw, first)?.globbed)?;
+    // A `}` here is an argument (the shell closes a group only in a command's
+    // position, the one-word case above), so it is kept.
+    let operands = rest
+        .iter()
+        .map(|w| operand(raw, w))
+        .collect::<Result<Vec<_>, _>>()?;
+    let args: Vec<&str> = operands.iter().map(|o| o.text).collect();
+    on_table(globs_allowed(name, &operands))?;
+    if name == "cd" {
+        on_table(cd_allowed(&args, scope, bases))?;
+        let moved = moved_to(bases, args[0]);
+        bases.extend(moved);
+        bases.sort();
+        bases.dedup();
+        return on_table(bases.len() <= MAX_BASES);
+    }
+    program_allowed(
+        name,
+        Call {
+            args: &args,
+            operands: &operands,
+            scope,
+            bases: bases.as_slice(),
+        },
+    )
+}
+
+/// Where `cd <dir>` (or `git -C <dir>`) leads from each of `bases`.
+fn moved_to(bases: &[PathBuf], dir: &str) -> Vec<PathBuf> {
+    bases.iter().map(|base| base.join(dir)).collect()
 }
 
 /// A word with an unquoted `*`, `?` or `[`: the shell may turn it into any
@@ -370,15 +390,15 @@ fn has_glob(raw: &str, word: &shell::Word) -> bool {
 /// start with `-`). Elsewhere only a `?` in a `gh api` endpoint
 /// (`contents/a.php?ref=<sha>`), which can only expand to names under that
 /// same path.
-fn globs_allowed(name: &str, args: &[&str], globbed: &[&str]) -> bool {
-    if globbed.is_empty() || matches!(name, "ls" | "cat" | "rg" | "grep" | "wc" | "head" | "tail") {
+fn globs_allowed(name: &str, operands: &[Operand]) -> bool {
+    if matches!(name, "ls" | "cat" | "rg" | "grep" | "wc" | "head" | "tail") {
         return true;
     }
-    name == "gh"
-        && args.first() == Some(&"api")
-        && globbed
-            .iter()
-            .all(|w| !w.starts_with('-') && !w.contains(['*', '[']))
+    let api = name == "gh" && operands.first().is_some_and(|o| o.text == "api");
+    operands
+        .iter()
+        .filter(|o| o.globbed)
+        .all(|o| api && !o.text.starts_with('-') && !o.text.contains(['*', '[']))
 }
 
 /// A word with an unquoted brace (brace expansion can build a flag), or one
@@ -403,8 +423,8 @@ fn not_plain(raw: &str, word: &shell::Word) -> bool {
     // (`review/".."/*` is `review/../*` to it).
     let safe_start = (written.starts_with("~/")
         && !written.contains(['\'', '"', '\\'])
-        && plain_path(Path::new(&bare))
-        && in_review_rules(Path::new(&bare), Path::new("~")))
+        && scope::plain_path(Path::new(&bare))
+        && scope::review_rules_of(Path::new(&bare), Path::new("~")).is_some())
         || written
             .chars()
             .next()
@@ -431,38 +451,202 @@ fn unquoted(word: &str) -> String {
     out
 }
 
-fn program_allowed(name: &str, args: &[&str], scratch: &Path) -> bool {
+fn program_allowed(name: &str, call: Call) -> Checked {
+    let args = call.args;
     match name {
-        "gh" => gh_allowed(args),
-        "git" => git_allowed(args, scratch),
-        "jq" => inert::flags_allowed(args, &JQ),
-        "rg" => inert::flags_allowed(args, &inert::RG),
-        "grep" => inert::flags_allowed(args, &inert::GREP),
-        "cat" => inert::flags_allowed(args, &CAT),
-        "head" | "tail" => inert::flags_allowed(args, &HEAD_TAIL),
-        "wc" => inert::flags_allowed(args, &WC),
-        "sort" => inert::flags_allowed(args, &inert::SORT),
+        "gh" => on_table(gh_allowed(args)),
+        "git" => git_allowed(call),
+        "jq" => {
+            on_table(!args.iter().any(|a| loads_jq_module(a)))?;
+            reads(call, &JQ, &[], Some(&[]))
+        }
+        // Never following symlinks (`-L`).
+        "rg" => {
+            on_table(!uses(args, &inert::RG, &["L", "follow"]))?;
+            reads(call, &inert::RG, RG_TEXT, Some(&["e", "regexp", "files"]))
+        }
+        // The same (`-R`), and `--context` only with its value attached: BSD
+        // grep reads a separate word as the pattern, GNU grep as the value.
+        "grep" => {
+            on_table(!uses(args, &inert::GREP, &["R", "dereference-recursive"]))?;
+            on_table(!args.contains(&"--context"))?;
+            reads(call, &inert::GREP, GREP_TEXT, Some(&["e", "regexp"]))
+        }
+        "cat" => reads(call, &CAT, &[], None),
+        "head" | "tail" => reads(call, &HEAD_TAIL, &[], None),
+        "wc" => reads(call, &WC, &[], None),
+        "sort" => reads(call, &inert::SORT, &["t", "k"], None),
         // `uniq in out` writes `out`.
-        "uniq" => inert::flags_allowed(args, &inert::UNIQ) && positionals(args, &inert::UNIQ) <= 1,
-        "cut" => inert::flags_allowed(args, &CUT),
-        "tr" => inert::flags_allowed(args, &TR),
-        "ls" => inert::flags_allowed(args, &inert::LS),
-        "diff" => inert::flags_allowed(args, &DIFF),
+        "uniq" => {
+            on_table(!flag_after_operand(args, &inert::UNIQ))?;
+            on_table(positionals(args, &inert::UNIQ).len() <= 1)?;
+            reads(call, &inert::UNIQ, &[], None)
+        }
+        "cut" => reads(call, &CUT, &["d", "delimiter", "output-delimiter"], None),
+        "tr" => on_table(inert::flags_allowed(args, &TR)),
+        "ls" => {
+            on_table(!uses(args, &inert::LS, &["L"]))?;
+            reads(call, &inert::LS, &[], None)
+        }
+        // Two directories are compared entry by entry, through symlinks.
+        "diff" => {
+            reads(call, &DIFF, &[], None)?;
+            in_scope(
+                call.operands
+                    .iter()
+                    .all(|o| call.scope.entries_may_be_read(o, call.bases)),
+            )
+        }
         // `date -s` sets the clock.
-        "date" => inert::flags_allowed(args, &DATE),
-        "echo" | "true" | "test" | "basename" | "dirname" => true,
+        "date" => on_table(inert::flags_allowed(args, &DATE)),
+        "echo" | "true" | "basename" | "dirname" => Ok(()),
+        // It tells whether a file exists.
+        "test" => in_scope((0..args.len()).all(|at| {
+            args[at].starts_with('-') || matches!(args[at], "=" | "==") || call.may_read(at)
+        })),
         // `printf -v` assigns a variable: no options.
-        "printf" => args.first().is_none_or(|t| !t.starts_with('-')),
-        "cd" => cd_allowed(args, scratch),
-        "sed" => sed_allowed(args),
-        "find" => find_allowed(args),
-        _ => false,
+        "printf" => on_table(args.first().is_none_or(|t| !t.starts_with('-'))),
+        "sed" => sed_allowed(call),
+        "find" => find_allowed(call),
+        _ => Err(DenyWhy::CommandNotAllowed),
     }
 }
 
-/// Words that are not flags (or flag values) under `spec`.
-fn positionals(args: &[&str], spec: &Flags) -> usize {
-    values_removed(args, spec).len()
+// ── what a reader reads ───────────────────────────────────────────────────────
+
+/// Flags of `rg` whose separate value is text, not a file.
+const RG_TEXT: &[&str] = &["e", "regexp", "g", "glob", "r", "replace"];
+/// The same for `grep`.
+const GREP_TEXT: &[&str] = &["e", "regexp", "include", "exclude", "exclude-dir"];
+
+/// One piece of a command line, as [`inert::flags_allowed`] reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Piece<'a> {
+    /// A flag, without its dashes and value.
+    Flag(&'a str),
+    /// The separate word that is the value of a flag: the flag, and which argument.
+    Value(&'a str, usize),
+    /// Any other word: which argument.
+    Word(usize),
+}
+
+fn pieces<'a>(args: &[&'a str], spec: &Flags) -> Vec<Piece<'a>> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut i = 0;
+    while i < args.len() {
+        let (at, arg) = (i, args[i]);
+        i += 1;
+        if arg == "--" {
+            out.extend((i..args.len()).map(Piece::Word));
+            break;
+        }
+        // The flag the next word is the value of.
+        let mut takes_next = None;
+        if let Some(long) = arg.strip_prefix("--") {
+            let name = long.split_once('=').map_or(long, |(name, _)| name);
+            out.push(Piece::Flag(name));
+            if name == long && spec.long_value.contains(&name) {
+                takes_next = Some(name);
+            }
+        } else if let Some(cluster) = arg.strip_prefix('-').filter(|c| !c.is_empty()) {
+            for (start, c) in cluster.char_indices() {
+                let end = start + c.len_utf8();
+                out.push(Piece::Flag(&cluster[start..end]));
+                if spec.short_value.contains(c) {
+                    if end == cluster.len() {
+                        takes_next = Some(&cluster[start..]);
+                    }
+                    break;
+                }
+            }
+        } else {
+            out.push(Piece::Word(at));
+        }
+        if let Some(flag) = takes_next {
+            // `jq --arg <name> <value>`.
+            let words = if matches!(flag, "arg" | "argjson") {
+                2
+            } else {
+                1
+            };
+            let end = (i + words).min(args.len());
+            out.extend((i..end).map(|at| Piece::Value(flag, at)));
+            i = end;
+        }
+    }
+    out
+}
+
+/// Is any of `flags` given?
+fn uses(args: &[&str], spec: &Flags, flags: &[&str]) -> bool {
+    pieces(args, spec)
+        .iter()
+        .any(|p| matches!(p, Piece::Flag(f) if flags.contains(f)))
+}
+
+/// Only the flags of `spec`, and every word that could be a file is readable.
+///
+/// Every word that is not a flag counts, the separate value of a flag too
+/// (implementations differ on which flags take one), except the value of a
+/// `text` flag and, when the program takes a pattern first (`pattern`: the
+/// flags that give it another way), that pattern. A word the shell expands is
+/// always a file, and so is every word after it: the shell may have made it
+/// several words, or none. BSD `cut` and `uniq` read no flag after the first
+/// operand, so from there on the value of a flag is a file as well.
+fn reads(call: Call, spec: &Flags, text: &[&str], pattern: Option<&[&str]>) -> Checked {
+    on_table(inert::flags_allowed(call.args, spec))?;
+    let text = |flag: &str| text.contains(&flag) || matches!(flag, "arg" | "argjson");
+    // `flags_allowed` gives `jq --arg` one value, so it may take the second for a
+    // `--` and stop there: the walk the paths are judged by is held to `spec` too.
+    let known = |flag: &str| {
+        spec.long.contains(&flag)
+            || spec.long_value.contains(&flag)
+            || (flag.chars().count() == 1
+                && (spec.short.contains(flag)
+                    || spec.short_value.contains(flag)
+                    || (spec.digits && flag.chars().all(|c| c.is_ascii_digit()))))
+    };
+    on_table(
+        pieces(call.args, spec)
+            .iter()
+            .all(|p| !matches!(p, Piece::Flag(f) if !known(f))),
+    )?;
+    let mut pattern_due = pattern.is_some_and(|flags| !uses(call.args, spec, flags));
+    let (mut expanded, mut operand_seen) = (false, false);
+    in_scope(pieces(call.args, spec).into_iter().all(|piece| {
+        let (at, is_text) = match piece {
+            Piece::Flag(_) => return true,
+            Piece::Value(flag, at) => (at, text(flag) && !operand_seen),
+            Piece::Word(at) => {
+                operand_seen = true;
+                (at, std::mem::take(&mut pattern_due))
+            }
+        };
+        expanded |= call.operands[at].globbed;
+        (is_text && !expanded) || call.may_read(at)
+    }))
+}
+
+/// Is a flag given after the first word that is not one? BSD `uniq` and `sed`
+/// read it as a file.
+fn flag_after_operand(args: &[&str], spec: &Flags) -> bool {
+    pieces(args, spec)
+        .iter()
+        .skip_while(|p| !matches!(p, Piece::Word(_)))
+        .any(|p| !matches!(p, Piece::Word(_)))
+}
+
+/// A jq program with an `include` or `import` directive: it reads a module from
+/// any directory (`include "m" {search: "/dir"}`). `.include` and `"include"` are
+/// a key.
+fn loads_jq_module(program: &str) -> bool {
+    ["include", "import"].iter().any(|word| {
+        program.match_indices(word).any(|(at, _)| {
+            let name = |c: char| c.is_ascii_alphanumeric() || c == '_';
+            !program[..at].ends_with(|c| name(c) || matches!(c, '.' | '"'))
+                && !program[at + word.len()..].starts_with(name)
+        })
+    })
 }
 
 // ── gh ────────────────────────────────────────────────────────────────────────
@@ -555,7 +739,7 @@ fn gh_allowed(args: &[&str]) -> bool {
         ("run", "list") => read(&GH_RUN_LIST),
         ("repo", "view") => {
             read(&GH_REPO_VIEW)
-                && values_removed(rest, &GH_REPO_VIEW)
+                && positionals(rest, &GH_REPO_VIEW)
                     .iter()
                     .all(|r| gh_repo_ok(r))
         }
@@ -570,7 +754,7 @@ fn gh_allowed(args: &[&str]) -> bool {
 /// another host: `--repo evil.example/o/r` would send the request (and
 /// whatever the model put in it) to another host.
 fn gh_targets_github(rest: &[&str], spec: &Flags) -> bool {
-    // The same walk as `values_removed`: a value is consumed with its flag,
+    // The same walk as `positionals`: a value is consumed with its flag,
     // so a `--` that is a value (`--search --`) does not end the flags.
     let mut i = 0;
     while i < rest.len() {
@@ -610,7 +794,7 @@ fn gh_targets_github(rest: &[&str], spec: &Flags) -> bool {
             return false;
         }
     }
-    values_removed(rest, spec)
+    positionals(rest, spec)
         .iter()
         .all(|p| !p.contains("://") || p.starts_with("https://github.com/"))
 }
@@ -732,8 +916,9 @@ const GIT_LS_FILES: Flags = Flags {
 };
 
 const GIT_BLAME: Flags = Flags {
-    short: "wsetlfnc",
-    short_value: "LMC",
+    // `-M` and `-C` take a value only attached.
+    short: "wsetlfncMC",
+    short_value: "L",
     long: &[
         "porcelain",
         "line-porcelain",
@@ -835,199 +1020,221 @@ const GIT_WORKTREE_LIST: Flags = Flags {
 };
 
 /// `git [-C <dir>] [--no-pager] <read subcommand> …`, or a fetch, clone or
-/// worktree whose paths and `-C` directory are all inside `scratch`. Never
-/// `-c`, `--git-dir`, `--work-tree`, `--exec-path` or any other global option:
-/// they make a config, a pager or an alias the program that runs.
-fn git_allowed(args: &[&str], scratch: &Path) -> bool {
-    let mut dirs: Vec<&str> = Vec::new();
+/// worktree whose paths are all inside the scratch directory. So is every `-C`
+/// directory, for a read too: git opens the whole repository around it, and the
+/// review rules are in one that holds more. Never `-c`, `--git-dir`,
+/// `--work-tree`, `--exec-path` or any other global option: they make a config, a
+/// pager or an alias the program that runs.
+fn git_allowed(call: Call) -> Checked {
+    let args = call.args;
+    let mut bases = call.bases.to_vec();
+    let mut dirs_inside = true;
     let mut i = 0;
     loop {
         match args.get(i) {
             Some(&"--no-pager") | Some(&"-P") | Some(&"--no-optional-locks") => i += 1,
             Some(&"-C") => {
                 let Some(dir) = args.get(i + 1) else {
-                    return false;
+                    return Err(DenyWhy::CommandNotAllowed);
                 };
-                dirs.push(dir);
+                dirs_inside &= call.scope.inside_scratch(dir, &bases);
+                bases = moved_to(&bases, dir);
                 i += 2;
             }
             _ => break,
         }
     }
-    let Some(sub) = args.get(i) else { return false };
-    let rest = &args[i + 1..];
-    let writes = matches!(*sub, "fetch" | "clone" | "worktree");
-    if writes && !dirs.iter().all(|d| inside(d, scratch)) {
-        return false;
+    let Some(sub) = args.get(i) else {
+        return Err(DenyWhy::CommandNotAllowed);
+    };
+    let call = Call {
+        bases: &bases,
+        ..call.skip(i + 1)
+    };
+    let rest = call.args;
+    // git decides for itself which flags take a separate word (`-U` does not, and
+    // `--diff-filter` takes even a `--`), so a value or an operand that looks like
+    // a flag could be one (`git log -U --output=<file>`): none may.
+    let flags = |spec: &Flags| {
+        on_table(
+            inert::flags_allowed(rest, spec)
+                && pieces(rest, spec).iter().all(|p| match p {
+                    Piece::Flag(_) => true,
+                    Piece::Value(_, at) | Piece::Word(at) => !rest[*at].starts_with('-'),
+                }),
+        )
+    };
+    if matches!(*sub, "fetch" | "clone" | "worktree") {
+        on_table(dirs_inside)?;
+    } else {
+        in_scope(dirs_inside)?;
     }
     match *sub {
-        "log" | "show" | "diff" => inert::flags_allowed(rest, &inert::GIT_HISTORY),
-        "grep" => inert::flags_allowed(rest, &inert::GIT_GREP),
-        "status" => inert::flags_allowed(rest, &GIT_STATUS),
-        "rev-parse" => inert::flags_allowed(rest, &GIT_REV_PARSE),
-        "ls-files" => inert::flags_allowed(rest, &GIT_LS_FILES),
-        "blame" => inert::flags_allowed(rest, &GIT_BLAME),
-        "cat-file" => inert::flags_allowed(rest, &GIT_CAT_FILE),
-        "merge-base" => inert::flags_allowed(rest, &GIT_MERGE_BASE),
+        // These two read plain files when there is no repository, or when a path
+        // is outside it. The others read the repository only.
+        "diff" => {
+            flags(&inert::GIT_HISTORY)?;
+            reads(call, &inert::GIT_HISTORY, &["S", "G"], None)
+        }
+        "grep" => {
+            flags(&inert::GIT_GREP)?;
+            reads(call, &inert::GIT_GREP, &["e"], Some(&["e"]))
+        }
+        "log" | "show" => flags(&inert::GIT_HISTORY),
+        "status" => flags(&GIT_STATUS),
+        "rev-parse" => flags(&GIT_REV_PARSE),
+        "ls-files" => flags(&GIT_LS_FILES),
+        "blame" => flags(&GIT_BLAME),
+        "cat-file" => flags(&GIT_CAT_FILE),
+        "merge-base" => flags(&GIT_MERGE_BASE),
         // Only the listing form: `-d`, `-m`, `-c` and a bare name change branches.
         "branch" => {
-            rest.iter().any(|a| *a == "--list" || *a == "-l")
-                && inert::flags_allowed(rest, &GIT_BRANCH_LIST)
+            on_table(rest.iter().any(|a| *a == "--list" || *a == "-l"))?;
+            flags(&GIT_BRANCH_LIST)
         }
-        "fetch" => inert::flags_allowed(rest, &GIT_FETCH) && fetch_remote_allowed(rest),
-        "clone" => inert::flags_allowed(rest, &GIT_CLONE) && clone_allowed(rest, scratch),
-        "worktree" => worktree_allowed(rest, scratch),
-        _ => false,
+        "fetch" => {
+            flags(&GIT_FETCH)?;
+            on_table(fetch_remote_allowed(call))
+        }
+        "clone" => {
+            flags(&GIT_CLONE)?;
+            on_table(clone_allowed(call))
+        }
+        "worktree" => on_table(worktree_allowed(call)),
+        _ => Err(DenyWhy::CommandNotAllowed),
     }
 }
 
-/// A repository named by URL is GitHub over HTTPS: no other host (a URL can
-/// carry data out), no transport helper (`ext::`), no `ssh://` or scp-style
-/// `host:path`. A local path (no `:`) is a repository on this Mac.
-fn source_allowed(source: &str) -> bool {
-    source.starts_with("https://github.com/") || !(source.contains(':') || source.contains('@'))
+/// A repository on GitHub over HTTPS: no other host (a URL can carry data out),
+/// no transport helper (`ext::`), no `ssh://` or scp-style `host:path`, and no
+/// local path (`file://` or not): it would copy a repository the run may not
+/// read into the directory it may.
+fn on_github(source: &str) -> bool {
+    source.starts_with("https://github.com/")
 }
 
 /// `git fetch [flags] [<remote> [<refspec>…]]`: the remote is a plain remote
-/// name (`origin`), a GitHub HTTPS URL or a local path; refspecs
-/// (`pull/1/head:pr1`) follow it.
-fn fetch_remote_allowed(rest: &[&str]) -> bool {
-    match values_removed(rest, &GIT_FETCH).first() {
+/// name (`origin`) or a GitHub HTTPS URL; refspecs (`pull/1/head:pr1`) follow it.
+fn fetch_remote_allowed(call: Call) -> bool {
+    match positionals(call.args, &GIT_FETCH).first() {
         None => true,
-        Some(remote) => source_allowed(remote),
+        // git takes a name that is no remote for a path, so it is judged as one too.
+        Some(remote) => {
+            on_github(remote)
+                || (remote.starts_with(|c: char| c.is_ascii_alphanumeric())
+                    && remote
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                    && call.scope.inside_scratch(remote, call.bases))
+        }
     }
 }
 
-/// `git clone [flags] <source> [<dir>]`: the source passes [`source_allowed`]
-/// and the directory (when given) is inside scratch.
-fn clone_allowed(rest: &[&str], scratch: &Path) -> bool {
-    match values_removed(rest, &GIT_CLONE).as_slice() {
-        [source] => source_allowed(source),
-        [source, dir] => source_allowed(source) && inside(dir, scratch),
-        _ => false,
-    }
+/// `git clone [flags] <GitHub URL> [<dir>]`: the directory (when none is given,
+/// the one git names after the repository) is inside the scratch directory.
+fn clone_allowed(call: Call) -> bool {
+    let (source, dir) = match positionals(call.args, &GIT_CLONE).as_slice() {
+        [source] => {
+            let name = source.trim_end_matches('/').rsplit('/').next();
+            let name = name.unwrap_or_default();
+            (*source, name.strip_suffix(".git").unwrap_or(name))
+        }
+        [source, dir] => (*source, *dir),
+        _ => return false,
+    };
+    on_github(source) && call.scope.inside_scratch(dir, call.bases)
 }
 
-fn worktree_allowed(rest: &[&str], scratch: &Path) -> bool {
-    let Some((verb, args)) = rest.split_first() else {
+fn worktree_allowed(call: Call) -> bool {
+    let Some((verb, args)) = call.args.split_first() else {
         return false;
     };
+    let inside = |path: &str| call.scope.inside_scratch(path, call.bases);
     match *verb {
         "list" => {
             inert::flags_allowed(args, &GIT_WORKTREE_LIST)
-                && positionals(args, &GIT_WORKTREE_LIST) == 0
+                && positionals(args, &GIT_WORKTREE_LIST).is_empty()
         }
         "add" => {
-            if !inert::flags_allowed(args, &GIT_WORKTREE_ADD) {
-                return false;
-            }
-            let words = values_removed(args, &GIT_WORKTREE_ADD);
-            match words.as_slice() {
-                [path] | [path, _] => inside(path, scratch),
-                _ => false,
-            }
+            inert::flags_allowed(args, &GIT_WORKTREE_ADD)
+                && matches!(
+                    positionals(args, &GIT_WORKTREE_ADD).as_slice(),
+                    [path] | [path, _] if inside(path)
+                )
         }
         "remove" => {
-            if !inert::flags_allowed(args, &GIT_WORKTREE_REMOVE) {
-                return false;
-            }
-            let words = values_removed(args, &GIT_WORKTREE_REMOVE);
-            matches!(words.as_slice(), [path] if inside(path, scratch))
+            inert::flags_allowed(args, &GIT_WORKTREE_REMOVE)
+                && matches!(
+                    positionals(args, &GIT_WORKTREE_REMOVE).as_slice(),
+                    [path] if inside(path)
+                )
         }
         _ => false,
     }
 }
 
-/// The non-flag words of `args` under `spec` (flag values dropped), as
+/// The words of `args` that are neither flags nor flag values under `spec`, as
 /// [`inert::flags_allowed`] reads them.
-fn values_removed<'a>(args: &[&'a str], spec: &Flags) -> Vec<&'a str> {
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < args.len() {
-        let a = args[i];
-        i += 1;
-        if a == "--" {
-            out.extend_from_slice(&args[i..]);
-            break;
-        }
-        if let Some(long) = a.strip_prefix("--") {
-            if !long.contains('=') && spec.long_value.contains(&long) {
-                i += 1;
-            }
-        } else if let Some(cluster) = a.strip_prefix('-').filter(|c| !c.is_empty()) {
-            for (at, c) in cluster.char_indices() {
-                if spec.short_value.contains(c) {
-                    if at + c.len_utf8() == cluster.len() {
-                        i += 1;
-                    }
-                    break;
-                }
-            }
-        } else {
-            out.push(a);
-        }
-    }
-    out
-}
-
-/// Is `path` inside `scratch`? Relative paths count when they never climb
-/// (`..`): the session's working directory is the scratch directory, and `cd`
-/// never leaves it. A `~` path never counts.
-fn inside(path: &str, scratch: &Path) -> bool {
-    // `~` is a home directory, `-` a flag, `+N` / `-N` a zsh directory-stack
-    // entry and `=cmd` a zsh path expansion. A glob character could expand to
-    // `..` (`./.[.]`), so none is allowed anywhere (quoted or not).
-    if path.is_empty()
-        || path.starts_with(['~', '-', '+', '='])
-        || path.contains(['*', '?', '[', ']'])
-    {
-        return false;
-    }
-    let p = Path::new(path);
-    if p.components().any(|c| matches!(c, Component::ParentDir)) {
-        return false;
-    }
-    if p.is_absolute() {
-        return scratch.is_absolute() && p.starts_with(scratch);
-    }
-    true
+fn positionals<'a>(args: &[&'a str], spec: &Flags) -> Vec<&'a str> {
+    pieces(args, spec)
+        .into_iter()
+        .filter_map(|p| match p {
+            Piece::Word(at) => Some(args[at]),
+            _ => None,
+        })
+        .collect()
 }
 
 /// `cd <dir>` only into the scratch directory: an absolute path inside it or a
 /// `./` path. A bare relative name may be resolved through `CDPATH`, a zsh
 /// named directory or `cdable_vars` to somewhere else entirely; options
 /// (`-P`, `--`), `-`, `~` and a bare `cd` are refused.
-fn cd_allowed(args: &[&str], scratch: &Path) -> bool {
-    matches!(args, [dir] if inside(dir, scratch)
+fn cd_allowed(args: &[&str], scope: Scope, bases: &[PathBuf]) -> bool {
+    matches!(args, [dir] if scope.inside_scratch(dir, bases)
         && (Path::new(dir).is_absolute() || *dir == "." || dir.starts_with("./")))
 }
 
-/// `sed -n '<addr>p' [files]` (or `-e`): it prints lines and nothing else (no
-/// `w`, no `e`, no `-i`).
-fn sed_allowed(args: &[&str]) -> bool {
+/// `sed -n '<addr>p' [files]` (or `-e`): it prints lines of readable files and
+/// nothing else (no `w`, no `e`, no `-i`).
+fn sed_allowed(call: Call) -> Checked {
+    let args = call.args;
     let mut quiet = false;
     let mut script: Option<&str> = None;
+    let mut words: Vec<usize> = Vec::new();
     let mut i = 0;
     while i < args.len() {
-        let a = args[i];
+        let (at, a) = (i, args[i]);
         i += 1;
         match a {
+            // BSD sed reads a flag after the first word as a file.
+            _ if a.starts_with('-') && !words.is_empty() => return Err(DenyWhy::CommandNotAllowed),
             "-n" | "--quiet" | "--silent" => quiet = true,
             "-E" | "-r" => {}
             "-e" => {
-                let Some(s) = args.get(i) else { return false };
+                let Some(s) = args.get(i) else {
+                    return Err(DenyWhy::CommandNotAllowed);
+                };
                 i += 1;
-                if script.replace(s).is_some() {
-                    return false;
-                }
+                on_table(script.replace(s).is_none())?;
             }
             "-nE" | "-En" | "-nr" | "-rn" => quiet = true,
-            _ if a.starts_with('-') => return false,
-            _ if script.is_none() => script = Some(a),
-            _ => {} // a file
+            _ if a.starts_with('-') => return Err(DenyWhy::CommandNotAllowed),
+            _ => words.push(at),
         }
     }
-    quiet && script.is_some_and(print_only_script)
+    // Without `-e` the first word is the script, wherever an `-e` would be.
+    let files = match script {
+        Some(_) => words.as_slice(),
+        None => {
+            let Some((first, files)) = words.split_first() else {
+                return Err(DenyWhy::CommandNotAllowed);
+            };
+            script = Some(args[*first]);
+            files
+        }
+    };
+    on_table(quiet && script.is_some_and(print_only_script))?;
+    in_scope(files.iter().all(|at| call.may_read(*at)))
 }
 
 /// `10p`, `10,20p`, `/re/p`, `/a/,/b/p`.
@@ -1048,14 +1255,83 @@ fn print_only_script(s: &str) -> bool {
     }
 }
 
-/// `find` without the actions that run, delete or write.
-fn find_allowed(args: &[&str]) -> bool {
-    const NEVER: &[&str] = &[
-        "-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf", "-fls",
+/// `find` with the tests and actions below only: none that runs, deletes or
+/// writes, none that follows symlinks (`-L`, `-follow`) or reads a list of files.
+/// Every other word is a directory to search or a file to compare with.
+fn find_allowed(call: Call) -> Checked {
+    /// Take no value.
+    const BARE: &[&str] = &[
+        "-H",
+        "-P",
+        "-E",
+        "-x",
+        "-s",
+        "-d",
+        "-X",
+        "-a",
+        "-and",
+        "-o",
+        "-or",
+        "-not",
+        "-true",
+        "-false",
+        "-print",
+        "-print0",
+        "-prune",
+        "-quit",
+        "-ls",
+        "-empty",
+        "-depth",
+        "-xdev",
+        "-mount",
+        "-daystart",
+        "-readable",
+        "-writable",
+        "-executable",
     ];
-    !args
-        .iter()
-        .any(|a| NEVER.contains(a) || a.starts_with("-fprint"))
+    /// The next word is a value, never a file.
+    const VALUE: &[&str] = &[
+        "-name",
+        "-iname",
+        "-path",
+        "-ipath",
+        "-wholename",
+        "-iwholename",
+        "-regex",
+        "-iregex",
+        "-regextype",
+        "-type",
+        "-maxdepth",
+        "-mindepth",
+        "-size",
+        "-perm",
+        "-user",
+        "-group",
+        "-links",
+        "-inum",
+        "-mtime",
+        "-mmin",
+        "-ctime",
+        "-cmin",
+        "-atime",
+        "-amin",
+        "-newermt",
+        "-printf",
+    ];
+    /// The next word is a file, judged like any other word.
+    const FILE: &[&str] = &["-newer", "-anewer", "-cnewer", "-samefile"];
+    let mut at = 0;
+    while let Some(arg) = call.args.get(at) {
+        if VALUE.contains(arg) {
+            at += 1;
+        } else if arg.starts_with('-') {
+            on_table(BARE.contains(arg) || FILE.contains(arg))?;
+        } else {
+            in_scope(call.may_read(at))?;
+        }
+        at += 1;
+    }
+    Ok(())
 }
 
 // ── the text tools ────────────────────────────────────────────────────────────
@@ -1126,13 +1402,14 @@ const TR: Flags = Flags {
     digits: false,
 };
 
+/// Not `-r` / `--recursive`: it follows the symlinks it meets.
 const DIFF: Flags = Flags {
-    short: "uqwbBirNaty",
+    short: "uqwbBiNaty",
     short_value: "UC",
     long: &[
         "unified",
         "brief",
-        "recursive",
+        "context",
         "ignore-all-space",
         "ignore-space-change",
         "ignore-blank-lines",
@@ -1141,15 +1418,16 @@ const DIFF: Flags = Flags {
         "side-by-side",
         "color",
     ],
-    long_value: &["context", "label", "exclude"],
+    // `--context[=N]`: a separate word is a file to compare.
+    long_value: &["label", "exclude"],
     digits: false,
 };
 
-/// Not `-s` / `--set`.
+/// Not `-s` / `--set`, nor `-r` / `--reference` (a file's times).
 const DATE: Flags = Flags {
     short: "uRI",
-    short_value: "r",
+    short_value: "",
     long: &["utc", "rfc-2822", "iso-8601"],
-    long_value: &["date", "reference", "rfc-3339"],
+    long_value: &["date", "rfc-3339"],
     digits: false,
 };

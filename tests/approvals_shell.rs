@@ -274,6 +274,24 @@ fn redirection_operators_and_their_targets_are_dropped_from_the_words() {
 }
 
 #[test]
+fn the_files_redirections_read_are_kept_and_a_redirection_with_no_command_is_flagged() {
+    let reads = |input: &str| -> Vec<String> {
+        parse(input)
+            .file_reads
+            .into_iter()
+            .map(|w| w.text)
+            .collect()
+    };
+    assert_eq!(reads("cat <'in 1' 0< b 2>&1 > out <&3"), ["in 1", "b"]);
+    assert_eq!(reads("true; { cat; } < a"), ["a"]);
+    assert!(reads("cat a > b <<< c").is_empty());
+    assert!(!parse("cat < a > b").bare_redirect);
+    assert!(parse("true; > b").bare_redirect);
+    let bare = parse("true; < a");
+    assert!(bare.bare_redirect && bare.file_reads.len() == 1);
+}
+
+#[test]
 fn a_here_string_is_a_redirection_not_a_here_doc() {
     let input = "cat <<< foo";
     let p = parse(input);

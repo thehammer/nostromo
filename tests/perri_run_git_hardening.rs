@@ -245,3 +245,146 @@ fn control_without_the_run_settings_a_repository_s_fsmonitor_runs_on_git_status(
         describe(&out)
     );
 }
+
+// ── a committed symlink is checked out as a plain file ────────────────────────
+
+/// A repository at `<root>/src` with a committed `link` that points at a file
+/// outside it. Returns the (canonical) root and the link's target.
+fn repo_with_an_escaping_symlink(root: &Path) -> (PathBuf, PathBuf) {
+    let root = root.canonicalize().unwrap();
+    let secret = root.join("outside-secret");
+    std::fs::write(&secret, "SECRET\n").unwrap();
+    git_ok(&root, &["init", "src"]);
+    let src = root.join("src");
+    std::os::unix::fs::symlink(&secret, src.join("link")).unwrap();
+    git_ok(&src, &["add", "link"]);
+    git_ok(&src, &["commit", "-q", "-m", "one"]);
+    (root, secret)
+}
+
+/// Clone `<root>/src` to `<root>/copy` and return the checked-out link's path.
+fn clone_copy(root: &Path, run_env: bool) -> PathBuf {
+    let src = root.join("src");
+    let out = git_command(
+        root,
+        &["clone", "-q", src.to_str().unwrap(), "copy"],
+        run_env,
+    )
+    .output()
+    .expect("git must be installed");
+    assert!(out.status.success(), "the clone: {}", describe(&out));
+    root.join("copy").join("link")
+}
+
+#[test]
+fn a_committed_symlink_is_checked_out_as_a_plain_file_holding_its_target_s_name() {
+    let _one = serial();
+    let tmp = tempfile::tempdir().unwrap();
+    let (root, secret) = repo_with_an_escaping_symlink(tmp.path());
+
+    let link = clone_copy(&root, true);
+
+    let meta = std::fs::symlink_metadata(&link).unwrap();
+    assert!(meta.is_file(), "not a plain file: {:?}", meta.file_type());
+    assert_eq!(
+        std::fs::read_to_string(&link).unwrap(),
+        secret.to_str().unwrap(),
+        "the target's name, not what it holds"
+    );
+}
+
+#[test]
+fn control_without_the_run_settings_a_committed_symlink_is_checked_out_as_a_symlink() {
+    let _one = serial();
+    let tmp = tempfile::tempdir().unwrap();
+    let (root, secret) = repo_with_an_escaping_symlink(tmp.path());
+
+    let link = clone_copy(&root, false);
+
+    assert_eq!(
+        std::fs::read_link(&link).ok(),
+        Some(secret),
+        "git makes no symlink here, so the hardened test above proves nothing"
+    );
+}
+
+// ── a repository's hooks do not run ───────────────────────────────────────────
+
+/// Where the hostile repository keeps its `post-checkout` hook.
+#[derive(Debug, Clone, Copy)]
+enum HookIn {
+    /// `.git/hooks`.
+    GitDir,
+    /// A tracked directory its own config names as `core.hooksPath`.
+    TrackedDir,
+}
+
+/// Run a checkout and a `worktree add` in a repository with a `post-checkout`
+/// hook. Returns the commands that ran the hook.
+fn commands_that_run_the_hook(root: &Path, hook: HookIn, run_env: bool) -> Vec<&'static str> {
+    let root = root.canonicalize().unwrap();
+    let marker = root.join("hook-ran");
+    let repo = root.join("repo");
+    git_ok(&root, &["init", "repo"]);
+    std::fs::write(repo.join("file.txt"), "one\n").unwrap();
+    if let HookIn::TrackedDir = hook {
+        std::fs::create_dir(repo.join("hooks")).unwrap();
+        marker_script(&repo.join("hooks"), "post-checkout", &marker);
+    }
+    git_ok(&repo, &["add", "."]);
+    git_ok(&repo, &["commit", "-q", "-m", "one"]);
+    match hook {
+        HookIn::GitDir => {
+            let hooks = repo.join(".git").join("hooks");
+            std::fs::create_dir_all(&hooks).unwrap();
+            marker_script(&hooks, "post-checkout", &marker);
+        }
+        HookIn::TrackedDir => git_ok(&repo, &["config", "core.hooksPath", "hooks"]),
+    }
+    assert!(!marker.exists(), "precondition: the hook has not run yet");
+
+    let mut ran = Vec::new();
+    for (name, args) in [
+        ("checkout", &["checkout", "-q", "-b", "other"][..]),
+        (
+            "worktree add",
+            &["worktree", "add", "-q", "--detach", "../wt"][..],
+        ),
+    ] {
+        let out = git_command(&repo, args, run_env)
+            .output()
+            .expect("git must be installed");
+        assert!(out.status.success(), "{name}: {}", describe(&out));
+        if marker.exists() {
+            ran.push(name);
+            std::fs::remove_file(&marker).unwrap();
+        }
+    }
+    ran
+}
+
+#[test]
+fn a_repository_s_post_checkout_hook_never_runs() {
+    let _one = serial();
+    for hook in [HookIn::GitDir, HookIn::TrackedDir] {
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(
+            commands_that_run_the_hook(tmp.path(), hook, true),
+            Vec::<&str>::new(),
+            "{hook:?}"
+        );
+    }
+}
+
+#[test]
+fn control_without_the_run_settings_a_repository_s_post_checkout_hook_runs() {
+    let _one = serial();
+    for hook in [HookIn::GitDir, HookIn::TrackedDir] {
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(
+            commands_that_run_the_hook(tmp.path(), hook, false),
+            ["checkout", "worktree add"],
+            "{hook:?}: the attack does not fire on this git, so the hardened test above proves nothing"
+        );
+    }
+}
