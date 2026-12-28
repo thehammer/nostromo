@@ -84,6 +84,23 @@ fn listing_item(m: &FakeMail) -> Value {
     })
 }
 
+/// What a test may change about the world.
+pub struct WorldOptions {
+    pub timing: ArchiveTiming,
+    /// How long the write grant's access token has left, in seconds; negative
+    /// for one already expired.
+    pub grant_expires_in: i64,
+}
+
+impl Default for WorldOptions {
+    fn default() -> Self {
+        Self {
+            timing: ArchiveTiming::default(),
+            grant_expires_in: 3600,
+        }
+    }
+}
+
 pub struct FredArchiveWorld {
     pub fake: FakeGraph,
     server: Server,
@@ -108,6 +125,11 @@ impl FredArchiveWorld {
     /// Build the world on `fake` (already seeded), with `elsewhere` further
     /// unread messages beyond the ones listed.
     pub async fn build(fake: FakeGraph, elsewhere: u64) -> Self {
+        Self::build_with(fake, elsewhere, WorldOptions::default()).await
+    }
+
+    /// [`build`](Self::build) with `options`.
+    pub async fn build_with(fake: FakeGraph, elsewhere: u64, options: WorldOptions) -> Self {
         let lock = WORLD_LOCK.lock().await;
         let dir = TempDir::new().expect("tempdir");
         std::env::set_var("HOME", dir.path());
@@ -169,7 +191,7 @@ impl FredArchiveWorld {
         let grant = json!({
             "access_token": "fake-write-at",
             "refresh_token": "fake-write-rt",
-            "expires_at": expires_at,
+            "expires_at": Utc::now().timestamp() + options.grant_expires_in,
             "scope": "Mail.ReadWrite Mail.Read Calendars.Read",
         });
         std::fs::write(&token_cache, read_token.to_string()).unwrap();
@@ -215,7 +237,7 @@ impl FredArchiveWorld {
             overlay,
             statusline: StatuslineRefresher::default(),
             activity_log: dir.path().join("activity.jsonl"),
-            timing: ArchiveTiming::default(),
+            timing: options.timing,
         });
 
         let session_mgr = Arc::new(Mutex::new(SessionManager::with_store_path(
