@@ -3447,8 +3447,151 @@ extension FredSurfaceViewTests {
         makeView(mailbox: try numberedInbox(3))
         XCTAssertFalse(isShown(toastID))
     }
+
+    // MARK: Contrast (AC43)
+
+    /// What was read back from one rendering of the surface with the toast up.
+    private struct ToastPixels {
+        var fill: NSColor
+        /// The brightest pixel inside the text's frame and inside Undo's frame.
+        var text: NSColor
+        var undo: NSColor
+        /// Pixels in each frame that stand clearly off the fill: the glyphs were really drawn.
+        var textInk: Int
+        var undoInk: Int
+    }
+
+    private func toastLuminance(_ color: NSColor) -> Double {
+        let c = color.usingColorSpace(.sRGB) ?? color
+        func linear(_ v: CGFloat) -> Double {
+            let s = Double(v)
+            return s <= 0.04045 ? s / 12.92 : pow((s + 0.055) / 1.055, 2.4)
+        }
+        return 0.2126 * linear(c.redComponent) + 0.7152 * linear(c.greenComponent) + 0.0722 * linear(c.blueComponent)
+    }
+
+    private func toastContrast(_ a: NSColor, _ b: NSColor) -> Double {
+        let (la, lb) = (toastLuminance(a), toastLuminance(b))
+        return (max(la, lb) + 0.05) / (min(la, lb) + 0.05)
+    }
+
+    /// `color` as this render path draws it: a layer-backed swatch, read back.
+    private func renderedToastSwatch(_ color: CGColor) throws -> NSColor {
+        let host = NSView(frame: NSRect(x: 0, y: 0, width: 20, height: 20))
+        host.wantsLayer = true
+        host.layer?.backgroundColor = color
+        let rigWindow = NSWindow(contentRect: host.frame, styleMask: [.titled], backing: .buffered, defer: false)
+        rigWindow.isReleasedWhenClosed = false
+        rigWindow.contentView = host
+        defer { rigWindow.contentView = nil }
+        host.displayIfNeeded()
+        let rep = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+        host.cacheDisplay(in: host.bounds, to: rep)
+        return try XCTUnwrap(rep.colorAt(x: rep.pixelsWide / 2, y: rep.pixelsHigh / 2)?.usingColorSpace(.sRGB))
+    }
+
+    private func renderToast(keyWindow: Bool, file: StaticString = #filePath, line: UInt = #line) throws -> ToastPixels {
+        let log = RequestLog(); let store = archiveStore(log)
+        let view = makeView(mailbox: try numberedInbox(3), archive: store)
+        let rigWindow = FredToastRigWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 420),
+                                           styleMask: [.titled], backing: .buffered, defer: false)
+        rigWindow.pretendsToBeKey = keyWindow
+        rigWindow.isReleasedWhenClosed = false
+        window?.contentView = nil
+        rigWindow.contentView = view
+        window = rigWindow
+        XCTAssertEqual(rigWindow.isKeyWindow, keyWindow, file: file, line: line)
+
+        _ = commit("m-1", store, log, subject: "Budget")
+        settle()
+        view.layoutSubtreeIfNeeded()
+        view.displayIfNeeded()
+
+        let toast = try toastView(file: file, line: line)
+        let text: NSTextField = try requireView("fred.undo.toast.text", file: file, line: line)
+        let button = try undoButton()
+
+        let rep = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+        view.cacheDisplay(in: view.bounds, to: rep)
+        let scale = CGFloat(rep.pixelsWide) / view.bounds.width
+
+        func pixels(in r: NSRect) -> [NSColor] {
+            let top = view.isFlipped ? r.minY : view.bounds.height - r.maxY
+            let xs = Int((r.minX * scale).rounded(.up)) ..< Int((r.maxX * scale).rounded(.down))
+            let ys = Int((top * scale).rounded(.up)) ..< Int(((top + r.height) * scale).rounded(.down))
+            var out: [NSColor] = []
+            for y in ys where y >= 0 && y < rep.pixelsHigh {
+                for x in xs where x >= 0 && x < rep.pixelsWide {
+                    if let c = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) { out.append(c) }
+                }
+            }
+            return out
+        }
+
+        let toastRect = toast.convert(toast.bounds, to: view)
+        let textRect = text.convert(text.bounds, to: view)
+        let undoRect = button.convert(button.bounds, to: view)
+        XCTAssertTrue(toastRect.contains(textRect), "the text is inside the toast", file: file, line: line)
+        XCTAssertTrue(toastRect.contains(undoRect), "Undo is inside the toast", file: file, line: line)
+        XCTAssertLessThanOrEqual(textRect.maxX, undoRect.minX, "the two are measured apart", file: file, line: line)
+
+        // Bare fill: the stretch of the toast after Undo. It has to be one flat colour.
+        let bare = NSRect(x: undoRect.maxX + 6, y: toastRect.minY + 4,
+                          width: toastRect.maxX - undoRect.maxX - 12, height: toastRect.height - 8)
+        let barePixels = pixels(in: bare).sorted { toastLuminance($0) < toastLuminance($1) }
+        let darkest = try XCTUnwrap(barePixels.first, "no bare fill to sample", file: file, line: line)
+        let lightest = try XCTUnwrap(barePixels.last, file: file, line: line)
+        XCTAssertEqual(toastContrast(darkest, lightest), 1.0, accuracy: 0.02,
+                       "the sampled fill is flat", file: file, line: line)
+        let fill = barePixels[barePixels.count / 2]
+
+        // The fill is opaque, and what is on screen is that colour: nothing washes over or shows through it.
+        let declared = try XCTUnwrap(toast.layer?.backgroundColor, "the toast has its own fill", file: file, line: line)
+        XCTAssertEqual(declared.alpha, 1, "the toast's fill is opaque", file: file, line: line)
+        XCTAssertEqual(toastContrast(fill, try renderedToastSwatch(declared)), 1.0, accuracy: 0.05,
+                       "the sampled pixels are the toast's fill", file: file, line: line)
+
+        let textPixels = pixels(in: textRect)
+        let undoPixels = pixels(in: undoRect)
+        return ToastPixels(
+            fill: fill,
+            text: try XCTUnwrap(textPixels.max { toastLuminance($0) < toastLuminance($1) }, file: file, line: line),
+            undo: try XCTUnwrap(undoPixels.max { toastLuminance($0) < toastLuminance($1) }, file: file, line: line),
+            textInk: textPixels.filter { toastContrast($0, fill) >= 3 }.count,
+            undoInk: undoPixels.filter { toastContrast($0, fill) >= 3 }.count)
+    }
+
+    func testTheUndoToastTextAndUndoLabelContrastWithItsFillInKeyAndNonKeyWindows() throws {
+        let previousAppearance = NSApplication.shared.appearance
+        defer { NSApplication.shared.appearance = previousAppearance }
+        AppAppearance.apply(to: NSApplication.shared)
+
+        let key = try renderToast(keyWindow: true)
+        let nonKey = try renderToast(keyWindow: false)
+
+        for (state, m) in [("key", key), ("non-key", nonKey)] {
+            let textRatio = toastContrast(m.text, m.fill)
+            let undoRatio = toastContrast(m.undo, m.fill)
+            print("[AC43 \(state)] text \(textRatio):1 (\(m.textInk) px) undo \(undoRatio):1 (\(m.undoInk) px)")
+            XCTAssertGreaterThan(m.textInk, 20, "\(state): the text was not drawn")
+            XCTAssertGreaterThan(m.undoInk, 10, "\(state): the Undo label was not drawn")
+            XCTAssertGreaterThan(toastLuminance(m.text), toastLuminance(m.fill), "\(state): light text on the fill")
+            XCTAssertGreaterThan(toastLuminance(m.undo), toastLuminance(m.fill), "\(state): light Undo on the fill")
+            XCTAssertGreaterThanOrEqual(textRatio, 4.5, "\(state): toast text")
+            XCTAssertGreaterThanOrEqual(undoRatio, 4.5, "\(state): Undo label")
+        }
+
+        XCTAssertEqual(toastContrast(key.fill, nonKey.fill), 1.0, accuracy: 0.05, "the fill does not change")
+        XCTAssertEqual(toastContrast(key.text, nonKey.text), 1.0, accuracy: 0.05, "the text does not dim")
+        XCTAssertEqual(toastContrast(key.undo, nonKey.undo), 1.0, accuracy: 0.05, "Undo does not dim")
+    }
 }
 
+/// A window that reports whichever key state a rendering test asks for.
+private final class FredToastRigWindow: NSWindow {
+    var pretendsToBeKey = false
+    override var isKeyWindow: Bool { pretendsToBeKey }
+}
 
 // MARK: - Archive request and ⌃⌘A
 //
