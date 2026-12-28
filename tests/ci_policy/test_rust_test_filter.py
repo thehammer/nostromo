@@ -598,6 +598,7 @@ class RealTreeTests(unittest.TestCase):
 READS_ONLY_OTHER_PATHS = {
     "tests/act_approvals_golden.rs": "lists tests/fixtures/act",
     "tests/act_decide_golden.rs": "lists tests/fixtures/act",
+    "tests/act_perri_golden.rs": "lists tests/fixtures/act",
     "tests/act_wire_golden.rs": "lists tests/fixtures/act and tests/fixtures/hosts/act",
     "tests/agent_visuals_fixtures.rs": "lists tests/fixtures/agent_visuals",
     "tests/approvals_audit.rs": "lists temp audit dirs; reads src/approvals/audit.rs by name",
