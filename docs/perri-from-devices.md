@@ -5,7 +5,7 @@ signed verb (Approve, Request changes, or Leave for the Mac). Her review then po
 read one drafted review's full text on demand. This page is the contract: the rule, the wire, the gate order, the
 digests, what leaves the Mac, the threats and the install order.
 
-This is the daemon half and the Mac's switch (job 4 of 6, `.claude/plans/perri-from-devices-index.md`; PRD
+This is the daemon half and the Mac's switch (job 4 of 6 of "Perri from devices"; PRD
 `docs/prds/device-chat-and-perri-review.md`, Feature B). The phone is jobs 5 and 6. The decisions themselves, their
 store and their posting are [perri-decisions.md](perri-decisions.md). Signed Act verbs in general are
 [device-approvals.md](device-approvals.md).
@@ -42,7 +42,7 @@ Every new enum is `snake_case` with `#[serde(other)] Unknown`. Goldens are in `t
 ### `perri_device_state`: satellite → uplink → primary (retained per host) → paired devices
 
 ```json
-{"type":"perri_device_state","host":"kobe",
+{"type":"perri_device_state","host":"mac-b",
  "gate":"open" | "switched_off" | "perri_off",
  "queue_count":27,
  "run":null | {"run_id":"…22…","state":"queued|running|done|failed","failure":null|"github_unreachable|claude_unavailable|perri_stopped|perri_disabled",
@@ -83,8 +83,8 @@ removed or no longer personal.
 ### `perri_review_read` / `perri_review_text`: device → primary → satellite → that device only
 
 ```json
-{"type":"perri_review_read","host":"kobe","decision_id":"…22…"}
-{"type":"perri_review_text","host":"kobe","decision_id":"…22…",
+{"type":"perri_review_read","host":"mac-b","decision_id":"…22…"}
+{"type":"perri_review_text","host":"mac-b","decision_id":"…22…",
  "review":null | {"event":"approve|request_changes","body":"…","comments":[{"path":"…","line":12,"side":"RIGHT","body":"…"}]},
  "withheld":null | "protected|secret|too_long|not_open|perri_off|not_accepted"}
 ```
@@ -136,8 +136,8 @@ own record.
 ### The two signed verbs
 
 ```json
-{"type":"device_act_perri_start","host":"kobe","proof":{"action_id":"…","created_at_ms":…,"sig":"…"}}
-{"type":"device_act_perri_decide","host":"kobe","decision_id":"…22…","card_digest":"…43…","review_digest":"…43…",
+{"type":"device_act_perri_start","host":"mac-b","proof":{"action_id":"…","created_at_ms":…,"sig":"…"}}
+{"type":"device_act_perri_decide","host":"mac-b","decision_id":"…22…","card_digest":"…43…","review_digest":"…43…",
  "nonce":"…22…","answer":"approve|request_changes|leave","proof":{…}}
 ```
 

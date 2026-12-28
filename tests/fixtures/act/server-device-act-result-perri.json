@@ -4,7 +4,7 @@
     "at_ms": 1795000001000,
     "by": "Rivera iPhone",
     "choice": "request_changes",
-    "host": "kobe",
+    "host": "mac-b",
     "reason": null,
     "server_time_ms": 1795000001050,
     "state": "answered",
@@ -13,9 +13,9 @@
   "answered_elsewhere": {
     "action_id": "8e2d4c61-1a3b-4f5e-9c7d-6b0a2f4e8d13",
     "at_ms": 1795000001000,
-    "by": "kobe",
+    "by": "mac-b",
     "choice": "approve",
-    "host": "kobe",
+    "host": "mac-b",
     "reason": null,
     "server_time_ms": 1795000001050,
     "state": "answered_elsewhere",
@@ -24,7 +24,7 @@
   "clock_skew": {
     "action_id": "8e2d4c61-1a3b-4f5e-9c7d-6b0a2f4e8d13",
     "at_ms": 1795000001000,
-    "host": "kobe",
+    "host": "mac-b",
     "reason": "clock_skew",
     "server_time_ms": 1795000001050,
     "state": "refused",
@@ -33,7 +33,7 @@
   "decision_changed": {
     "action_id": "8e2d4c61-1a3b-4f5e-9c7d-6b0a2f4e8d13",
     "at_ms": 1795000001000,
-    "host": "kobe",
+    "host": "mac-b",
     "reason": "decision_changed",
     "server_time_ms": 1795000001050,
     "state": "refused",
@@ -42,7 +42,7 @@
   "decision_stale": {
     "action_id": "8e2d4c61-1a3b-4f5e-9c7d-6b0a2f4e8d13",
     "at_ms": 1795000001000,
-    "host": "kobe",
+    "host": "mac-b",
     "reason": "decision_stale",
     "server_time_ms": 1795000001050,
     "state": "refused",
@@ -51,7 +51,7 @@
   "not_accepted": {
     "action_id": "8e2d4c61-1a3b-4f5e-9c7d-6b0a2f4e8d13",
     "at_ms": 1795000001000,
-    "host": "kobe",
+    "host": "mac-b",
     "reason": "not_accepted",
     "server_time_ms": 1795000001050,
     "state": "refused",
@@ -60,7 +60,7 @@
   "not_answerable": {
     "action_id": "8e2d4c61-1a3b-4f5e-9c7d-6b0a2f4e8d13",
     "at_ms": 1795000001000,
-    "host": "kobe",
+    "host": "mac-b",
     "reason": "not_answerable",
     "server_time_ms": 1795000001050,
     "state": "refused",
@@ -69,7 +69,7 @@
   "not_open": {
     "action_id": "8e2d4c61-1a3b-4f5e-9c7d-6b0a2f4e8d13",
     "at_ms": 1795000001000,
-    "host": "kobe",
+    "host": "mac-b",
     "reason": "not_open",
     "server_time_ms": 1795000001050,
     "state": "refused",
@@ -78,7 +78,7 @@
   "perri_off": {
     "action_id": "8e2d4c61-1a3b-4f5e-9c7d-6b0a2f4e8d13",
     "at_ms": 1795000001000,
-    "host": "kobe",
+    "host": "mac-b",
     "reason": "perri_off",
     "server_time_ms": 1795000001050,
     "state": "refused",
@@ -87,7 +87,7 @@
   "perri_unavailable": {
     "action_id": "8e2d4c61-1a3b-4f5e-9c7d-6b0a2f4e8d13",
     "at_ms": 1795000001000,
-    "host": "kobe",
+    "host": "mac-b",
     "reason": "perri_unavailable",
     "server_time_ms": 1795000001050,
     "state": "refused",
@@ -96,7 +96,7 @@
   "run_in_progress": {
     "action_id": "3b9c1f20-7d4e-4a51-8b6c-2e0f9a1d3c45",
     "at_ms": 1795000001000,
-    "host": "kobe",
+    "host": "mac-b",
     "reason": null,
     "run_id": "RunRunRunRunRunRunRun0",
     "server_time_ms": 1795000001050,
@@ -106,7 +106,7 @@
   "run_started": {
     "action_id": "3b9c1f20-7d4e-4a51-8b6c-2e0f9a1d3c45",
     "at_ms": 1795000001000,
-    "host": "kobe",
+    "host": "mac-b",
     "reason": null,
     "run_id": "RunRunRunRunRunRunRun0",
     "server_time_ms": 1795000001050,

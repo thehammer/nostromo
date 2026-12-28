@@ -1,6 +1,6 @@
 {
   "type": "device_act_perri_decide",
-  "host": "kobe",
+  "host": "mac-b",
   "decision_id": "AbCdEfGhIjKlMnOpQrStUv",
   "card_digest": "cOwp0KDkfQSyam5gzGqVIp7A3orwTt3zaAbX_d3JQSc",
   "review_digest": "SWV4VIsxEBis_-XeRCf_NlZd_KGk1OC5l_mtlmHkqYs",

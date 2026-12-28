@@ -441,7 +441,9 @@ pub struct ActivityEntry {
     pub host: String,
     #[serde(default)]
     pub tag: String,
-    /// The focus's label, redacted and at most 80 characters.
+    /// The focus's label, redacted and at most 80 characters. A Perri line's
+    /// is built from the repo name and number (or a batch's count and words),
+    /// at most 80 characters, and is not passed through the redactor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focus_label: Option<String>,
     pub kind: ActivityKind,

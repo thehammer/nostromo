@@ -1,6 +1,6 @@
 {
   "type": "perri_review_text",
-  "host": "kobe",
+  "host": "mac-b",
   "decision_id": "AbCdEfGhIjKlMnOpQrStUv",
   "review": {
     "event": "request_changes",

@@ -792,7 +792,7 @@ impl ActExecutor {
         }
         // 9. Recorded, durably, before anything is done.
         let at_ms = self.clock.wall_ms();
-        let perri = self.perri_facts(&action);
+        let perri = self.perri_facts(&action, true);
         let mut entry = self.entry(
             device_id,
             &name,
@@ -891,7 +891,9 @@ impl ActExecutor {
     }
 
     /// The line kind and label of a Perri verb's lines (`None` for any other).
-    fn perri_facts(&self, action: &Action<'_>) -> Option<PerriFacts> {
+    /// The decision is looked up for its label only once the signature is
+    /// `verified`.
+    fn perri_facts(&self, action: &Action<'_>, verified: bool) -> Option<PerriFacts> {
         match action.kind {
             ActKind::PerriStart => Some(PerriFacts {
                 line: Some(ActivityKind::StartedReview),
@@ -901,7 +903,9 @@ impl ActExecutor {
                 let d = action.perri_decide?;
                 Some(PerriFacts {
                     line: Some(perri_answer_kind(d.answer)),
-                    focus: self.target.perri_focus_label(d.decision_id),
+                    focus: verified
+                        .then(|| self.target.perri_focus_label(d.decision_id))
+                        .flatten(),
                     run_id: None,
                 })
             }
@@ -1551,7 +1555,7 @@ impl ActExecutor {
         let approve = action.approve.filter(|_| action.kind == ActKind::Approve);
         let decided = action.decide.is_some() && action.kind == ActKind::Decide;
         let queued = action.perri_queue.is_some() && action.kind == ActKind::PerriQueue;
-        let perri = self.perri_facts(action);
+        let perri = self.perri_facts(action, verified);
         if approve.is_none() && !decided && !queued && perri.is_none() {
             return self.refuse(device_id, name, action, reason);
         }

@@ -50,7 +50,7 @@ const KEY_A_PKCS8: &str = "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg3uWW+
 const SIGNATURE_PLACEHOLDER: &str =
     "MEQCIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gAiAhIiMkJSYnKCkqKywtLi8wMTIzNDU2Nzg5Ojs8PT4_QA";
 
-const HOST: &str = "kobe";
+const HOST: &str = "mac-b";
 const DEVICE: &str = "dev-golden";
 const CREATED: u64 = 1_795_000_000_000;
 const START_ID: &str = "3b9c1f20-7d4e-4a51-8b6c-2e0f9a1d3c45";
@@ -749,7 +749,7 @@ fn results() -> Value {
         "run_started": result(ActState::RunStarted, None, None, None, Some(run), START_ID),
         "run_in_progress": result(ActState::RunInProgress, None, None, None, Some(run), START_ID),
         "answered": result(ActState::Answered, None, Some("Rivera iPhone"), Some("request_changes"), None, DECIDE_ID),
-        "answered_elsewhere": result(ActState::AnsweredElsewhere, None, Some("kobe"), Some("approve"), None, DECIDE_ID),
+        "answered_elsewhere": result(ActState::AnsweredElsewhere, None, Some("mac-b"), Some("approve"), None, DECIDE_ID),
         "perri_off": refused(ActRefusal::PerriOff),
         "perri_unavailable": refused(ActRefusal::PerriUnavailable),
         "decision_changed": refused(ActRefusal::DecisionChanged),

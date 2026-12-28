@@ -481,6 +481,9 @@ fn a_watch_holding_act_is_refused_not_act_for_both_verbs_and_nothing_is_asked() 
     );
     assert!(r.untouched());
     assert_eq!(r.received_lines(), 0);
+    // Refused before the signature was checked: no decision is looked up to
+    // label the line.
+    assert!(r.log.load().iter().all(|e| e.focus_label.is_none()));
 }
 
 #[test]

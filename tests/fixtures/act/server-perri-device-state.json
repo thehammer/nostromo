@@ -1,6 +1,6 @@
 {
   "type": "perri_device_state",
-  "host": "kobe",
+  "host": "mac-b",
   "gate": "open",
   "queue_count": 27,
   "run": {

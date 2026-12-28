@@ -363,7 +363,7 @@ the primary's own store. Nothing is written to GitHub and no check, review or me
 
 ## Install order
 
-Install the daemon on the primary (Tokyo) and on the satellites (Kobe, Sendai). With the switch **off** nothing
+Install the daemon on the primary and on the satellites. With the switch **off** nothing
 changes. An older app never sets `approval_cards` and sees what it saw; an older primary does not pass the flag on,
 so a newer satellite sends it no card; an older satellite refuses the new verb.
 
