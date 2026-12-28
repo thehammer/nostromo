@@ -98,6 +98,28 @@ final class FredSurfaceViewTests: XCTestCase {
 
     private let fakeScheduler = FakeScheduler()
 
+    /// Stands in for the local key-down monitor: keeps each handler and whether its token was cancelled.
+    private final class FakeKeyMonitor {
+        final class Install {
+            let handler: (NSEvent) -> NSEvent?
+            var cancelled = false
+            init(_ handler: @escaping (NSEvent) -> NSEvent?) { self.handler = handler }
+        }
+
+        private(set) var installs: [Install] = []
+        var active: [Install] { installs.filter { !$0.cancelled } }
+
+        var monitor: FredKeyMonitor {
+            FredKeyMonitor(install: { [unowned self] handler in
+                let install = Install(handler)
+                self.installs.append(install)
+                return AnyCancellable { install.cancelled = true }
+            })
+        }
+    }
+
+    private let fakeKeys = FakeKeyMonitor()
+
     override func setUp() {
         super.setUp()
         pasteboard = NSPasteboard(name: NSPasteboard.Name("fred-test-\(UUID().uuidString)"))
@@ -128,6 +150,7 @@ final class FredSurfaceViewTests: XCTestCase {
             pasteboard: pasteboard,
             timeZone: timeZone,
             scheduler: fakeScheduler.scheduler,
+            keyMonitor: fakeKeys.monitor,
             detail: detail,
             onRetry: onRetry,
             archive: archive,
@@ -4238,5 +4261,285 @@ extension FredSurfaceViewTests {
         _ = w.performKeyEquivalent(with: archiveKey(in: w))
 
         XCTAssertEqual(log.ids, [])
+    }
+}
+
+// MARK: - Inbox trailing swipe
+//
+// A trailing swipe on an Inbox row reveals "Archive". Tests ask the table's delegate for the row actions as AppKit
+// would, run the action's handler, and say an action is revealed with `rowActionsVisibleOverride`.
+
+@MainActor
+extension FredSurfaceViewTests {
+
+    private func inbox() throws -> FredTable { try requireView(inboxTable) }
+
+    private func swipeActions(_ row: Int, edge: NSTableView.RowActionEdge = .trailing,
+                              file: StaticString = #filePath, line: UInt = #line) throws -> [NSTableViewRowAction] {
+        let table = try inbox()
+        let delegate = try XCTUnwrap(table.delegate, file: file, line: line)
+        return delegate.tableView?(table, rowActionsForRow: row, edge: edge) ?? []
+    }
+
+    private func swipeArchive(_ row: Int, file: StaticString = #filePath, line: UInt = #line) throws -> NSTableViewRowAction {
+        let actions = try swipeActions(row, file: file, line: line)
+        XCTAssertEqual(actions.map(\.title), ["Archive"], file: file, line: line)
+        return try XCTUnwrap(actions.first, file: file, line: line)
+    }
+
+    /// Run the action's handler as AppKit would when it is clicked (there is no public getter).
+    private func choose(_ action: NSTableViewRowAction, row: Int) throws {
+        typealias Handler = @convention(block) (NSTableViewRowAction, Int) -> Void
+        let block = try XCTUnwrap(action.value(forKey: "handler")) as AnyObject
+        unsafeBitCast(block, to: Handler.self)(action, row)
+    }
+
+    private func reveal() throws { try inbox().rowActionsVisibleOverride = true }
+
+    private func newerList() throws -> MailboxSnapshot {
+        try mailbox(items: [Mail(from: "Carol", subject: "newest", ago: 10, id: "m-new"),
+                            Mail(from: "Alice", subject: "first", ago: 60, id: "m-0"),
+                            Mail(from: "Bob", subject: "second", ago: 120, id: "m-1")])
+    }
+
+    private func twoEvents() throws -> CalendarSnapshot {
+        try calendar(events: [engSync, ev("Design review", "14:00", "15:00")])
+    }
+
+    private var holdChecks: [FakeScheduler.Job] { fakeScheduler.activeAfter.filter { $0.interval == 0.25 } }
+
+    private func srgb(_ color: NSColor, file: StaticString = #filePath,
+                      line: UInt = #line) throws -> (r: Double, g: Double, b: Double) {
+        let c = try XCTUnwrap(color.usingColorSpace(.sRGB), file: file, line: line)
+        return (Double(c.redComponent), Double(c.greenComponent), Double(c.blueComponent))
+    }
+
+    private func contrastWithWhite(_ c: (r: Double, g: Double, b: Double)) -> Double {
+        func linear(_ v: Double) -> Double { v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4) }
+        return 1.05 / (0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b) + 0.05)
+    }
+
+    // MARK: What is offered
+
+    func testATrailingSwipeOffersArchiveAndALeadingSwipeOffersNothing() throws {
+        for state in [FredArchiveStoreAvailability.ready, .needsConsent] {
+            _ = try archiveRig(ArchiveLog(), availability: state)
+            _ = try swipeArchive(1)
+            XCTAssertEqual(try swipeActions(1, edge: .leading).count, 0, "\(state)")
+        }
+    }
+
+    func testNoSwipeActionWhileDisconnectedForGmailOrWithoutAStore() throws {
+        _ = try archiveRig(ArchiveLog(), isConnected: false)
+        XCTAssertEqual(try swipeActions(0).count, 0, "app disconnected")
+        _ = try archiveRig(ArchiveLog(), availability: .disconnected)
+        XCTAssertEqual(try swipeActions(0).count, 0, "store disconnected")
+        _ = try archiveRig(ArchiveLog(), link: .custom("https://mail.google.com/mail/u/0/#inbox/1"))
+        XCTAssertEqual(try swipeActions(0).count, 0, "Gmail")
+        makeView(mailbox: try numberedInbox(1))
+        XCTAssertEqual(try swipeActions(0).count, 0, "no store")
+    }
+
+    func testTheArchiveFillIsAFixedDarkGreenReadableUnderWhiteAndUnlikeTheSelection() throws {
+        _ = try archiveRig(ArchiveLog())
+        let fill = try swipeArchive(0).backgroundColor
+        var selection: [(r: Double, g: Double, b: Double)] = []
+        var fills: [(r: Double, g: Double, b: Double)] = []
+        for name in [NSAppearance.Name.aqua, .darkAqua] {
+            try XCTUnwrap(NSAppearance(named: name)).performAsCurrentDrawingAppearance {
+                if let f = try? srgb(fill), let s = try? srgb(.selectedContentBackgroundColor) {
+                    fills.append(f); selection.append(s)
+                }
+            }
+        }
+        XCTAssertEqual(fills.count, 2)
+        for (f, s) in zip(fills, selection) {
+            XCTAssertGreaterThanOrEqual(contrastWithWhite(f), 4.5)
+            XCTAssertTrue(f.g > f.r && f.g > f.b, "green: \(f)")
+            let distance = (pow(f.r - s.r, 2) + pow(f.g - s.g, 2) + pow(f.b - s.b, 2)).squareRoot()
+            XCTAssertGreaterThan(distance, 0.25, "distinct from the selection fill")
+        }
+        XCTAssertTrue(fills.first.map { a in fills.allSatisfy { $0 == a } } ?? false, "same in light and dark")
+    }
+
+    func testTheFillWithoutPermissionIsANeutralGreyReadableUnderWhite() throws {
+        _ = try archiveRig(ArchiveLog(), availability: .needsConsent)
+        let c = try srgb(try swipeArchive(0).backgroundColor)
+        XCTAssertGreaterThanOrEqual(contrastWithWhite(c), 4.5)
+        XCTAssertLessThan(max(c.r, c.g, c.b) - min(c.r, c.g, c.b), 0.05, "neutral: \(c)")
+    }
+
+    // MARK: Choosing it
+
+    func testChoosingTheSwipeActionArchivesThatMessageClosesTheRowAndKeepsItListed() throws {
+        let log = ArchiveLog()
+        _ = try archiveRig(log)
+        let action = try swipeArchive(1)
+        try reveal()
+        XCTAssertEqual(log.ids, [], "revealing archives nothing")
+
+        try choose(action, row: 1)
+
+        XCTAssertEqual(log.ids, ["m-1"])
+        XCTAssertEqual(log.origins, [.swipe])
+        XCTAssertFalse(try inbox().showsRowActions)
+        settle()
+        XCTAssertEqual(try rowCount(inboxTable), 2, "the row is not removed locally")
+    }
+
+    func testTheSwipeActionArchivesItsOwnMessageEvenIfTheListChangesFirst() throws {
+        let log = ArchiveLog()
+        _ = try archiveRig(log)
+        let action = try swipeArchive(1)
+
+        sut.model = FredSurfaceModel(mailbox: try newerList(), calendar: sut.model.calendar)
+        settle()
+        try choose(action, row: 1)
+
+        XCTAssertEqual(log.ids, ["m-1"])
+    }
+
+    func testTheSwipeIsJudgedAsASwipeOfTheAppsCurrentEventOnTheInboxTable() throws {
+        let log = ArchiveLog()
+        let w = try archiveRig(log)
+        var judged: [(event: NSEvent?, control: NSView, origin: FredArchiveOrigin)] = []
+        sut.archivePermit = { event, control, origin in
+            judged.append((event, control, origin))
+            return .refused(reason: .appControl)
+        }
+        let action = try swipeArchive(0)
+        let app = NSApplication.shared
+        app.postEvent(GestureFixtures.mouse(.leftMouseUp, in: w), atStart: true)
+        XCTAssertNotNil(app.nextEvent(matching: .leftMouseUp, until: Date().addingTimeInterval(1),
+                                      inMode: .default, dequeue: true))
+        let current = try XCTUnwrap(app.currentEvent)
+
+        try choose(action, row: 0)
+
+        XCTAssertEqual(judged.count, 1)
+        XCTAssertTrue(judged.first?.event === current)
+        let table = try inbox()
+        XCTAssertTrue(judged.first?.control === table)
+        XCTAssertEqual(judged.first?.origin, .swipe)
+        XCTAssertEqual(log.ids, [], "a refused gesture archives nothing")
+    }
+
+    func testChoosingTheSwipeActionWithoutPermissionAsksForItAndSendsNothing() throws {
+        let log = ArchiveLog()
+        _ = try archiveRig(log, availability: .needsConsent)
+        let action = try swipeArchive(0)
+        try reveal()
+
+        try choose(action, row: 0)
+
+        XCTAssertEqual(log.consents, 1)
+        XCTAssertEqual(log.ids, [])
+        XCTAssertFalse(try inbox().showsRowActions)
+    }
+
+    // MARK: Holding the Inbox while an action is revealed
+
+    func testTheInboxHoldsStillWhileAnActionIsRevealedAndOtherPanesStillRender() throws {
+        _ = try archiveRig(ArchiveLog())
+        let times = try column(inboxTable, "fred.row.time")
+        let label = try rowLabel(inboxTable, 0)
+        let header = try text("fred.inbox.header")
+        try reveal()
+
+        now = now.addingTimeInterval(3600)
+        fakeScheduler.tickAll()
+        sut.model = FredSurfaceModel(mailbox: try newerList(), calendar: try twoEvents())
+        settle()
+
+        let table = try inbox()
+        XCTAssertEqual(table.numberOfRows, 2)
+        XCTAssertEqual(table.dataSource?.numberOfRows?(in: table), 2, "data and rows never disagree")
+        XCTAssertEqual(try column(inboxTable, "fred.row.time"), times)
+        XCTAssertEqual(try rowLabel(inboxTable, 0), label)
+        XCTAssertEqual(try text("fred.inbox.header"), header)
+        XCTAssertEqual(try rowCount(todayTable), 2, "Today still renders")
+    }
+
+    func testAHeldInboxIsRecheckedOneTimerAtATimeAndCatchesUpOnceTheActionCloses() throws {
+        _ = try archiveRig(ArchiveLog())
+        try reveal()
+        sut.model = FredSurfaceModel(mailbox: try newerList(), calendar: sut.model.calendar)
+        sut.refreshClock()
+        fakeScheduler.tickAll()
+        XCTAssertEqual(holdChecks.count, 1)
+
+        holdChecks.forEach(fakeScheduler.fire)
+        XCTAssertEqual(holdChecks.count, 1, "still revealed, so checked again")
+        XCTAssertEqual(try rowCount(inboxTable), 2)
+
+        try inbox().closeRowActions()
+        holdChecks.forEach(fakeScheduler.fire)
+        settle()
+
+        XCTAssertEqual(try rowCount(inboxTable), 3)
+        XCTAssertEqual(holdChecks.count, 0)
+    }
+
+    func testDisconnectingWhileHeldClosesTheActionAndRendersAtOnce() throws {
+        _ = try archiveRig(ArchiveLog())
+        try reveal()
+
+        sut.model = FredSurfaceModel(mailbox: try newerList(), calendar: sut.model.calendar, isConnected: false)
+        settle()
+
+        XCTAssertFalse(try inbox().showsRowActions)
+        XCTAssertEqual(try rowCount(inboxTable), 3)
+    }
+
+    // MARK: Esc
+
+    private func keyDown(_ keyCode: UInt16, in w: NSWindow) -> NSEvent {
+        NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                         windowNumber: w.windowNumber, context: nil, characters: "\u{1b}",
+                         charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: keyCode)!
+    }
+
+    func testEscClosesARevealedActionIsConsumedAndArchivesNothing() throws {
+        let log = ArchiveLog()
+        let w = try archiveRig(log)
+        try reveal()
+        let monitor = try XCTUnwrap(fakeKeys.active.last)
+
+        XCTAssertNil(monitor.handler(keyDown(53, in: w)))
+
+        XCTAssertFalse(try inbox().showsRowActions)
+        XCTAssertEqual(log.ids, [])
+        XCTAssertEqual(log.consents, 0)
+    }
+
+    func testOtherKeysOtherWindowsAndEscWithNothingRevealedPassThrough() throws {
+        let w = try archiveRig(ArchiveLog())
+        let other = ArchiveKeyWindow(contentRect: NSRect(x: 0, y: 0, width: 100, height: 100),
+                                     styleMask: .borderless, backing: .buffered, defer: false)
+        other.isReleasedWhenClosed = false
+        other.setFrameOrigin(NSPoint(x: -30000, y: -30000))
+        other.orderFrontRegardless()
+        addTeardownBlock { @MainActor in other.close() }
+        let monitor = try XCTUnwrap(fakeKeys.active.last)
+
+        let idle = keyDown(53, in: w)
+        XCTAssertTrue(monitor.handler(idle) === idle, "nothing revealed")
+
+        try reveal()
+        for (name, event) in [("Return", keyDown(36, in: w)), ("another window", keyDown(53, in: other))] {
+            XCTAssertTrue(monitor.handler(event) === event, name)
+            XCTAssertTrue(try inbox().showsRowActions, name)
+        }
+    }
+
+    func testTheKeyMonitorLivesOnlyWhileTheSurfaceIsInAWindow() throws {
+        makeView(mailbox: try numberedInbox(1))
+        XCTAssertEqual(fakeKeys.active.count, 1)
+
+        window?.contentView = nil
+        XCTAssertEqual(fakeKeys.active.count, 0)
+
+        window?.contentView = sut
+        XCTAssertEqual(fakeKeys.active.count, 1)
     }
 }
