@@ -4,15 +4,19 @@
     scripts/test_selection.py find-map --repo OWNER/NAME --output "$GITHUB_OUTPUT"
     scripts/test_selection.py advise --map class-map.json --changes changes.bin --out advice.json \
         --summary "$GITHUB_STEP_SUMMARY" [--pr N --head-sha S --merge-sha S --base-sha S --map-run-id N]
+    scripts/test_selection.py map-health --repo OWNER/NAME --max-age-hours 72 --output "$GITHUB_OUTPUT" \
+        --summary "$GITHUB_STEP_SUMMARY"
 
-Used by .github/workflows/test-selection-advisory.yml (docs/ci.md, "Test selection (advisory)").
-Nothing gates on it: every path exits 0, and any doubt answers "run all".
+Used by .github/workflows/test-selection-advisory.yml and, for `map-health`,
+.github/workflows/test-class-map-watchdog.yml (docs/ci.md, "Test selection (advisory)").
+Nothing gates on it: every path exits 0, and any doubt answers "run all" (or "not healthy").
 
 `find-map` picks the newest `mac-test-class-map` artifact published by a schedule or dispatch run
 of `Test class map (nightly)` on main of this repository. `advise` reads that map (made by
 scripts/test_selection_map.py) and the pull request's `git diff -z --no-renames --name-status`, and
 `decide()` answers `select` (the classes whose covered files changed, plus `ALWAYS_RUN`),
-`run_all` or `mac_gate_off` (the Mac shards would not run at all).
+`run_all` or `mac_gate_off` (the Mac shards would not run at all). `map-health` says whether the
+nightly is enabled and its newest map is recent, from the API alone (it downloads nothing).
 
 Standard library only; Python 3.9+. Runs under `python3 -I`, which drops this directory from
 sys.path, so ci_changes.py and mac_shards.py are loaded by file path.
@@ -34,6 +38,8 @@ API = "https://api.github.com"
 SCHEMA = 1
 MAP_WORKFLOW = "test-class-map-nightly.yml"
 MAP_ARTIFACT = "mac-test-class-map"
+# The GitHub workflow states other than `active`; anything else is reported as `unknown`.
+INACTIVE_STATES = ("deleted", "disabled_fork", "disabled_inactivity", "disabled_manually")
 TRUSTED_EVENTS = frozenset({"schedule", "workflow_dispatch"})
 MODES = ("select", "run_all", "mac_gate_off")
 MAC_SWIFT_PREFIXES = ("macOS/Nostromo/", "macOS/NostromoTests/")
@@ -483,11 +489,12 @@ def live_artifact(api, repo, run_id, name):
 
 
 def find_map_run(api, repo):
+    """The newest trusted run with a live map artifact (the API's run object), or None."""
     query = urllib.parse.urlencode({"branch": "main", "status": "completed", "per_page": 50})
     runs = api.json("/repos/%s/actions/workflows/%s/runs?%s" % (repo, MAP_WORKFLOW, query))
     for run in trusted_main_runs(runs.get("workflow_runs") or (), repo):
         if live_artifact(api, repo, run["id"], MAP_ARTIFACT):
-            return run["id"]
+            return run
     return None
 
 
@@ -499,8 +506,9 @@ def find_map(args, api):
     try:
         if api is None:
             api = GitHubApi(os.environ["GITHUB_TOKEN"])
-        run_id = find_map_run(api, args.repo)
-        lookup = "found" if run_id is not None else "none"
+        run = find_map_run(api, args.repo)
+        if run is not None:
+            run_id, lookup = run["id"], "found"
     except urllib.error.HTTPError as err:
         print("find-map: HTTP %s" % err.code, file=sys.stderr)
         lookup = "none" if err.code == 404 else "error"
@@ -514,12 +522,58 @@ def find_map(args, api):
     return 0
 
 
+def _map_health(api, repo, now, max_age_hours):
+    """`(healthy, detail)`. `detail` reaches an issue body, so it holds only fixed text and integers."""
+    state = api.json("/repos/%s/actions/workflows/%s" % (repo, MAP_WORKFLOW)).get("state")
+    if state != "active":
+        return False, "workflow not active (%s)" % (state if state in INACTIVE_STATES else "unknown")
+    run = find_map_run(api, repo)
+    if run is None:
+        return False, "no live map artifact"
+    age = now - parse_time(run.get("updated_at"))
+    described = "run %d, %dh old" % (run["id"], max(0, int(age.total_seconds() // 3600)))
+    if age > datetime.timedelta(hours=max_age_hours):
+        return False, "map stale: " + described
+    return True, described
+
+
+def map_health(args, api):
+    """Writes `healthy=true|false` and `detail=<one line>`; always exits 0. A lookup that fails is not
+    healthy: the watchdog would rather open an issue than stay quiet."""
+    try:
+        if api is None:
+            api = GitHubApi(os.environ["GITHUB_TOKEN"])
+        healthy, detail = _map_health(api, args.repo, _now(args.now), args.max_age_hours)
+    except urllib.error.HTTPError as err:
+        healthy, detail = False, "lookup error (HTTP %d)" % err.code
+    except Exception as err:
+        print("map-health: %s" % type(err).__name__, file=sys.stderr)
+        healthy, detail = False, "lookup error"
+    lines = ["healthy=%s" % ("true" if healthy else "false"), "detail=%s" % detail]
+    with open(args.output, "a", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+    if args.summary:
+        try:
+            with open(args.summary, "a", encoding="utf-8") as f:
+                f.write("Test class map: %s\n\n%s\n" % (lines[0], detail))
+        except OSError as err:  # the answer is already in --output
+            print("map-health: summary: %s" % type(err).__name__, file=sys.stderr)
+    print("\n".join(lines))
+    return 0
+
+
 def _parse_args(argv):
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = parser.add_subparsers(dest="command", required=True)
     p = sub.add_parser("find-map")
     p.add_argument("--repo", required=True, type=_repo)
     p.add_argument("--output", required=True)
+    p = sub.add_parser("map-health")
+    p.add_argument("--repo", required=True, type=_repo)
+    p.add_argument("--max-age-hours", required=True, type=int)
+    p.add_argument("--output", required=True)
+    p.add_argument("--summary")
+    p.add_argument("--now")
     p = sub.add_parser("advise")
     p.add_argument("--map")
     p.add_argument("--changes")
@@ -550,6 +604,8 @@ def main(argv=None, api=None):
     args = _parse_args(argv)
     if args.command == "find-map":
         return find_map(args, api)
+    if args.command == "map-health":
+        return map_health(args, api)
     try:
         return advise(_clean(args))
     except Exception as err:  # never fail the advisory job

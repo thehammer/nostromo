@@ -9,7 +9,15 @@ import XCTest
 // Contract:
 //   * `NOSTROMO_TEST_COVERAGE_DIR` names the directory; missing or empty means the recorder is off;
 //   * a class-level suite (a non-empty suite whose tests are all test cases, named after the class) resets the
-//     counters when it starts and, when it finishes, points the runtime at `<dir>/<Class>.profraw` and writes it;
+//     counters when it starts, in both profile modes;
+//   * buffered mode (`isContinuous == false`): when it finishes, the recorder points the runtime at
+//     `<dir>/<Class>.profraw` and writes it;
+//   * continuous mode (the runtime keeps its counters mapped to a live file, so it can neither be renamed nor
+//     asked to write): when it finishes, the recorder copies the live file (`currentFilename`) to
+//     `<dir>/<Class>.profraw`, replacing any older one, and calls neither `setFilename` nor `write`. A missing
+//     file name, a missing file or a failed copy is reported like a failed write and leaves no profile for the
+//     class, so an old profile can never pass as this class's;
+//   * `activeLine` is the one line that says the recorder is on, and names the mode and the runtime's file;
 //   * a suite of suites (the bundle, "All tests", "Selected tests"), an empty suite and a suite whose name is not
 //     a plain identifier (it would become part of a file name) cause no runtime call at all;
 //   * when the bundle finishes the runtime is pointed at `<dir>/_tail.profraw` so the exit-time write lands in a
@@ -31,8 +39,16 @@ import XCTest
 //   R11 a runtime is linked without the recorder condition -> testWithoutTheRecorderConditionNoProfileRuntimeIsLinked
 //   R12 install is silent when the runtime is missing      -> testInstallingWithoutTheRecorderConditionLeavesAnErrorMarker
 //   R13 write result / missing file ignored              -> testAFailingWriteReportsAnErrorLineAndLeavesTheMarker, testAWriteThatReturnsZeroButCreatesNoFileIsAnError
-// The last two only exist in a build without NOSTROMO_COVERAGE_RECORDER, which is every PR build and every local
-// run; the nightly compiles them out (it is the one build that links the real runtime).
+//   R14 continuous mode renames/writes instead of copying -> testInContinuousModeAClassSuiteFinishingCopiesTheLiveFileUnderTheClassName
+//   R15 the live file is moved or linked, not copied     -> testInContinuousModeEachClassGetsTheLiveFileAsItWasWhenThatClassEnded
+//   R16 an older profile of the class is kept            -> testInContinuousModeAnOlderProfileOfTheClassIsReplaced, testInContinuousModeAFailedCopyLeavesNoOlderProfileBehind
+//   R17 a failed copy or a missing name is ignored       -> testInContinuousModeAMissingLiveFileIsAnError, testInContinuousModeNoFileNameIsAnError
+//   R18 no reset in continuous mode                      -> testInContinuousModeAClassSuiteStartingStillResetsTheCounters
+//   R19 the live file is copied in buffered mode         -> testInBufferedModeTheRuntimesFileIsNeverCopied
+//   R20 the active line omits or mislabels mode or file  -> testTheActiveLineNames..., testTheActiveLineSaysNoneWithoutAFileName
+//   R21 a non-class suite copies in continuous mode      -> testInContinuousModeSuitesThatAreNotClassesCopyNothing
+// The tests for R11 and R12 only exist in a build without NOSTROMO_COVERAGE_RECORDER, which is every PR build and
+// every local run; the nightly compiles them out (it is the one build that links the real runtime).
 final class CoverageRecorderTests: XCTestCase {
 
     private enum Call: Equatable {
@@ -41,13 +57,16 @@ final class CoverageRecorderTests: XCTestCase {
         case write
     }
 
-    /// Behaves like a healthy runtime by default: `write()` creates the named file and returns 0.
-    /// `result` and `createsFile` make it fail the two ways the real one can.
+    /// Behaves like a healthy buffered runtime by default: `write()` creates the named file and returns 0.
+    /// `result` and `createsFile` make it fail the two ways the real one can. `isContinuous` and
+    /// `currentFilename` describe a runtime in continuous mode.
     private final class FakeProfileRuntime: ProfileRuntime {
         private(set) var calls: [Call] = []
         private var path: String?
         var result: Int32 = 0
         var createsFile = true
+        var isContinuous = false
+        var currentFilename: String? = nil
         func reset() { calls.append(.reset) }
         func setFilename(_ path: String) {
             calls.append(.setFilename(path))
@@ -67,11 +86,20 @@ final class CoverageRecorderTests: XCTestCase {
     private var runtime: FakeProfileRuntime!
     private var recorder: CoverageRecorder!
 
+    /// Holds the file a continuous-mode runtime keeps its counters in: outside the recorder's directory, as in
+    /// the nightly. `liveBytes` is deliberately not text.
+    private var liveDirectory: URL!
+    private var liveFile: URL { liveDirectory.appendingPathComponent("live.profraw") }
+    private let liveBytes = Data([0x81, 0x72, 0x66, 0x6f, 0x72, 0x70, 0x6c, 0xff, 0x00, 0x00, 0x09, 0x00])
+
     override func setUpWithError() throws {
         try super.setUpWithError()
         directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("coverage-recorder-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        liveDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("coverage-recorder-live-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: liveDirectory, withIntermediateDirectories: true)
         runtime = FakeProfileRuntime()
         reported = []
         recorder = CoverageRecorder(directory: directory, runtime: runtime) { [unowned self] in self.reported.append($0) }
@@ -82,6 +110,8 @@ final class CoverageRecorderTests: XCTestCase {
         runtime = nil
         if let directory { try? FileManager.default.removeItem(at: directory) }
         directory = nil
+        if let liveDirectory { try? FileManager.default.removeItem(at: liveDirectory) }
+        liveDirectory = nil
         try super.tearDownWithError()
     }
 
@@ -262,6 +292,163 @@ final class CoverageRecorderTests: XCTestCase {
         XCTAssertEqual(runtime.calls.count, 1, "\(runtime.calls)")
         assertProfileCall(runtime.calls.first, named: "_tail.profraw")
         XCTAssertFalse(runtime.calls.contains(.write), "the exit-time write is the runtime's, into the tail file")
+    }
+
+    // MARK: - Continuous mode
+
+    private func profileURL(_ className: String) -> URL {
+        directory.appendingPathComponent(className + ".profraw")
+    }
+
+    private func useContinuousMode() {
+        runtime.isContinuous = true
+        runtime.currentFilename = liveFile.path
+    }
+
+    /// A class whose profile could not be copied: one ERROR line, the same line in the marker, no profile.
+    private func assertCopyFailure(of className: String, file: StaticString = #filePath, line: UInt = #line) throws {
+        let error = try XCTUnwrap(
+            reported.first { $0.hasPrefix("coverage-recorder: ERROR class=\(className) ") },
+            "\(reported)", file: file, line: line)
+        XCTAssertTrue(error.contains("write_result=copy_failed"), error, file: file, line: line)
+        XCTAssertTrue(error.contains("file_exists=false"), error, file: file, line: line)
+        XCTAssertTrue(error.contains("dir_exists=true"), error, file: file, line: line)
+        XCTAssertFalse(reported.contains { $0.contains("wrote class=\(className)") }, "\(reported)", file: file, line: line)
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: profileURL(className).path),
+            "a failed class leaves no profile", file: file, line: line)
+        let marker = try String(contentsOf: markerURL, encoding: .utf8)
+        XCTAssertTrue(marker.contains(error + "\n"), marker, file: file, line: line)
+        XCTAssertEqual(runtime.calls, [], file: file, line: line)
+    }
+
+    func testInContinuousModeAClassSuiteStartingStillResetsTheCounters() {
+        useContinuousMode()
+        recorder.testSuiteWillStart(classSuite("FooTests"))
+        XCTAssertEqual(runtime.calls, [.reset])
+    }
+
+    func testInContinuousModeAClassSuiteFinishingCopiesTheLiveFileUnderTheClassName() throws {
+        useContinuousMode()
+        try liveBytes.write(to: liveFile)
+        recorder.testSuiteDidFinish(classSuite("FooTests"))
+        XCTAssertEqual(try Data(contentsOf: profileURL("FooTests")), liveBytes)
+        XCTAssertEqual(try Data(contentsOf: liveFile), liveBytes, "the runtime still has its counters mapped there")
+        XCTAssertEqual(runtime.calls, [], "a continuous-mode runtime is neither renamed nor asked to write")
+        XCTAssertEqual(reported, ["coverage-recorder: wrote class=FooTests result=0 bytes=\(liveBytes.count)"])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: markerURL.path))
+    }
+
+    func testInContinuousModeEachClassGetsTheLiveFileAsItWasWhenThatClassEnded() throws {
+        useContinuousMode()
+        let foo = Data("counters of FooTests".utf8)
+        let bar = Data("counters of BarTests, which are longer".utf8)
+        // Written in place (not atomically), as the runtime changes the file it has mapped.
+        try foo.write(to: liveFile)
+        recorder.testSuiteDidFinish(classSuite("FooTests"))
+        try bar.write(to: liveFile)
+        recorder.testSuiteDidFinish(classSuite("BarTests"))
+        XCTAssertEqual(try Data(contentsOf: profileURL("FooTests")), foo)
+        XCTAssertEqual(try Data(contentsOf: profileURL("BarTests")), bar)
+    }
+
+    func testInContinuousModeAnOlderProfileOfTheClassIsReplaced() throws {
+        useContinuousMode()
+        try Data("left over from an earlier run, and longer than the live file".utf8).write(to: profileURL("FooTests"))
+        try liveBytes.write(to: liveFile)
+        recorder.testSuiteDidFinish(classSuite("FooTests"))
+        XCTAssertEqual(try Data(contentsOf: profileURL("FooTests")), liveBytes)
+        XCTAssertFalse(reported.contains { $0.contains("ERROR") }, "\(reported)")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: markerURL.path))
+    }
+
+    func testInContinuousModeAFailedCopyLeavesNoOlderProfileBehind() throws {
+        useContinuousMode()
+        try Data("left over".utf8).write(to: profileURL("FooTests"))
+        recorder.testSuiteDidFinish(classSuite("FooTests"))  // the live file does not exist
+        try assertCopyFailure(of: "FooTests")
+
+        runtime.currentFilename = nil
+        try Data("left over".utf8).write(to: profileURL("BarTests"))
+        recorder.testSuiteDidFinish(classSuite("BarTests"))
+        try assertCopyFailure(of: "BarTests")
+    }
+
+    func testInContinuousModeAMissingLiveFileIsAnError() throws {
+        useContinuousMode()
+        recorder.testSuiteDidFinish(classSuite("FooTests"))
+        try assertCopyFailure(of: "FooTests")
+        recorder.testSuiteDidFinish(classSuite("BarTests"))
+        try assertCopyFailure(of: "BarTests")
+        let marker = try String(contentsOf: markerURL, encoding: .utf8)
+        XCTAssertTrue(marker.contains("class=FooTests"), "later failures add to the marker: \(marker)")
+    }
+
+    func testInContinuousModeNoFileNameIsAnError() throws {
+        runtime.isContinuous = true
+        runtime.currentFilename = nil
+        recorder.testSuiteDidFinish(classSuite("FooTests"))
+        try assertCopyFailure(of: "FooTests")
+    }
+
+    func testInContinuousModeSuitesThatAreNotClassesCopyNothing() throws {
+        useContinuousMode()
+        try liveBytes.write(to: liveFile)
+        var suites = ["All tests", "Selected tests", "NostromoTests.xctest"].map {
+            suiteOfSuites($0, [classSuite("FooTests"), classSuite("BarTests")])
+        }
+        suites += [XCTestSuite(name: "EmptyTests"), classSuite("Foo.Bar")]
+        for suite in suites {
+            recorder.testSuiteWillStart(suite)
+            recorder.testSuiteDidFinish(suite)
+        }
+        XCTAssertEqual(runtime.calls, [])
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path), [])
+        XCTAssertEqual(reported, [])
+    }
+
+    func testInContinuousModeTheBundleFinishingStillOnlyRedirectsToTheTailFile() {
+        useContinuousMode()
+        recorder.testBundleDidFinish(Bundle(for: CoverageRecorderTests.self))
+        XCTAssertEqual(runtime.calls.count, 1, "\(runtime.calls)")
+        assertProfileCall(runtime.calls.first, named: "_tail.profraw")
+    }
+
+    func testInBufferedModeTheRuntimesFileIsNeverCopied() throws {
+        runtime.currentFilename = liveFile.path
+        try liveBytes.write(to: liveFile)
+        recorder.testSuiteDidFinish(classSuite("FooTests"))
+        XCTAssertEqual(runtime.calls.count, 2, "\(runtime.calls)")
+        assertProfileCall(runtime.calls.first, named: "FooTests.profraw")
+        XCTAssertEqual(runtime.calls.last, .write)
+        XCTAssertEqual(try Data(contentsOf: profileURL("FooTests")), Data("x".utf8), "what `write()` produced")
+    }
+
+    // MARK: - The line that says the recorder is on
+
+    private func activeLine() -> String {
+        CoverageRecorder.activeLine(
+            directory: URL(fileURLWithPath: "/tmp/coverage-profiles", isDirectory: true), runtime: runtime)
+    }
+
+    func testTheActiveLineNamesContinuousModeAndTheFile() {
+        runtime.isContinuous = true
+        runtime.currentFilename = "/tmp/live/default.profraw"
+        XCTAssertEqual(
+            activeLine(),
+            "coverage-recorder: active dir=/tmp/coverage-profiles mode=continuous profile_file=/tmp/live/default.profraw")
+    }
+
+    func testTheActiveLineNamesBufferedModeAndTheFile() {
+        runtime.currentFilename = "/tmp/live/default.profraw"
+        XCTAssertEqual(
+            activeLine(),
+            "coverage-recorder: active dir=/tmp/coverage-profiles mode=buffered profile_file=/tmp/live/default.profraw")
+    }
+
+    func testTheActiveLineSaysNoneWithoutAFileName() {
+        XCTAssertEqual(
+            activeLine(), "coverage-recorder: active dir=/tmp/coverage-profiles mode=buffered profile_file=none")
     }
 
     // MARK: - Starting the recorder

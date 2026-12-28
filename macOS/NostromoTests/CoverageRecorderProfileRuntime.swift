@@ -4,7 +4,7 @@
 // NOSTROMO_COVERAGE_RECORDER_CONDITION into SWIFT_ACTIVE_COMPILATION_CONDITIONS). Every other build
 // (every PR, every local `make mac-test`) compiles this file to nothing.
 //
-// The three functions are bound at link time. They are hidden-visibility symbols in compiler-rt's
+// The five functions are bound at link time. They are hidden-visibility symbols in compiler-rt's
 // profile runtime, so once linked they are local to the image and `dlsym` can never find them; a direct
 // reference resolves against the runtime the linker pulls in for an instrumented build. Without
 // instrumentation the references would be undefined and the link would fail, hence the condition.
@@ -21,6 +21,12 @@ private func llvmProfileSetFilename(_ name: UnsafePointer<CChar>)
 @_silgen_name("__llvm_profile_write_file")
 private func llvmProfileWriteFile() -> Int32
 
+@_silgen_name("__llvm_profile_is_continuous_mode_enabled")
+private func llvmProfileIsContinuousModeEnabled() -> Int32
+
+@_silgen_name("__llvm_profile_get_filename")
+private func llvmProfileGetFilename() -> UnsafePointer<CChar>?
+
 final class LLVMProfileRuntime: ProfileRuntime {
     func reset() { llvmProfileResetCounters() }
 
@@ -32,5 +38,9 @@ final class LLVMProfileRuntime: ProfileRuntime {
     }
 
     func write() -> Int32 { llvmProfileWriteFile() }
+
+    var isContinuous: Bool { llvmProfileIsContinuousModeEnabled() != 0 }
+
+    var currentFilename: String? { llvmProfileGetFilename().map { String(cString: $0) } }
 }
 #endif

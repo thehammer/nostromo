@@ -1,0 +1,98 @@
+name: Test class map watchdog
+
+# Nothing gates on `Test class map (nightly)`, so it can fail or stay disabled for days unseen (it did,
+# 18-27 Dec 2026). Once a day this asks the GitHub API whether that workflow is enabled and has a
+# recent `mac-test-class-map` artifact, and keeps one issue open while the answer is no (docs/ci.md,
+# "Test selection (advisory)"). It gates nothing and never downloads the map.
+#
+# Security: `check` runs this repository's code with a read-only token; `notify` and `recover` hold
+# `issues: write` and run no repository code (no checkout, no action). Separate from the nightly
+# because the three selection workflows may hold no write permission at all.
+# tests/ci_policy/test_test_class_map_watchdog.py pins these.
+
+on:
+  schedule:
+    # 20:43 UTC: after the nightly usually ends (its 08:17 UTC schedule has started 6-10 hours late).
+    - cron: '43 20 * * *'
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  check:
+    name: Check the test class map
+    if: github.ref == 'refs/heads/main'
+    # Pinned, not ubuntu-latest (see ci.yml).
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      healthy: ${{ steps.health.outputs.healthy }}
+      detail: ${{ steps.health.outputs.detail }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      # Always exits 0; an API error is `healthy=false`.
+      - name: Is the nightly enabled and its map recent?
+        id: health
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: >-
+          python3 -I scripts/test_selection.py map-health --repo "$GITHUB_REPOSITORY"
+          --max-age-hours 72 --output "$GITHUB_OUTPUT" --summary "$GITHUB_STEP_SUMMARY"
+
+  # Scheduled runs only: a manual dispatch has a human watching it. One open issue is reused (a
+  # comment per further day), as in deep-fuzz.yml.
+  notify:
+    name: Report a missing or stale map
+    needs: check
+    if: ${{ github.ref == 'refs/heads/main' && github.event_name == 'schedule' && needs.check.outputs.healthy == 'false' }}
+    # Pinned, not ubuntu-latest (see ci.yml).
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Open an issue, or comment on the open one
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          DETAIL: ${{ needs.check.outputs.detail }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="Test class map missing or stale"
+          body="Test selection has no usable class map: $DETAIL. Watchdog run: $RUN_URL. What to do: docs/ci.md, 'Test selection (advisory)', 'Failure modes'."
+          open=$(gh issue list --repo "$REPO" --state open --limit 100 --json number,title \
+            --jq "[.[] | select(.title == \"$title\")][0].number // empty")
+          if [ -n "$open" ]; then
+            gh issue comment "$open" --repo "$REPO" --body "$body"
+          else
+            gh issue create --repo "$REPO" --title "$title" --body "$body"
+          fi
+
+  recover:
+    name: Close the report once the map is back
+    needs: check
+    if: ${{ github.ref == 'refs/heads/main' && needs.check.outputs.healthy == 'true' }}
+    # Pinned, not ubuntu-latest (see ci.yml).
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Close the open issue, if there is one
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          DETAIL: ${{ needs.check.outputs.detail }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="Test class map missing or stale"
+          open=$(gh issue list --repo "$REPO" --state open --limit 100 --json number,title \
+            --jq "[.[] | select(.title == \"$title\")][0].number // empty")
+          if [ -n "$open" ]; then
+            gh issue close "$open" --repo "$REPO" --comment "The class map is back: $DETAIL ($RUN_URL)."
+          fi

@@ -1,8 +1,12 @@
 import Foundation
 import XCTest
 
-/// The three LLVM profile-runtime calls `CoverageRecorder` needs, behind a protocol so its tests use a fake.
+/// The LLVM profile-runtime calls `CoverageRecorder` needs, behind a protocol so its tests use a fake.
 protocol ProfileRuntime: AnyObject {
+    /// The counters live in a memory-mapped profile file (`%c` in `LLVM_PROFILE_FILE`, which Xcode sets).
+    var isContinuous: Bool { get }
+    /// The profile file the runtime writes to (in continuous mode, the live mapped file).
+    var currentFilename: String? { get }
     func reset()
     func setFilename(_ path: String)
     func write() -> Int32
@@ -13,10 +17,18 @@ protocol ProfileRuntime: AnyObject {
 ///
 /// Inert unless `NOSTROMO_TEST_COVERAGE_DIR` is set and non-empty: every PR run leaves it unset, so nothing is
 /// installed. When it is set (the nightly, with `-enableCodeCoverage YES`), the counters are reset when a test
-/// class's suite starts and written to `<dir>/<Class>.profraw` when it finishes, so each profile holds exactly what
+/// class's suite starts and saved as `<dir>/<Class>.profraw` when it finishes, so each profile holds exactly what
 /// that class executed. Granularity is the class, never finer. Code run before the first class (bundle setup) is
-/// attributed to no class. At bundle end the file name moves to `<dir>/_tail.profraw`, so the runtime's own
-/// at-exit write never overwrites the last class.
+/// attributed to no class.
+///
+/// How a profile is saved depends on the runtime's mode, which the `active` line names:
+///   * continuous (what `xcodebuild -enableCodeCoverage YES` gives): the counters are mapped onto a live file, so
+///     that file always holds the current counts, and the class's profile is a copy of it. The runtime refuses to
+///     write here: its write call logs "Profile data not written to file: already written", returns 0 and creates
+///     nothing, and setting the file name does nothing.
+///   * buffered: the runtime is pointed at the class's file and asked to write it. At bundle end the file name
+///     moves to `<dir>/_tail.profraw`, so the runtime's own at-exit write never overwrites the last class (in
+///     continuous mode that call is a harmless no-op, so it is not special-cased).
 final class CoverageRecorder: NSObject, XCTestObservation {
     static let environmentKey = "NOSTROMO_TEST_COVERAGE_DIR"
     static let errorMarker = "RECORDER-ERROR"
@@ -78,8 +90,14 @@ final class CoverageRecorder: NSObject, XCTestObservation {
             printToStandardError("coverage-recorder: ERROR profile runtime not compiled in (NOSTROMO_COVERAGE_RECORDER unset)")
             return
         }
-        printToStandardError("coverage-recorder: active dir=\(dir.path)")
+        printToStandardError(activeLine(directory: dir, runtime: recorder.runtime))
         XCTestObservationCenter.shared.addTestObserver(recorder)
+    }
+
+    /// The marker line the nightly checks for, with the mode and profile file that decide how classes are saved.
+    static func activeLine(directory: URL, runtime: ProfileRuntime) -> String {
+        "coverage-recorder: active dir=\(directory.path) mode=\(runtime.isContinuous ? "continuous" : "buffered") "
+            + "profile_file=\(runtime.currentFilename ?? "none")"
     }
 
     /// A suite made only of test cases: one test class. The bundle, "All tests" and "Selected tests" suites
@@ -96,10 +114,9 @@ final class CoverageRecorder: NSObject, XCTestObservation {
     func testSuiteDidFinish(_ testSuite: XCTestSuite) {
         guard Self.isClassSuite(testSuite) else { return }
         let path = directory.appendingPathComponent(testSuite.name + ".profraw").path
-        runtime.setFilename(path)
-        let result = runtime.write()
+        let result = runtime.isContinuous ? copyLiveProfile(to: path) : writeProfile(to: path)
         let exists = FileManager.default.fileExists(atPath: path)
-        guard result == 0, exists else {
+        guard result == "0", exists else {
             recordFailure(className: testSuite.name, result: result, fileExists: exists)
             return
         }
@@ -111,9 +128,23 @@ final class CoverageRecorder: NSObject, XCTestObservation {
         runtime.setFilename(directory.appendingPathComponent(Self.tailName + ".profraw").path)
     }
 
+    /// Buffered mode: the runtime's own result code ("0" is success).
+    private func writeProfile(to path: String) -> String {
+        runtime.setFilename(path)
+        return String(runtime.write())
+    }
+
+    /// Continuous mode: "0", or "copy_failed". A stale file goes first, so it can never pass as this class's profile.
+    private func copyLiveProfile(to path: String) -> String {
+        try? FileManager.default.removeItem(atPath: path)
+        guard let live = runtime.currentFilename,
+              (try? FileManager.default.copyItem(atPath: live, toPath: path)) != nil else { return "copy_failed" }
+        return "0"
+    }
+
     /// One `ERROR` line with every condition the nightly's failure message needs, and the `RECORDER-ERROR` marker
     /// (appended: later classes add their line). Never file contents, only counts, paths and flags.
-    private func recordFailure(className: String, result: Int32, fileExists: Bool) {
+    private func recordFailure(className: String, result: String, fileExists: Bool) {
         failedClasses += 1
         var isDirectory: ObjCBool = false
         let directoryExists = FileManager.default.fileExists(atPath: directory.path, isDirectory: &isDirectory)

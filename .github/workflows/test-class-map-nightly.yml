@@ -93,6 +93,12 @@ jobs:
             echo "::error::no 'coverage-recorder: active' line in the test log: the recorder never started"
             exit 1
           fi
+          # The profile runtime refused a write (docs/ci.md, "The map"): it says so and returns success.
+          if grep -q "Profile data not written to file" macOS/build/mac-test-full.log; then
+            echo "::error::the LLVM profile runtime refused to write a profile ('Profile data not written to file' in the test log): the recorder used the buffered path in continuous mode"
+            grep 'coverage-recorder: active' macOS/build/mac-test-full.log | head -1 || true
+            exit 1
+          fi
           # Per-class profiles only: _tail.profraw is the runtime's at-exit write, not a class.
           count=$(find "$PROFRAW_DIR" -maxdepth 1 -name '*.profraw' ! -name '_tail.profraw' | wc -l)
           if [ "$count" -eq 0 ]; then
