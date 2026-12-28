@@ -3238,3 +3238,432 @@ extension FredSurfaceViewTests {
         try assertNoActionButton("when the message is gone")
     }
 }
+
+// MARK: - Archive request and ⌃⌘A
+//
+// What a person's archive request does: `requestArchive` (every surface's path) and the ⌃⌘A shortcut. The store
+// is real and only its senders are stand-ins, so "nothing sent" means nothing reached the daemon. Most tests
+// replace `archivePermit`; the ones that say "real gate" leave the default `HumanGesture` check in place.
+
+@MainActor
+extension FredSurfaceViewTests {
+
+    private final class ArchiveLog {
+        var sent: [(messageId: String, origin: FredArchiveOrigin)] = []
+        var ids: [String] { sent.map(\.messageId) }
+        var origins: [FredArchiveOrigin] { sent.map(\.origin) }
+        var consents = 0
+    }
+
+    /// A window whose key state the test chooses, so the shortcut's key-window check can pass or fail.
+    private final class ArchiveKeyWindow: NSWindow {
+        var reportsKey = true
+        override var isKeyWindow: Bool { reportsKey }
+    }
+
+    private func recordingStore(_ log: ArchiveLog,
+                                _ availability: FredArchiveStoreAvailability = .ready) -> FredArchiveStore {
+        let clock = self.clock
+        let timers = fakeScheduler.scheduler
+        let store = FredArchiveStore(
+            clock: { clock.now },
+            after: { interval, action in timers.after(interval) { MainActor.assumeIsolated { action() } } },
+            sendArchive: { _, messageId, origin, _ in log.sent.append((messageId, origin)); return true },
+            sendUndo: { _, _ in true })
+        store.setAvailability(availability)
+        return store
+    }
+
+    /// Move `sut` into an off-screen window with a window number that reports being key.
+    private func hostInKeyWindow() -> ArchiveKeyWindow {
+        let w = ArchiveKeyWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 420),
+                                 styleMask: .borderless, backing: .buffered, defer: false)
+        w.isReleasedWhenClosed = false
+        w.animationBehavior = .none
+        w.setFrameOrigin(NSPoint(x: -30000, y: -30000))
+        window?.contentView = nil
+        w.contentView = sut
+        w.orderFrontRegardless()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        sut.layoutSubtreeIfNeeded()
+        window = w
+        addTeardownBlock { @MainActor in w.close() }
+        return w
+    }
+
+    private func allowEveryGesture() {
+        sut.archivePermit = { _, _, _ in .human(sourcePid: nil, sourceState: nil) }
+    }
+
+    /// Two Outlook messages (`m-0`, `m-1`) and one event, with a loaded store, in a key window.
+    private func archiveRig(_ log: ArchiveLog, availability: FredArchiveStoreAvailability = .ready,
+                            link: Link = .standard, isConnected: Bool = true,
+                            realGate: Bool = false) throws -> ArchiveKeyWindow {
+        let fake = DetailFake()
+        fake.detailResult = { [self] id in .success(try! (id.hasPrefix("mail:") ? mailDetail(id: id) : eventDetail(id: id))) }
+        makeView(mailbox: try mailbox(items: [Mail(from: "Alice", subject: "first", ago: 60, link: link),
+                                              Mail(from: "Bob", subject: "second", ago: 120, link: link)]),
+                 calendar: try calendar(events: [engSync]),
+                 isConnected: isConnected,
+                 detail: fake.actions,
+                 archive: recordingStore(log, availability))
+        let w = hostInKeyWindow()
+        sut.onArchiveNeedsConsent = { log.consents += 1 }
+        if !realGate { allowEveryGesture() }
+        return w
+    }
+
+    private func focus(_ identifier: String, in root: NSView? = nil,
+                       file: StaticString = #filePath, line: UInt = #line) throws {
+        let view: NSView = try requireView(identifier, in: root, file: file, line: line)
+        XCTAssertTrue(try XCTUnwrap(view.window).makeFirstResponder(view), "could not focus \(identifier)",
+                      file: file, line: line)
+    }
+
+    /// ⌃⌘A as AppKit delivers it.
+    private func archiveKey(in w: NSWindow, type: NSEvent.EventType = .keyDown,
+                            modifiers: NSEvent.ModifierFlags = [.control, .command],
+                            character: String = "a", isARepeat: Bool = false,
+                            timestamp: TimeInterval = ProcessInfo.processInfo.systemUptime) -> NSEvent {
+        NSEvent.keyEvent(with: type, location: .zero, modifierFlags: modifiers, timestamp: timestamp,
+                         windowNumber: w.windowNumber, context: nil,
+                         characters: "\u{1}", charactersIgnoringModifiers: character,
+                         isARepeat: isARepeat, keyCode: 0)!
+    }
+
+    private func press(_ event: NSEvent) {
+        _ = sut.performKeyEquivalent(with: event)
+    }
+
+    // MARK: Shortcut targets
+
+    func testControlCommandAInTheInboxTableArchivesTheSelectedMessageAsAKeyboardArchive() throws {
+        let log = ArchiveLog()
+        let w = try archiveRig(log)
+        var judged: [(NSEvent?, FredArchiveOrigin)] = []
+        sut.archivePermit = { event, _, origin in
+            judged.append((event, origin))
+            return .human(sourcePid: nil, sourceState: nil)
+        }
+        sut.selectInboxRow(1)
+        try focus(inboxTable)
+
+        let event = archiveKey(in: w)
+        press(event)
+
+        XCTAssertEqual(log.ids, ["m-1"])
+        XCTAssertEqual(log.origins, [.keyboard])
+        XCTAssertEqual(judged.count, 1)
+        XCTAssertTrue(judged.first?.0 === event, "the key press itself is what gets judged")
+        XCTAssertEqual(judged.first?.1, .keyboard)
+    }
+
+    func testAPersonsControlCommandAPassesTheRealGate() throws {
+        let log = ArchiveLog()
+        let w = try archiveRig(log, realGate: true)
+        sut.selectInboxRow(0)
+        try focus(inboxTable)
+        press(archiveKey(in: w))
+        XCTAssertEqual(log.ids, ["m-0"])
+    }
+
+    func testControlCommandAFromTheDetailArchivesTheOpenMessage() throws {
+        let log = ArchiveLog()
+        let w = try archiveRig(log)
+        sut.selectInboxRow(1)
+        try focus("fred.detail.body", in: try XCTUnwrap(sut.detailView))
+        press(archiveKey(in: w))
+        XCTAssertEqual(log.ids, ["m-1"])
+        XCTAssertEqual(log.origins, [.keyboard])
+    }
+
+    func testControlCommandAWhileEditingTheAskFredPromptArchivesTheOpenMessage() throws {
+        let log = ArchiveLog()
+        let w = try archiveRig(log)
+        sut.selectInboxRow(0)
+        let detail = try XCTUnwrap(sut.detailView)
+        detail.beginSeed()
+        try focus("fred.detail.prompt", in: detail)
+        press(archiveKey(in: w))
+        XCTAssertEqual(log.ids, ["m-0"])
+    }
+
+    func testControlCommandAInTheDetailOpenedFromANeedsYouRowArchivesThatMessage() throws {
+        let log = ArchiveLog()
+        let w = try archiveRig(log)
+        sut.model = FredSurfaceModel(
+            mailbox: sut.model.mailbox,
+            needsYou: FredNeedsYouSnapshot(rows: [NeedsYouRow(id: "mail:m-1", source: .mail, kind: .unreadMail,
+                                                              title: "second")],
+                                           count: 1, summary: .hasItems))
+        sut.layoutSubtreeIfNeeded()
+        sut.selectNeedsYouRow(0)
+        try focus("fred.detail.body", in: try XCTUnwrap(sut.detailView, "precondition: the message is open"))
+        press(archiveKey(in: w))
+        XCTAssertEqual(log.ids, ["m-1"])
+    }
+
+    func testControlCommandAWithNoInboxSelectionDoesNothing() throws {
+        let log = ArchiveLog()
+        let w = try archiveRig(log)
+        try focus(inboxTable)
+        press(archiveKey(in: w))
+        XCTAssertEqual(log.ids, [])
+    }
+
+    func testControlCommandAWithFocusInTodayDoesNothingEvenThoughAMessageIsOpen() throws {
+        let log = ArchiveLog()
+        let w = try archiveRig(log)
+        sut.selectInboxRow(0)
+        try focus(todayTable)
+        press(archiveKey(in: w))
+        XCTAssertEqual(log.ids, [])
+    }
+
+    func testControlCommandAWithFocusOnTheWindowItselfDoesNothing() throws {
+        let log = ArchiveLog()
+        let w = try archiveRig(log)
+        sut.selectInboxRow(0)
+        w.makeFirstResponder(nil)
+        press(archiveKey(in: w))
+        XCTAssertEqual(log.ids, [])
+    }
+
+    func testControlCommandADoesNothingWhileAnotherTabHidesTheInbox() throws {
+        let log = ArchiveLog()
+        let w = try archiveRig(log)
+        sut.model = FredSurfaceModel(
+            mailbox: sut.model.mailbox,
+            sources: try decode([FredSourceStatus].self, json: #"[{"source":"mail","state":"live","has_data":true}]"#))
+        sut.selectTab(.mail)
+        sut.layoutSubtreeIfNeeded()
+        sut.selectInboxRow(0)
+        try focus(inboxTable)
+        sut.selectTab(.calendar)
+        sut.layoutSubtreeIfNeeded()
+        press(archiveKey(in: w))
+        XCTAssertEqual(log.ids, [])
+    }
+
+    func testControlCommandAInAnEventDetailDoesNothing() throws {
+        let log = ArchiveLog()
+        let w = try archiveRig(log)
+        sut.selectTodayRow(0)
+        try focus("fred.detail.body", in: try XCTUnwrap(sut.detailView))
+        press(archiveKey(in: w))
+        XCTAssertEqual(log.ids, [])
+        XCTAssertEqual(log.consents, 0)
+    }
+
+    // MARK: Which key presses count
+
+    func testOnlyAFreshPressOfExactlyControlCommandAArchives() throws {
+        let log = ArchiveLog()
+        let w = try archiveRig(log)
+        sut.selectInboxRow(0)
+        try focus(inboxTable)
+
+        let ignored: [(String, NSEvent)] = [
+            ("command only", archiveKey(in: w, modifiers: [.command])),
+            ("control only", archiveKey(in: w, modifiers: [.control])),
+            ("plus shift", archiveKey(in: w, modifiers: [.control, .command, .shift])),
+            ("plus option", archiveKey(in: w, modifiers: [.control, .command, .option])),
+            ("another letter", archiveKey(in: w, character: "b")),
+            ("key repeat", archiveKey(in: w, isARepeat: true)),
+            ("key up", archiveKey(in: w, type: .keyUp)),
+        ]
+        for (name, event) in ignored {
+            press(event)
+            XCTAssertEqual(log.ids, [], name)
+        }
+    }
+
+    func testCapsLockFunctionAndKeypadFlagsDoNotStopControlCommandA() throws {
+        let log = ArchiveLog()
+        let w = try archiveRig(log)
+        sut.selectInboxRow(0)
+        try focus(inboxTable)
+        press(archiveKey(in: w, modifiers: [.control, .command, .capsLock, .function, .numericPad]))
+        XCTAssertEqual(log.ids, ["m-0"])
+    }
+
+    func testControlCommandADoesNothingUnlessItsOwnWindowIsKeyAndReceivedIt() throws {
+        let log = ArchiveLog()
+        let w = try archiveRig(log)
+        sut.selectInboxRow(0)
+        try focus(inboxTable)
+
+        w.reportsKey = false
+        press(archiveKey(in: w))
+        XCTAssertEqual(log.ids, [], "window not key")
+
+        w.reportsKey = true
+        let other = GestureFixtures.offscreenWindow()
+        addTeardownBlock { @MainActor in other.close() }
+        press(archiveKey(in: other))
+        XCTAssertEqual(log.ids, [], "another window's key press")
+    }
+
+    // MARK: Availability
+
+    func testArchiveIsOfferedOnlyForOutlookMailWithAStoreAndAConnection() throws {
+        func availability() throws -> FredArchiveAvailability {
+            sut.archiveAvailability(for: try XCTUnwrap(sut.model.mailbox?.items.first))
+        }
+        makeView(mailbox: try numberedInbox(1))
+        XCTAssertEqual(try availability(), .notOffered, "no store")
+
+        for (name, link) in [("Gmail", Link.custom("https://mail.google.com/mail/u/0/#inbox/1")), ("no link", .absent)] {
+            makeView(mailbox: try mailbox(items: [Mail(from: "a", subject: "s", link: link)]),
+                     isConnected: false, archive: recordingStore(ArchiveLog(), .needsConsent))
+            XCTAssertEqual(try availability(), .notOffered, "\(name): not offered comes first")
+        }
+
+        let cases: [(Bool, FredArchiveStoreAvailability, FredArchiveAvailability)] = [
+            (true, .ready, .available),
+            (true, .needsConsent, .needsConsent),
+            (true, .disconnected, .disconnected),
+            (false, .ready, .disconnected),
+            (false, .needsConsent, .disconnected),
+        ]
+        for (connected, state, expected) in cases {
+            makeView(mailbox: try numberedInbox(1), isConnected: connected,
+                     archive: recordingStore(ArchiveLog(), state))
+            XCTAssertEqual(try availability(), expected, "connected \(connected), store \(state)")
+        }
+    }
+
+    func testAGmailMessageCannotBeArchived() throws {
+        let log = ArchiveLog()
+        let w = try archiveRig(log, availability: .needsConsent,
+                               link: .custom("https://mail.google.com/mail/u/0/#inbox/1"))
+        sut.selectInboxRow(0)
+        try focus(inboxTable)
+        press(archiveKey(in: w))
+        sut.requestArchive(messageId: "m-0", origin: .menu, event: nil, control: sut)
+        XCTAssertEqual(log.ids, [])
+        XCTAssertEqual(log.consents, 0)
+    }
+
+    func testNothingIsSentOrAskedWhileDisconnected() throws {
+        let setups: [(String, Bool, FredArchiveStoreAvailability)] = [
+            ("app disconnected", false, .ready),
+            ("store disconnected", true, .disconnected),
+        ]
+        for (name, connected, state) in setups {
+            let log = ArchiveLog()
+            let w = try archiveRig(log, availability: state, isConnected: connected)
+            sut.selectInboxRow(0)
+            try focus(inboxTable)
+            press(archiveKey(in: w))
+            sut.requestArchive(messageId: "m-0", origin: .swipe, event: nil, control: sut)
+            XCTAssertEqual(log.ids, [], name)
+            XCTAssertEqual(log.consents, 0, name)
+        }
+    }
+
+    func testWithoutAStoreControlCommandADoesNothing() throws {
+        makeView(mailbox: try numberedInbox(2))
+        let w = hostInKeyWindow()
+        var consents = 0
+        sut.onArchiveNeedsConsent = { consents += 1 }
+        allowEveryGesture()
+        sut.selectInboxRow(0)
+        try focus(inboxTable)
+        press(archiveKey(in: w))
+        sut.requestArchive(messageId: "m-0", origin: .detail, event: nil, control: sut)
+        XCTAssertEqual(consents, 0)
+    }
+
+    func testWithoutPermissionAPersonIsAskedForItOnceAndNothingIsSentNowOrLater() throws {
+        let log = ArchiveLog()
+        let store = recordingStore(log, .needsConsent)
+        makeView(mailbox: try numberedInbox(2), archive: store)
+        let w = hostInKeyWindow()
+        sut.onArchiveNeedsConsent = { log.consents += 1 }
+        allowEveryGesture()
+        sut.selectInboxRow(0)
+        try focus(inboxTable)
+
+        press(archiveKey(in: w))
+        XCTAssertEqual(log.consents, 1)
+        XCTAssertEqual(log.ids, [])
+
+        store.setAvailability(.ready)
+        flushMain()
+        XCTAssertEqual(log.ids, [], "the request is not queued")
+    }
+
+    func testARefusedGestureNeitherArchivesNorAsksForPermission() throws {
+        for state in [FredArchiveStoreAvailability.ready, .needsConsent] {
+            let log = ArchiveLog()
+            let w = try archiveRig(log, availability: state)
+            sut.archivePermit = { _, _, _ in .refused(reason: .appControl) }
+            sut.selectInboxRow(0)
+            try focus(inboxTable)
+            press(archiveKey(in: w))
+            sut.requestArchive(messageId: "m-0", origin: .swipe, event: nil, control: sut)
+            XCTAssertEqual(log.ids, [], "\(state)")
+            XCTAssertEqual(log.consents, 0, "\(state)")
+        }
+    }
+
+    // MARK: requestArchive
+
+    func testRequestArchiveSendsTheNamedMessageWithItsOrigin() throws {
+        for origin in [FredArchiveOrigin.swipe, .menu, .detail, .accessibility] {
+            let log = ArchiveLog()
+            _ = try archiveRig(log)
+            sut.requestArchive(messageId: "m-1", origin: origin, event: nil, control: sut)
+            XCTAssertEqual(log.ids, ["m-1"], "\(origin)")
+            XCTAssertEqual(log.origins, [origin])
+        }
+    }
+
+    func testRequestArchiveForAMessageThatIsNotListedDoesNothing() throws {
+        let log = ArchiveLog()
+        _ = try archiveRig(log, availability: .needsConsent)
+        sut.requestArchive(messageId: "gone", origin: .swipe, event: nil, control: sut)
+        XCTAssertEqual(log.ids, [])
+        XCTAssertEqual(log.consents, 0)
+    }
+
+    // MARK: The real gate
+
+    func testTheRealGateRefusesAppControlAndStaleInput() throws {
+        for state in [FredArchiveStoreAvailability.ready, .needsConsent] {
+            let log = ArchiveLog()
+            let w = try archiveRig(log, availability: state, realGate: true)
+            sut.selectInboxRow(0)
+            try focus(inboxTable)
+            let button = GestureFixtures.control(in: w)
+
+            let stamped = SyntheticInputGate.stamped(archiveKey(in: w))
+            XCTAssertTrue(SyntheticInputGate.isSynthetic(stamped), "harness: app-control stamped it")
+            let stale = archiveKey(in: w, timestamp: ProcessInfo.processInfo.systemUptime - 10)
+            press(stamped)
+            press(stale)
+            for event in [stamped, stale, try RunEvents.appControl(in: w), RunEvents.stale(in: w)] {
+                sut.requestArchive(messageId: "m-0", origin: .detail, event: event, control: button)
+            }
+
+            XCTAssertEqual(log.ids, [], "\(state)")
+            XCTAssertEqual(log.consents, 0, "\(state)")
+        }
+    }
+
+    func testTheRealGateAcceptsARightButtonReleaseOnlyAsAContextMenuPick() throws {
+        let log = ArchiveLog()
+        let w = try archiveRig(log, realGate: true)
+        let button = GestureFixtures.control(in: w)
+
+        for origin in [FredArchiveOrigin.detail, .swipe, .keyboard] {
+            sut.requestArchive(messageId: "m-0", origin: origin,
+                               event: GestureFixtures.mouse(.rightMouseUp, in: w), control: button)
+            XCTAssertEqual(log.ids, [], "\(origin)")
+        }
+        sut.requestArchive(messageId: "m-0", origin: .menu,
+                           event: GestureFixtures.mouse(.rightMouseUp, in: w), control: button)
+        XCTAssertEqual(log.ids, ["m-0"])
+    }
+}
