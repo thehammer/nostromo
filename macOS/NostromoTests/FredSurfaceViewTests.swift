@@ -4435,3 +4435,104 @@ extension FredSurfaceViewTests {
         XCTAssertEqual(sut.archivePermit(stamped, control, .accessibility), .refused(reason: .appControl))
     }
 }
+
+// MARK: - VoiceOver announcements
+//
+// The shared store says what happened and in which window; each surface posts what is meant for its own window,
+// once, word for word. `announce` is replaced to record what would have been said.
+
+@MainActor
+extension FredSurfaceViewTests {
+
+    private final class Spoken { var texts: [String] = [] }
+
+    private func listen(to view: FredSurfaceView) -> Spoken {
+        let spoken = Spoken()
+        view.announce = { spoken.texts.append($0) }
+        return spoken
+    }
+
+    func testAnArchiveIsAnnouncedWithTheWholeSubjectAndHowToUndo() throws {
+        let log = RequestLog(); let store = archiveStore(log)
+        makeView(mailbox: try numberedInbox(3), archive: store)
+        let spoken = listen(to: sut)
+        let subject = "Quarterly census reconciliation and staffing plan for Q1"
+        XCTAssertGreaterThan(subject.count, 40, "precondition: longer than the toast shows")
+
+        _ = commit("m-0", store, log, subject: subject)
+        settle()
+
+        XCTAssertEqual(spoken.texts, [FredArchiveWording.archivedAnnouncement(subject: subject)])
+        XCTAssertEqual(spoken.texts, ["Archived Quarterly census reconciliation and staffing plan for Q1. "
+            + "Press Command Z within 5 seconds to undo."])
+    }
+
+    func testAMessageMovedBackByUndoIsAnnounced() throws {
+        let log = RequestLog(); let store = archiveStore(log)
+        makeView(mailbox: try numberedInbox(3), archive: store)
+        let spoken = listen(to: sut)
+
+        let request = commit("m-0", store, log, subject: "Budget")
+        XCTAssertTrue(store.undo())
+        store.undoOutcome(requestId: request, .ok)
+        settle()
+
+        XCTAssertEqual(spoken.texts, [FredArchiveWording.archivedAnnouncement(subject: "Budget"),
+                                      FredArchiveWording.movedBackAnnouncement])
+    }
+
+    func testAFailedArchiveAnnouncesItsNotice() throws {
+        let log = RequestLog(); let store = archiveStore(log)
+        makeView(mailbox: try numberedInbox(3), archive: store)
+        let spoken = listen(to: sut)
+
+        failArchive("m-0", store, log)
+
+        XCTAssertEqual(spoken.texts, [FredArchiveWording.archivedAnnouncement(subject: "s"),
+                                      FredArchiveWording.network])
+    }
+
+    func testRenderingAgainDoesNotRepeatAnAnnouncement() throws {
+        let log = RequestLog(); let store = archiveStore(log)
+        makeView(mailbox: try numberedInbox(3), archive: store)
+        let spoken = listen(to: sut)
+
+        failArchive("m-0", store, log)
+        let said = [FredArchiveWording.archivedAnnouncement(subject: "s"), FredArchiveWording.network]
+        for count in [3, 4, 2] {
+            sut.refreshClock()
+            render(mailbox: try numberedInbox(count))
+            settle()
+        }
+
+        XCTAssertTrue(isShown(noticeID), "precondition: the notice is still on screen")
+        XCTAssertEqual(spoken.texts, said, "each said once, however often it is drawn")
+    }
+
+    func testOnlyTheWindowThatArchivedAnnouncesIt() throws {
+        let log = RequestLog(); let store = archiveStore(log)
+        let first = makeView(mailbox: try numberedInbox(3), archive: store)
+        let firstWindow = window   // `makeView` replaces `window` and `sut`
+        let firstSpoken = listen(to: first)
+        let second = makeView(mailbox: try numberedInbox(3), archive: store)
+        let secondSpoken = listen(to: second)
+
+        let request = commit("m-0", store, log, windowId: first.archiveWindowId, subject: "one")
+        settle()
+        XCTAssertEqual(firstSpoken.texts, [FredArchiveWording.archivedAnnouncement(subject: "one")])
+        XCTAssertEqual(secondSpoken.texts, [])
+
+        _ = commit("m-1", store, log, windowId: second.archiveWindowId, subject: "two")
+        settle()
+        XCTAssertEqual(firstSpoken.texts, [FredArchiveWording.archivedAnnouncement(subject: "one")])
+        XCTAssertEqual(secondSpoken.texts, [FredArchiveWording.archivedAnnouncement(subject: "two")])
+
+        // A later answer still belongs to the window that asked.
+        store.archiveOutcome(requestId: request, .network)
+        settle()
+        XCTAssertEqual(firstSpoken.texts, [FredArchiveWording.archivedAnnouncement(subject: "one"),
+                                           FredArchiveWording.network])
+        XCTAssertEqual(secondSpoken.texts, [FredArchiveWording.archivedAnnouncement(subject: "two")])
+        withExtendedLifetime(firstWindow) {}
+    }
+}

@@ -348,6 +348,11 @@ final class FredSurfaceView: NSView {
                                    contextMenuPick: origin == .menu, rowSwipe: origin == .swipe,
                                    voiceOverEnabled: voiceOverEnabled)
     }
+    /// Says an archive announcement to VoiceOver. Replaced by tests. The text holds the subject: never log it.
+    lazy var announce: (String) -> Void = { [unowned self] text in
+        NSAccessibility.post(element: self, notification: .announcementRequested,
+                             userInfo: [.announcement: text, .priority: NSAccessibilityPriorityLevel.high.rawValue])
+    }
     private let noticeView = FredArchiveNoticeView()
     private let noticeHost = FredArchiveNoticeHost()
     private let undoToastView = FredUndoToastView()
@@ -556,6 +561,12 @@ final class FredSurfaceView: NSView {
 
     private func observeArchive() {
         guard let archive else { return }
+        // The store has one callback for all windows: pass each announcement on to the surfaces before this one.
+        let others = archive.onAnnouncement
+        archive.onAnnouncement = { [weak self] text, windowId in
+            others?(text, windowId)
+            if let self, windowId == archiveWindowId { announce(text) }
+        }
         // `objectWillChange` fires before the change, so read the store on the next turn.
         archive.objectWillChange
             .receive(on: DispatchQueue.main)
