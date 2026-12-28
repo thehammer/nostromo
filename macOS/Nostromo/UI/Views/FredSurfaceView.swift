@@ -337,6 +337,11 @@ final class FredSurfaceView: NSView {
         didSet { updateArchiveNotice() }
     }
     private var archiveSubscriptions = Set<AnyCancellable>()
+    /// Whether a person asked for this archive. Replaced by tests.
+    var archivePermit: (NSEvent?, NSView, FredArchiveOrigin) -> HumanGestureVerdict = { event, control, origin in
+        HumanGesture.permit(event, control: control, menuSelection: origin == .menu,
+                            contextMenuPick: origin == .menu, rowSwipe: origin == .swipe)
+    }
     private let noticeView = FredArchiveNoticeView()
     private let noticeHost = FredArchiveNoticeHost()
     private let undoToastView = FredUndoToastView()
@@ -664,6 +669,45 @@ final class FredSurfaceView: NSView {
         }
     }
 
+    // MARK: - Archive
+
+    /// Whether `item` can be archived now. Only Microsoft mail is offered: the item carries no provider,
+    /// so it is told by its Outlook link. The daemon makes the final check.
+    func archiveAvailability(for item: MailboxItem) -> FredArchiveAvailability {
+        guard let archive, let url = FredWebLink.url(from: item.webLink),
+              FredWebLink.buttonTitle(for: url) == "Open in Outlook" else { return .notOffered }
+        if !model.isConnected || archive.availability == .disconnected { return .disconnected }
+        return archive.availability == .needsConsent ? .needsConsent : .available
+    }
+
+    /// The one way any gesture archives a message, or asks for the permission to.
+    func requestArchive(messageId: String, origin: FredArchiveOrigin, event: NSEvent?, control: NSView) {
+        guard let archive, let item = model.mailbox?.items.first(where: { $0.id == messageId }) else { return }
+        let availability = archiveAvailability(for: item)
+        guard availability == .available || availability == .needsConsent,
+              case .human = archivePermit(event, control, origin) else { return }
+        if availability == .needsConsent {
+            onArchiveNeedsConsent?()
+        } else {
+            _ = archive.commit(FredArchiveMessage(id: item.id, subject: item.subject, webLink: item.webLink),
+                               origin: origin, windowId: archiveWindowId)
+        }
+    }
+
+    /// The message ⌃⌘A means, from where the keyboard focus is, with the view holding that focus.
+    private func shortcutArchiveTarget() -> (messageId: String, control: NSView)? {
+        guard let focus = window?.firstResponder as? NSView, !focus.isHiddenOrHasHiddenAncestor else { return nil }
+        if focus.isDescendant(of: inboxPane.table) {
+            guard let row = selectedInboxRow, inboxRows.items.indices.contains(row) else { return nil }
+            return (inboxRows.items[row].id, focus)
+        }
+        if let detailView, focus.isDescendant(of: detailView),
+           let itemId = selectedItemId, itemId.hasPrefix("mail:") {
+            return (String(itemId.dropFirst("mail:".count)), focus)
+        }
+        return nil
+    }
+
     // MARK: - Selection
 
     /// Select Inbox row `row` as the user would (shows its detail).
@@ -747,12 +791,20 @@ final class FredSurfaceView: NSView {
         }
     }
 
-    /// ⌘⇧M in the Slack tab marks the conversation (or thread) on screen read, for a person's key press only.
+    /// ⌘⇧M in the Slack tab marks the conversation (or thread) on screen read; ⌃⌘A archives the message
+    /// in focus. Both act for a person's key press only.
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask).subtracting([.capsLock, .numericPad, .function])
         if event.type == .keyDown, flags == [.command, .shift], event.charactersIgnoringModifiers?.lowercased() == "m",
            selectedTab == .slack, !slackTab.isHiddenOrHasHiddenAncestor, window?.isKeyWindow == true,
            event.window === window, slackTab.handleMarkReadKey(event) {
+            return true
+        }
+        // A held key must not archive message after message.
+        if event.type == .keyDown, flags == [.control, .command], event.charactersIgnoringModifiers?.lowercased() == "a",
+           !event.isARepeat, window?.isKeyWindow == true, event.window === window,
+           let target = shortcutArchiveTarget() {
+            requestArchive(messageId: target.messageId, origin: .keyboard, event: event, control: target.control)
             return true
         }
         return super.performKeyEquivalent(with: event)

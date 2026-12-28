@@ -26,6 +26,7 @@
 
 pub mod policy;
 pub mod prompt;
+mod scope;
 pub mod state;
 
 pub use policy::{decide, decide_bash, deny_message, DenyCounter, DenyWhy, RunVerdict};
@@ -53,6 +54,7 @@ use crate::data::perri_queue::PrQueueSnapshot;
 use crate::data::work::picks::{RunTranscripts, ScratchDir};
 use crate::ipc::protocol::ServerMsg;
 use crate::ipc::session_manager::SessionRestrictions;
+use crate::ipc::stream_json::{ResultSummary, SessionState};
 
 /// The MCP `pty_id` (and session tag) of the hidden run session.
 pub const PERRI_RUN_TAG: &str = "perri-run";
@@ -238,8 +240,13 @@ pub const PERRI_RUN_GIT_ENV: [(&str, &str); 14] = [
 
 /// The CLI loads no `CLAUDE.md` in the run session: a PR checked out under
 /// the session's working directory could otherwise bring one (or a nested
-/// one) that the CLI reads as instructions rather than as the PR's data.
-pub const PERRI_RUN_CLI_ENV: [(&str, &str); 1] = [("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1")];
+/// one) that the CLI reads as instructions rather than as the PR's data. And
+/// every Bash command starts in the session's working directory, not where the
+/// last one's `cd` left it: the run policy judges relative paths from there.
+pub const PERRI_RUN_CLI_ENV: [(&str, &str); 2] = [
+    ("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1"),
+    ("CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR", "1"),
+];
 
 // ── the operator verbs' results ──────────────────────────────────────────────
 
@@ -315,6 +322,21 @@ pub enum SessionSignal {
     /// The CLI ended a turn because the session's spend cap was reached (its
     /// `error_max_budget_usd` result).
     BudgetExhausted,
+}
+
+impl SessionSignal {
+    /// What a turn's result says. `background`: a background task still ran.
+    fn of_result(result: &ResultSummary, background: bool) -> Self {
+        if result.budget_exhausted {
+            SessionSignal::BudgetExhausted
+        } else {
+            SessionSignal::TurnEnded {
+                error: result.is_error,
+                cost_usd: result.cost_usd,
+                background,
+            }
+        }
+    }
 }
 
 /// What the runner needs from the daemon's session manager (tests: a fake).
@@ -1000,24 +1022,29 @@ fn stopped_reason(file: &RunFile, run_id: &str) -> RunFailure {
 
 /// What the run's event stream should report after it lagged (events were
 /// lost, a turn end among them perhaps): `state` is the session's state now
-/// (`None`: no live session), `background` whether a background task was
-/// still running. `None`: keep listening.
+/// (`None`: no live session), `background` whether a background task is still
+/// running, `ended` the result that ended the session's latest turn (`None`:
+/// that turn has none). `None`: keep listening.
 ///
-/// An idle session with no background task has ended its turn (its result
-/// was among the lost events; its cost is not known here).
+/// The spend cap ends the run whatever else is true. An idle session with no
+/// background task has ended its turn, as its result says. A session that is
+/// gone failed, unless its result already said how.
 pub fn signal_after_lag(
-    state: Option<crate::ipc::stream_json::SessionState>,
+    state: Option<SessionState>,
     background: bool,
+    ended: Option<&ResultSummary>,
 ) -> Option<SessionSignal> {
-    use crate::ipc::stream_json::SessionState;
-    match state {
-        None | Some(SessionState::Crashed) => Some(SessionSignal::Gone),
-        Some(SessionState::Idle) if !background => Some(SessionSignal::TurnEnded {
-            error: false,
-            cost_usd: 0.0,
-            background: false,
-        }),
-        Some(SessionState::Idle | SessionState::MidTurn | SessionState::AwaitingPermission) => None,
+    let gone = match state {
+        Some(SessionState::MidTurn | SessionState::AwaitingPermission) => return None,
+        Some(SessionState::Idle) => false,
+        None | Some(SessionState::Crashed) => true,
+    };
+    match ended {
+        Some(result) if result.budget_exhausted => Some(SessionSignal::BudgetExhausted),
+        Some(result) if result.is_error || !gone => {
+            (gone || !background).then(|| SessionSignal::of_result(result, false))
+        }
+        _ => gone.then_some(SessionSignal::Gone),
     }
 }
 
@@ -1162,31 +1189,21 @@ impl PerriRunHost for SessionManagerRunHost {
             loop {
                 let signal = match events.recv().await {
                     Ok(SessionEvent::Tasks(snapshot)) => {
-                        background = snapshot
-                            .tasks
-                            .iter()
-                            .any(|t| !t.housekeeping && !t.status.is_terminal());
+                        background = snapshot.work_running();
                         continue;
                     }
                     Ok(SessionEvent::Delta(TurnDelta::TurnCompleted { summary, .. })) => {
-                        if summary.budget_exhausted {
-                            SessionSignal::BudgetExhausted
-                        } else {
-                            SessionSignal::TurnEnded {
-                                error: summary.is_error,
-                                cost_usd: summary.cost_usd,
-                                background,
-                            }
-                        }
+                        SessionSignal::of_result(&summary, background)
                     }
                     Ok(SessionEvent::Exited { .. }) | Err(RecvError::Closed) => SessionSignal::Gone,
-                    // Events were lost (a turn end perhaps): ask the session.
+                    // Events were lost (a turn end or a task's perhaps): ask the session.
                     Err(RecvError::Lagged(_)) => {
-                        let state = mgr
+                        let now = mgr
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
-                            .live_session_state(&tag);
-                        match signal_after_lag(state, background) {
+                            .session_standing(&tag);
+                        background = now.background;
+                        match signal_after_lag(now.state, background, now.latest_result.as_ref()) {
                             Some(signal) => signal,
                             None => continue,
                         }

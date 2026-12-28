@@ -69,9 +69,9 @@ use super::protocol::{
     FocusMeta, QueueChangeReason, ServerMsg, SessionInfo, TaskDetailMsg, TasksSnapshot,
 };
 use super::stream_json::{
-    injected_line, load_scrollback, local_command, parse_line, ParsedLine, SessionState,
-    SessionTranscript, TurnDelta, TurnOrigin, NOSTROMO_NOTE_CLOSE, NOSTROMO_NOTE_OPEN,
-    PR_NOTICE_KIND, SCROLLBACK_TURNS, SUBSCRIPTION_KIND,
+    injected_line, load_scrollback, local_command, parse_line, ParsedLine, ResultSummary,
+    SessionState, SessionTranscript, TurnDelta, TurnOrigin, NOSTROMO_NOTE_CLOSE,
+    NOSTROMO_NOTE_OPEN, PR_NOTICE_KIND, SCROLLBACK_TURNS, SUBSCRIPTION_KIND,
 };
 use crate::ipc::device_sharing::{MarkCode, MarkReason};
 use crate::model::batches;
@@ -223,6 +223,18 @@ pub enum SessionEvent {
     /// The session's queued messages changed: the whole queue (REPLACE).
     /// Forwarded only to a client that watches the queue (see `queue`).
     Queue(Arc<QueueSnapshot>),
+}
+
+/// What [`SessionManager::session_standing`] reports.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SessionStanding {
+    /// The session's state while its process lives.
+    pub state: Option<SessionState>,
+    /// The result that ended its latest turn (`None`: that turn still runs, or
+    /// ended without one).
+    pub latest_result: Option<ResultSummary>,
+    /// A background task is running.
+    pub background: bool,
 }
 
 // ── pending-message queue ─────────────────────────────────────────────────────
@@ -3838,6 +3850,24 @@ impl SessionManager {
             .get(tag)
             .filter(|s| s.alive())
             .map(|s| s.state())
+    }
+
+    /// How `tag`'s session stands now, for a subscriber of [`Self::subscribe_events`]
+    /// that lost events.
+    pub fn session_standing(&self, tag: &str) -> SessionStanding {
+        let Some(s) = self.sessions.get(tag) else {
+            return SessionStanding::default();
+        };
+        // The state before the result: a turn's result is recorded before the
+        // session is idle, so an idle session is never read without it.
+        let state = self.live_session_state(tag);
+        // In a statement of its own: the task snapshot locks the transcript too.
+        let latest_result = lock_recover(&s.shared.transcript).latest_result().cloned();
+        SessionStanding {
+            state,
+            latest_result,
+            background: s.shared.tasks.current().0.work_running(),
+        }
     }
 }
 
