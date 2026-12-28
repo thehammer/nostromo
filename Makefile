@@ -591,6 +591,14 @@ testflight:
 testflight-check:
 	scripts/testflight.sh --check $(ARGS)
 
+## The same two for the Apple TV app (docs/testflight.md, "tvOS").
+.PHONY: testflight-tv testflight-tv-check
+testflight-tv:
+	scripts/testflight.sh --platform tvos $(ARGS)
+
+testflight-tv-check:
+	scripts/testflight.sh --check --platform tvos $(ARGS)
+
 ## Build and install to the paired iPhone.
 ios-install: ios-build
 	xcrun devicectl device install app \

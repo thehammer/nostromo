@@ -4264,6 +4264,201 @@ extension FredSurfaceViewTests {
     }
 }
 
+// MARK: - VoiceOver Archive action
+//
+// Each Inbox row offers VoiceOver a custom action named "Archive". These leave the real gesture check in place and
+// only choose what it believes about VoiceOver (`voiceOverEnabled`), so none depends on this machine's setting.
+// Absence tests also check a row that does have the action, so they cannot pass with no action at all.
+
+@MainActor
+extension FredSurfaceViewTests {
+
+    private func archiveActions(_ cell: NSView) -> [NSAccessibilityCustomAction] {
+        (cell.accessibilityCustomActions() ?? []).filter { $0.name == "Archive" }
+    }
+
+    private func archiveAction(_ row: Int, file: StaticString = #filePath,
+                               line: UInt = #line) throws -> NSAccessibilityCustomAction {
+        let cell = try rowView(inboxTable, row, file: file, line: line)
+        return try XCTUnwrap(archiveActions(cell).first, "Inbox row \(row) has no Archive action",
+                             file: file, line: line)
+    }
+
+    private func invoke(_ action: NSAccessibilityCustomAction, file: StaticString = #filePath,
+                        line: UInt = #line) throws {
+        let handler = try XCTUnwrap(action.handler, "the action has no handler", file: file, line: line)
+        _ = handler()
+    }
+
+    /// `archiveRig` with the real gesture check and VoiceOver as chosen.
+    @discardableResult
+    private func voiceOverRig(_ log: ArchiveLog, voiceOver: Bool = true,
+                              availability: FredArchiveStoreAvailability = .ready) throws -> NSWindow {
+        let w = try archiveRig(log, availability: availability, realGate: true)
+        sut.voiceOverEnabled = { voiceOver }
+        return w
+    }
+
+    func testEachInboxRowsArchiveActionArchivesThatRowsMessageAsAnAccessibilityArchive() throws {
+        for row in 0..<2 {
+            let log = ArchiveLog()
+            try voiceOverRig(log)
+            let cell = try rowView(inboxTable, row)
+            XCTAssertEqual(archiveActions(cell).count, 1, "row \(row)")
+
+            try invoke(try archiveAction(row))
+
+            XCTAssertEqual(log.ids, ["m-\(row)"])
+            XCTAssertEqual(log.origins, [.accessibility])
+        }
+    }
+
+    /// Hands the Inbox delegate `recycled` as its reusable cell, so reuse does not depend on AppKit's queue.
+    private final class RecyclingTable: NSTableView {
+        var recycled: NSView?
+        override func makeView(withIdentifier identifier: NSUserInterfaceItemIdentifier, owner: Any?) -> NSView? {
+            recycled?.identifier == identifier ? recycled : nil
+        }
+    }
+
+    func testAReusedRowsArchiveActionArchivesTheMessageItShowsNow() throws {
+        let log = ArchiveLog()
+        try voiceOverRig(log)
+        let cells = [try rowView(inboxTable, 0), try rowView(inboxTable, 1)]
+        let heldActions = [try archiveAction(0), try archiveAction(1)]
+
+        // New mail arrives on top. The old messages stay below, so archiving one of them would go through.
+        render(mailbox: try mailbox(items: [Mail(from: "Carol", subject: "third", id: "n-0"),
+                                            Mail(from: "Dan", subject: "fourth", id: "n-1"),
+                                            Mail(from: "Alice", subject: "first", id: "m-0"),
+                                            Mail(from: "Bob", subject: "second", id: "m-1")]))
+        let table: NSTableView = try requireView(inboxTable)
+        let recycling = RecyclingTable()
+        for row in 0..<2 {
+            recycling.recycled = cells[row]
+            let reused = table.delegate?.tableView?(recycling, viewFor: nil, row: row)
+            XCTAssertTrue(reused === cells[row], "harness: the delegate must reconfigure the same cell")
+
+            try invoke(heldActions[row])
+        }
+
+        XCTAssertEqual(log.ids, ["n-0", "n-1"])
+    }
+
+    func testOnlyOutlookRowsOfferTheArchiveAction() throws {
+        makeView(mailbox: try mailbox(items: [
+            Mail(from: "a", subject: "outlook"),
+            Mail(from: "b", subject: "gmail", link: .custom("https://mail.google.com/mail/u/0/#inbox/1")),
+            Mail(from: "c", subject: "no link", link: .absent),
+        ]), archive: recordingStore(ArchiveLog()))
+
+        XCTAssertEqual(try (0..<3).map { archiveActions(try rowView(inboxTable, $0)).count }, [1, 0, 0])
+    }
+
+    func testRowsHaveNoArchiveActionWithoutAStore() throws {
+        makeView(mailbox: try numberedInbox(2))
+        XCTAssertTrue(archiveActions(try rowView(inboxTable, 0)).isEmpty)
+    }
+
+    func testDisconnectingAfterARowWasMadeRemovesItsArchiveAction() throws {
+        let store = recordingStore(ArchiveLog())
+        makeView(mailbox: try numberedInbox(2), archive: store)
+        let cell = try rowView(inboxTable, 0)
+        XCTAssertEqual(archiveActions(cell).count, 1)
+
+        store.setAvailability(.disconnected)
+        XCTAssertTrue(archiveActions(cell).isEmpty, "the archive service is disconnected")
+
+        store.setAvailability(.ready)
+        XCTAssertEqual(archiveActions(cell).count, 1, "asked again each time")
+
+        render(mailbox: sut.model.mailbox, isConnected: false)
+        XCTAssertTrue(archiveActions(cell).isEmpty, "the app is disconnected")
+        XCTAssertTrue(archiveActions(try rowView(inboxTable, 0)).isEmpty, "the app is disconnected")
+    }
+
+    func testTodayCalendarAndNeedsYouRowsHaveNoArchiveAction() throws {
+        try voiceOverRig(ArchiveLog())
+        XCTAssertEqual(archiveActions(try rowView(inboxTable, 0)).count, 1, "precondition: Inbox rows offer it")
+        XCTAssertTrue(archiveActions(try rowView(todayTable, 0)).isEmpty, "Today")
+
+        sut.model = FredSurfaceModel(
+            mailbox: sut.model.mailbox,
+            calendar: sut.model.calendar,
+            needsYou: FredNeedsYouSnapshot(rows: [NeedsYouRow(id: "mail:m-1", source: .mail, kind: .unreadMail,
+                                                              title: "second")],
+                                           count: 1, summary: .hasItems))
+        sut.layoutSubtreeIfNeeded()
+        XCTAssertTrue(archiveActions(try rowView("fred.needs.table", 0)).isEmpty, "Needs you, even for mail")
+
+        sut.selectTab(.calendar)
+        sut.layoutSubtreeIfNeeded()
+        XCTAssertTrue(archiveActions(try rowView("fred.calendar.table", 0)).isEmpty, "Calendar")
+    }
+
+    func testWithoutPermissionTheArchiveActionAsksForItAndSendsNothing() throws {
+        let log = ArchiveLog()
+        try voiceOverRig(log, availability: .needsConsent)
+
+        try invoke(try archiveAction(0))
+
+        XCTAssertEqual(log.consents, 1)
+        XCTAssertEqual(log.ids, [])
+    }
+
+    func testTheArchiveActionDoesNothingWithVoiceOverOff() throws {
+        for state in [FredArchiveStoreAvailability.ready, .needsConsent] {
+            let log = ArchiveLog()
+            try voiceOverRig(log, voiceOver: false, availability: state)
+
+            try invoke(try archiveAction(0))
+
+            XCTAssertEqual(log.ids, [], "\(state)")
+            XCTAssertEqual(log.consents, 0, "\(state)")
+        }
+    }
+
+    func testTheArchiveActionIsRefusedDuringAnAppControlRequestEvenWithVoiceOverOn() throws {
+        for state in [FredArchiveStoreAvailability.ready, .needsConsent] {
+            let log = ArchiveLog()
+            try voiceOverRig(log, availability: state)
+            let action = try archiveAction(0)
+
+            SyntheticInputGate.begin()
+            defer { SyntheticInputGate.end() }
+            try invoke(action)
+
+            XCTAssertEqual(log.ids, [], "\(state)")
+            XCTAssertEqual(log.consents, 0, "\(state)")
+        }
+    }
+
+    func testAStaleCurrentEventDoesNotStopAVoiceOverArchive() throws {
+        let w = try voiceOverRig(ArchiveLog())
+        let control = GestureFixtures.control(in: w)
+        let stale = GestureFixtures.key(in: w, timestamp: ProcessInfo.processInfo.systemUptime - 10)
+
+        XCTAssertEqual(sut.archivePermit(stale, control, .accessibility), .human(sourcePid: nil, sourceState: nil))
+    }
+
+    func testAnAccessibilityArchiveNeedsVoiceOverEvenWithAFreshEventCurrent() throws {
+        let w = try voiceOverRig(ArchiveLog(), voiceOver: false)
+        let control = GestureFixtures.control(in: w)
+
+        XCTAssertEqual(sut.archivePermit(GestureFixtures.mouse(.leftMouseUp, in: w), control, .accessibility),
+                       .refused(reason: .accessibilityPress))
+    }
+
+    func testAnAccessibilityArchiveRefusesSyntheticInputEvenWithVoiceOverOn() throws {
+        let w = try voiceOverRig(ArchiveLog())
+        let control = GestureFixtures.control(in: w)
+        let stamped = SyntheticInputGate.stamped(GestureFixtures.key(in: w))
+        XCTAssertTrue(SyntheticInputGate.isSynthetic(stamped), "harness: app-control stamped it")
+
+        XCTAssertEqual(sut.archivePermit(stamped, control, .accessibility), .refused(reason: .appControl))
+    }
+}
+
 // MARK: - Inbox trailing swipe
 //
 // A trailing swipe on an Inbox row reveals "Archive". Tests ask the table's delegate for the row actions as AppKit
