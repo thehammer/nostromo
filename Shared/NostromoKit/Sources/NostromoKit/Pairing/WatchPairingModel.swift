@@ -127,6 +127,7 @@ public enum WatchPairingCopy {
     public static let tooManyTries = "Too many tries: get a new code"
     public static let cantReachNostromo = "Can't reach Nostromo"
     public static let secureConnectionNeeded = "Secure connection needed"
+    public static let snapshotTooLarge = "Too much to show here yet"
     public static let phoneNotReachable = "iPhone not reachable"
     public static let phoneNotReachableToPair = "iPhone not reachable. Keep it nearby to pair."
     public static let removed = "This Apple Watch was removed from Nostromo"

@@ -1,8 +1,8 @@
 // Nostromo watchOS — StatusView.swift
 //
 // Paired: "Paired", the primary's name, "as of <time>" once the last snapshot is over a minute old, and one
-// line for what is wrong: "iPhone not reachable", "Can't reach Nostromo" or "Secure connection needed"
-// (never a stale "connected").
+// line for what is wrong: "iPhone not reachable", "Can't reach Nostromo", "Secure connection needed" or
+// "Too much to show here yet" (never a stale "connected").
 // Removed: the primary no longer knows this watch; its token is gone. Host counts and the needs-you list
 // come with the list job.
 

@@ -79,9 +79,13 @@ the exact status, body, `Retry-After` and `Content-Type`. The primary sees an or
 address. **The watch needs its phone for fresh data.**
 
 **What the phone relays.** `POST /v1/watch/pair` (`Content-Type`, `Accept`) and `POST /v1/watch/snapshot` (those and
-`Authorization`); request body at most 64 KiB, answer at most 1 MiB. Anything else is refused on the phone before a
-byte reaches the primary. WatchConnectivity has a message size limit of its own, which may be smaller than these and
-has not been measured.
+`Authorization`); request body at most 64 KiB, no CR, LF or NUL in a header value, answer at most 1 MiB. A request
+that breaks these is refused on the phone before a byte reaches the primary.
+
+**Size.** WatchConnectivity carries only about 64 KB in a message (not measured on hardware), and the reply holds the
+body in base64, about a third larger. The phone passes on at most 60 KiB of encoded reply, so a snapshot of up to
+about 45 KiB. A larger one is not cut: the phone answers `tooLarge` (and puts that word in the application context,
+for a queued request), and the watch reads "Too much to show here yet".
 
 **What the phone can and cannot do with the watch's token.** The phone sees the watch's bearer token in flight, in
 each snapshot request. That token grants only the watch's reads, a subset of what the phone already reads, and it
@@ -90,16 +94,26 @@ request, changes nothing, never signs for the watch, never logs it, and does not
 while the phone is away is held, token included, by WatchConnectivity until it is delivered; the watch keeps at most
 one queued, and cancels it when the watch is no longer paired.
 
-**The one thing kept.** After each successful snapshot the phone puts that response body in the WatchConnectivity
-application context, which the system holds until replaced. It is only what the watch would have fetched, is
-overwritten by the next one, and is cleared when the primary answers that the watch is revoked or unknown, or when
-the phone unpairs or pairs again. A watch revoked while it asks for nothing is cleared at its next request.
+**What is stored where.** After each successful snapshot the phone puts that response body in the WatchConnectivity
+application context. The system stores a copy on both the iPhone and the watch until it is replaced.
+
+* **What it holds:** the session and job lists, host details, what is waiting on you and, while a raise waits for its
+  confirm, the Act offer (grant id and challenge). No token.
+* **Protection:** the system's default for WatchConnectivity. The app does not control the protection class.
+* **Cleared:** on the phone when the primary answers that the watch is revoked or unknown, or when the phone unpairs
+  or pairs again. The watch's copy is replaced by the phone's next update, so it lasts until that arrives. A watch
+  revoked while it asks for nothing is cleared at its next request.
+
+This is accepted on purpose for now: it is only what the watch would have fetched. The challenge does not need to be
+in the stored copy (confirming also takes the watch's Secure Enclave key, and a live snapshot carries the offer);
+leaving it out means the phone rewriting the body, which it does not do yet.
 
 **What the watch shows.** A request the phone has not answered within 5 s, or a phone that is not reachable, reads
 "iPhone not reachable"; a primary the phone cannot reach reads "Can't reach Nostromo". Either way the last list stays,
 marked "as of <time>" once it is over a minute old. With the phone away the watch queues a snapshot request
 (`transferUserInfo`, at most one a minute) so the answer is waiting at the next open. Whether a locked phone in a
-pocket answers live has not been measured.
+pocket answers live has not been measured. With the app open and the phone reachable, the screen shows "as of" but
+does not refresh on its own: a refresh happens when the app comes to the front or the phone's reachability changes.
 
 ## The HTTP surface
 

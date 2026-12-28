@@ -6,10 +6,10 @@
 //   * "Add Apple Watch": the code the primary minted goes to the watch as `{code, expires_at_ms}`
 //     (`sendMessage` when the watch is reachable, else `transferUserInfo`, cancelled at expiry);
 //   * the watch's relay envelope: checked against the Kit allow-list, sent to the primary with THIS
-//     phone's pinned session, and the exact status and body handed back (`WatchRelay.forward`), whether
+//     phone's pinned session, and the exact status and body handed back (`WatchRelay.forward`, then `fittingLink`), whether
 //     it came live (`sendMessage`) or was queued while this phone was away (`transferUserInfo`);
-//   * the latest snapshot body goes into the application context, so the watch may get it without
-//     asking; it is cleared when the watch is revoked or this phone unpairs;
+//   * the latest snapshot body (or "too large") goes into the application context, so the watch may get
+//     it without asking; it is cleared when the watch is revoked or this phone unpairs;
 //   * the watch's server-key probe (typed-code fallback): the primary's key fingerprint, read here, and
 //     answered only when it is the key this phone has pinned (the one the code will be sent to).
 //
@@ -117,21 +117,38 @@ final class WatchLink: NSObject, ObservableObject, WatchCompanionLink, WCSession
         Task { @MainActor [primary] in
             guard WatchRelay.isSnapshot(userInfo), let target = primary() else { return }
             // Woken only to deliver this: ask for time to finish the request.
-            let background = UIApplication.shared.beginBackgroundTask()
+            var background = UIBackgroundTaskIdentifier.invalid
+            let end = {
+                guard background != .invalid else { return }
+                UIApplication.shared.endBackgroundTask(background)
+                background = .invalid
+            }
+            // Out of time: end the task, or the system ends the app.
+            background = UIApplication.shared.beginBackgroundTask { end() }
             _ = await self.relay(userInfo, to: target)
-            UIApplication.shared.endBackgroundTask(background)
+            end()
         }
     }
 
     @MainActor
     private func relay(_ message: [String: Any], to target: Primary) async -> [String: Any] {
         let generation = snapshotGeneration
-        let reply = await WatchRelay.forward(
+        let answer = await WatchRelay.forward(
             message: message, server: target.server, pin: target.pin,
             transport: TvURLSessionTransport(timeout: WatchRelay.forwardTimeout(message: message)))
+        let reply = WatchRelay.fittingLink(answer)
         if generation == snapshotGeneration,
            let context = WatchRelay.contextUpdate(message: message, reply: reply) {
-            try? session?.updateApplicationContext(context)
+            do {
+                try session?.updateApplicationContext(context)
+            } catch let error as WCError where error.code == .payloadTooLarge {
+                // The system's limit was lower than ours: tell the watch that instead.
+                let tooLarge = WatchRelay.reply(failure: .tooLarge)
+                try? session?.updateApplicationContext(tooLarge)
+                return tooLarge
+            } catch {
+                // No watch to tell (unpaired, app removed, session inactive): the context is the only way.
+            }
         }
         return reply
     }

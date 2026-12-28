@@ -19,6 +19,8 @@ public final class WatchRelayTransport: ObservableObject, DaemonTransport {
         case phoneUnreachable
         case cantReachNostromo
         case secureConnectionNeeded
+        /// The primary answered, but with more than the phone can pass on.
+        case snapshotTooLarge
         /// The primary no longer knows this watch. Final: nothing is asked again.
         case removed
     }
@@ -71,6 +73,7 @@ public final class WatchRelayTransport: ObservableObject, DaemonTransport {
         switch status {
         case .cantReachNostromo: return WatchPairingCopy.cantReachNostromo
         case .secureConnectionNeeded: return WatchPairingCopy.secureConnectionNeeded
+        case .snapshotTooLarge: return WatchPairingCopy.snapshotTooLarge
         default: return nil
         }
     }
@@ -97,7 +100,8 @@ public final class WatchRelayTransport: ObservableObject, DaemonTransport {
             switch status {
             case .idle, .loading: return .connecting
             case .fresh: return .connected
-            case .phoneUnreachable, .cantReachNostromo: return .unreachable
+            // `ConnectionState` has no word for too large; the watch's screen reads `status`.
+            case .phoneUnreachable, .cantReachNostromo, .snapshotTooLarge: return .unreachable
             case .secureConnectionNeeded: return .secureConnectionNeeded
             case .removed: return .notPaired(reason: "revoked")
             }
@@ -145,6 +149,7 @@ public final class WatchRelayTransport: ObservableObject, DaemonTransport {
         switch outcome {
         case .success(let response): handle(response, statusBefore: before)
         case .failure(.phoneUnreachable): phoneUnreachable()
+        case .failure(.tooLarge): status = .snapshotTooLarge
         case .failure: status = .cantReachNostromo
         }
     }
@@ -209,8 +214,12 @@ public final class WatchRelayTransport: ObservableObject, DaemonTransport {
 
     /// The phone's latest snapshot, pushed unasked: taken only when newer than what is shown.
     public func receivedApplicationContext(_ context: [String: Any]) {
-        guard !stopped, status != .removed,
-              let body = context[WatchRelay.snapshotContextKey] as? Data,
+        guard !stopped, status != .removed else { return }
+        if context[WatchRelay.failureKey] as? String == WatchRelayFailure.tooLarge.rawValue {
+            status = .snapshotTooLarge
+            return
+        }
+        guard let body = context[WatchRelay.snapshotContextKey] as? Data,
               let snapshot = Snapshot(body: body) else { return }
         if let lastSuccess, snapshot.asOf <= lastSuccess { return }
         apply(snapshot)

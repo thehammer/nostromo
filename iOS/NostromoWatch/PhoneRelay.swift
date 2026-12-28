@@ -42,7 +42,7 @@ final class PhoneRelay: NSObject, WatchRelaying, WCSessionDelegate {
             }, errorHandler: { error in
                 // An answer too big for WatchConnectivity is not an absent phone.
                 let tooLarge = (error as? WCError)?.code == .payloadTooLarge
-                continuation.resume(returning: .failure(tooLarge ? .refused : .phoneUnreachable))
+                continuation.resume(returning: .failure(tooLarge ? .tooLarge : .phoneUnreachable))
             })
         }
     }

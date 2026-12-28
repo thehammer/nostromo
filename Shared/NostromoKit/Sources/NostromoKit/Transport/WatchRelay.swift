@@ -10,9 +10,10 @@
 //
 // The allow-list: `POST /v1/watch/pair` (headers `Content-Type` and `Accept`; never `Authorization`: the
 // pair request has no token, and the phone never lends its own) and `POST /v1/watch/snapshot` (those and
-// the watch's own `Authorization`). Request body at most 64 KiB, answer at most 1 MiB, and of the
-// answer's headers only `Retry-After` and `Content-Type`. Anything else is refused before a byte reaches
-// the primary.
+// the watch's own `Authorization`). Request body at most 64 KiB, no CR, LF or NUL in a header value,
+// answer at most 1 MiB, and of the answer's headers only `Retry-After` and `Content-Type`. A request that
+// breaks these is refused before a byte reaches the primary. What the phone passes on must also fit
+// WatchConnectivity (`maxLinkPayload`); a larger answer is reported as `tooLarge`, never cut.
 //
 // Two more messages ride the same link (`WatchLinkMessage`): the phone's `{code, expires_at_ms}` after
 // "Add Apple Watch", and the watch's server-key probe for the typed-code fallback.
@@ -61,8 +62,10 @@ public enum WatchRelayRefusal: Error, Equatable, Sendable {
 
 /// Why the watch got no HTTP answer.
 public enum WatchRelayFailure: String, Codable, Error, Equatable, Sendable {
-    /// The phone refused the envelope, or the answer was too large to pass on.
+    /// The phone refused the envelope.
     case refused
+    /// The answer is too large to pass on over WatchConnectivity.
+    case tooLarge
     /// The phone has no pinned pairing to send it with.
     case notPaired
     /// The primary showed another key than the phone's pin.
@@ -78,6 +81,10 @@ public enum WatchRelay {
     public static let snapshotPath = "/v1/watch/snapshot"
     public static let maxRequestBody = 64 * 1024
     public static let maxResponseBody = 1024 * 1024
+    /// The most encoded reply the phone hands WatchConnectivity, whose messages carry only about 64 KB
+    /// (a conservative figure, not measured on hardware). The body is base64 in it (about a third larger),
+    /// so the snapshot itself must be under about 45 KiB.
+    public static let maxLinkPayload = 60 * 1024
 
     public static let requestKey = "relay"
     public static let responseKey = "relay_response"
@@ -99,6 +106,11 @@ public enum WatchRelay {
         for name in request.headers.keys.sorted() {
             // The same header twice in two casings would leave which one is sent to chance.
             guard headers.contains(name.lowercased()), seen.insert(name.lowercased()).inserted else {
+                throw WatchRelayRefusal.header(name)
+            }
+            // Scalars, not characters: "\r\n" is one character.
+            let value = request.headers[name] ?? ""
+            guard !value.unicodeScalars.contains(where: { $0 == "\r" || $0 == "\n" || $0 == "\0" }) else {
                 throw WatchRelayRefusal.header(name)
             }
         }
@@ -169,7 +181,22 @@ public enum WatchRelay {
         headers["Retry-After"] = answer.retryAfter.map { String($0) }
         headers["Content-Type"] = answer.contentType
         let response = WatchRelayResponse(status: answer.status, headers: headers, body: answer.body)
-        return (try? reply(response)) ?? reply(failure: .refused)
+        do {
+            return try reply(response)
+        } catch WatchRelayRefusal.responseTooLarge {
+            return reply(failure: .tooLarge)
+        } catch {
+            return reply(failure: .refused)
+        }
+    }
+
+    /// The phone's last step before it answers: `reply` as it is, or `tooLarge` when it is encoded larger
+    /// than WatchConnectivity is trusted to carry.
+    public static func fittingLink(_ reply: [String: Any]) -> [String: Any] {
+        if let data = reply[responseKey] as? Data, data.count > maxLinkPayload {
+            return self.reply(failure: .tooLarge)
+        }
+        return reply
     }
 
     /// How long the phone waits for the primary. A snapshot gets less than the watch's 5 s reply timeout,
@@ -185,9 +212,13 @@ public enum WatchRelay {
     // MARK: - The phone's application context
 
     /// What one forward does to the application context: nil leaves it, an empty dictionary clears it (the
-    /// watch is gone), else it is replaced by the snapshot body just fetched.
+    /// watch is gone), else it is replaced by the snapshot body just fetched, or by the word that the
+    /// snapshot is too large (a queued request has no other way to hear it).
     public static func contextUpdate(message: [String: Any], reply: [String: Any]) -> [String: Any]? {
-        guard isSnapshot(message), case .success(let response) = outcome(fromReply: reply) else { return nil }
+        guard isSnapshot(message) else { return nil }
+        let result = outcome(fromReply: reply)
+        if result == .failure(.tooLarge) { return self.reply(failure: .tooLarge) }
+        guard case .success(let response) = result else { return nil }
         if response.status == 200 { return [snapshotContextKey: response.body] }
         return saysWatchIsGone(response) ? [:] : nil
     }

@@ -8,6 +8,7 @@
 //   * no reply in time is an unreachable iPhone, and the late reply changes nothing;
 //   * a revoked watch empties itself and never asks again;
 //   * a rate limit is honoured;
+//   * a snapshot too large for the watch link is said as that, keeping the last frames;
 //   * the phone's application context is taken only when newer than what the watch has;
 //   * the watch can change nothing.
 // The iPhone is a scripted fake; the snapshot is the committed wire golden, read by path.
@@ -452,6 +453,42 @@ final class WatchRelayTransportTests: XCTestCase {
         assertStillHoldsTheGolden(rig)
     }
 
+    // MARK: - Too large for the watch link
+
+    func testASnapshotTooLargeToRelayIsSaidSoAndKeepsTheLastFrames() async throws {
+        let rig = try await makeFreshRig(then: [.fail(.tooLarge)])
+
+        await rig.transport.refresh()
+
+        XCTAssertEqual(rig.transport.status, .snapshotTooLarge)
+        XCTAssertFalse(rig.transport.connected)
+        XCTAssertEqual(rig.connected.last, false)
+        XCTAssertTrue(rig.relay.queued.isEmpty)
+        assertStillHoldsTheGolden(rig)
+    }
+
+    func testTheContextCanSayTheSnapshotIsTooLargeAndKeepsTheLastFrames() async throws {
+        let rig = try await makeFreshRig(then: [])
+
+        rig.transport.receivedApplicationContext([WatchRelay.failureKey: "tooLarge"])
+
+        XCTAssertEqual(rig.transport.status, .snapshotTooLarge)
+        XCTAssertFalse(rig.transport.connected)
+        assertStillHoldsTheGolden(rig)
+    }
+
+    func testAStoppedOrRemovedTransportIgnoresATooLargeContext() async {
+        let stopped = makeRig()
+        stopped.transport.stop()
+        stopped.transport.receivedApplicationContext([WatchRelay.failureKey: "tooLarge"])
+        XCTAssertNotEqual(stopped.transport.status, .snapshotTooLarge)
+
+        let removed = makeRig([.error(401, "revoked")])
+        await removed.transport.refresh()
+        removed.transport.receivedApplicationContext([WatchRelay.failureKey: "tooLarge"])
+        XCTAssertEqual(removed.transport.status, .removed)
+    }
+
     // MARK: - Removed
 
     func testARevokedOrUnknownWatchEmptiesItselfAndNeverAsksAgain() async throws {
@@ -622,6 +659,14 @@ final class WatchRelayTransportTests: XCTestCase {
         for status: WatchRelayTransport.Status in [.idle, .loading, .fresh, .removed] {
             XCTAssertNil(WatchRelayTransport.problemLine(phoneReachable: true, status: status), "\(status)")
         }
+    }
+
+    func testASnapshotTooLargeForTheWatchIsSaidUnlessTheIPhoneIsAway() {
+        XCTAssertEqual(WatchPairingCopy.snapshotTooLarge, "Too much to show here yet")
+        XCTAssertEqual(WatchRelayTransport.problemLine(phoneReachable: true, status: .snapshotTooLarge),
+                       WatchPairingCopy.snapshotTooLarge)
+        XCTAssertEqual(WatchRelayTransport.problemLine(phoneReachable: false, status: .snapshotTooLarge),
+                       WatchPairingCopy.phoneNotReachable)
     }
 
     func testTheAgeOfTheDataIsShownOnlyWhenItIsOverAMinuteOld() {

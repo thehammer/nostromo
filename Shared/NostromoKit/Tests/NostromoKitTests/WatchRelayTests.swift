@@ -12,7 +12,10 @@
 //   * the only thing the phone holds on to is the latest successful snapshot body, as the application
 //     context, cleared when the watch is revoked (`contextUpdate`);
 //   * the other two watch messages (the pairing code from the phone, the server-key probe) carry nothing
-//     else: no token, no proof, no pin, no addresses.
+//     else: no token, no proof, no pin, no addresses;
+//   * WatchConnectivity carries only about 64 KB, so `fittingLink` turns an encoded reply over
+//     `maxLinkPayload` into `.tooLarge` (never a truncated body) and tells the watch in the context;
+//   * no header value may carry CR, LF or NUL.
 
 import XCTest
 @testable import NostromoKit
@@ -324,7 +327,7 @@ final class WatchRelayTests: XCTestCase {
         let reply = await WatchRelay.forward(message: try WatchRelay.message(for: pairRequest()),
                                              server: server, pin: pin, transport: transport)
 
-        XCTAssertEqual(WatchRelay.outcome(fromReply: reply), .failure(.refused))
+        XCTAssertEqual(WatchRelay.outcome(fromReply: reply), .failure(.tooLarge))
     }
 
     // MARK: - Forwarding the snapshot
@@ -465,6 +468,133 @@ final class WatchRelayTests: XCTestCase {
         for message in messages {
             XCTAssertNil(WatchRelay.contextUpdate(message: message, reply: ok), "\(message)")
         }
+    }
+
+    // MARK: - What fits on the watch link
+
+    private func phoneReply(_ response: TvResponse) async throws -> (message: [String: Any], reply: [String: Any]) {
+        let message = try WatchRelay.message(for: snapshotRequest())
+        let answer = await WatchRelay.forward(message: message, server: server, pin: pin,
+                                              transport: FakeTvTransport([.respond(response)]))
+        return (message, WatchRelay.fittingLink(answer))
+    }
+
+    /// A primary answer whose ENCODED reply is exactly `size` bytes. Base64 grows the body in steps of 4, so
+    /// the last 0...3 bytes come from the Content-Type. No "/" anywhere, which JSON would escape.
+    private func answer(encodingTo size: Int) throws -> TvResponse {
+        let empty = WatchRelayResponse(status: 200, headers: ["Content-Type": "x"], body: Data())
+        let room = size - (try JSONEncoder().encode(empty).count)
+        let body = Data(repeating: 0x61, count: room / 4 * 3)
+        let contentType = String(repeating: "x", count: 1 + room % 4)
+        let whole = WatchRelayResponse(status: 200, headers: ["Content-Type": contentType], body: body)
+        XCTAssertEqual(try JSONEncoder().encode(whole).count, size, "the fixture is the size it claims")
+        return TvResponse(status: 200, body: body, contentType: contentType)
+    }
+
+    func testAnEncodedReplyOfExactlyTheLinkLimitReachesTheWatchWhole() async throws {
+        XCTAssertEqual(WatchRelay.maxLinkPayload, 60 * 1024)
+        let response = try answer(encodingTo: WatchRelay.maxLinkPayload)
+
+        let (_, reply) = try await phoneReply(response)
+
+        XCTAssertEqual((reply[WatchRelay.responseKey] as? Data)?.count, WatchRelay.maxLinkPayload)
+        guard case .success(let relayed) = WatchRelay.outcome(fromReply: reply) else {
+            return XCTFail("expected an answer, got \(WatchRelay.outcome(fromReply: reply))")
+        }
+        XCTAssertEqual(relayed.body, response.body)
+    }
+
+    func testAnEncodedReplyOneByteOverTheLinkLimitIsRefusedAsTooLargeAndNothingOfItIsSent() async throws {
+        let (_, reply) = try await phoneReply(try answer(encodingTo: WatchRelay.maxLinkPayload + 1))
+
+        XCTAssertEqual(Array(reply.keys), [WatchRelay.failureKey], "no body, whole or truncated")
+        XCTAssertEqual(reply[WatchRelay.failureKey] as? String, "tooLarge")
+        XCTAssertEqual(WatchRelay.outcome(fromReply: reply), .failure(.tooLarge))
+    }
+
+    func testTheLinkLimitCountsTheBase64EncodingNotTheRawBody() async throws {
+        let body = Data(repeating: 0x61, count: 50 * 1024)
+        XCTAssertLessThan(body.count, WatchRelay.maxLinkPayload)
+
+        let (_, reply) = try await phoneReply(TvResponse(status: 200, body: body))
+
+        XCTAssertEqual(WatchRelay.outcome(fromReply: reply), .failure(.tooLarge))
+    }
+
+    func testAnOrdinarySnapshotReachesTheWatchUnchanged() async throws {
+        let golden = try goldenWatchSnapshot()
+
+        let (message, reply) = try await phoneReply(TvResponse(status: 200, body: golden,
+                                                               contentType: "application/json"))
+
+        XCTAssertEqual(WatchRelay.outcome(fromReply: reply),
+                       .success(WatchRelayResponse(status: 200, headers: ["Content-Type": "application/json"],
+                                                   body: golden)))
+        XCTAssertEqual(WatchRelay.contextUpdate(message: message, reply: reply)?[WatchRelay.snapshotContextKey]
+                       as? Data, golden)
+    }
+
+    func testAnAnswerOverTheForwardCapIsAlsoTooLargeToThePhonesWatch() async throws {
+        let (_, reply) = try await phoneReply(TvResponse(status: 200, body: Data(count: 1_048_577)))
+
+        XCTAssertEqual(WatchRelay.outcome(fromReply: reply), .failure(.tooLarge))
+    }
+
+    func testThePhonesOtherFailuresAreNotCalledTooLarge() async throws {
+        let message = try WatchRelay.message(for: snapshotRequest())
+        let cases: [([String: Any], ServerPin?, FakeTvTransport, WatchRelayFailure)] = [
+            (["relay": Data("junk".utf8)], pin, FakeTvTransport([]), .refused),
+            (message, nil, FakeTvTransport([]), .notPaired),
+            (message, pin, FakeTvTransport([.fail(.keyChanged)]), .keyChanged),
+            (message, pin, FakeTvTransport([.fail(.unreachable)]), .unreachable),
+        ]
+        for (sent, pin, transport, failure) in cases {
+            let reply = WatchRelay.fittingLink(
+                await WatchRelay.forward(message: sent, server: server, pin: pin, transport: transport))
+
+            XCTAssertEqual(WatchRelay.outcome(fromReply: reply), .failure(failure), "\(failure)")
+        }
+    }
+
+    func testATooLargeSnapshotIsSaidInTheApplicationContext() throws {
+        let message = try WatchRelay.message(for: snapshotRequest())
+
+        let update = try XCTUnwrap(WatchRelay.contextUpdate(message: message,
+                                                            reply: WatchRelay.reply(failure: .tooLarge)))
+
+        XCTAssertEqual(Array(update.keys), [WatchRelay.failureKey])
+        XCTAssertEqual(update[WatchRelay.failureKey] as? String, "tooLarge")
+    }
+
+    func testATooLargePairAnswerNeverTouchesTheApplicationContext() throws {
+        let message = try WatchRelay.message(for: pairRequest())
+
+        XCTAssertNil(WatchRelay.contextUpdate(message: message, reply: WatchRelay.reply(failure: .tooLarge)))
+    }
+
+    // MARK: - Header values
+
+    func testAHeaderValueWithCRLFOrNULIsRefusedOnBothPaths() {
+        // "\r\n" is a single Swift Character, so a per-Character search for "\r" or "\n" misses it.
+        for value in ["a\rb", "a\nb", "a\u{0}b", "a\r\nb", "application/json\r\n",
+                      "a\r\nAuthorization: Bearer x"] {
+            for name in ["Content-Type", "accept"] {
+                assertRefused(pairRequest(headers: [name: value]), .header(name))
+                assertRefused(snapshotRequest(headers: [name: value]), .header(name))
+            }
+            assertRefused(snapshotRequest(headers: ["AUTHORIZATION": value]), .header("AUTHORIZATION"))
+        }
+    }
+
+    func testAHostileHeaderValueNeverReachesTheNetwork() async throws {
+        let transport = FakeTvTransport([.ok(Data("{}".utf8))])
+        let hostile = snapshotRequest(headers: ["Authorization": "Bearer t\r\nOrigin: x"])
+        let message: [String: Any] = [WatchRelay.requestKey: try JSONEncoder().encode(hostile)]
+
+        let reply = await WatchRelay.forward(message: message, server: server, pin: pin, transport: transport)
+
+        XCTAssertEqual(WatchRelay.outcome(fromReply: reply), .failure(.refused))
+        XCTAssertTrue(transport.requests.isEmpty)
     }
 
     // MARK: - The other two watch messages
