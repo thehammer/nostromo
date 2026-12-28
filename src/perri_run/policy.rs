@@ -457,7 +457,7 @@ fn program_allowed(name: &str, call: Call) -> Checked {
         "gh" => on_table(gh_allowed(args)),
         "git" => git_allowed(call),
         "jq" => {
-            on_table(!args.iter().any(|a| loads_jq_module(a)))?;
+            on_table(!args.iter().any(|a| jq_reaches_outside(a)))?;
             reads(call, &JQ, &[], Some(&[]))
         }
         // Never following symlinks (`-L`).
@@ -636,11 +636,13 @@ fn flag_after_operand(args: &[&str], spec: &Flags) -> bool {
         .any(|p| !matches!(p, Piece::Word(_)))
 }
 
-/// A jq program with an `include` or `import` directive: it reads a module from
-/// any directory (`include "m" {search: "/dir"}`). `.include` and `"include"` are
-/// a key.
-fn loads_jq_module(program: &str) -> bool {
-    ["include", "import"].iter().any(|word| {
+/// A jq program that reads more than its input: an `include` or `import`
+/// directive reads a module from any directory (`include "m" {search: "/dir"}`),
+/// and the `env` builtin is the whole environment (`$ENV` is refused with every
+/// other `$`). `.include` and `"env"` are a key. `input`, `inputs` and
+/// `input_filename` concern only the files on the command line, judged as paths.
+fn jq_reaches_outside(program: &str) -> bool {
+    ["include", "import", "env"].iter().any(|word| {
         program.match_indices(word).any(|(at, _)| {
             let name = |c: char| c.is_ascii_alphanumeric() || c == '_';
             !program[..at].ends_with(|c| name(c) || matches!(c, '.' | '"'))
@@ -729,7 +731,14 @@ fn gh_allowed(args: &[&str]) -> bool {
         return false;
     };
     let rest = &args[2..];
-    let read = |spec: &Flags| inert::flags_allowed(rest, spec) && gh_targets_github(rest, spec);
+    // gh runs `--jq` itself, with its own environment as jq's `env`.
+    let read = |spec: &Flags| {
+        inert::flags_allowed(rest, spec)
+            && gh_targets_github(rest, spec)
+            && !gh_values(rest, spec)
+                .iter()
+                .any(|(flag, value)| matches!(*flag, "jq" | "q") && jq_reaches_outside(value))
+    };
     match (*group, *verb) {
         ("pr", "view") => read(&GH_PR_VIEW),
         ("pr", "diff") => read(&GH_PR_DIFF),
@@ -749,13 +758,13 @@ fn gh_allowed(args: &[&str]) -> bool {
     }
 }
 
-/// Every repository a gh read names (`-R`/`--repo`, any form) is
-/// `OWNER/NAME` or a `https://github.com/` URL, and no positional is a URL on
-/// another host: `--repo evil.example/o/r` would send the request (and
-/// whatever the model put in it) to another host.
-fn gh_targets_github(rest: &[&str], spec: &Flags) -> bool {
+/// Every flag of a gh read that has a value, without its dashes, with that
+/// value, in any form (`--repo x`, `--repo=x`, `-R x`, `-Rx`). A missing value
+/// is empty.
+fn gh_values<'a>(rest: &[&'a str], spec: &Flags) -> Vec<(&'a str, &'a str)> {
     // The same walk as `positionals`: a value is consumed with its flag,
     // so a `--` that is a value (`--search --`) does not end the flags.
+    let mut out = Vec::new();
     let mut i = 0;
     while i < rest.len() {
         let a = rest[i];
@@ -763,40 +772,46 @@ fn gh_targets_github(rest: &[&str], spec: &Flags) -> bool {
         if a == "--" {
             break;
         }
-        let repo = if let Some(long) = a.strip_prefix("--") {
+        let (flag, attached) = if let Some(long) = a.strip_prefix("--") {
             match long.split_once('=') {
-                Some((name, value)) => (name == "repo").then_some(value),
-                None if spec.long_value.contains(&long) => {
-                    let value = rest.get(i).copied().unwrap_or("");
-                    i += 1;
-                    (long == "repo").then_some(value)
-                }
-                None => None,
+                Some((name, value)) => (name, Some(value)),
+                None if spec.long_value.contains(&long) => (long, None),
+                None => continue,
             }
-        } else if let Some(cluster) = a.strip_prefix('-').filter(|c| !c.is_empty()) {
+        } else if let Some(cluster) = a.strip_prefix('-') {
             // The first value-taking short flag ends the cluster.
-            match cluster
+            let Some((at, c)) = cluster
                 .char_indices()
                 .find(|(_, c)| spec.short_value.contains(*c))
-            {
-                Some((at, c)) if at + c.len_utf8() == cluster.len() => {
-                    let value = rest.get(i).copied().unwrap_or("");
-                    i += 1;
-                    (c == 'R').then_some(value)
-                }
-                Some((at, 'R')) => Some(&cluster[at + 1..]),
-                _ => None,
-            }
+            else {
+                continue;
+            };
+            let (flag, value) = cluster[at..].split_at(c.len_utf8());
+            (flag, (!value.is_empty()).then_some(value))
         } else {
-            None
+            continue;
         };
-        if repo.is_some_and(|r| !gh_repo_ok(r)) {
-            return false;
-        }
+        let value = attached.unwrap_or_else(|| {
+            let next = rest.get(i).copied().unwrap_or("");
+            i += 1;
+            next
+        });
+        out.push((flag, value));
     }
-    positionals(rest, spec)
+    out
+}
+
+/// Every repository a gh read names (`-R`/`--repo`, any form) is
+/// `OWNER/NAME` or a `https://github.com/` URL, and no positional is a URL on
+/// another host: `--repo evil.example/o/r` would send the request (and
+/// whatever the model put in it) to another host.
+fn gh_targets_github(rest: &[&str], spec: &Flags) -> bool {
+    gh_values(rest, spec)
         .iter()
-        .all(|p| !p.contains("://") || p.starts_with("https://github.com/"))
+        .all(|(flag, value)| !matches!(*flag, "repo" | "R") || gh_repo_ok(value))
+        && positionals(rest, spec)
+            .iter()
+            .all(|p| !p.contains("://") || p.starts_with("https://github.com/"))
 }
 
 /// `OWNER/NAME` on github.com, or a `https://github.com/` URL.
@@ -856,7 +871,12 @@ fn gh_api_allowed(args: &[&str]) -> bool {
                     return false;
                 }
             }
-            "jq" | "cache" => {
+            "jq" => {
+                if take_value().is_none_or(jq_reaches_outside) {
+                    return false;
+                }
+            }
+            "cache" => {
                 if take_value().is_none() {
                     return false;
                 }

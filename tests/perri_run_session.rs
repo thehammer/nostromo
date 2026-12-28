@@ -199,7 +199,7 @@ async fn the_git_settings_the_run_forces_are_in_the_spawned_session_s_environmen
     let env = env_of(view).await;
     // Literally, so that a changed constant cannot make this vacuous.
     for (key, value) in [
-        ("GIT_CONFIG_COUNT", "5"),
+        ("GIT_CONFIG_COUNT", "9"),
         ("GIT_CONFIG_KEY_0", "safe.bareRepository"),
         ("GIT_CONFIG_VALUE_0", "explicit"),
         ("GIT_CONFIG_KEY_1", "core.fsmonitor"),
@@ -208,6 +208,7 @@ async fn the_git_settings_the_run_forces_are_in_the_spawned_session_s_environmen
         ("GIT_CONFIG_VALUE_2", "/dev/null"),
         ("GIT_ALLOW_PROTOCOL", "https:file"),
         ("GIT_TERMINAL_PROMPT", "0"),
+        ("GIT_LFS_SKIP_SMUDGE", "1"),
         ("GH_HOST", "github.com"),
     ] {
         assert_eq!(
