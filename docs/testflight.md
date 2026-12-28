@@ -123,4 +123,6 @@ failure's output goes to `iOS/build/testflight/upload.log` (untracked) rather th
 
 The `iOS simulator build` job also runs an unsigned Release archive (`CODE_SIGNING_ALLOWED=NO`) and checks
 it with `scripts/ios_archive_check.py`: manifests in the archive, matching versions, the encryption
-declaration, the entitlements file. No signing, no upload, no Apple.
+declaration, the entitlements file. No signing, no upload, no Apple. It runs on pull requests that touch a packaging path
+(the iOS project, version, `Info.plist`, entitlements, privacy manifests, the archive scripts; [ci.md](ci.md), "The `bundle`
+and `archive` gates") and on every scheduled full run of `main`.

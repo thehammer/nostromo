@@ -3,7 +3,8 @@
 ## PR checks
 
 "PR checks" are the GitHub jobs that run on every pull request against `main`
-and on every push to `main`. They are defined in `.github/workflows/ci.yml`
+and on pushes to `main`, one push run at a time (see "main: push runs, the scheduled full
+run and the red-main issue"). They are defined in `.github/workflows/ci.yml`
 (workflow name `CI`) plus the advisory launch smoke workflow below. `ci.yml`
 has no workflow-level `paths:` filter, on purpose: a workflow that a path filter
 stops from starting never reports its checks, so a required check from it stays
@@ -17,7 +18,7 @@ instead; see "Skipping jobs by path" below.
 | `Rust clippy` | ubuntu-24.04 | `cargo clippy --all-targets -- -D warnings`, then `systemd-analyze verify` on the rendered `dist/systemd/nostromd.service` (the Linux primary's unit) | same; the verify step needs a Linux host with systemd | ~2.5 min |
 | `Rust tests` | ubuntu-24.04 | `cargo nextest run --no-fail-fast` (on a full run, compiles and links the lib, the bins and every test binary; **on a pull request that only changes test files under `tests/`, only the test binaries it can affect**, see "Selecting Rust test binaries on a pull request"; cargo-nextest pinned, no retries), then `cargo test --doc` as its own step because nextest skips doc tests | same (see `docs/rwx-sandbox.md` for the install) | see "Where the time goes" |
 | `Rust macOS (platform code)` | macos-26 (ubuntu-24.04 when `rsmac` is `false`, where every step is skipped) | `cargo clippy --all-targets -- -D warnings` on macOS (every target, every macOS cfg), then `python3 scripts/ci_rust_macos.py run`: only the tests of the files that hold a `target_os` cfg (four `cargo test` commands, never the full suite; the count of code-identity tests that could not be exercised is reported, see below). Feeds `Build & Lint`. | none: the operator does not run cargo on the Mac; `Rust tests` stays on Linux | see "Where the time goes" |
-| `Detect changed paths` | ubuntu-24.04 | `scripts/ci_changes.py` over the PR's changed paths; publishes `mac`, `kit`, `ios`, `code`, `pymac` and `rsmac` | n/a | ~10 s |
+| `Detect changed paths` | ubuntu-24.04 | `scripts/ci_changes.py` over the PR's changed paths, or on a push to `main` over everything since the last green run; publishes `mac`, `kit`, `ios`, `code`, `pymac`, `rsmac`, `bundle` and `archive` | n/a | ~10 s |
 | `Python tooling tests` | ubuntu-24.04 | **the aggregate of the two Python parts below**: succeeds only if both did. This is the required check name, unchanged. | n/a | seconds after the slower part |
 | `Python tooling tests (Linux)` | ubuntu-24.04 | `make python-test-linux`: every Python suite minus the registered macOS-only tests, then `scripts/ci_python_skips.py` (fails on any unallowed skip). Pinned shellcheck 0.11.0 (sha256-checked). | `make python-test-linux` | ~3-4 min |
 | `Python tooling tests (macOS-only set)` | macos-26 (ubuntu-24.04 when `pymac` is `false`, where every step is skipped) | `make python-test-macos-only`: only the tests registered in `tests/python_platforms.py` (about 64 of about 3,000), then the same skip check | `make python-test-macos-only` | ~1 min of tests |
@@ -163,7 +164,7 @@ and the aggregate then failed ("shard N uploaded no report"). Such jobs use no r
 wait is not in the queue column. "Step timeout": `make mac-test (shard)` hit its 35-minute step limit,
 always on shard 3 (the catch-all), whose green p90 was 34.4 minutes.
 
-How often each gate was `true` on the 50 pull-request runs (all are `true` on a push to `main`): `mac` 36,
+How often each gate was `true` on the 50 pull-request runs (at the time all were `true` on a push to `main`): `mac` 36,
 `kit` 36, `ios` 23 of the 46 runs that reached it, `rsmac` 23, `pymac` 14. In the other 4 runs Kit had been
 cancelled, so `iOS simulator build` was skipped at job level and posted its check under the raw `name:`
 expression, as "Skipping jobs by path" describes.
@@ -226,7 +227,9 @@ completes (`workflow_run`) and calls `scripts/ci_rerun_lost_runners.py`, which c
 It re-runs only when all of these hold:
 
 - the run is attempt 1 of a `pull_request` or `push` run, concluded `failure` or `cancelled`, and is not
-  from a fork; for a pull request, no newer run of `CI` exists for a different head commit;
+  from a fork; and no newer run of `CI` exists for a different head commit of the same pull request or, for a
+  push run, of `main` (a re-run of an older `main` push run would wait in the push group and replace the
+  newer push run pending there);
 - every job that did not pass ran on a macOS runner and shows infrastructure, not a test: it timed
   out; or it was cancelled and carries a lost-runner or timeout annotation (`not acquired by Runner`,
   `has timed out`, `exceeded the maximum execution time`, `received a shutdown signal`, `lost
@@ -399,7 +402,8 @@ published after the change), never for one that only looks like it.
   turns that failure into a skip (CI never sets it). Run Mac tests with
   `-scheme NostromoTests` (the `Nostromo` scheme builds the app and runs no tests).
 - Concurrency is per job, event and ref; a newer push to a PR cancels the older
-  run (pushes to `main` and dispatches are never cancelled).
+  run. A running push run of `main` or dispatch is never cancelled; a push run that is
+  still pending is replaced by a newer one (see "Concurrency").
 - **There is no dependency cache.** The Mac app has one remote package, SwiftTerm,
   pinned exactly to 1.18.0 in the project and in
   `macOS/Nostromo.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved`
@@ -630,8 +634,9 @@ add the suite to `_PYMAC_SUITES` in `scripts/ci_changes.py` too (a policy test c
 | `tests/operator_pin/**`, `tests/restart_guard/**`, `tests/transcript_load/**`, `tests/python_platforms.py` | true |
 | `scripts/**`, `bin/**`, `Makefile`, `.github/**`, `macOS/scripts/**`, `macOS/ci/**`, `README.md`, any unknown path, an empty list | true |
 
-Pushes to `main` and dispatches set every output `true`: the macOS-only set runs on every `main` push
-and the bulk runs on Linux. The macOS job does not re-run the bulk.
+A push to `main` runs the macOS-only set when something since the last green run can affect it; dispatches,
+including the scheduled full run, set every output `true` and always run it. The bulk runs on Linux. The
+macOS job does not re-run the bulk.
 
 Macs per PR shape (macOS jobs today to after; "Swift" is the Mac shards, Kit and iOS):
 
@@ -645,7 +650,8 @@ Macs per PR shape (macOS jobs today to after; "Swift" is the Mac shards, Kit and
 | Python policy suite only | 0 | 1 to 0 | 1 to 0 |
 | `scripts/**`, `bin/**`, `Makefile`, `.github/**` | 5 | 1 to 1 (about 1 min of tests instead of 2.5-7) | unchanged count |
 | docs-only | 0 | 0 | 0 |
-| push to `main` | 5 | 1 to 1 (macOS-only set only) | unchanged count, shorter job |
+| scheduled full run, or any dispatch of everything | 5 | 1 to 1 (macOS-only set only) | unchanged count, shorter job |
+| push to `main` | what changed since the last green run | the same | from 0 to the full set |
 
 The Linux part adds one `ubuntu-24.04` job per non-docs PR. Linux runners are not the bottleneck.
 
@@ -662,6 +668,14 @@ ref, so changes apply only to jobs added after they merge.
 
 ### Measured and not shipped
 
+- **Checking only the platform files' targets in `Rust macOS (platform code)`** (`cargo clippy --all-targets` is
+  7.6 of that job's 20 minutes) is not sound, so it stays `--all-targets`. The job type-checks every integration
+  test against the macOS build of the library. A test with no platform cfg can call an item that has one
+  version per OS (`#[cfg(target_os = ...)]` twins). If a change gives the macOS twin a different signature,
+  that test stops compiling on macOS only: Linux clippy and the Linux tests pass, and a target list limited
+  to platform files never compiles it. Finding such tests by reading the text is not sound either (glob
+  imports, trait methods, and nearly every module reaches every other). The saving is small anyway: `rsmac` is
+  already `false` on most pull requests, and pushes to `main` are classified too.
 - **SwiftPM source cache:** no faster (33 s hit, 19-45 s miss), removed.
 - **Parallel Mac testing** (3 workers, layout goldens kept serial) cut the Mac job
   to 675-1,014 s but failed the five-consecutive-green bar: 8 of 10 runs green,
@@ -826,8 +840,9 @@ Swift jobs always start and report success under their real names (next section)
 
 A `changes` job (`Detect changed paths`) runs `scripts/ci_changes.py` on the
 paths a pull request changes (`git diff -z --no-renames --name-only HEAD^1 HEAD`
-on the merge commit; both sides of a rename are listed) and publishes two
-outputs (`mac`, `kit`, `ios`, `code`, `pymac`, `rsmac`; there is no `swift` output any more). Every step after
+on the merge commit; both sides of a rename are listed), or on a push to `main` the paths changed since the
+last green run on `main`, and publishes eight outputs (`mac`, `kit`, `ios`, `code`, `pymac`, `rsmac`, `bundle`,
+`archive`; there is no `swift` output any more). Every step after
 checkout of the gated jobs is conditioned on one of them, each Swift job on its own, so a PR that
 cannot affect a job does none of its work: the job starts, reports **success** in seconds under its
 real name, and skips the rest.
@@ -840,6 +855,8 @@ real name, and skips the rest.
 | `code` | `Rust format`, `Rust clippy`, `Rust tests`, `Python tooling tests (Linux)` | under `docs/` or `.claude/`, except `docs/terminal.md` and `docs/mcp/tools.md` |
 | `pymac` | `Python tooling tests (macOS-only set)` | in the `pymac` list below (docs, Rust, the Swift app and test sources, fixtures, Python suites without a macOS-only test) |
 | `rsmac` | `Rust macOS (platform code)` | skippable under the `rsmac` rules below |
+| `bundle` | `Distributed app bundle` | skippable under the `bundle` and `archive` rules below |
+| `archive` | the step `Archive for TestFlight (unsigned) and check it` of `iOS simulator build` (the step needs `ios` too) | skippable under the `bundle` and `archive` rules below |
 
 The base list, skippable for all three Swift groups: `docs/**`, `.claude/**`, `src/**`, `build.rs`,
 `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `tests/**/*.rs` outside `tests/fixtures/`, and the
@@ -872,7 +889,8 @@ run every Swift job** until someone adds the script to the list. `_SWIFT_JOB_SCR
 Swift jobs run or read, which must never be on the list: `scripts/ci_changes.py` (the gate itself),
 `scripts/mac_shards.py` (`make mac-test SHARD=n`, the shard report), `scripts/ci_mac_aggregate.py` (the
 `Swift tests (Mac app)` aggregate, which runs even when `mac` is `false`), `scripts/build-identity.sh` (the run-script
-phase of both Xcode projects), `scripts/ci_watchos_sdk.sh` (Kit and iOS) and `scripts/ios_archive_check.py` (iOS).
+phase of both Xcode projects), `scripts/ci_watchos_sdk.sh` (Kit and iOS), `scripts/ios_archive_check.py` (iOS), and, for the `changes` job,
+`scripts/ci_mac_runner.py`, `scripts/selfhosted/trust.py`, `scripts/ci_push_base.py` and `scripts/ci_main_runs.py`.
 `code`, `pymac` and `rsmac` do not change: a script still runs the Python jobs, and the Rust macOS job where it
 already did.
 
@@ -906,8 +924,8 @@ branch, and the daemon's hosts are Macs. `rsmac` is `true` when ANY changed path
 
 Skippable: `docs/**`, `.claude/**`, `macOS/**`, `iOS/**`, `Shared/**`, `tests/fixtures/**`, `bin/**`, `dist/**`, other
 `scripts/**`, Python suite paths, and any other file under `src/` or `tests/` (a deleted file that is not listed was not
-a platform file). `cfg(unix)` is NOT a platform cfg here: it is true on Linux and macOS. On `push` and `workflow_dispatch`
-it is always `true`.
+a platform file). `cfg(unix)` is NOT a platform cfg here: it is true on Linux and macOS. On `workflow_dispatch`
+it is always `true`; a push to `main` is classified like a pull request.
 
 | Changed paths | `rsmac` | `code` |
 |---|---|---|
@@ -928,10 +946,34 @@ The failure can only appear on the PR that adds the cfg (its own gate has alread
 that lost its cfg is only printed. `scripts/ci_rust_macos.py` derives the test commands from the same constants.
 
 What it does NOT catch on a pull request: (a) a change to an unlisted file that breaks a listed macOS branch (renaming a
-function that `#[cfg(target_os = "macos")]` code calls); the run on every push to `main`, where `rsmac` is always `true`,
-is the net for that; (b) behavioural differences in code without a platform cfg (POSIX `libc` code that behaves differently
+function that `#[cfg(target_os = "macos")]` code calls); the scheduled full run on `main`, where `rsmac` is always
+`true`, is the net for that; (b) behavioural differences in code without a platform cfg (POSIX `libc` code that behaves differently
 on macOS), beyond `tests/run_orphan_sweep.rs`. Compile-only on macOS: `src/terminal/session.rs` (no tests),
 `tests/ws_heartbeat.rs` (timing test of Linux ACK behaviour) and `tests/linux_startup.rs` (Linux-only).
+
+**The `bundle` and `archive` gates.** `Distributed app bundle` (52.6 minutes: a 34-minute link-time-optimised Rust
+release build of five binaries and a 10-minute Release app build) and the TestFlight archive step (6.2 of the iOS
+job's 18 minutes) check packaging. Most source changes cannot break packaging, so each has its own gate. Both run by
+default: a gate is `false` only when every changed path is on its explicit skippable list and is not a trigger.
+
+| Changed paths | `bundle` | `archive` |
+|---|---|---|
+| `macOS/Nostromo/**` (except `Info.plist`), other `iOS/**` and `Shared/**` sources, `src/**` outside `src/bin/`, `tests/**`, `docs/**` | F | F |
+| `build.rs`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `src/bin/**` | T | F |
+| `macOS/Nostromo.xcodeproj/**`, `macOS/Nostromo/Info.plist`, `macOS/LaunchAgents/**`, `macOS/signing/**`, `macOS/scripts/bundle-daemon.sh`, `macOS/scripts/verify-bundle.sh`, `Makefile` | T | F |
+| `iOS/Nostromo.xcodeproj/**`, `iOS/Version.xcconfig`, any `Info.plist`, `*.entitlements` or `PrivacyInfo.xcprivacy` under `iOS/` | F | T |
+| `Package.swift` or `PrivacyInfo.xcprivacy` under `Shared/`; `scripts/ios_archive_check.py`, `scripts/testflight.sh`, `scripts/ExportOptions.plist` | F | T |
+| `scripts/build-identity.sh`; `.cargo/**`; `.github/**`; the scripts that decide what runs (`_GATE_WIRING_SCRIPTS`) | T | T |
+| `README.md`, an unknown path, an empty or malformed list | T | T |
+
+`src/**` is deliberately not a bundle trigger: it would put a 52-minute macOS job on every Rust pull request, which
+never ran it before. What that can miss is narrow: release-only code (4 `debug_assertions` sites), a link failure (it
+comes from a dependency change, and `Cargo.lock` is a trigger) and a renamed binary (`src/bin/**` and `Cargo.toml` are
+triggers). A Swift change that breaks only the Release build (`#if DEBUG`) also passes a pull request, because the
+compile gate builds Debug. The scheduled full run finds all of these, at most 4 hours after `main` moves. To add
+`src/**` back, put `"src/"` in `_BUNDLE_TRIGGER_PREFIXES`. `Distributed app bundle` is not a required check.
+`tests/ci_policy/test_ci_changes.py` derives the files the bundle recipe, its scripts and the archive step read, and
+fails when one is not a trigger.
 
 **Fixtures by reader.** A fixture path is keyed by its first segment under `tests/fixtures/`
 (`tests/fixtures/standup/copy/x.txt` is `standup`; a file directly in `tests/fixtures/` is its own key,
@@ -1094,7 +1136,10 @@ What each PR shape runs:
 | only `tests/<suite>/**` Python tests | skipped | runs | runs | Python (~6 min) |
 | only scripts no Swift job reads (`scripts/ci_remote.py`, `scripts/qa/**`, ...), `macOS/icon/**`, `.gitignore` (with or without docs and Rust) | skipped | runs | runs | Rust (~17 min) |
 | anything under `Shared/`, `.github/`, `bin/`, `Makefile`, `README.md`, a script a Swift job runs or one not on the list, an unknown path, or a mix of Rust and any of those | runs | runs | runs | Mac shards (~22 min) |
-| a push to `main`, or a dispatch | runs | runs | runs | n/a |
+| a push to `main` | as the rows above, for everything changed since the last green run on `main`; everything when there is no such run, on a force push or on any error | same | same | n/a |
+| a dispatch, including the scheduled full run | runs | runs | runs | n/a |
+
+`Distributed app bundle` and the TestFlight archive step are not in this table: they follow `bundle` and `archive`.
 
 Not skipped by anything, ever: `Detect changed paths` itself, the `Build & Lint` and
 `Swift tests (Mac app)` aggregates (they always run, on Linux, and fail if a part failed), and
@@ -1117,18 +1162,18 @@ runner from their own output (`mac`, `kit`, `ios`): `runs-on: ${{ needs.changes.
 the same switch on `code`. A skipped job therefore runs on Linux and never waits for a macOS slot to do
 nothing. Measured 2026-11-23, during a GitHub macOS capacity shortage: docs-only PRs #521 and #522 queued 40-49
 minutes on those jobs ("The job was not acquired by Runner of type hosted even after multiple attempts") and
-failed. Pushes to `main`, dispatches and any PR touching a path that is not on the lists still get `macos-26`.
+failed. Dispatches, and any PR or push to `main` with a path that is not on the lists, still get `macos-26`.
 The Rust parts were already on `ubuntu-24.04`. There is no job-level `if:` (the PR #370 problem below).
 Since 2026-12-16 each of these expressions also requires `needs.rust-fmt.result != 'failure'` (see
 "macOS jobs wait for `Rust format`"), so a format failure keeps them on Linux too.
 
 It is default-run, not default-skip. A gate skips its jobs **only if every changed path** is on its allow-list.
 Everything else runs them: any unknown or new path, an empty or unreadable diff, a path with `..`, an empty
-segment, a leading `/` or `./`, or a backslash, and any non-PR event (pushes to `main`, dispatches). Any
-classifier error prints `mac=true`, `kit=true`, `ios=true` and `code=true` (exactly four lines, in that order), and
+segment, a leading `/` or `./`, or a backslash, every dispatch, and a push to `main` with no usable green run to
+compare with. Any classifier error prints all eight outputs as `true` (exactly eight lines, in a fixed order), and
 the workflow step takes a gate as `false` only from its own exact `<name>=false` line, so a missing, garbled or
-old-format (`swift=false`) line also means "run". Pushes to `main` and dispatches keep every output `true`, so
-the post-merge run on `main` is the safety net for a wrong skip.
+old-format (`swift=false`) line also means "run". A dispatch keeps every output `true`, so the scheduled full run
+on `main` is the safety net for a wrong skip (at most 4 hours after `main` moves).
 
 **Why `src/**` is skippable for Swift.** Six Swift tests used to read Rust sources, which is why
 `src/**` was not skippable: `ActivityStreamModelDriftGuardTests` (`src/activity/store.rs`),
@@ -1185,8 +1230,8 @@ reading a new file, that test fails until the file is carved out in `scripts/ci_
 On `pull_request` only, the `Select Rust tests` step of `Rust tests` runs `scripts/ci_rust_test_filter.py` over
 the same `HEAD^1..HEAD` diff as the `changes` job and hands `cargo nextest run` cargo target flags
 (`--test <name>`). Binaries left out are neither built nor run. Flags, never a filter expression: nextest would
-still build everything before filtering, and `tests/ci_policy/test_nextest_pin.py` forbids filter flags. Pushes
-to `main` and dispatches run everything. `Doc tests` always runs.
+still build everything before filtering, and `tests/ci_policy/test_nextest_pin.py` forbids filter flags. Dispatches,
+and pushes to `main` whose `code` output is `true`, run the full suite. `Doc tests` always runs.
 
 This gates the pull request, so it has to be right on its own. Two rules:
 
@@ -1332,7 +1377,7 @@ own `permissions:` stay `contents: read`).
 | `ios` | `iOS simulator build` (compile and the hosted L5 tests) |
 | `tv` | `tvOS simulator build` (Kit and the `NostromoTV` app for the tvOS Simulator) |
 
-Push and pull-request events always run every job (on a pull request the Swift jobs still start but skip their work when `Detect changed paths` says so; a dispatch never skips them).
+Push and pull-request events always start every job (the gated jobs skip their work when `Detect changed paths` says so; a dispatch never skips it).
 
 ### Check names carry a `(dispatch)` suffix
 
@@ -1347,14 +1392,17 @@ run to merge; a green dispatch is feedback, not a merge gate.)
 
 ### Concurrency
 
-The event name is part of each Swift job's concurrency group, and
-`cancel-in-progress` stays true only for `pull_request`. GitHub keeps at most
-one *pending* run per group and drops the older pending one regardless of
-`cancel-in-progress`; without the event name a dispatch on `main` would share a
-group with `main` pushes and could displace a pending push run, leaving a merge
-commit without a verdict. A dispatch on a feature branch (`refs/heads/x`) never
-shares a group with that branch's PR runs (`refs/pull/N/merge`). Two dispatches
-on one branch queue; a third replaces the pending second.
+Two levels:
+
+- **The workflow.** All pushes to `main` share one group with `cancel-in-progress: false`. GitHub keeps one
+  running and one *pending* run per group and drops the older pending one, so a newer push replaces the
+  pending push run (which concludes `cancelled`) and never the running one. The section "main: push runs, the
+  scheduled full run and the red-main issue" says why. Every other event gets a group per run
+  (`github.run_id`), so this level never touches a pull request or a dispatch.
+- **The jobs.** Each group is per job, event and ref, and `cancel-in-progress` is true only for `pull_request`.
+  Without the event name a dispatch on `main` would share a group with `main` pushes and could displace a
+  push run's job. A dispatch on a feature branch (`refs/heads/x`) never shares a group with that branch's PR
+  runs (`refs/pull/N/merge`). Two dispatches on one branch queue; a third replaces the pending second.
 
 ### Requirements and limits
 
@@ -1388,6 +1436,79 @@ at about $0.06-0.08/min, plus about 24 Linux minutes at about $0.006-0.008/min (
 clippy 3, and one each for format, `changes`, `Build & Lint` and the Mac aggregate). That is about
 $4.9-6.5 per full run, and about $3.7-5.0 for `ONLY=mac` (62 macOS minutes plus the Linux jobs
 that always run). Re-measure from a recent run before relying on it: the shards grow with the test count.
+
+## main: push runs, the scheduled full run and the red-main issue
+
+Measured 2026-12-27: none of the last 40 pushes to `main` had a green run, up to 19 push runs were queued at once, and
+pull requests waited 55 minutes (p50) to over 5 hours (p90) for a macOS runner. Three things changed.
+
+### Push runs
+
+Pushes to `main` run **one at a time**. A newer push replaces the push run that is still pending; the running one
+finishes. So at most two push runs exist, the newest commit is always verified next, and the verdict lags by at most
+about two run lengths. `cancel-in-progress: true` was not chosen: with merges every few minutes and runs of 25-55
+minutes, no push run would finish on a busy day. To flip it, change that one word at the top of `ci.yml` (and the
+policy test that pins it).
+
+A push run does only the work that the changes **since the last green run on `main`** need. The base is the head of
+the newest successful push run or scheduled full run, whichever is closer, and it must be an ancestor
+(`scripts/ci_push_base.py`). Not the previous push: a run that was replaced or failed verified nothing, and its changes
+would never be looked at again. The run does **everything** on a force push, a first push, no green run within the last
+200 push runs and 300 commits, or any error. `Detect changed paths` logs the base and the number of commits, or why it
+fell back.
+
+Accepted:
+
+- Not every merge commit gets its own verdict. The red-main issue names a range, not a commit.
+- While `main` is red, each push run re-tests every area touched since it was last green, so runs get bigger
+  until it is fixed.
+- "Re-run jobs" by hand on an old push run puts it back in the push group, where it can replace the pending newer
+  run. Prefer a forced full run. The automatic lost-runner re-run checks for a newer push first.
+
+### The scheduled full run
+
+`.github/workflows/ci-scheduled-full.yml` dispatches `ci.yml` on `main` with `only=all`. It runs every job and step,
+whatever changed, and is the net for everything that path classification skips, including `Distributed app bundle` and
+the TestFlight archive check.
+
+| When | UTC | Central time | Condition |
+|---|---|---|---|
+| every 4 hours | minute 23 of 0, 4, 8, 12, 16, 20 h | 6:23 pm, 10:23 pm, 2:23 am, 6:23 am, 10:23 am, 2:23 pm CST (an hour later in CDT) | `main` moved since the last finished full run |
+| nightly | 10:13 | 4:13 am CST, 5:13 am CDT | always |
+
+Neither starts while a full run is queued or running. By hand:
+
+```bash
+gh workflow run ci-scheduled-full.yml -f force=true   # always; without force, as every 4 hours
+```
+
+It is a dispatcher, not a `schedule:` trigger on `ci.yml`, because the self-hosted pool refuses `schedule` events
+(`scripts/selfhosted/trust.py`, also built into the VM image) and `test_self_hosted_runners.py` keeps that trigger out of
+`ci.yml`. Its check names end in ` (dispatch)`, like any dispatch. A full run is recognised by `is_scheduled_full_run` in
+`scripts/ci_main_runs.py`: a dispatch on `main` triggered by `github-actions[bot]`. A person's dispatch on `main` is not one.
+
+### The red-main issue
+
+`.github/workflows/ci-main-alert.yml` runs when a `CI` run completes and keeps at most one open issue per kind of run
+(`scripts/ci_main_alert.py`):
+
+| Issue title | Opened or commented on by | Closed by |
+|---|---|---|
+| `PR checks failing on main (push runs)` | a real failure of a push run | the next green push run |
+| `PR checks failing on main (scheduled full run)` | a real failure of a scheduled full run | the next green scheduled full run |
+
+Two issues, because a green push run says nothing about what only the full run checks. The body names each failing check
+with its job, and the range since the last green run of that kind (compare link and up to 30 commits). An issue is found
+by its exact title, so do not rename it. Nothing is reverted automatically.
+
+It does nothing for a cancelled run (a replaced push run, or a person's cancel), a failure that is only lost macOS
+runners (the rules of "Automatic re-run of a lost macOS runner"), a run with a newer finished run of its kind, a pull
+request, a fork or a person's dispatch. The required-check aggregates are listed as "follows its parts"; an aggregate that
+failed although every part passed counts as a failure of its own.
+
+Security: like the lost-runner re-run, it runs from `main` with a write token (`issues: write` only), checks out only its
+three scripts from `main` without persisting credentials, and takes only the numeric run id from the event. Commit subjects
+appear as code, so a `@name` in one notifies nobody. `tests/ci_policy/test_ci_main_alert.py` guards all of it.
 
 ## `macos-launch-smoke` (advisory)
 
@@ -1630,7 +1751,9 @@ job has `continue-on-error: true`. Until the first nightly after merge, every re
 the `CI` pull_request runs of that head: the failed `Mac tests shard n/3` jobs' logs give the failing
 classes (`Test Case '-[NostromoTests.<Class> <test>]' failed`). A class that failed in one attempt and
 whose shard passed in a later one is **flaky**. If the pull request merged with that head, the `CI`
-push run of the merge commit is read the same way. A **false negative** is a failing, non-flaky class
+push run of the merge commit is read the same way. Since pushes to `main` are classified and a pending push run
+can be replaced, that second look sees less: many merge commits have no push run that ran the Mac shards. The
+scheduled full run is not read. A **false negative** is a failing, non-flaky class
 that the advice did not select (`select` or `mac gate off`; `run all` cannot have one), whether or not
 the map knew the class. A class the map did not know (one added since the map's commit, the
 new-class case of "Gating later" below, or one of the up to 10% the map may leave out) counts too and
@@ -1702,7 +1825,7 @@ Gating is a separate decision, taken only on the ledger's evidence:
   success explicitly (the pattern of `mac == 'false'`); otherwise all three run as today. Check names
   do not change; `ci_mac_aggregate.py` still requires every scheduled shard and lowers its
   executed-tests floor to the selected count. Classes are never split, the always-run set always runs,
-  and pushes to `main` and the nightly always run everything.
+  and dispatches, including the scheduled full run, and the nightly always run everything.
 - **New classes:** the map only knows classes that existed at its commit. The gate must also run every
   class the pull request's test files declare that the map does not list (a new class added to an
   existing file is otherwise in neither `selected` nor `skipped`). The ledger already counts such a
