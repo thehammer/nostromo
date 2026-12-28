@@ -59,6 +59,72 @@ public struct DeviceFlowPrompt: Codable, Equatable {
     }
 }
 
+// MARK: - Archive consent
+
+/// Where the permission to change mail (archive) stands.
+/// Mirrors `FredArchiveConsentStatus` in `src/data/fred_write_consent.rs`.
+/// A word this client does not know is `unknown`, which is never granted.
+public enum FredArchiveConsentStatus: String, Codable, Equatable, CaseIterable {
+    case off
+    case needsConsent          = "needs_consent"
+    case granted
+    case declined
+    case adminApprovalRequired = "admin_approval_required"
+    case unknown
+
+    public init(from decoder: Decoder) throws {
+        let word = try decoder.singleValueContainer().decode(String.self)
+        self = FredArchiveConsentStatus(rawValue: word) ?? .unknown
+    }
+}
+
+/// Archive consent as the daemon reports it in `fred_state`.
+public struct FredArchiveConsentState: Codable, Equatable {
+    public let status:  FredArchiveConsentStatus
+    /// Set only while a sign-in waits for the user.
+    public let prompt:  DeviceFlowPrompt?
+    /// Plain English, safe to show.
+    public let message: String?
+
+    public init(status: FredArchiveConsentStatus, prompt: DeviceFlowPrompt? = nil,
+                message: String? = nil) {
+        self.status  = status
+        self.prompt  = prompt
+        self.message = message
+    }
+}
+
+/// What the user can ask for.
+public enum FredArchiveConsentAction: String, Encodable, Equatable {
+    case enable
+    case turnOff = "turn_off"
+}
+
+/// `fred_archive_consent`: start the archive sign-in, or turn archive off. The outcome
+/// is the next `fred_state`.
+public struct FredArchiveConsentRequest: Encodable, Equatable {
+    public let action:        FredArchiveConsentAction
+    public let operatorNonce: String?
+
+    public init(action: FredArchiveConsentAction, operatorNonce: String? = nil) {
+        self.action        = action
+        self.operatorNonce = operatorNonce
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case type
+        case action
+        case operatorNonce = "operator_nonce"
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode("fred_archive_consent", forKey: .type)
+        try c.encode(action, forKey: .action)
+        try c.encodeIfPresent(operatorNonce, forKey: .operatorNonce)
+    }
+}
+
 // MARK: - MailboxItem
 
 /// A single email in the inbox snapshot.
@@ -108,6 +174,8 @@ public struct MailboxSnapshot: Codable, Equatable {
     public let error:        String?
     /// Present when Graph auth is required; `nil` when authenticated.
     public let authPrompt:   DeviceFlowPrompt?
+    /// `nil` when the daemon does not support archive.
+    public let archive:      FredArchiveConsentState?
 
     enum CodingKeys: String, CodingKey {
         case generatedAt = "generated_at"
@@ -116,6 +184,7 @@ public struct MailboxSnapshot: Codable, Equatable {
         case stale
         case error
         case authPrompt  = "auth_prompt"
+        case archive
     }
 
     /// Custom decoder: mirrors the Rust `#[serde(default)]` annotations so that
@@ -128,15 +197,18 @@ public struct MailboxSnapshot: Codable, Equatable {
         stale       = try c.decodeIfPresent(Bool.self,              forKey: .stale)       ?? false
         error       = try c.decodeIfPresent(String.self,            forKey: .error)
         authPrompt  = try c.decodeIfPresent(DeviceFlowPrompt.self,  forKey: .authPrompt)
+        archive     = try c.decodeIfPresent(FredArchiveConsentState.self, forKey: .archive)
     }
 
     public init(generatedAt: Date?, unreadCount: Int, items: [MailboxItem],
-                stale: Bool, error: String?, authPrompt: DeviceFlowPrompt?) {
+                stale: Bool, error: String?, authPrompt: DeviceFlowPrompt?,
+                archive: FredArchiveConsentState? = nil) {
         self.generatedAt = generatedAt
         self.unreadCount = unreadCount
         self.items       = items
         self.stale       = stale
         self.error       = error
         self.authPrompt  = authPrompt
+        self.archive     = archive
     }
 }
