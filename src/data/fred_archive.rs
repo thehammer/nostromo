@@ -1449,6 +1449,16 @@ mod tests {
         assert_eq!(e.new_id.as_deref(), Some("arch-a"));
     }
 
+    #[test]
+    fn archived_with_an_empty_id_records_no_new_id() {
+        let (l, _) = ledger();
+        assert_eq!(accept(&l, "a"), Accepted);
+        assert!(l.archived("a", ""));
+        let e = l.entry("a").unwrap();
+        assert_eq!(e.phase, LedgerPhase::Archived);
+        assert_eq!(e.new_id, None);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn archived_entries_are_dropped_thirty_minutes_after_they_finish() {
         let (l, _) = ledger();
@@ -1633,6 +1643,52 @@ mod tests {
                     (2 * SECOND..=Duration::from_millis(2_505)).contains(&wait),
                     "{wait:?}"
                 );
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_throttled_attempt_no_longer_wanted_after_the_wait_is_not_made_again() {
+            let began = Instant::now();
+            let mut attempts = 0;
+            let answer: Answer = send_with_retry(
+                began + 8 * SECOND,
+                // Wanted when the throttle came, not by the end of the wait.
+                || began.elapsed() < SECOND,
+                |_| {
+                    attempts += 1;
+                    std::future::ready(after(3))
+                },
+            )
+            .await;
+
+            assert_eq!(answer, after(3));
+            assert_eq!(attempts, 1);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn an_answer_that_is_not_a_throttle_never_asks_whether_it_is_still_wanted() {
+            let cases: [Answer; 4] = [
+                Ok("new-a"),
+                Err(MoveError::Server { status: 500 }),
+                Err(MoveError::Unreachable {
+                    maybe_applied: true,
+                }),
+                Err(MoveError::Gone),
+            ];
+            for answer in cases {
+                let asked = std::cell::Cell::new(0);
+                let got = send_with_retry(
+                    Instant::now() + 8 * SECOND,
+                    || {
+                        asked.set(asked.get() + 1);
+                        false
+                    },
+                    |_| std::future::ready(answer),
+                )
+                .await;
+
+                assert_eq!(got, answer);
+                assert_eq!(asked.get(), 0, "{answer:?}");
             }
         }
     }
@@ -3567,6 +3623,259 @@ mod tests {
             let log = std::fs::read_to_string(fx.log_path()).unwrap();
             assert_eq!(log.lines().count(), 3);
             assert!(!log.contains("SECRET"), "{log}");
+        }
+
+        // ── Undo: an archive that ends in doubt ─────────────────────────────
+
+        /// A move Graph takes and does not answer in time.
+        fn unanswered_move() -> ResponseTemplate {
+            moved_to("arch-a").set_delay(secs(30))
+        }
+
+        /// A check that does not answer in time.
+        fn unanswered_check() -> ResponseTemplate {
+            still_there().set_delay(secs(30))
+        }
+
+        /// A move is given three seconds, then two to find out what happened.
+        async fn quick_service(fx: &Fx) -> ArchiveHandle {
+            fx.service_reserving(secs(5), secs(2)).await
+        }
+
+        /// Archive `a` on `handle`, and undo it once Graph has the move and
+        /// before the archive has ended: (archive, undo).
+        async fn undo_before_the_archive_ends(
+            fx: &Fx,
+            handle: &ArchiveHandle,
+        ) -> (
+            tokio::task::JoinHandle<FredArchiveOutcome>,
+            tokio::task::JoinHandle<FredArchiveOutcome>,
+        ) {
+            let request = start(handle, "a");
+            wait_for_requests(fx, 1).await;
+            let undoing = start_undo(handle, "a");
+            eventually("the undo to be accepted", || {
+                rows(handle) == vec![row("a", MOVING_BACK)]
+            })
+            .await;
+            (request, undoing)
+        }
+
+        /// The paths of the moves Graph has had, in order.
+        async fn move_paths(fx: &Fx) -> Vec<String> {
+            let mut sent = paths(fx).await;
+            sent.retain(|p| p.ends_with("/move"));
+            sent
+        }
+
+        /// Only the one move of `a` is ever sent, with `checks` checks, these
+        /// audit entries, and no new id in any of them.
+        async fn assert_one_move_of_a(fx: &Fx, checks: usize, audit: &[(&str, &str)]) {
+            tokio::time::sleep(GRACE).await;
+            assert_eq!(move_paths(fx).await, ["/me/messages/a/move"]);
+            assert_eq!(fx.traffic().await, (1, checks));
+            assert_eq!(fx.audited(), entries(audit));
+            for line in fx.audit() {
+                assert_eq!(line["message_id"], "a");
+                assert_eq!(line.get("new_message_id"), None, "{line}");
+            }
+        }
+
+        /// `a` is left in the Archive folder under an unknown id: published as
+        /// archived and hidden, even from a poll that still lists it.
+        fn assert_left_in_archive(fx: &Fx, handle: &ArchiveHandle) {
+            assert_eq!(rows(handle), vec![row("a", ARCHIVED)]);
+            let entry = handle.inner.ledger.entry("a").unwrap();
+            assert_eq!(entry.phase, LedgerPhase::LeftInArchive);
+            assert_eq!(entry.new_id, None);
+            assert_eq!(showing(fx, letters_without_a()), view(&["b", "c"], 2));
+            assert_eq!(showing(fx, letters()), view(&["b", "c"], 2));
+        }
+
+        /// An undo waits on an archive that leaves no id to move back: the undo
+        /// says where the message is, and the archive is recorded as
+        /// `archive_outcome`.
+        async fn assert_waiting_undo_gives_up(
+            answer: ResponseTemplate,
+            check: ResponseTemplate,
+            archive_outcome: &str,
+        ) {
+            let fx = mailbox().await;
+            fx.on_move("a", answer).await;
+            fx.on_check("a", check).await;
+            let handle = quick_service(&fx).await;
+            let (request, undoing) = undo_before_the_archive_ends(&fx, &handle).await;
+
+            assert_eq!(undoing.await.unwrap(), not_ok(Reason::InArchiveFolder));
+            assert_eq!(request.await.unwrap(), OK, "no failure notice");
+
+            assert_one_move_of_a(
+                &fx,
+                1,
+                &[("archive", archive_outcome), ("undo", "undo_gave_up")],
+            )
+            .await;
+            assert_left_in_archive(&fx, &handle);
+        }
+
+        #[tokio::test]
+        async fn a_timed_out_move_found_not_to_have_happened_is_undone_with_nothing_to_move() {
+            let fx = mailbox().await;
+            fx.on_move("a", unanswered_move()).await;
+            fx.on_check("a", still_there()).await;
+            let handle = quick_service(&fx).await;
+            let (request, undoing) = undo_before_the_archive_ends(&fx, &handle).await;
+
+            assert_eq!(undoing.await.unwrap(), OK);
+            assert_eq!(request.await.unwrap(), OK, "no failure notice");
+
+            assert_one_move_of_a(&fx, 1, &[("archive", "network"), ("undo", "ok")]).await;
+            assert_eq!(rows(&handle), vec![]);
+            assert_eq!(showing(&fx, letters()), view(&["a", "b", "c"], 3));
+        }
+
+        #[tokio::test]
+        async fn a_timed_out_move_found_to_have_happened_leaves_the_waiting_undo_in_archive() {
+            assert_waiting_undo_gives_up(unanswered_move(), not_found(), "ok").await;
+        }
+
+        #[tokio::test]
+        async fn an_undo_is_never_told_ok_when_the_check_of_a_timed_out_move_is_unanswered() {
+            assert_waiting_undo_gives_up(unanswered_move(), unanswered_check(), "network").await;
+        }
+
+        #[tokio::test]
+        async fn an_undo_is_never_told_ok_when_the_check_of_a_timed_out_move_fails() {
+            assert_waiting_undo_gives_up(unanswered_move(), ResponseTemplate::new(500), "network")
+                .await;
+        }
+
+        #[tokio::test]
+        async fn an_undo_is_never_told_ok_when_the_check_of_a_5xx_move_is_unanswered() {
+            assert_waiting_undo_gives_up(ResponseTemplate::new(500), unanswered_check(), "server")
+                .await;
+        }
+
+        #[tokio::test]
+        async fn a_waiting_undo_of_a_move_confirmed_without_an_id_sends_no_move_back() {
+            let fx = mailbox().await;
+            fx.on_check("a", not_found()).await;
+            let (handle, request, undoing) = undo_in_flight(&fx, ResponseTemplate::new(500)).await;
+
+            assert_eq!(undoing.await.unwrap(), not_ok(Reason::InArchiveFolder));
+            assert_eq!(request.await.unwrap(), OK, "no failure notice");
+
+            assert_one_move_of_a(&fx, 1, &[("archive", "ok"), ("undo", "undo_gave_up")]).await;
+            assert_left_in_archive(&fx, &handle);
+        }
+
+        #[tokio::test]
+        async fn undo_after_an_archive_with_an_unknown_id_gives_up_without_asking_graph() {
+            let fx = mailbox().await;
+            fx.on_move("a", ResponseTemplate::new(500)).await;
+            fx.on_check("a", not_found()).await;
+            let handle = archived_a(&fx).await;
+            assert_eq!(fx.requests().await.len(), 2, "the move and its check");
+
+            assert_eq!(undo(&handle, "a").await, not_ok(Reason::InArchiveFolder));
+
+            // An "undo" entry, not a "refused" one: the window was still open.
+            assert_one_move_of_a(&fx, 1, &[("archive", "ok"), ("undo", "undo_gave_up")]).await;
+            assert_left_in_archive(&fx, &handle);
+            assert_refused(&fx, &handle, "a", now_ms()).await;
+            assert_left_in_archive(&fx, &handle);
+        }
+
+        #[tokio::test]
+        async fn a_late_undo_after_an_archive_with_an_unknown_id_is_refused() {
+            let fx = mailbox().await;
+            fx.on_move("a", ResponseTemplate::new(500)).await;
+            fx.on_check("a", not_found()).await;
+            let handle = fx.service(&Arc::new(FakeTokens::granted())).await;
+            let committed = now_ms();
+            assert_eq!(handle.archive("a", committed).await, OK);
+
+            assert_refused(&fx, &handle, "a", committed + 5_001).await;
+
+            assert_eq!(move_paths(&fx).await, ["/me/messages/a/move"]);
+            assert_eq!(
+                fx.audited(),
+                entries(&[("archive", "ok"), ("refused", "undo_window_closed")])
+            );
+            assert_eq!(rows(&handle), vec![row("a", ARCHIVED)]);
+            assert_eq!(showing(&fx, letters_without_a()), view(&["b", "c"], 2));
+        }
+
+        // ── Undo: during a throttle ─────────────────────────────────────────
+
+        #[tokio::test]
+        async fn undo_during_a_throttle_wait_stops_the_move_being_sent_again() {
+            let fx = mailbox().await;
+            fx.on_first_move("a", throttled(Some(1))).await;
+            // A wrong resend would succeed, and be moved back.
+            archive_answers(&fx).await;
+            move_back_answers(&fx).await;
+            let handle = fx.service(&Arc::new(FakeTokens::granted())).await;
+            let (request, undoing) = undo_before_the_archive_ends(&fx, &handle).await;
+
+            assert_eq!(undoing.await.unwrap(), OK);
+            assert_eq!(request.await.unwrap(), OK, "no failure notice");
+
+            assert_one_move_of_a(&fx, 0, &[("archive", "throttled"), ("undo", "ok")]).await;
+            assert_eq!(rows(&handle), vec![]);
+            assert_eq!(showing(&fx, letters()), view(&["a", "b", "c"], 3));
+        }
+
+        // ── A repeat archive of a message that is gone ──────────────────────
+
+        /// Asking again to archive a message found to be gone does nothing.
+        async fn assert_repeat_archive_is_a_no_op(fx: &Fx, handle: &ArchiveHandle) {
+            let (audit, sent) = (fx.audit(), paths(fx).await);
+            assert_eq!(rows(handle), vec![]);
+
+            assert_eq!(archive(handle, "a").await, OK);
+
+            tokio::time::sleep(GRACE).await;
+            assert_eq!(paths(fx).await, sent, "nothing more sent");
+            assert_eq!(fx.audit(), audit, "nothing more recorded");
+            assert_eq!(rows(handle), vec![]);
+            assert_eq!(showing(fx, letters_without_a()), view(&["b", "c"], 2));
+        }
+
+        #[tokio::test]
+        async fn archiving_again_after_an_undo_found_the_message_gone_is_a_no_op() {
+            let fx = mailbox().await;
+            archive_answers(&fx).await;
+            fx.on_move("arch-a", not_found()).await;
+            let handle = archived_a(&fx).await;
+
+            assert_eq!(undo(&handle, "a").await, not_ok(Reason::AlreadyGone));
+
+            tokio::time::sleep(GRACE).await;
+            assert_eq!(
+                move_paths(&fx).await,
+                ["a", "arch-a"].map(|id| format!("/me/messages/{id}/move"))
+            );
+            assert_eq!(
+                fx.audited(),
+                entries(&[("archive", "ok"), ("undo", "undo_gone")])
+            );
+            assert_eq!(fx.audit()[0]["new_message_id"], "arch-a");
+            assert_eq!(fx.audit()[1].get("new_message_id"), None);
+            assert_repeat_archive_is_a_no_op(&fx, &handle).await;
+        }
+
+        #[tokio::test]
+        async fn archiving_again_after_a_404_under_a_waiting_undo_is_a_no_op() {
+            let fx = mailbox().await;
+            fx.on_check("a", not_found()).await;
+            let (handle, request, undoing) = undo_in_flight(&fx, not_found()).await;
+
+            assert_eq!(undoing.await.unwrap(), not_ok(Reason::AlreadyGone));
+            assert_eq!(request.await.unwrap(), OK, "no failure notice");
+
+            assert_one_move_of_a(&fx, 1, &[("archive", "gone"), ("undo", "undo_gone")]).await;
+            assert_repeat_archive_is_a_no_op(&fx, &handle).await;
         }
     }
 }
