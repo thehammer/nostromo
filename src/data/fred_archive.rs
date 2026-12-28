@@ -136,6 +136,14 @@ pub struct LedgerEntry {
     finished_at: Option<Instant>,
 }
 
+impl LedgerEntry {
+    /// Move to a phase that starts the clock on forgetting the entry.
+    fn finish(&mut self, phase: LedgerPhase) {
+        self.phase = phase;
+        self.finished_at = Some(Instant::now());
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArchiveDecision {
     Accepted,
@@ -443,19 +451,16 @@ impl ArchiveLedger {
                 if waiting.is_some() {
                     self.overlay.archive_landed(native_id, new_id);
                 } else {
-                    entry.phase = LedgerPhase::Archived;
-                    entry.finished_at = Some(Instant::now());
+                    entry.finish(LedgerPhase::Archived);
                     self.overlay.archived(native_id, new_id, now);
                 }
             }
             ArchiveEnd::Gone if waiting.is_some() => {
-                entry.phase = LedgerPhase::Gone;
-                entry.finished_at = Some(Instant::now());
+                entry.finish(LedgerPhase::Gone);
                 self.overlay.gone(native_id, now);
             }
             ArchiveEnd::IdUnknown if waiting.is_some() => {
-                entry.phase = LedgerPhase::LeftInArchive;
-                entry.finished_at = Some(Instant::now());
+                entry.finish(LedgerPhase::LeftInArchive);
                 self.overlay.move_back_failed(native_id, now);
             }
             ArchiveEnd::NotMoved | ArchiveEnd::Gone | ArchiveEnd::IdUnknown => {
@@ -481,19 +486,18 @@ impl ArchiveLedger {
         };
         let entry = &mut slot.entry;
         let now = std::time::Instant::now();
-        entry.finished_at = Some(Instant::now());
         match end {
             MovedBack::Restored(inbox_id) => {
-                entry.phase = LedgerPhase::Restored;
+                entry.finish(LedgerPhase::Restored);
                 entry.restored_id = Some(inbox_id.to_owned());
                 self.overlay.restored(native_id, inbox_id, now);
             }
             MovedBack::Gone => {
-                entry.phase = LedgerPhase::Gone;
+                entry.finish(LedgerPhase::Gone);
                 self.overlay.gone(native_id, now);
             }
             MovedBack::LeftInArchive => {
-                entry.phase = LedgerPhase::LeftInArchive;
+                entry.finish(LedgerPhase::LeftInArchive);
                 self.overlay.move_back_failed(native_id, now);
             }
         }
@@ -915,6 +919,9 @@ impl Inner {
         };
         // The one place a move back's result is handled.
         let result = self.send_move_back(&archive_id).await;
+        if let Err(failure) = &result {
+            self.note_failure(*failure);
+        }
         let (end, outcome, new_id, reply) = match &result {
             Ok(inbox_id) => (
                 MovedBack::Restored(inbox_id),
@@ -922,24 +929,18 @@ impl Inner {
                 self.ledger.shown_id(inbox_id),
                 OK,
             ),
-            Err(failure) => {
-                self.note_failure(*failure);
-                if matches!(failure, Failure::Move(MoveError::Gone)) {
-                    (
-                        MovedBack::Gone,
-                        ArchiveOutcome::UndoGone,
-                        None,
-                        not_ok(FredArchiveReason::AlreadyGone),
-                    )
-                } else {
-                    (
-                        MovedBack::LeftInArchive,
-                        ArchiveOutcome::UndoGaveUp,
-                        self.ledger.shown_id(&archive_id),
-                        not_ok(FredArchiveReason::InArchiveFolder),
-                    )
-                }
-            }
+            Err(Failure::Move(MoveError::Gone)) => (
+                MovedBack::Gone,
+                ArchiveOutcome::UndoGone,
+                None,
+                not_ok(FredArchiveReason::AlreadyGone),
+            ),
+            Err(_) => (
+                MovedBack::LeftInArchive,
+                ArchiveOutcome::UndoGaveUp,
+                self.ledger.shown_id(&archive_id),
+                not_ok(FredArchiveReason::InArchiveFolder),
+            ),
         };
         self.ledger.moved_back(&native, serial, end);
         self.expire_later();
