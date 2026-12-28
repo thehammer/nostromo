@@ -125,4 +125,5 @@ The `iOS simulator build` job also runs an unsigned Release archive (`CODE_SIGNI
 it with `scripts/ios_archive_check.py`: manifests in the archive, matching versions, the encryption
 declaration, the entitlements file. No signing, no upload, no Apple. It runs on pull requests that touch a packaging path
 (the iOS project, version, `Info.plist`, entitlements, privacy manifests, the archive scripts; [ci.md](ci.md), "The `bundle`
-and `archive` gates") and on every scheduled full run of `main`.
+and `archive` gates") and on every scheduled full run of `main`. A pull request that changes only `scripts/testflight.sh` or
+`scripts/ExportOptions.plist` does not run it, because the iOS job itself is skipped then.

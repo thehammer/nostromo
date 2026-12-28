@@ -879,7 +879,7 @@ jobs:
   # a test shard's time box. Not part of the `swift-tests-mac` aggregate.
   # Gated on `bundle`, not `mac`: only a packaging, project, Cargo or wiring change runs it on a pull request
   # or a push (scripts/ci_changes.py). A Release build that only a source change breaks is found by the
-  # scheduled full run, at most 4 hours later. Not a required check.
+  # scheduled full run, which starts at most 4 hours later. Not a required check.
   mac-bundle-check:
     needs: [changes, rust-fmt]
     if: ${{ !cancelled() && needs.changes.result == 'success' && (github.event_name != 'workflow_dispatch' || contains(fromJSON('["all","swift","mac"]'), inputs.only)) }}

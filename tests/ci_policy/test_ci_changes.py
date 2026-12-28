@@ -2081,6 +2081,9 @@ BUNDLE_ARCHIVE_ROWS = [
         "bin/x", "dist/x", "brand-new-dir/x", "scripts/brand_new_script.py", "README.md.bak",
     )
 ] + [
+    # an unknown file next to the bundle scripts runs the bundle: `macOS/` as a whole is not skippable
+    (["macOS/scripts/brand_new_tool.sh"], _T, _F),
+] + [
     # not plain repo paths: nothing is reasoned about
     ([path], _T, _T) for path in (
         "docs/../macOS/x", "/docs/a.md", "./docs/a.md", "docs//a.md", "docs\\a.md", "",

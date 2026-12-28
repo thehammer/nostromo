@@ -26,8 +26,9 @@ permissions:
   checks: read
   contents: read
 
-# One at a time per kind of `main` run, so two alerts never open the same issue twice. Every other run
-# (a pull request, another branch) gets a group of its own and cannot displace a waiting alert.
+# One at a time per kind of `main` run, so two alerts never open the same issue twice. A run of another
+# branch or a pull request gets a group of its own and cannot displace a waiting alert. Another `main` run
+# of the same event can, even one the script then ignores (a replaced push run, a person's dispatch).
 concurrency:
   group: ${{ github.event.workflow_run.head_branch == 'main' && format('ci-main-alert-{0}', github.event.workflow_run.event) || format('ci-main-alert-other-{0}', github.run_id) }}
   cancel-in-progress: false

@@ -170,7 +170,7 @@ changed path is on its explicit skippable list and is not one of its triggers.
     `src/bin/**`, `Makefile`, `scripts/build-identity.sh`, the two bundle scripts, the Mac project,
     launch agent, `Info.plist` and signing files. `src/**` outside `src/bin/` is deliberately not one:
     it would put a 52-minute macOS job on every Rust change. What that can miss (release-only code, a
-    link-time-optimisation failure) the scheduled full run finds within 4 hours. To change that, add
+    link-time-optimisation failure) the next scheduled full run finds. To change that, add
     "src/" to `_BUNDLE_TRIGGER_PREFIXES`.
   * `archive` triggers: the iOS project, `Version.xcconfig`, every `Info.plist`, `*.entitlements` and
     `PrivacyInfo.xcprivacy` under `iOS/`, `Package.swift` and `PrivacyInfo.xcprivacy` under `Shared/`,

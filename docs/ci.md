@@ -970,7 +970,7 @@ default: a gate is `false` only when every changed path is on its explicit skipp
 never ran it before. What that can miss is narrow: release-only code (4 `debug_assertions` sites), a link failure (it
 comes from a dependency change, and `Cargo.lock` is a trigger) and a renamed binary (`src/bin/**` and `Cargo.toml` are
 triggers). A Swift change that breaks only the Release build (`#if DEBUG`) also passes a pull request, because the
-compile gate builds Debug. The scheduled full run finds all of these, at most 4 hours after `main` moves. To add
+compile gate builds Debug. The scheduled full run finds all of these; it starts at most 4 hours after `main` moves, unless one is still running. To add
 `src/**` back, put `"src/"` in `_BUNDLE_TRIGGER_PREFIXES`. `Distributed app bundle` is not a required check.
 `tests/ci_policy/test_ci_changes.py` derives the files the bundle recipe, its scripts and the archive step read, and
 fails when one is not a trigger.
@@ -1173,7 +1173,7 @@ segment, a leading `/` or `./`, or a backslash, every dispatch, and a push to `m
 compare with. Any classifier error prints all eight outputs as `true` (exactly eight lines, in a fixed order), and
 the workflow step takes a gate as `false` only from its own exact `<name>=false` line, so a missing, garbled or
 old-format (`swift=false`) line also means "run". A dispatch keeps every output `true`, so the scheduled full run
-on `main` is the safety net for a wrong skip (at most 4 hours after `main` moves).
+on `main` is the safety net for a wrong skip (it starts at most 4 hours after `main` moves, unless one is still running).
 
 **Why `src/**` is skippable for Swift.** Six Swift tests used to read Rust sources, which is why
 `src/**` was not skippable: `ActivityStreamModelDriftGuardTests` (`src/activity/store.rs`),
@@ -1446,7 +1446,9 @@ pull requests waited 55 minutes (p50) to over 5 hours (p90) for a macOS runner. 
 
 Pushes to `main` run **one at a time**. A newer push replaces the push run that is still pending; the running one
 finishes. So at most two push runs exist, the newest commit is always verified next, and the verdict lags by at most
-about two run lengths. `cancel-in-progress: true` was not chosen: with merges every few minutes and runs of 25-55
+about two run lengths. A run's length includes its wait for macOS runners: a push run with one macOS job stuck in the
+queue holds back every later push run until that job starts or GitHub gives up on it (a person can cancel the run).
+`cancel-in-progress: true` was not chosen: with merges every few minutes and runs of 25-55
 minutes, no push run would finish on a busy day. To flip it, change that one word at the top of `ci.yml` (and the
 policy test that pins it).
 
@@ -1505,6 +1507,16 @@ It does nothing for a cancelled run (a replaced push run, or a person's cancel),
 runners (the rules of "Automatic re-run of a lost macOS runner"), a run with a newer finished run of its kind, a pull
 request, a fork or a person's dispatch. The required-check aggregates are listed as "follows its parts"; an aggregate that
 failed although every part passed counts as a failure of its own.
+
+Failures that open **no** issue, so look at the run itself:
+
+- A macOS job that hits its time limit, on any attempt: the lost-runner rules count a timeout as a lost runner. This
+  includes a test that hangs every time, and `Distributed app bundle` when it reaches its 60 minutes.
+- A Linux job that GitHub reports as `cancelled` because it hit the job's time limit.
+- A full run that failed only on lost runners. Nothing re-runs it, and it counts as finished, so the next one starts when
+  `main` moves, at the nightly time, or by hand with `force`.
+- A full run that a person re-ran: it then counts as that person's dispatch. If the re-run is green, the issue stays open
+  until the next scheduled full run is green.
 
 Security: like the lost-runner re-run, it runs from `main` with a write token (`issues: write` only), checks out only its
 three scripts from `main` without persisting credentials, and takes only the numeric run id from the event. Commit subjects
