@@ -13,6 +13,86 @@ private let log = Logger(subsystem: "dev.nostromo.mac", category: "store")
 /// geometry only — never pane content.
 private let panesLog = Logger(subsystem: "dev.nostromo.mac", category: "panes")
 
+/// The archive permission as the app shows it: the daemon's last `fred_state` and this app's current
+/// grant attempt. A consent request gets no reply and ordinary polls send frames too, so a frame that
+/// only repeats the old status is not an answer. Pure: the caller does the sending and the timing.
+struct FredArchiveGrantTracker {
+    static let promptTimeout: TimeInterval = 30
+
+    private enum Phase {
+        /// Nothing running: show what the daemon last said.
+        case idle
+        /// Grant sent, no prompt or answer yet.
+        case waiting
+        /// A prompt was seen.
+        case signingIn
+        case failed
+    }
+
+    private var phase = Phase.idle
+    private var wire: FredArchiveConsentState?
+    private var attempt = 0
+
+    var capability: FredArchiveCapability {
+        switch phase {
+        case .idle:                return FredArchiveConsentState.capability(wire)
+        case .waiting, .signingIn: return .signingIn
+        case .failed:              return .failed
+        }
+    }
+
+    var prompt: DeviceFlowPrompt? { capability == .signingIn && phase != .waiting ? wire?.prompt : nil }
+
+    mutating func frame(_ state: FredArchiveConsentState?) {
+        let previous = wire?.status
+        wire = state
+        let mapped = FredArchiveConsentState.capability(state)
+        // A running sign-in, whether or not this app asked for it.
+        if mapped == .signingIn {
+            phase = .signingIn
+            return
+        }
+        let status = state?.status
+        let noGrantYet = status == .needsConsent || status == .off
+        switch phase {
+        case .idle:
+            break
+        case .waiting:
+            let answered = mapped == .on || mapped == .unsupported
+                || (status != previous && status != .needsConsent)
+            if answered { phase = .idle }
+        case .signingIn:
+            phase = noGrantYet ? .failed : .idle
+        case .failed:
+            if !noGrantYet { phase = .idle }
+        }
+    }
+
+    /// Returns the attempt to time out, or nil when there is nothing to wait for.
+    mutating func grant(send: () -> Bool) -> Int? {
+        guard capability != .on, capability != .unsupported else { return nil }
+        attempt += 1
+        guard wire?.status != .off, send() else {
+            phase = .failed
+            return nil
+        }
+        phase = .waiting
+        return attempt
+    }
+
+    mutating func timedOut(attempt: Int) {
+        guard phase == .waiting, attempt == self.attempt else { return }
+        phase = wire?.status == .adminApprovalRequired ? .idle : .failed
+    }
+
+    /// Forgets the attempt; what shows is the daemon's last word until it says otherwise.
+    mutating func turnedOff() { phase = .idle }
+
+    mutating func disconnected() {
+        if capability == .signingIn { phase = .failed }
+    }
+}
+
 /// Shared observable state for the whole app.
 ///
 /// Data flows:
@@ -216,6 +296,11 @@ class AppStore: ObservableObject {
     /// True only between a `fred_state` frame and the next disconnect. The list is kept across a drop
     /// (dimmed), but it is not a current read until a fresh frame arrives, so nothing shows it as clear.
     @Published private(set) var fredNeedsYouIsCurrent = false
+    /// Permission to archive mail, from `fred_state` and any grant in progress.
+    @Published private(set) var fredArchiveCapability: FredArchiveCapability = .unsupported
+    /// The device code of the archive sign-in. Never the mailbox's or calendar's prompt.
+    @Published private(set) var fredArchivePrompt: DeviceFlowPrompt?
+    private var fredArchiveGrant = FredArchiveGrantTracker()
     /// Fred's Slack state and conversation list (the verified Mac app only). Replaced whole by each
     /// `slack_state` frame: a signed-out or not-set-up frame carries no conversations, so none is kept.
     @Published private(set) var slackState: SlackState? = nil
@@ -1722,6 +1807,40 @@ class AppStore: ObservableObject {
     /// starts the file watchers under the real home directory).
     func applyForTesting(_ msg: ServerMsg) { handle(msg) }
 
+    /// Ask the daemon to start the archive sign-in. The answer is a later `fred_state` frame.
+    func requestFredArchiveConsent() {
+        let attempt = fredArchiveGrant.grant(send: { client.fredArchiveConsent(.enable) })
+        publishFredArchive()
+        guard let attempt else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + FredArchiveGrantTracker.promptTimeout) { [weak self] in
+            self?.fredArchiveGrant.timedOut(attempt: attempt)
+            self?.publishFredArchive()
+        }
+    }
+
+    /// Ask the daemon to turn archive off. If it can't be sent, nothing is queued.
+    func turnOffFredArchive() {
+        client.fredArchiveConsent(.turnOff)
+        fredArchiveGrant.turnedOff()
+        publishFredArchive()
+    }
+
+    /// Test seam: forget the archive state and the mailbox that carried it.
+    func resetFredArchiveForTesting() {
+        fredArchiveGrant = FredArchiveGrantTracker()
+        publishFredArchive()
+        fredMailbox = nil
+    }
+
+    private func publishFredArchive() {
+        let capability = fredArchiveGrant.capability
+        let prompt = fredArchiveGrant.prompt
+        // The prompt is never set unless the capability is `signingIn`, even between the two publishes.
+        if prompt == nil, fredArchivePrompt != nil { fredArchivePrompt = nil }
+        if fredArchiveCapability != capability { fredArchiveCapability = capability }
+        if prompt != nil { fredArchivePrompt = prompt }
+    }
+
     /// Turn keep-awake on or off. Nothing is applied here: `keepAwakeState` follows the daemon's frame.
     func setKeepAwake(enabled: Bool) { client.sendKeepAwakeSet(enabled: enabled) }
 
@@ -1778,6 +1897,8 @@ class AppStore: ObservableObject {
         authoredPrHandoffTransport.connectionLost()
         authoredPrsDemand.connectionLost()
         if fredNeedsYouIsCurrent { fredNeedsYouIsCurrent = false }
+        fredArchiveGrant.disconnected()
+        publishFredArchive()
         slackRequests.failAll(reason: .network)
         perriQueueRequests.failAll()
         if keepAwakeState != nil { keepAwakeState = nil }
@@ -1967,6 +2088,8 @@ class AppStore: ObservableObject {
             fredNeedsYou = needsYou
             fredSources  = sources ?? []
             fredNeedsYouIsCurrent = true
+            fredArchiveGrant.frame(mailbox.archive)
+            publishFredArchive()
 
         case .teriState(let snap):
             teriTodos = snap
