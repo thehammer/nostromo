@@ -3,7 +3,9 @@ name: CI rerun lost macOS runners
 # Re-runs the failed jobs of a `CI` run ONCE when every failure is a lost or timed-out hosted macOS
 # runner and nothing failed a test (the script in the step below decides; docs/ci.md,
 # "Automatic re-run of a lost macOS runner"). Never for a Linux failure, a test failure, a second
-# attempt, a fork, a superseded push or the advisory launch smoke.
+# attempt, a fork, a superseded push or the advisory launch smoke. Superseded covers `main` too: a push
+# run that a newer push replaced while it was pending, or that has a newer push run behind it, is never
+# re-run (the re-run would take that newer run's place in the queue; the script checks for one).
 #
 # Security: a `workflow_run` workflow runs from the default branch with a token that can write to
 # Actions, even when the `CI` run came from a pull request. So this workflow never checks out or runs

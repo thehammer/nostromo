@@ -8,7 +8,9 @@ and its jobs through the API and calls `POST /actions/runs/{id}/rerun-failed-job
 only when `decide()` says every failure is infrastructure on a macOS runner:
 
 * the run is attempt 1 of a `pull_request` or `push` run that concluded `failure` or `cancelled`,
-  from this repository (never a fork) and, for a pull request, not superseded by a newer push;
+  from this repository (never a fork) and not superseded by a newer push to the same pull request or
+  to `main`. A re-run of an older `main` push run would also wait in the workflow's push group and
+  replace (cancel) the newer push run that is pending there;
 * every job that did not pass is either the advisory launch smoke (ignored), a Linux aggregate
   (`Build & Lint`, `Swift tests (Mac app)`, `Python tooling tests`: their verdict follows their
   parts), or a macOS job with infrastructure evidence: it timed out, it was cancelled with a
@@ -110,7 +112,7 @@ def classify_job(job, annotations):
 
 
 def superseded(run, recent_runs):
-    """A pull request run with a newer run of the same workflow for a different head."""
+    """A run with a newer run of the same workflow for a different head (`recent_runs` are of its event and branch)."""
     return any(
         r.get("id", 0) > run.get("id", 0)
         and r.get("workflow_id") == run.get("workflow_id")
@@ -131,8 +133,9 @@ def decide(run, jobs, annotations, recent_runs=()):
     head_repo = (run.get("head_repository") or {}).get("full_name")
     if not repo or head_repo != repo:
         return False, ["head repository %r is not %r (a fork is never re-run)" % (head_repo, repo)]
-    if run.get("event") == "pull_request" and superseded(run, recent_runs):
-        return False, ["a newer push to the pull request has its own run"]
+    if superseded(run, recent_runs):
+        where = "the pull request" if run.get("event") == "pull_request" else "the branch"
+        return False, ["a newer push to %s has its own run" % where]
     infra, vetoes, notes = [], [], []
     for job in jobs:
         kind, reason = classify_job(job, annotations)
@@ -189,9 +192,9 @@ def main(argv=None, api=None):
         if is_macos(job) and job.get("conclusion") not in PASSING
     }
     recent = []
-    if run.get("event") == "pull_request" and run.get("head_branch"):
+    if run.get("event") in RERUN_EVENTS and run.get("head_branch"):
         query = urllib.parse.urlencode(
-            {"event": "pull_request", "branch": run["head_branch"], "per_page": 20}
+            {"event": run["event"], "branch": run["head_branch"], "per_page": 20}
         )
         recent = api(
             "GET", "%s/actions/workflows/%d/runs?%s" % (base, int(run["workflow_id"]), query)

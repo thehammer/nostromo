@@ -243,11 +243,25 @@ ROWS = [
         [recent(100, head_sha="aaa111")],
     ),
     (
-        "a push run ignores recent runs",
-        True,
+        "a newer push run on a different commit supersedes a push run",
+        False,
         {"event": "push", "head_branch": "main"},
         [lost_shard(1)],
         [recent(101, head_sha="bbb222", event="push")],
+    ),
+    (
+        "a newer push run of the same commit does not supersede a push run",
+        True,
+        {"event": "push", "head_branch": "main"},
+        [lost_shard(1)],
+        [recent(101, head_sha="aaa111", event="push")],
+    ),
+    (
+        "an older push run does not supersede a push run",
+        True,
+        {"event": "push", "head_branch": "main"},
+        [lost_shard(1)],
+        [recent(99, head_sha="bbb222", event="push")],
     ),
     # -- per-job rules (rule c) ------------------------------------------------------------------
     (
@@ -768,12 +782,27 @@ class MainTests(unittest.TestCase):
         self.assertNotIn("&x=1", query_path)
         self.assertEqual(parse_qs(urlsplit(query_path).query)["branch"], ["ci/fix it&x=1"])
 
-    def test_a_push_run_does_not_query_the_workflow_runs(self):
+    def test_a_push_run_checks_for_a_newer_push_to_main(self):
         api = FakeApi(run=run_dict(id=5, event="push", head_branch="main"), specs=lost_mac_specs())
         code, _, _ = run_main(self.ARGV, api)
         self.assertEqual(code, 0)
-        self.assertEqual(api.workflow_run_queries(), [])
+        (query_path,) = api.workflow_run_queries()
+        parts = urlsplit(query_path)
+        self.assertEqual(parts.path, "/repos/o/r/actions/workflows/7/runs")
+        query = parse_qs(parts.query)
+        self.assertEqual(query["event"], ["push"])
+        self.assertEqual(query["branch"], ["main"])
+        self.assertEqual(query["per_page"], ["20"])
         self.assertEqual(api.posts(), [RERUN_PATH])
+
+    def test_a_newer_push_run_stops_the_rerun_of_a_push_run(self):
+        # A re-run would re-enter the workflow-level group as pending and replace the newer pending run.
+        api = FakeApi(run=run_dict(id=5, event="push", head_branch="main"), specs=lost_mac_specs(),
+                      workflow_runs=[recent(9, head_sha="zzz999", event="push")])
+        code, out, _ = run_main(self.ARGV, api)
+        self.assertEqual(code, 0)
+        self.assertEqual(api.posts(), [])
+        self.assertIn("newer push", out)
 
     def test_a_newer_push_found_by_the_query_stops_the_rerun(self):
         api = FakeApi(specs=lost_mac_specs(), workflow_runs=[recent(9, head_sha="zzz999")])
