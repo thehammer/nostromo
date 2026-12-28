@@ -4342,7 +4342,7 @@ extension FredSurfaceViewTests {
 
     func testTheArchiveFillIsAFixedDarkGreenReadableUnderWhiteAndUnlikeTheSelection() throws {
         _ = try archiveRig(ArchiveLog())
-        let fill = try swipeArchive(0).backgroundColor
+        let fill: NSColor = try swipeArchive(0).backgroundColor
         var selection: [(r: Double, g: Double, b: Double)] = []
         var fills: [(r: Double, g: Double, b: Double)] = []
         for name in [NSAppearance.Name.aqua, .darkAqua] {
