@@ -27,7 +27,7 @@ use nostromo::data::perri_decisions::post::mac;
 use nostromo::data::perri_decisions::{Answer, AnswerResult, Recommendation};
 use nostromo::data::perri_queue::PrQueueSnapshot;
 use nostromo::data::work::picks::transcript_dir_for;
-use nostromo::ipc::stream_json::SessionState;
+use nostromo::ipc::stream_json::{ResultSummary, SessionState};
 use nostromo::perri_run::{
     perri_run_restrictions, signal_after_lag, PerriRunConfig, ProposeGate, RunFailure, RunFile,
     RunRecord, RunState, SessionSignal, StartOutcome, StopDetail, MAX_RUN_PRS, PERRI_RUN_PROMPT,
@@ -1326,18 +1326,60 @@ async fn a_fresh_empty_queue_is_still_done_without_a_session() {
 
 // ── after the event stream lagged ────────────────────────────────────────────
 
+/// The result that ended the session's latest turn.
+fn result(is_error: bool, budget_exhausted: bool, cost_usd: f64) -> ResultSummary {
+    ResultSummary {
+        duration_ms: 1,
+        cost_usd,
+        is_error,
+        interrupted: false,
+        budget_exhausted,
+    }
+}
+
+fn succeeded() -> ResultSummary {
+    result(false, false, 1.5)
+}
+
+fn errored() -> ResultSummary {
+    result(true, false, 2.5)
+}
+
+fn capped() -> ResultSummary {
+    result(true, true, 4.2)
+}
+
+/// No live session, or one that crashed.
+const NOT_LIVE: [Option<SessionState>; 2] = [None, Some(SessionState::Crashed)];
+
 #[test]
 fn a_session_that_is_gone_or_crashed_after_the_event_stream_lagged_is_gone() {
-    for background in [false, true] {
+    for state in NOT_LIVE {
+        for background in [false, true] {
+            // Its latest turn never ended, or ended well.
+            for ended in [None, Some(succeeded())] {
+                assert_eq!(
+                    signal_after_lag(state, background, ended.as_ref()),
+                    Some(SessionSignal::Gone),
+                    "{state:?}, background {background}, ended {ended:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_session_gone_after_an_error_result_that_was_lost_reports_that_error_and_its_cost() {
+    for state in NOT_LIVE {
+        // (Whether a background task was running says nothing once the process is gone.)
         assert_eq!(
-            signal_after_lag(None, background),
-            Some(SessionSignal::Gone),
-            "no live session, background {background}"
-        );
-        assert_eq!(
-            signal_after_lag(Some(SessionState::Crashed), background),
-            Some(SessionSignal::Gone),
-            "crashed, background {background}"
+            signal_after_lag(state, false, Some(&errored())),
+            Some(SessionSignal::TurnEnded {
+                error: true,
+                cost_usd: 2.5,
+                background: false,
+            }),
+            "{state:?}"
         );
     }
 }
@@ -1346,25 +1388,66 @@ fn a_session_that_is_gone_or_crashed_after_the_event_stream_lagged_is_gone() {
 fn an_idle_session_after_the_event_stream_lagged_has_ended_its_turn_unless_a_background_task_runs()
 {
     assert_eq!(
-        signal_after_lag(Some(SessionState::Idle), false),
+        signal_after_lag(Some(SessionState::Idle), false, Some(&succeeded())),
         Some(SessionSignal::TurnEnded {
             error: false,
-            cost_usd: 0.0,
+            cost_usd: 1.5,
             background: false,
         })
     );
-    assert_eq!(signal_after_lag(Some(SessionState::Idle), true), None);
+    assert_eq!(
+        signal_after_lag(Some(SessionState::Idle), true, Some(&succeeded())),
+        None
+    );
+}
+
+#[test]
+fn an_idle_session_whose_lost_result_was_an_error_reports_the_error_and_its_cost() {
+    assert_eq!(
+        signal_after_lag(Some(SessionState::Idle), false, Some(&errored())),
+        Some(SessionSignal::TurnEnded {
+            error: true,
+            cost_usd: 2.5,
+            background: false,
+        })
+    );
+}
+
+#[test]
+fn an_idle_session_with_no_ended_turn_after_the_event_stream_lagged_is_still_listened_to() {
+    for background in [false, true] {
+        assert_eq!(
+            signal_after_lag(Some(SessionState::Idle), background, None),
+            None,
+            "background {background}"
+        );
+    }
+}
+
+#[test]
+fn a_lost_spend_cap_result_is_budget_exhausted_whether_the_session_is_idle_or_gone() {
+    for state in [None, Some(SessionState::Crashed), Some(SessionState::Idle)] {
+        for background in [false, true] {
+            assert_eq!(
+                signal_after_lag(state, background, Some(&capped())),
+                Some(SessionSignal::BudgetExhausted),
+                "{state:?}, background {background}"
+            );
+        }
+    }
 }
 
 #[test]
 fn a_session_mid_turn_or_waiting_for_a_permission_after_the_event_stream_lagged_is_still_working() {
     for background in [false, true] {
         for state in [SessionState::MidTurn, SessionState::AwaitingPermission] {
-            assert_eq!(
-                signal_after_lag(Some(state), background),
-                None,
-                "{state:?}, background {background}"
-            );
+            for ended in [None, Some(succeeded()), Some(errored()), Some(capped())] {
+                assert_eq!(
+                    signal_after_lag(Some(state), background, ended.as_ref()),
+                    None,
+                    "{state:?}, background {background}, ended {ended:?}"
+                );
+            }
         }
     }
 }

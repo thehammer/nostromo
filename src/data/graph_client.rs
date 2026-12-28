@@ -336,18 +336,12 @@ impl MoveError {
     /// The failure a non-success answer stands for.
     async fn from_answer(resp: reqwest::Response) -> Self {
         let status = resp.status();
-        let http = GraphHttpError {
-            status,
-            url: String::new(),
-            body: String::new(),
-            retry_after: retry_after_of(&resp),
-        };
-        if http.is_throttle() {
-            return Self::Throttled {
-                retry_after: http.retry_after,
-            };
-        }
         match status.as_u16() {
+            // Only a 429 says the move was not made: a 503 with a
+            // `Retry-After` is a server error like any other 5xx.
+            429 => Self::Throttled {
+                retry_after: retry_after_of(&resp),
+            },
             401 => Self::TokenRejected,
             403 => Self::Forbidden,
             404 => {
@@ -866,6 +860,12 @@ impl GraphClient {
         let qa_flag = InstanceFacts::from_process().qa_flag;
         self.move_message_as(qa_flag, token, message_id, destination, limit)
             .await
+    }
+
+    /// Whether this process refuses every move itself: the
+    /// [`MoveError::Forbidden`] then says nothing about Microsoft's permission.
+    pub fn refuses_moves_locally(&self) -> bool {
+        !may_move_mail(InstanceFacts::from_process().qa_flag, &self.opts.graph_base)
     }
 
     /// [`move_message`](Self::move_message) with the QA flag passed in.

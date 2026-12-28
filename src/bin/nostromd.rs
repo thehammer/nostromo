@@ -29,11 +29,14 @@ use nostromo::{
     agent_bus::{tail_activity_jsonl, ActivityEvent},
     config::Config,
     data::{
+        fred_archive::{self, ArchiveDeps, ArchiveTiming, InstalledWriteConsent},
+        fred_archive_overlay::ArchiveOverlay,
         fred_calendar::CalendarSnapshot,
         fred_calendar_native::FredCalendarNativeSource,
         fred_mailbox::MailboxSnapshot,
         fred_mailbox_native::FredMailboxNativeSource,
         fred_needs_you::{self, Freshness, SourceInputs, WakeFlags},
+        fred_statusline::StatuslineRefresher,
         fred_wake,
         fred_write_consent::{
             install_fred_write_consent, FredArchiveConsentState, FredWriteConsent,
@@ -47,6 +50,7 @@ use nostromo::{
     },
     ipc::{
         decisions::DecisionRegistry,
+        fred_archive_verbs::FredArchiveRow,
         pane_registry::PaneRegistry,
         perri_state::{build_perri_state, WatchPerriStateProvider},
         protocol::ServerMsg,
@@ -1202,6 +1206,7 @@ async fn main() -> Result<()> {
         huey_config,
         jobs_feed: jobs_feed.clone(),
         fred_consent_rx: None,
+        fred_archive_rx: None,
     };
     let nostromo::agents::WiredAgents {
         perri_queue_rx,
@@ -1973,6 +1978,8 @@ struct RealAgentSpawner {
     jobs_feed: nostromo::mother::JobsFeed,
     /// Set by `start_fred`, for Fred's broadcaster.
     fred_consent_rx: Option<FredConsentRx>,
+    /// Set by `start_fred`, for Fred's broadcaster.
+    fred_archive_rx: Option<FredArchiveRx>,
 }
 
 impl RealAgentSpawner {
@@ -2141,6 +2148,19 @@ impl nostromo::agents::AgentSpawner for RealAgentSpawner {
         fred_wake::start();
         self.start_slack();
         self.fred_consent_rx = Some(start_fred_write_consent(self.config.clone()));
+        // In both account modes (it refuses requests itself without a
+        // Microsoft account), and before the mailbox source that reads its
+        // overlay.
+        let archive = fred_archive::install(ArchiveDeps {
+            config: self.config.clone(),
+            client: None,
+            tokens: Arc::new(InstalledWriteConsent),
+            overlay: ArchiveOverlay::shared(),
+            statusline: StatuslineRefresher::default(),
+            activity_log: nostromo::model::activity::activity_path(),
+            timing: ArchiveTiming::default(),
+        });
+        self.fred_archive_rx = Some(archive.subscribe());
         let (accounts, warnings) = self.config.resolve_fred_accounts();
         for w in &warnings {
             tracing::warn!("{w}");
@@ -2232,6 +2252,7 @@ impl nostromo::agents::AgentSpawner for RealAgentSpawner {
             calendar_rx,
             slack,
             self.fred_consent_rx.clone(),
+            self.fred_archive_rx.clone(),
             self.republish_rx.clone(),
             fred_wake::subscribe(),
             Freshness::daemon(),
@@ -2329,6 +2350,9 @@ struct SlackFeed {
 /// Where Fred's permission to archive stands; `None` until the service is built.
 type FredConsentRx = tokio::sync::watch::Receiver<Option<FredArchiveConsentState>>;
 
+/// Which messages are pending, archived or moving back.
+type FredArchiveRx = tokio::sync::watch::Receiver<Vec<FredArchiveRow>>;
+
 /// Build and install the write-consent service on a task of its own, so the
 /// mail and calendar sources never wait for it, and relay its state.
 fn start_fred_write_consent(config: Config) -> FredConsentRx {
@@ -2392,6 +2416,7 @@ async fn run_fred_broadcaster(
     mut calendar_rx: tokio::sync::watch::Receiver<Option<CalendarSnapshot>>,
     mut slack: Option<SlackFeed>,
     mut consent: Option<FredConsentRx>,
+    mut archive: Option<FredArchiveRx>,
     mut republish_rx: tokio::sync::watch::Receiver<u64>,
     mut wake_rx: tokio::sync::watch::Receiver<u64>,
     windows: Freshness,
@@ -2416,6 +2441,8 @@ async fn run_fred_broadcaster(
     let mut slack_live = slack.is_some();
     // Likewise for the consent state.
     let mut consent_live = consent.is_some();
+    // And for the archive state.
+    let mut archive_live = archive.is_some();
     loop {
         *shared_waking.lock().unwrap_or_else(|e| e.into_inner()) = waking;
         let slack_input = slack.as_ref().map(|f| {
@@ -2426,6 +2453,7 @@ async fn run_fred_broadcaster(
             &mailbox_rx,
             &calendar_rx,
             consent.as_ref(),
+            archive.as_ref(),
             slack_input.as_ref(),
             &waking,
             &windows,
@@ -2455,6 +2483,12 @@ async fn run_fred_broadcaster(
                     _ => std::future::pending().await,
                 }
             } => consent_live = r.is_ok(),
+            r = async {
+                match archive.as_mut() {
+                    Some(rx) if archive_live => rx.changed().await,
+                    _ => std::future::pending().await,
+                }
+            } => archive_live = r.is_ok(),
             r = mailbox_rx.changed() => {
                 if r.is_err() { break; }
                 waking.mail = false;
@@ -2483,10 +2517,12 @@ async fn run_fred_broadcaster(
 /// Build a `FredState` from the current watch contents, substituting
 /// `default()` snapshots when a source has not produced data yet. The Needs-you
 /// list and the per-source states are computed from the same snapshots.
+#[allow(clippy::too_many_arguments)]
 fn build_fred_state(
     mailbox_rx: &tokio::sync::watch::Receiver<Option<MailboxSnapshot>>,
     calendar_rx: &tokio::sync::watch::Receiver<Option<CalendarSnapshot>>,
     consent: Option<&FredConsentRx>,
+    archive: Option<&FredArchiveRx>,
     slack: Option<&nostromo::data::fred_needs_you::SlackInput>,
     waking: &WakeFlags,
     windows: &Freshness,
@@ -2507,12 +2543,16 @@ fn build_fred_state(
     // Set after Needs you is computed, so consent never changes it.
     let mut mailbox = mailbox.unwrap_or_default();
     mailbox.archive = consent.and_then(|rx| rx.borrow().clone());
-    ServerMsg::fred_state(
+    let mut frame = ServerMsg::fred_state(
         mailbox,
         calendar.unwrap_or_default(),
         Some(needs_you),
         sources,
-    )
+    );
+    if let (ServerMsg::FredState { archive: rows, .. }, Some(rx)) = (&mut frame, archive) {
+        rows.clone_from(&rx.borrow());
+    }
+    frame
 }
 
 // ── teri broadcaster ──────────────────────────────────────────────────────────
@@ -2701,6 +2741,7 @@ fn authored_prs_clock() -> Arc<dyn nostromo::data::authored_prs::Clock> {
 mod tests {
     use super::*;
     use nostromo::data::fred_write_consent::FredArchiveConsentStatus;
+    use nostromo::ipc::fred_archive_verbs::{FredArchiveRow, FredArchiveState};
     use std::time::Duration;
     use tokio::sync::watch;
 
@@ -2796,6 +2837,7 @@ mod tests {
             calendar_rx,
             Some(feed),
             None,
+            None,
             republish_rx,
             wake_rx,
             Freshness::default(),
@@ -2851,6 +2893,7 @@ mod tests {
             calendar_rx,
             None,
             None,
+            None,
             republish_rx,
             wake_rx,
             Freshness::default(),
@@ -2880,6 +2923,7 @@ mod tests {
             tx.clone(),
             mailbox_rx,
             calendar_rx,
+            None,
             None,
             None,
             republish_rx,
@@ -3005,6 +3049,8 @@ mod tests {
         slack_tx: Option<watch::Sender<nostromo::data::slack::source::SlackView>>,
         /// The consent state's sender, when the rig has a consent channel.
         consent_tx: Option<watch::Sender<Option<FredArchiveConsentState>>>,
+        /// The archive rows' sender, when the rig has an archive channel.
+        archive_tx: Option<watch::Sender<Vec<FredArchiveRow>>>,
     }
 
     fn fred_rig(mailbox: Option<MailboxSnapshot>, calendar: Option<CalendarSnapshot>) -> FredRig {
@@ -3017,7 +3063,7 @@ mod tests {
         calendar: Option<CalendarSnapshot>,
         slack: Option<nostromo::data::slack::source::SlackView>,
     ) -> FredRig {
-        fred_rig_full(mailbox, calendar, slack, None)
+        fred_rig_full(mailbox, calendar, slack, None, None)
     }
 
     /// As [`fred_rig`], with a consent channel that starts at `consent`
@@ -3026,7 +3072,19 @@ mod tests {
         mailbox: Option<MailboxSnapshot>,
         consent: Option<FredArchiveConsentState>,
     ) -> FredRig {
-        fred_rig_full(mailbox, Some(healthy_calendar()), None, Some(consent))
+        fred_rig_full(mailbox, Some(healthy_calendar()), None, Some(consent), None)
+    }
+
+    /// As [`fred_rig`] with healthy sources, and an archive channel that starts
+    /// at `rows`.
+    fn fred_rig_with_archive(rows: Vec<FredArchiveRow>) -> FredRig {
+        fred_rig_full(
+            Some(healthy_mailbox()),
+            Some(healthy_calendar()),
+            None,
+            None,
+            Some(rows),
+        )
     }
 
     fn fred_rig_full(
@@ -3034,8 +3092,10 @@ mod tests {
         calendar: Option<CalendarSnapshot>,
         slack: Option<nostromo::data::slack::source::SlackView>,
         consent: Option<Option<FredArchiveConsentState>>,
+        archive: Option<Vec<FredArchiveRow>>,
     ) -> FredRig {
         let (consent_tx, consent_rx) = consent.map(watch::channel).unzip();
+        let (archive_tx, archive_rx) = archive.map(watch::channel).unzip();
         let (tx, rx) = broadcast::channel(16);
         let (mailbox_tx, mailbox_rx) = watch::channel(mailbox);
         let (calendar_tx, calendar_rx) = watch::channel(calendar);
@@ -3058,6 +3118,7 @@ mod tests {
             calendar_rx,
             feed,
             consent_rx,
+            archive_rx,
             republish_rx,
             wake_rx,
             Freshness::default(),
@@ -3071,6 +3132,7 @@ mod tests {
             republish_tx,
             slack_tx,
             consent_tx,
+            archive_tx,
         }
     }
 
@@ -3696,6 +3758,62 @@ mod tests {
         assert_eq!(json(&mailbox.archive), json(&granted));
     }
 
+    // ── Fred broadcaster: the archive rows ────────────────────────────────────
+
+    fn archive_rows() -> Vec<FredArchiveRow> {
+        vec![
+            FredArchiveRow {
+                message_id: "m1".to_owned(),
+                state: FredArchiveState::Pending,
+            },
+            FredArchiveRow {
+                message_id: "m2".to_owned(),
+                state: FredArchiveState::Archived,
+            },
+        ]
+    }
+
+    fn archive_of(frame: ServerMsg) -> Vec<FredArchiveRow> {
+        match frame {
+            ServerMsg::FredState { archive, .. } => archive,
+            other => panic!("expected a FredState, got {other:?}"),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_archive_change_alone_sends_one_fred_state_and_clearing_it_drops_the_key() {
+        let mut rig = fred_rig_with_archive(Vec::new());
+        the_one_fred_state_sent_at_once(&mut rig).await;
+        let archive_tx = rig.archive_tx.take().expect("an archive channel");
+
+        archive_tx.send_replace(archive_rows());
+        let frame = the_one_fred_state_sent_at_once(&mut rig).await;
+        assert!(json(&frame).get("archive").is_some());
+        assert_eq!(archive_of(frame), archive_rows());
+
+        archive_tx.send_replace(Vec::new());
+        let frame = the_one_fred_state_sent_at_once(&mut rig).await;
+        assert!(
+            json(&frame).get("archive").is_none(),
+            "an empty archive list is omitted from the wire"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn losing_the_archive_channel_keeps_the_last_rows_and_mail_changes_still_arrive() {
+        let mut rig = fred_rig_with_archive(archive_rows());
+        let first = the_one_fred_state_sent_at_once(&mut rig).await;
+        assert_eq!(archive_of(first), archive_rows());
+
+        drop(rig.archive_tx.take());
+        let_the_broadcaster_run().await;
+        rig.mailbox_tx.send_replace(Some(unread_mailbox()));
+
+        let frame = the_one_fred_state_sent_at_once(&mut rig).await;
+        assert_eq!(archive_of(frame.clone()), archive_rows());
+        assert_eq!(mailbox_of(frame).unread_count, 1);
+    }
+
     // ── a client that connects after frames were skipped ──────────────────────
 
     /// A daemon socket in a temp dir, as the integration tests bind one.
@@ -3813,6 +3931,7 @@ mod tests {
             server.tx.clone(),
             mailbox_rx,
             calendar_rx,
+            None,
             None,
             None,
             server.subscribe_republish(),

@@ -4304,6 +4304,16 @@ pub struct TasksSnapshot {
     pub tasks: Vec<TaskMeta>,
 }
 
+impl TasksSnapshot {
+    /// Is a task still running that will start another turn when it finishes
+    /// (not the CLI's own housekeeping)?
+    pub fn work_running(&self) -> bool {
+        self.tasks
+            .iter()
+            .any(|t| !t.housekeeping && !t.status.is_terminal())
+    }
+}
+
 /// Output- or conversation-derived text of one task: the payload of
 /// `ServerMsg::SessionTaskDetail`, minus the tag. `LocalOnly`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

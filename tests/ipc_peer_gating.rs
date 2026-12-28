@@ -1601,6 +1601,10 @@ async fn recv_until_json_contains<S: AsyncRead + Unpin>(
 
 /// Send one request and read everything the daemon answers before the `Pong`
 /// that follows it (targeted replies are ordered ahead of the `Pong`).
+///
+/// The exception: a reply sent from a spawned task can arrive after the `Pong`,
+/// for example a refusal sent after an audit write (approval answers, session
+/// rule revocation, persisted-rule verbs). Wait for that reply itself instead.
 async fn attack<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     msg: ClientMsg,
@@ -14603,7 +14607,23 @@ async fn a_paired_device_s_approval_verbs_are_refused() {
         ),
     ] {
         send_json(&mut ws, &frame).await;
-        let frames = raw_sync(&mut ws).await.expect("still served");
+        // An answer's refusal is sent after its audit write, off the connection's
+        // task, so it can arrive after a `Pong`: wait for it, then sync.
+        let mut frames = vec![];
+        loop {
+            let v = try_recv_json(&mut ws)
+                .await
+                .unwrap_or_else(|e| panic!("{what}: no refusal, {e}; saw {frames:?}"));
+            let refused = v["type"] == "error"
+                && v["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("requires_secure_connection"));
+            frames.push(v);
+            if refused {
+                break;
+            }
+        }
+        frames.extend(raw_sync(&mut ws).await.expect("still served"));
         assert!(
             frames.iter().any(|f| f["type"] == "error"
                 && f["message"]
