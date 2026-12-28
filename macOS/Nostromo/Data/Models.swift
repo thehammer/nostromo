@@ -1324,6 +1324,40 @@ struct MailboxItem: Decodable, Identifiable {
     }
 }
 
+/// Mirrors `FredArchiveConsentState` in `src/data/fred_write_consent.rs`.
+struct FredArchiveConsentState: Decodable {
+    enum Status: String, Decodable {
+        case granted
+        case needsConsent          = "needs_consent"
+        case declined
+        case adminApprovalRequired = "admin_approval_required"
+        case off
+        /// A status this build does not know.
+        case unrecognized
+
+        init(from decoder: Decoder) throws {
+            let raw = try decoder.singleValueContainer().decode(String.self)
+            self = Status(rawValue: raw) ?? .unrecognized
+        }
+    }
+
+    let status: Status
+    /// Set while a write sign-in waits for the user. Unrelated to the mailbox's `authPrompt`.
+    let prompt: DeviceFlowPrompt?
+
+    static func capability(_ state: FredArchiveConsentState?) -> FredArchiveCapability {
+        guard let state else { return .unsupported }
+        switch state.status {
+        case .granted:               return .on
+        case .needsConsent:          return state.prompt == nil ? .off : .signingIn
+        case .declined:              return .failed
+        case .adminApprovalRequired: return .adminApprovalRequired
+        case .off:                   return .off
+        case .unrecognized:          return .unsupported
+        }
+    }
+}
+
 /// Mirrors `MailboxSnapshot` in `src/data/fred_mailbox.rs`.
 struct MailboxSnapshot: Decodable {
     let generatedAt:  Date?
@@ -1339,6 +1373,8 @@ struct MailboxSnapshot: Decodable {
     let updatedAt:    Date?
     /// When `state` is `.rateLimited`: when the daemon will ask the provider again.
     let retryAt:      Date?
+    /// Permission to archive mail. Nil from an older daemon or if malformed.
+    let archive:      FredArchiveConsentState?
 
     enum CodingKeys: String, CodingKey {
         case generatedAt = "generated_at"
@@ -1350,6 +1386,7 @@ struct MailboxSnapshot: Decodable {
         case state
         case updatedAt   = "updated_at"
         case retryAt     = "retry_at"
+        case archive
     }
 
     init(from decoder: Decoder) throws {
@@ -1362,6 +1399,7 @@ struct MailboxSnapshot: Decodable {
         authPrompt  = try c.decodeIfPresent(DeviceFlowPrompt.self,  forKey: .authPrompt)
         updatedAt   = try c.decodeIfPresent(Date.self,              forKey: .updatedAt)
         retryAt     = try c.decodeIfPresent(Date.self,              forKey: .retryAt)
+        archive     = try? c.decodeIfPresent(FredArchiveConsentState.self, forKey: .archive)
         if let wire = try c.decodeIfPresent(SourceState.self, forKey: .state) {
             state = wire
         } else if authPrompt != nil {
