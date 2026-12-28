@@ -226,16 +226,19 @@ completes (`workflow_run`) and calls `scripts/ci_rerun_lost_runners.py`, which c
 
 It re-runs only when all of these hold:
 
-- the run is attempt 1 of a `pull_request` or `push` run, concluded `failure` or `cancelled`, and is not
-  from a fork; and no newer run of `CI` exists for a different head commit of the same pull request or, for a
-  push run, of `main` (a re-run of an older `main` push run would wait in the push group and replace the
-  newer push run pending there);
+- the run is attempt 1 of a `pull_request` run, a `push` run or the scheduled full run, concluded `failure`
+  or `cancelled`, and is not from a fork. The scheduled full run is a `workflow_dispatch` on `main` triggered
+  by `github-actions[bot]`; a person's dispatch is never re-run;
+- and no newer run of `CI` exists for a different head commit of the same pull request or, for a push run,
+  of `main` (a re-run of an older `main` push run would wait in the push group and replace the newer push run
+  pending there). For the scheduled full run, any newer scheduled full run supersedes it, at any commit;
 - every job that did not pass ran on a macOS runner and shows infrastructure, not a test: it timed
   out; or it was cancelled and carries a lost-runner or timeout annotation (`not acquired by Runner`,
   `has timed out`, `exceeded the maximum execution time`, `received a shutdown signal`, `lost
   communication with the server`); or it failed with no failed step (a lost runner); or a step failed and
   the job carries one of those annotations. The Linux aggregates `Build & Lint`, `Swift tests (Mac app)`
   and `Python tooling tests` are ignored: their verdict follows their parts, and the re-run re-runs them.
+  The ` (dispatch)` suffix that a full run puts on every job name is ignored when matching.
 
 It never re-runs:
 
@@ -253,6 +256,9 @@ It never re-runs:
   "Re-run failed jobs" would reuse the run's routing and could queue on a dead host; a person checks the
   pool and uses **Re-run all jobs**, so `Detect changed paths` routes again.
 
+A re-run started with the workflow token keeps `github-actions[bot]` as its triggering actor, so attempt 2 of
+a full run still counts as a full run. While it runs, the dispatcher starts no other.
+
 Why only once: each attempt takes macOS runners from every other PR, and in the measured window 7 of the 8
 hand re-runs after a lost runner lost a runner again. A second infrastructure failure is left for a person.
 A shard-3 timeout is re-run once too; a hang that repeats is red on the second attempt. Accepted: a
@@ -262,7 +268,8 @@ failing test is red again on attempt 2.
 Security: the workflow runs from `main` with `actions: write`, `checks: read` (for the annotations) and
 `contents: read`. It checks out only `scripts/ci_rerun_lost_runners.py` of `main`, by explicit ref,
 without persisting credentials, passes only the numeric run id from the event, and never runs pull request
-code; the script reads the rest from the API. `tests/ci_policy/test_ci_rerun_lost_runners.py` fails if the
+code; the script reads the rest from the API, and decides which dispatches are the scheduled full run (the
+workflow's `if:` admits every dispatch). `tests/ci_policy/test_ci_rerun_lost_runners.py` fails if the
 workflow gains `pull_request_target` or another trigger, a checkout of any other ref, an expression inside
 `run:` or another permission. GitHub runs a `workflow_run` workflow only from the default branch, so it
 starts working once merged.
@@ -1500,27 +1507,54 @@ It is a dispatcher, not a `schedule:` trigger on `ci.yml`, because the self-host
 | `PR checks failing on main (scheduled full run)` | a real failure of a scheduled full run | the next green scheduled full run |
 
 Two issues, because a green push run says nothing about what only the full run checks. The body names each failing check
-with its job, and the range since the last green run of that kind (compare link and up to 30 commits). An issue is found
-by its exact title, so do not rename it. Nothing is reverted automatically.
+with its job, and the range since the last green run of that kind (compare link and up to 30 commits).
 
-It does nothing for a cancelled run (a replaced push run, or a person's cancel), a failure that is only lost macOS
-runners (the rules of "Automatic re-run of a lost macOS runner"), a run with a newer finished run of its kind, a pull
-request, a fork or a person's dispatch. The required-check aggregates are listed as "follows its parts"; an aggregate that
-failed although every part passed counts as a failure of its own.
+It does nothing for a run with a newer finished run of its kind, a pull request, a fork or a person's
+dispatch. The required-check aggregates are listed as "follows its parts"; an aggregate that failed although
+every part passed counts as a failure of its own.
+
+**Lost and timed-out macOS jobs.** While the automatic re-run is about to retry a run (see "Automatic re-run of
+a lost macOS runner"), the alert stays quiet. When no re-run follows (attempt 2 or later, or anything else in
+the run that rules it out), a lost or timed-out macOS job is a failure like any other, and the body says why it
+was not re-run. So a test that hangs every time, or a `Distributed app bundle` that keeps reaching its 60
+minutes, opens the issue on attempt 2. One exception: if a newer push cancelled part of the run and nothing
+else really failed, the newer run decides.
+
+**Cancelled runs** (a replaced push run, or a person's cancel) do nothing, with one exception: GitHub reports a
+job that reaches its own time limit as `cancelled`, and often the whole run too. Such a run is treated like a
+failed one when a macOS job hit a time limit and no job says a person cancelled it.
+
+**One issue per kind.** An issue counts only if it has the exact title **and** was opened by
+`github-actions[bot]` (the repo is public, so anyone can open one with the same title). Do not rename it.
+Nothing is reverted automatically. Each run's alert has a concurrency group of its own, so a later run cannot
+displace a red run's pending alert. If two alerts open an issue at once, each job closes its own as a duplicate
+unless it is the oldest. A green run closes every matching issue.
+
+**Trying it by hand** (on the default branch; a dry run unless you say otherwise):
+
+```bash
+gh workflow run ci-main-alert.yml -f run_id=<run id>                  # the log says what it would do
+gh workflow run ci-main-alert.yml -f run_id=<run id> -f replay=true   # also for a run a newer one replaced
+```
+
+A hand dispatch goes through the same checks as the automatic one (a `main` push run or scheduled full run of
+this repository, digits only). `dry_run=false` writes for real; `replay` is refused without a dry run.
 
 Failures that open **no** issue, so look at the run itself:
 
-- A macOS job that hits its time limit, on any attempt: the lost-runner rules count a timeout as a lost runner. This
-  includes a test that hangs every time, and `Distributed app bundle` when it reaches its 60 minutes.
 - A Linux job that GitHub reports as `cancelled` because it hit the job's time limit.
-- A full run that failed only on lost runners. Nothing re-runs it, and it counts as finished, so the next one starts when
-  `main` moves, at the nightly time, or by hand with `force`.
+- A macOS job that was cancelled with no lost-runner or timeout annotation (it may have been a person).
 - A full run that a person re-ran: it then counts as that person's dispatch. If the re-run is green, the issue stays open
   until the next scheduled full run is green.
+- If the re-run workflow itself fails to start the re-run, the alert has already stayed quiet for attempt 1.
+
+Alerts of different runs can overlap, so an older red run's alert that is still running when a newer green one
+finishes can leave the issue open until the next green run.
 
 Security: like the lost-runner re-run, it runs from `main` with a write token (`issues: write` only), checks out only its
-three scripts from `main` without persisting credentials, and takes only the numeric run id from the event. Commit subjects
-appear as code, so a `@name` in one notifies nobody. `tests/ci_policy/test_ci_main_alert.py` guards all of it.
+three scripts from `main` without persisting credentials, and passes only the run id and the two dispatch flags,
+through `env:`. Commit subjects appear as code, so a `@name` in one notifies nobody.
+`tests/ci_policy/test_ci_main_alert.py` guards all of it.
 
 ## `macos-launch-smoke` (advisory)
 

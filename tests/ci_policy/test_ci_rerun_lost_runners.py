@@ -151,6 +151,34 @@ def decide(run, specs, recent_runs=()):
     return rc().decide(run, jobs, annotations, list(recent_runs))
 
 
+# -- the scheduled full run: a `workflow_dispatch` of ci.yml on main made by the workflow token. Every job
+# name of a dispatched run ends ` (dispatch)`, so the fixtures below use the suffixed names.
+BOT = "github-actions[bot]"
+CI_PATH = ".github/workflows/ci.yml"
+FULL = {
+    "event": "workflow_dispatch",
+    "head_branch": "main",
+    "path": CI_PATH,
+    "triggering_actor": {"login": BOT},
+}
+
+
+def full_run(**overrides):
+    return run_dict(**dict(FULL, **overrides))
+
+
+def recent_full(run_id, head_sha="aaa111", actor=BOT, **overrides):
+    return full_run(id=run_id, head_sha=head_sha, triggering_actor={"login": actor}, **overrides)
+
+
+def dispatched(*specs):
+    return [J(j.name + " (dispatch)", j.conclusion, j.labels, j.steps, j.notes) for j in specs]
+
+
+def full_lost_specs():
+    return dispatched(*(healthy_linux() + [lost_shard(1), failed_aggregate()]))
+
+
 # (row name, expected rerun, run overrides, jobs, recent runs)
 ROWS = [
     # -- the five rows the plan requires ---------------------------------------------------------
@@ -193,7 +221,94 @@ ROWS = [
     # -- the run itself (rule a) -----------------------------------------------------------------
     ("a second attempt is never rerun", False, {"run_attempt": 2}, [lost_shard(1)], ()),
     ("a later attempt is never rerun", False, {"run_attempt": 3}, [lost_shard(1)], ()),
-    ("a workflow_dispatch run is not rerun", False, {"event": "workflow_dispatch"}, [lost_shard(1)], ()),
+    (
+        "a workflow_dispatch run that is not the scheduled full run is not rerun",
+        False,
+        {"event": "workflow_dispatch"},
+        [lost_shard(1)],
+        (),
+    ),
+    # -- F2-1: the scheduled full run ------------------------------------------------------------
+    ("F2-1: attempt 1 of a scheduled full run with a lost Mac runner is rerun", True, FULL, full_lost_specs(), ()),
+    (
+        "F2-1: a cancelled scheduled full run with a lost Mac runner is rerun",
+        True,
+        dict(FULL, conclusion="cancelled"),
+        full_lost_specs(),
+        (),
+    ),
+    (
+        "F2-1: every suffixed aggregate and the suffixed advisory smoke are ignored",
+        True,
+        FULL,
+        dispatched(
+            J("Build & Lint", "failure", LIN, steps_failed("Check parts")),
+            J("Python tooling tests", "failure", LIN, steps_failed("Check parts")),
+            failed_aggregate(),
+            J("Launch smoke (advisory)", "failure", MAC, steps_failed("Smoke"), [EXIT2]),
+            lost_shard(2),
+        ),
+        (),
+    ),
+    ("F2-1: attempt 2 of a full run is not rerun", False, dict(FULL, run_attempt=2), full_lost_specs(), ()),
+    (
+        "F2-1: a person's workflow_dispatch on main is not rerun",
+        False,
+        dict(FULL, triggering_actor={"login": "thehammer"}),
+        full_lost_specs(),
+        (),
+    ),
+    (
+        "F2-1: a bot dispatch on a branch is not rerun",
+        False,
+        dict(FULL, head_branch="ci/x"),
+        full_lost_specs(),
+        (),
+    ),
+    (
+        "F2-1: a full run with a real test failure is not rerun",
+        False,
+        FULL,
+        full_lost_specs()
+        + dispatched(J("Mac tests shard 2/3", "failure", MAC, steps_failed("make mac-test (shard)"), [EXIT2])),
+        (),
+    ),
+    (
+        "F2-1: a newer full run at the same commit supersedes a full run",
+        False,
+        FULL,
+        full_lost_specs(),
+        [recent_full(101)],
+    ),
+    (
+        "F2-1: a newer full run at another commit supersedes a full run",
+        False,
+        FULL,
+        full_lost_specs(),
+        [recent_full(101, head_sha="bbb222")],
+    ),
+    ("F2-1: an older full run does not supersede a full run", True, FULL, full_lost_specs(), [recent_full(99)]),
+    (
+        "F2-1: a full run listed among the recent runs does not supersede itself",
+        True,
+        FULL,
+        full_lost_specs(),
+        [recent_full(100)],
+    ),
+    (
+        "F2-1: a newer person's dispatch does not supersede a full run",
+        True,
+        FULL,
+        full_lost_specs(),
+        [recent_full(101, head_sha="bbb222", actor="thehammer")],
+    ),
+    (
+        "F2-1: a newer full run of another workflow does not supersede a full run",
+        True,
+        FULL,
+        full_lost_specs(),
+        [recent_full(101, workflow_id=8)],
+    ),
     ("a scheduled run is not rerun", False, {"event": "schedule"}, [lost_shard(1)], ()),
     ("a successful run is not rerun", False, {"conclusion": "success"}, [lost_shard(1)], ()),
     ("a timed_out run conclusion is not rerun", False, {"conclusion": "timed_out"}, [lost_shard(1)], ()),
@@ -554,6 +669,27 @@ class DecideTableTests(unittest.TestCase):
         self.assertEqual(set(mod.AGGREGATE_JOBS), {"Build & Lint", "Swift tests (Mac app)", "Python tooling tests"})
 
 
+class ScheduledFullRunTests(unittest.TestCase):
+    """F2-1: which dispatched run is the scheduled full run."""
+
+    def test_a_bot_dispatch_of_ci_on_main_is_the_scheduled_full_run(self):
+        self.assertTrue(rc().is_scheduled_full_run(full_run()))
+
+    def test_anything_else_is_not_the_scheduled_full_run(self):
+        rows = {
+            "a push": full_run(event="push"),
+            "a person": full_run(triggering_actor={"login": "thehammer"}),
+            "no triggering actor": full_run(triggering_actor=None),
+            "another branch": full_run(head_branch="ci/x"),
+            "another workflow": full_run(path=".github/workflows/deep-fuzz.yml"),
+            "a fork": full_run(head_repository={"full_name": "someone/r"}),
+            "no repository names": full_run(repository={}, head_repository={}),
+        }
+        for name, run in rows.items():
+            with self.subTest(name):
+                self.assertFalse(rc().is_scheduled_full_run(run))
+
+
 # ---------------------------------------------------------------------------
 # Jobs on the self-hosted macOS pool (label `nostromo-macos-vm`)
 #
@@ -815,6 +951,27 @@ class MainTests(unittest.TestCase):
         run_main(self.ARGV, api)
         self.assertEqual(api.posts(), [RERUN_PATH])
 
+    def test_a_scheduled_full_run_with_a_lost_runner_is_rerun_exactly_once(self):
+        api = FakeApi(run=full_run(id=5), specs=full_lost_specs())
+        code, _, _ = run_main(self.ARGV, api)
+        self.assertEqual(code, 0)
+        self.assertEqual(api.posts(), [RERUN_PATH])
+
+    def test_a_scheduled_full_run_checks_for_a_newer_full_run_on_main(self):
+        api = FakeApi(run=full_run(id=5), specs=full_lost_specs())
+        run_main(self.ARGV, api)
+        (query_path,) = api.workflow_run_queries()
+        parts = urlsplit(query_path)
+        self.assertEqual(parts.path, "/repos/o/r/actions/workflows/7/runs")
+        query = parse_qs(parts.query)
+        self.assertEqual((query["event"], query["branch"]), (["workflow_dispatch"], ["main"]))
+
+    def test_a_newer_full_run_found_by_the_query_stops_the_rerun_even_at_the_same_commit(self):
+        api = FakeApi(run=full_run(id=5), specs=full_lost_specs(), workflow_runs=[recent_full(9)])
+        code, _, _ = run_main(self.ARGV, api)
+        self.assertEqual(code, 0)
+        self.assertEqual(api.posts(), [])
+
     def test_a_run_someone_already_reran_is_left_alone(self):
         api = FakeApi(run=run_dict(id=5, run_attempt=2), specs=lost_mac_specs())
         code, _, _ = run_main(self.ARGV, api)
@@ -1021,6 +1178,8 @@ def check_job_condition(text):
     for word in ("'failure'", "'cancelled'", "'pull_request'", "'push'"):
         if word not in cond:
             out.append("`if:` must mention %s" % word)
+    if not re.search(r"github\.event\.workflow_run\.event\s*==\s*'workflow_dispatch'", cond):
+        out.append("`if:` must admit 'workflow_dispatch' runs (the scheduled full run)")
     return out
 
 
@@ -1064,7 +1223,8 @@ jobs:
     if: >-
       github.event.workflow_run.run_attempt == 1 &&
       (github.event.workflow_run.conclusion == 'failure' || github.event.workflow_run.conclusion == 'cancelled') &&
-      (github.event.workflow_run.event == 'pull_request' || github.event.workflow_run.event == 'push')
+      (github.event.workflow_run.event == 'pull_request' || github.event.workflow_run.event == 'push' ||
+       github.event.workflow_run.event == 'workflow_dispatch')
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -1265,7 +1425,7 @@ class WorkflowPolicyChecks:
         self.assertBites("job condition", bad, "run_attempt")
 
     def test_bites_when_a_conclusion_or_event_is_dropped_from_the_condition(self):
-        for token in ("'failure'", "'cancelled'", "'pull_request'", "'push'"):
+        for token in ("'failure'", "'cancelled'", "'pull_request'", "'push'", "'workflow_dispatch'"):
             with self.subTest(token):
                 bad = mutate(self.base(), re.escape(token), "'x'", count=0)
                 self.assertBites("job condition", bad, token)

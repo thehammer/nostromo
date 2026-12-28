@@ -12,13 +12,15 @@ Run with (from the repo root):
 import contextlib
 import copy
 import io
+import os
 import re
 import unittest
+from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 
 import test_ci_main_runs as mrt
 import test_ci_scheduled_full as wf
-from test_ci_main_runs import REPO, ROOT, RunsApi, full, run, sha
+from test_ci_main_runs import BOT, REPO, ROOT, RunsApi, full, run, sha
 
 WORKFLOW = ROOT / ".github" / "workflows" / "ci-main-alert.yml"
 PUSH_TITLE = "PR checks failing on main (push runs)"
@@ -28,6 +30,12 @@ MAC = ["macos-26"]
 LIN = ["ubuntu-24.04"]
 NOT_ACQUIRED = "The job was not acquired by Runner of type hosted even after multiple attempts"
 EXIT2 = "Process completed with exit code 2."
+# GitHub's own shape for a macOS job that hit its job-level limit: the job and often the run say `cancelled`.
+JOB_LIMIT = "The job has exceeded the maximum execution time of 1h0m0s"
+STEP_LIMIT = "The action 'make mac-test (shard)' has timed out after 35 minutes."
+NEWER_PUSH = "Canceling since a higher priority waiting request for ci-refs/heads/main exists"
+BY_PERSON = "The run was canceled by @someone."
+BUNDLE = "Distributed app bundle"
 
 
 def job(name, conclusion="success", labels=LIN, failed_step=None, notes=(), steps=True):
@@ -62,12 +70,20 @@ def failed_full(run_id=60, **kw):
     return full(run_id, conclusion=kw.pop("conclusion", "failure"), **kw)
 
 
+def timed_out(name=BUNDLE + " (dispatch)", labels=MAC):
+    return job(name, "timed_out", labels)
+
+
+def over_limit(name=BUNDLE + " (dispatch)", note=JOB_LIMIT, labels=MAC):
+    return job(name, "cancelled", labels, notes=[note])
+
+
 def commit(n, message=None):
     return {"sha": sha(1000 + n), "commit": {"message": message or "change number %03d\n\nlong body %03d" % (n, n)}}
 
 
 class FakeApi(RunsApi):
-    def __init__(self, target, jobs=(), runs=(), issues=(), commits=None, total=None):
+    def __init__(self, target, jobs=(), runs=(), issues=(), commits=None, total=None, late_issues=()):
         super().__init__([target] + list(runs))
         self.target = target
         self.jobs, self.annotations = [], {}
@@ -79,6 +95,8 @@ class FakeApi(RunsApi):
             self.jobs.append(spec)
             self.annotations[job_id] = [{"message": m, "annotation_level": "failure"} for m in notes]
         self.issues = list(issues)
+        # Issues another alert run opened between this run's first listing and its create.
+        self.late_issues = list(late_issues)
         self.commits = [commit(1), commit(2)] if commits is None else commits
         self.total = len(self.commits) if total is None else total
 
@@ -103,6 +121,8 @@ class FakeApi(RunsApi):
         return super().read(path)
 
     def write(self, method, path, body):
+        if (method, path) == ("POST", "/repos/%s/issues" % REPO):
+            self.issues += [issue(77, body["title"])] + self.late_issues
         return {"number": 77}
 
     def compares(self):
@@ -110,16 +130,24 @@ class FakeApi(RunsApi):
 
 
 def issue(number, title, **extra):
+    extra.setdefault("user", {"login": BOT})
     return dict(number=number, title=title, state="open", **extra)
 
 
-def alert(api, dry=False):
-    """(exit code, stdout)."""
-    argv = ["--repo", REPO, "--run-id", str(api.target["id"])] + (["--dry-run"] if dry else [])
+def alert(api, dry=False, env=None, flags=(), run_id=None):
+    """(exit code, stdout). `ALERT_*` variables are only those in `env`."""
+    argv = ["--repo", REPO, "--run-id", str(api.target["id"]) if run_id is None else run_id]
+    argv += (["--dry-run"] if dry else []) + list(flags)
     out, err = io.StringIO(), io.StringIO()
     mod = mrt.load("ci_main_alert")
-    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-        code = mod.main(argv, api=api)
+    with mock.patch.dict(os.environ), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        os.environ.pop("ALERT_DRY_RUN", None)
+        os.environ.pop("ALERT_REPLAY", None)
+        os.environ.update(env or {})
+        try:
+            code = mod.main(argv, api=api)
+        except SystemExit as stop:
+            code = stop.code if isinstance(stop.code, int) else 1
     return code, out.getvalue()
 
 
@@ -174,7 +202,8 @@ class WhichRunsCountTests(AlertCase):
         for conclusion in ("cancelled", "skipped", "neutral", "action_required"):
             for target in (failed_push(conclusion=conclusion), failed_full(conclusion=conclusion)):
                 with self.subTest(conclusion, event=target["event"]):
-                    self.quiet(FakeApi(target, [real_linux()], issues=[issue(3, PUSH_TITLE), issue(4, FULL_TITLE)]))
+                    self.quiet(FakeApi(target, [real_linux()], issues=[issue(3, PUSH_TITLE), issue(4, FULL_TITLE)]),
+                               conclusion if conclusion == "cancelled" else None)
 
     def test_a_stale_run_does_nothing_whether_red_or_green(self):
         for newer in ("success", "failure"):
@@ -211,9 +240,8 @@ class FailureKindTests(AlertCase):
         api = FakeApi(failed_push(), [job("Rust tests"), lost(), aggregate()])
         self.quiet(api, "re-run")
 
-    def test_infrastructure_only_failures_open_nothing(self):
+    def test_infrastructure_only_failures_the_rerun_will_handle_open_nothing(self):
         rows = {
-            "push, second attempt": (failed_push(run_attempt=2), [lost(), aggregate()]),
             "full run": (failed_full(), [lost("Mac tests shard 1/3 (dispatch)")]),
             "full run, mac aggregate": (
                 failed_full(),
@@ -242,6 +270,259 @@ class FailureKindTests(AlertCase):
                 jobs = [job("Mac tests shard %d/3%s" % (n, suffix), labels=MAC) for n in (1, 2, 3)]
                 body = self.opens(FakeApi(target, jobs + [aggregate(name)]), title)
                 self.assertIn(name, body)
+
+
+class InfraAfterRerunTests(AlertCase):
+    """A lost or timed-out macOS job that the re-run will not (or no longer) handle is a failure of main."""
+
+    def assert_line(self, body, name, *phrases):
+        lines = [ln for ln in body.splitlines() if name in ln]
+        self.assertTrue(any(all(p in ln for p in phrases) for ln in lines), "%r %r\n%s" % (name, phrases, body))
+
+    def test_f1_1_a_full_run_still_timed_out_on_attempt_2_opens_the_full_run_issue(self):
+        api = FakeApi(failed_full(run_attempt=2), [timed_out()])
+        body = self.opens(api, FULL_TITLE)
+        self.assert_line(body, BUNDLE, "timed out on a macOS runner", "not re-run")
+        self.assertIn(api.jobs[0]["html_url"], body)
+
+    def test_f1_1_a_push_run_still_timed_out_on_attempt_2_opens_the_push_issue(self):
+        jobs = [job("Rust tests"), timed_out("Mac tests shard 3/3")]
+        body = self.opens(FakeApi(failed_push(run_attempt=2), jobs), PUSH_TITLE)
+        self.assert_line(body, "Mac tests shard 3/3", "timed out on a macOS runner", "not re-run")
+
+    def test_f1_1_a_runner_lost_again_on_attempt_2_opens(self):
+        body = self.opens(FakeApi(failed_push(run_attempt=2), [lost(), aggregate()]), PUSH_TITLE)
+        self.assert_line(body, "Mac tests shard 1/3", "not re-run")
+
+    def test_f1_2_a_push_run_on_attempt_1_with_only_a_lost_runner_stays_quiet(self):
+        self.quiet(FakeApi(failed_push(), [lost()]), "re-run")
+
+    def test_f1_2_a_job_cancelled_by_a_newer_push_beside_only_infra_failures_stays_quiet(self):
+        rows = {
+            "a macOS job": over_limit("Mac tests shard 2/3", NEWER_PUSH),
+            "a Linux job": job("Rust tests", "cancelled", notes=[NEWER_PUSH], steps=False),
+        }
+        for name, superseded in rows.items():
+            for attempt in (1, 2):
+                with self.subTest(name, attempt=attempt):
+                    jobs = [timed_out("Mac tests shard 3/3"), superseded, aggregate()]
+                    self.quiet(FakeApi(failed_push(run_attempt=attempt), jobs), "newer push")
+
+    def test_a_real_failure_beside_a_job_cancelled_by_a_newer_push_still_opens(self):
+        jobs = [real_linux(), job("Rust format", "cancelled", notes=[NEWER_PUSH], steps=False)]
+        self.opens(FakeApi(failed_push(), jobs), PUSH_TITLE)
+
+    def test_f2_2_a_full_run_with_only_a_lost_runner_is_quiet_on_attempt_1_and_opens_on_attempt_2(self):
+        jobs = [
+            lost("Mac tests shard 1/3 (dispatch)"),
+            job("Rust tests (dispatch)"),
+            aggregate("Swift tests (Mac app) (dispatch)"),
+        ]
+        with self.subTest(attempt=1):
+            self.quiet(FakeApi(failed_full(), jobs), "re-run")
+        with self.subTest(attempt=2):
+            body = self.opens(FakeApi(failed_full(run_attempt=2), jobs), FULL_TITLE)
+            self.assert_line(body, "Mac tests shard 1/3", "not re-run")
+
+
+class CancelledTimeLimitTests(AlertCase):
+    """A macOS job over its job-level limit reports `cancelled`, and so can the whole run."""
+
+    KINDS = (
+        ("push", failed_push, "Distributed app bundle", PUSH_TITLE),
+        ("full", failed_full, BUNDLE + " (dispatch)", FULL_TITLE),
+    )
+
+    def test_a_cancelled_run_with_a_macos_job_over_its_limit_opens_on_attempt_2(self):
+        for kind, make, name, title in self.KINDS:
+            shapes = {
+                "job limit annotation": over_limit(name),
+                "step limit annotation": over_limit(name, STEP_LIMIT),
+                "timed_out conclusion": timed_out(name),
+            }
+            for shape, spec in shapes.items():
+                with self.subTest(kind, shape=shape):
+                    target = make(conclusion="cancelled", run_attempt=2)
+                    body = self.opens(FakeApi(target, [spec]), title)
+                    self.assertTrue(
+                        any(BUNDLE in ln and "not re-run" in ln for ln in body.splitlines()), body)
+
+    def test_on_attempt_1_the_rerun_handles_it(self):
+        for kind, make, name, _title in self.KINDS:
+            with self.subTest(kind):
+                self.quiet(FakeApi(make(conclusion="cancelled"), [over_limit(name)]), "re-run")
+
+    def test_a_cancelled_run_with_only_a_not_acquired_job_does_nothing(self):
+        for attempt in (1, 2):
+            with self.subTest(attempt=attempt):
+                target = failed_push(conclusion="cancelled", run_attempt=attempt)
+                self.quiet(FakeApi(target, [lost()]), "cancelled")
+
+    def test_a_person_cancel_or_a_newer_push_on_any_job_keeps_it_quiet(self):
+        rows = {
+            "person, macOS": over_limit("Mac tests shard 2/3", BY_PERSON),
+            "person, Linux": job("Rust tests", "cancelled", notes=[BY_PERSON], steps=False),
+            "newer push, macOS": over_limit("Mac tests shard 2/3", NEWER_PUSH),
+            "newer push, Linux": job("Rust tests", "cancelled", notes=[NEWER_PUSH], steps=False),
+        }
+        for name, other in rows.items():
+            with self.subTest(name):
+                target = failed_push(conclusion="cancelled", run_attempt=2)
+                self.quiet(FakeApi(target, [over_limit("Distributed app bundle"), other]))
+
+    def test_a_linux_job_over_its_limit_in_a_cancelled_run_stays_quiet(self):
+        target = failed_push(conclusion="cancelled", run_attempt=2)
+        self.quiet(FakeApi(target, [over_limit("Rust tests", labels=LIN)]), "cancelled")
+
+
+class IssueAuthorTests(AlertCase):
+    """F3-1: only the workflow's own issues are touched."""
+
+    def others(self):
+        return [
+            issue(3, PUSH_TITLE, user={"login": "mallory"}),
+            issue(4, PUSH_TITLE, user=None),
+        ]
+
+    def test_f3_1_a_red_run_never_comments_on_another_authors_issue_and_opens_its_own(self):
+        self.opens(FakeApi(failed_push(), [real_linux()], issues=self.others()), PUSH_TITLE)
+
+    def test_f3_1_a_green_run_closes_nothing_of_another_author(self):
+        self.quiet(FakeApi(failed_push(conclusion="success"), issues=self.others()))
+
+    def test_f3_1_open_issues_returns_the_bots_matching_issues_of_every_page_in_order(self):
+        mod = mrt.load("ci_main_alert")
+        self.assertEqual(mod.ISSUE_AUTHOR, BOT)
+        issues = (
+            [issue(9, PUSH_TITLE), issue(2, PUSH_TITLE, user={"login": "mallory"}),
+             issue(1, PUSH_TITLE, pull_request={}), issue(5, FULL_TITLE)]
+            + [issue(100 + i, "unrelated %d" % i) for i in range(96)]
+            + [issue(3, PUSH_TITLE)]
+        )
+        api = FakeApi(failed_push(), issues=issues)
+        self.assertEqual(mod.open_issues(api, "/repos/o/r", PUSH_TITLE), [3, 9])
+
+
+class DuplicateIssueTests(AlertCase):
+    """F4-1: two alert runs can each create an issue; the lowest number is kept."""
+
+    def test_keep_and_close(self):
+        keep_and_close = mrt.load("ci_main_alert").keep_and_close
+        for own, numbers, expected in (
+            (77, [77], (77, None)),
+            (77, [], (77, None)),
+            (77, [3, 77], (3, 77)),
+            (77, [3, 5], (3, 77)),
+            (7, [7, 90], (7, None)),
+            (7, [90], (7, None)),
+        ):
+            with self.subTest(own=own, numbers=numbers):
+                self.assertEqual(tuple(keep_and_close(own, numbers)), expected)
+
+    def test_f4_1_a_red_run_comments_on_the_lowest_matching_issue_only(self):
+        api = FakeApi(failed_push(), [real_linux()], issues=[issue(9, PUSH_TITLE), issue(3, PUSH_TITLE)])
+        alert(api)
+        self.assertEqual([n for n, _ in comments(api)], [3])
+        self.assertEqual(len(api.writes()), 1)
+
+    def test_f4_1_when_an_older_issue_appears_after_the_create_its_own_issue_is_closed_as_a_duplicate(self):
+        api = FakeApi(failed_push(), [real_linux()], late_issues=[issue(3, PUSH_TITLE)])
+        code, out = alert(api)
+        self.assertEqual(code, 0, out)
+        (new,) = created(api)
+        posted = dict(comments(api))
+        self.assertEqual(sorted(posted), [3, 77])
+        self.assertEqual(posted[3], new["body"])
+        self.assertIn("Duplicate of #3", posted[77])
+        self.assertEqual(closed(api), [77])
+        self.assertEqual(len(api.writes()), 4, api.writes())
+
+    def test_f4_1_a_higher_issue_appearing_after_the_create_is_left_to_its_own_run(self):
+        api = FakeApi(failed_push(), [real_linux()], late_issues=[issue(90, PUSH_TITLE)])
+        self.opens(api, PUSH_TITLE)
+
+    def test_f4_1_a_green_run_comments_on_and_closes_every_matching_bot_issue(self):
+        issues = [issue(9, PUSH_TITLE), issue(3, PUSH_TITLE), issue(4, FULL_TITLE),
+                  issue(5, PUSH_TITLE, user={"login": "mallory"})]
+        api = FakeApi(failed_push(conclusion="success"), issues=issues)
+        code, out = alert(api)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(sorted(n for n, _ in comments(api)), [3, 9])
+        self.assertEqual(sorted(closed(api)), [3, 9])
+        self.assertEqual(len(api.writes()), 4)
+
+
+class DispatchInputTests(AlertCase):
+    """F5-1: the manual `workflow_dispatch` path, which reaches the script as environment variables."""
+
+    LIVE = {"ALERT_DRY_RUN": "false", "ALERT_REPLAY": "false"}
+
+    def test_f5_1_a_run_that_is_not_a_main_run_is_refused_without_a_write(self):
+        rows = {
+            "a pull request run": failed_push(event="pull_request"),
+            "a person's dispatch on main": failed_full(actor="thehammer"),
+            "another workflow path": failed_push(path=".github/workflows/deep-fuzz.yml"),
+            "a fork": failed_push(head_repository={"full_name": "someone/r"}),
+        }
+        for name, target in rows.items():
+            with self.subTest(name):
+                api = FakeApi(target, [real_linux()], issues=[issue(3, PUSH_TITLE)])
+                code, out = alert(api, env=self.LIVE)
+                self.assertEqual((code, api.writes()), (0, []), out)
+                self.assertIn("not a main run", out)
+
+    def test_f5_1_a_run_id_that_is_not_a_number_is_refused_before_any_call(self):
+        for run_id in ("abc", "5;ls", ""):
+            with self.subTest(run_id=run_id):
+                api = FakeApi(failed_push(), [real_linux()])
+                code, _ = alert(api, env=self.LIVE, run_id=run_id)
+                self.assertNotEqual(code, 0)
+                self.assertEqual(api.calls, [])
+
+    def test_f5_1_alert_dry_run_true_writes_nothing_on_a_red_run(self):
+        api = FakeApi(failed_push(), [real_linux()])
+        code, out = alert(api, env={"ALERT_DRY_RUN": "true", "ALERT_REPLAY": "false"})
+        self.assertEqual((code, api.writes()), (0, []), out)
+        self.assertIn("Rust tests", out)
+
+    def test_an_empty_or_false_dry_run_variable_still_writes(self):
+        # On a `workflow_run` event the inputs are empty.
+        for value in ("", "false"):
+            with self.subTest(value=value):
+                api = FakeApi(failed_push(), [real_linux()])
+                alert(api, env={"ALERT_DRY_RUN": value, "ALERT_REPLAY": value})
+                self.assertEqual(len(created(api)), 1)
+
+    def test_f5_1_replay_without_dry_run_exits_non_zero_before_any_call(self):
+        rows = {
+            "variables": dict(env={"ALERT_REPLAY": "true", "ALERT_DRY_RUN": "false"}),
+            "flag": dict(flags=["--replay"]),
+        }
+        for name, how in rows.items():
+            with self.subTest(name):
+                api = FakeApi(failed_push(), [real_linux()])
+                code, _ = alert(api, **how)
+                self.assertNotEqual(code, 0)
+                self.assertEqual(api.calls, [])
+
+    def test_f5_1_replay_with_dry_run_evaluates_a_stale_run(self):
+        rows = {
+            "variables": dict(env={"ALERT_REPLAY": "true", "ALERT_DRY_RUN": "true"}),
+            "flags": dict(dry=True, flags=["--replay"]),
+        }
+        for name, how in rows.items():
+            with self.subTest(name):
+                api = FakeApi(failed_push(50), [real_linux()], runs=[run(51)])
+                code, out = alert(api, **how)
+                self.assertEqual((code, api.writes()), (0, []), out)
+                self.assertNotIn("stale", out)
+                self.assertIn("Rust tests", out)
+
+    def test_replay_skips_only_the_stale_check(self):
+        api = FakeApi(failed_push(event="pull_request"), [real_linux()])
+        code, out = alert(api, dry=True, flags=["--replay"])
+        self.assertEqual((code, api.writes()), (0, []), out)
+        self.assertIn("not a main run", out)
 
 
 class DedupTests(AlertCase):
@@ -412,14 +693,36 @@ class DryRunAndArgumentTests(AlertCase):
 # ci-main-alert.yml
 # ---------------------------------------------------------------------------
 
-GROUP = (
-    "${{ github.event.workflow_run.head_branch == 'main' && format('ci-main-alert-{0}', "
-    "github.event.workflow_run.event) || format('ci-main-alert-other-{0}', github.run_id) }}"
-)
+GROUP = "ci-main-alert-${{ github.event.workflow_run.id || inputs.run_id }}"
 JOB_IF = (
-    "github.event.workflow_run.head_branch == 'main' && (github.event.workflow_run.event == 'push' || "
-    "github.event.workflow_run.event == 'workflow_dispatch')"
+    "github.event_name == 'workflow_dispatch' || (github.event.workflow_run.head_branch == 'main' && "
+    "(github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_dispatch'))"
 )
+INPUTS = {
+    "run_id": {"type": "string", "required": "true"},
+    "dry_run": {"type": "boolean", "default": "true"},
+    "replay": {"type": "boolean", "default": "false"},
+}
+STEP_ENV = (
+    "GITHUB_TOKEN: ${{ github.token }}",
+    "RUN_ID: ${{ github.event.workflow_run.id || inputs.run_id }}",
+    "ALERT_DRY_RUN: ${{ inputs.dry_run }}",
+    "ALERT_REPLAY: ${{ inputs.replay }}",
+)
+EXPRESSIONS = {"github.token", "github.event.workflow_run.id || inputs.run_id", "inputs.dry_run", "inputs.replay"}
+
+
+def under(block, key, indent):
+    """The lines nested under `key:` at `indent`."""
+    m = re.search(r"(?m)^ {%d}%s:[ \t]*$\n?" % (indent, re.escape(key)), block)
+    if m is None:
+        return ""
+    out = []
+    for line in block[m.end():].splitlines():
+        if len(line) - len(line.lstrip(" ")) <= indent:
+            break
+        out.append(line)
+    return "\n".join(out)
 
 
 def violations(text):
@@ -431,25 +734,35 @@ def violations(text):
         'python3 -I scripts/ci_main_alert.py --repo "$GITHUB_REPOSITORY" --run-id "$RUN_ID"',
     )
     on = wf.top_block(text, "on") or ""
-    if wf.keys_at(on, 2) != ["workflow_run"]:
-        out.append("the only trigger is workflow_run")
-    if sorted(wf.keys_at(on, 4)) != ["types", "workflows"]:
+    if sorted(wf.keys_at(on, 2)) != ["workflow_dispatch", "workflow_run"]:
+        out.append("the only triggers are workflow_run and workflow_dispatch")
+    followed = under(on, "workflow_run", 2)
+    if sorted(wf.keys_at(followed, 4)) != ["types", "workflows"]:
         out.append("workflow_run takes only workflows and types")
-    if wf.scalar(on, "workflows", 4) != "[CI]":
+    if wf.scalar(followed, "workflows", 4) != "[CI]":
         out.append("it must follow `[CI]` only")
-    if wf.scalar(on, "types", 4) != "[completed]":
+    if wf.scalar(followed, "types", 4) != "[completed]":
         out.append("types must be `[completed]`")
+    manual = under(on, "workflow_dispatch", 2)
+    inputs = under(manual, "inputs", 4)
+    if wf.keys_at(manual, 4) != ["inputs"] or sorted(wf.keys_at(inputs, 6)) != sorted(INPUTS):
+        out.append("workflow_dispatch takes exactly the inputs %s" % sorted(INPUTS))
+    for name, wanted in INPUTS.items():
+        body = under(inputs, name, 6)
+        for key, value in wanted.items():
+            if wf.scalar(body, key, 8) != value:
+                out.append("input %s must have `%s: %s`" % (name, key, value))
     concurrency = wf.top_block(text, "concurrency") or ""
     if wf.scalar(concurrency, "group", 2) != GROUP:
-        out.append("the concurrency group must keep non-main events out of the main groups")
+        out.append("the concurrency group must be one per followed run")
     if wf.scalar(concurrency, "cancel-in-progress", 2) != "false":
         out.append("cancel-in-progress must be false")
     if wf.scalar(text, "if", 4) != JOB_IF:
-        out.append("the job `if:` must admit only push and dispatch runs of main")
+        out.append("the job `if:` must admit a manual run, and push and dispatch runs of main")
     expressions = set(re.findall(r"\$\{\{\s*(.*?)\s*\}\}", wf.top_block(text, "jobs") or ""))
-    if expressions - {"github.token", "github.event.workflow_run.id"}:
-        out.append("only the token and the numeric run id may pass into the job: %r" % sorted(expressions))
-    for line in ("RUN_ID: ${{ github.event.workflow_run.id }}", "GITHUB_TOKEN: ${{ github.token }}"):
+    if expressions - EXPRESSIONS:
+        out.append("only the token, run id and the two switches may pass into the job: %r" % sorted(expressions))
+    for line in STEP_ENV:
         if not re.search(r"(?m)^ +%s$" % re.escape(line), text):
             out.append("the step env must have `%s`" % line)
     return out
@@ -461,6 +774,18 @@ on:
   workflow_run:
     workflows: [CI]
     types: [completed]
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: The CI run to evaluate
+        type: string
+        required: true
+      dry_run:
+        type: boolean
+        default: true
+      replay:
+        type: boolean
+        default: false
 
 permissions:
   issues: write
@@ -476,8 +801,9 @@ jobs:
   alert:
     name: Alert on a red main
     if: >-
-      github.event.workflow_run.head_branch == 'main' &&
-      (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_dispatch')
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.head_branch == 'main' &&
+      (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_dispatch'))
     # Pinned, not ubuntu-latest.
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -495,7 +821,9 @@ jobs:
       - name: Open, comment on or close the issue
         env:
           GITHUB_TOKEN: ${{ github.token }}
-          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_ID: ${{ github.event.workflow_run.id || inputs.run_id }}
+          ALERT_DRY_RUN: ${{ inputs.dry_run }}
+          ALERT_REPLAY: ${{ inputs.replay }}
         run: python3 -I scripts/ci_main_alert.py --repo "$GITHUB_REPOSITORY" --run-id "$RUN_ID"
 """ % GROUP
 
@@ -519,9 +847,27 @@ MUTATIONS = [
      "          BRANCH: ${{ github.event.workflow_run.head_branch }}\n          RUN_ID:"),
     ("an expression in run", '--run-id "$RUN_ID"', '--run-id "${{ github.event.workflow_run.id }}"'),
     ("a second command", "        run: python3", "        run: echo hi\n      - name: x\n        run: python3"),
-    ("PR events share the main groups", "head_branch == 'main' && format", "head_branch != '' && format"),
+    ("one group for every run", "group: ci-main-alert-${{ github.event.workflow_run.id || inputs.run_id }}",
+     "group: ci-main-alert"),
+    ("the group is per event", "group: ci-main-alert-${{ github.event.workflow_run.id || inputs.run_id }}",
+     "group: ci-main-alert-${{ github.event.workflow_run.event }}"),
+    ("manual runs share a group", "group: ci-main-alert-${{ github.event.workflow_run.id || inputs.run_id }}",
+     "group: ci-main-alert-${{ github.event.workflow_run.id }}"),
+    ("no manual trigger", "  workflow_dispatch:\n", "  repository_dispatch:\n"),
+    ("an extra input", "      replay:\n", "      ref:\n        type: string\n      replay:\n"),
+    ("the run id is optional", "required: true", "required: false"),
+    ("the run id is not a string", "type: string", "type: number"),
+    ("dry run is off by default", "default: true", "default: false"),
+    ("replay is on by default", "default: false", "default: true"),
+    ("the dry-run switch is not passed", "          ALERT_DRY_RUN: ${{ inputs.dry_run }}\n", ""),
+    ("the replay switch is not passed", "          ALERT_REPLAY: ${{ inputs.replay }}\n", ""),
+    ("dry run is hard-wired off", "ALERT_DRY_RUN: ${{ inputs.dry_run }}", "ALERT_DRY_RUN: false"),
+    ("a manual run has no run id", "RUN_ID: ${{ github.event.workflow_run.id || inputs.run_id }}",
+     "RUN_ID: ${{ github.event.workflow_run.id }}"),
+    ("a manual run is filtered out", "github.event_name == 'workflow_dispatch' ||", ""),
+    ("any branch is admitted", "head_branch == 'main' &&", "head_branch != '' &&"),
     ("alerts cancel each other", "cancel-in-progress: false", "cancel-in-progress: true"),
-    ("the job runs for pull requests", "event == 'workflow_dispatch')\n", "event == 'pull_request')\n"),
+    ("the job runs for pull requests", "event == 'workflow_dispatch'))", "event == 'pull_request'))"),
     ("the runner floats", "runs-on: ubuntu-24.04", "runs-on: ubuntu-latest"),
     ("the timeout is removed", "    timeout-minutes: 5\n", ""),
     ("a secret is read", "${{ github.token }}", "${{ secrets.PAT }}"),
