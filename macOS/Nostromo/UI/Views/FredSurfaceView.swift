@@ -538,7 +538,10 @@ final class FredSurfaceView: NSView {
         // `objectWillChange` fires before the change, so read the store on the next turn.
         archive.objectWillChange
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in self?.updateArchiveNotice() }
+            .sink { [weak self] _ in
+                self?.updateArchiveNotice()
+                self?.updateDetailArchiveAvailability()
+            }
             .store(in: &archiveSubscriptions)
         let clip = inboxPane.scroll.contentView
         clip.postsBoundsChangedNotifications = true
@@ -653,6 +656,12 @@ final class FredSurfaceView: NSView {
         return archive.availability == .needsConsent ? .needsConsent : .available
     }
 
+    /// Updates the open detail's Archive button in place, for the message it shows (not the Inbox selection).
+    private func updateDetailArchiveAvailability() {
+        guard let detailView, case .mail(let message) = detailView.subject else { return }
+        detailView.archiveAvailability = archiveAvailability(for: message)
+    }
+
     /// The one way any gesture archives a message, or asks for the permission to.
     func requestArchive(messageId: String, origin: FredArchiveOrigin, event: NSEvent?, control: NSView) {
         guard let archive, let item = model.mailbox?.items.first(where: { $0.id == messageId }) else { return }
@@ -745,9 +754,10 @@ final class FredSurfaceView: NSView {
         // its loaded detail and any prompt the user is editing.
         if detailView != nil, selectedItemId == subject.itemId { return }
         detailView?.removeFromSuperview()
-        let view = FredDetailView(subject: subject, actions: reportingSeeds(actions))
+        let view = FredDetailView(subject: subject, actions: wiredToSurface(actions))
         addSubview(view)
         detailView = view
+        updateDetailArchiveAvailability()
         selectedItemId = subject.itemId
         needsLayout = true
     }
@@ -801,10 +811,13 @@ final class FredSurfaceView: NSView {
         }
     }
 
-    /// `actions` with every seed result also reported to the surface, which
-    /// outlives the detail view the user may have moved away from.
-    private func reportingSeeds(_ actions: FredDetailActions) -> FredDetailActions {
+    /// `actions` joined to the surface: Archive goes through `requestArchive`, and every seed result is also
+    /// reported here, since the surface outlives the detail view the user may have moved away from.
+    private func wiredToSurface(_ actions: FredDetailActions) -> FredDetailActions {
         var wrapped = actions
+        wrapped.archive = { [weak self] messageId, control in
+            self?.requestArchive(messageId: messageId, origin: .detail, event: NSApp.currentEvent, control: control)
+        }
         wrapped.seedFred = { [weak self] text, completion in
             actions.seedFred(text) { failure in
                 completion(failure)
@@ -1015,6 +1028,7 @@ final class FredSurfaceView: NSView {
         }
         restoreSelection()
         updateArchiveNotice()
+        updateDetailArchiveAvailability()
     }
 
     private func renderNeedsYou(now: Date) {

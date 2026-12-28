@@ -3666,4 +3666,177 @@ extension FredSurfaceViewTests {
                            event: GestureFixtures.mouse(.rightMouseUp, in: w), control: button)
         XCTAssertEqual(log.ids, ["m-0"])
     }
+
+    // MARK: The detail's Archive button
+
+    /// An Outlook message (`m-0`), a Gmail message (`m-1`) and one event, nothing selected, every gesture allowed.
+    private func detailButtonRig(_ log: ArchiveLog,
+                                 _ availability: FredArchiveStoreAvailability = .ready)
+        throws -> (store: FredArchiveStore, fake: DetailFake) {
+        let fake = DetailFake()
+        fake.detailResult = { [self] id in .success(try! (id.hasPrefix("mail:") ? mailDetail(id: id) : eventDetail(id: id))) }
+        let store = recordingStore(log, availability)
+        let gmail = Link.custom("https://mail.google.com/mail/u/0/#inbox/1")
+        makeView(mailbox: try mailbox(items: [Mail(from: "Alice", subject: "first", ago: 60),
+                                              Mail(from: "Bob", subject: "second", ago: 120, link: gmail)]),
+                 calendar: try calendar(events: [engSync]),
+                 detail: fake.actions,
+                 archive: store)
+        sut.onArchiveNeedsConsent = { log.consents += 1 }
+        allowEveryGesture()
+        settle()
+        return (store, fake)
+    }
+
+    private func detailArchiveButton(file: StaticString = #filePath, line: UInt = #line) throws -> NSButton {
+        let detail = try XCTUnwrap(sut.detailView, "no detail is open", file: file, line: line)
+        return try requireView("fred.detail.archive", in: detail, file: file, line: line)
+    }
+
+    private func assertArchiveButtonOffered(enabled: Bool, _ why: String = "",
+                                            file: StaticString = #filePath, line: UInt = #line) throws {
+        let button = try detailArchiveButton(file: file, line: line)
+        XCTAssertFalse(button.isHidden, "shown \(why)", file: file, line: line)
+        XCTAssertEqual(button.isEnabled, enabled, "enabled \(why)", file: file, line: line)
+    }
+
+    private func setConnected(_ isConnected: Bool) {
+        sut.model = FredSurfaceModel(mailbox: sut.model.mailbox, calendar: sut.model.calendar, isConnected: isConnected)
+        settle()
+    }
+
+    func testPressingTheDetailsArchiveButtonArchivesTheShownMessageAsADetailArchive() throws {
+        let log = ArchiveLog()
+        _ = try detailButtonRig(log)
+        var judged: [(event: NSEvent?, control: NSView, origin: FredArchiveOrigin)] = []
+        sut.archivePermit = { event, control, origin in
+            judged.append((event, control, origin))
+            return .human(sourcePid: nil, sourceState: nil)
+        }
+        sut.selectInboxRow(0)
+        try assertArchiveButtonOffered(enabled: true, "as soon as the message is opened")
+        let button = try detailArchiveButton()
+
+        // Give the app a current event, as a real click would.
+        let app = NSApplication.shared
+        app.postEvent(GestureFixtures.mouse(.leftMouseUp, in: try XCTUnwrap(window)), atStart: true)
+        XCTAssertNotNil(app.nextEvent(matching: .leftMouseUp, until: Date().addingTimeInterval(1),
+                                        inMode: .default, dequeue: true))
+        let current = try XCTUnwrap(app.currentEvent)
+        button.performClick(nil)
+
+        XCTAssertEqual(log.ids, ["m-0"])
+        XCTAssertEqual(log.origins, [.detail])
+        XCTAssertEqual(judged.count, 1)
+        XCTAssertTrue(judged.first?.event === current, "the app's current event is what gets judged")
+        XCTAssertTrue(judged.first?.control === button, "the button is the control that gets judged")
+        XCTAssertEqual(judged.first?.origin, .detail)
+    }
+
+    func testPressingTheDetailsArchiveButtonWithoutPermissionAsksForItAndArchivesNothing() throws {
+        let log = ArchiveLog()
+        _ = try detailButtonRig(log, .needsConsent)
+        sut.selectInboxRow(0)
+        try assertArchiveButtonOffered(enabled: true)
+        try detailArchiveButton().performClick(nil)
+        XCTAssertEqual(log.consents, 1)
+        XCTAssertEqual(log.ids, [])
+    }
+
+    func testTheArchiveButtonIsDisabledWhileTheAppIsDisconnected() throws {
+        let log = ArchiveLog()
+        _ = try detailButtonRig(log)
+        sut.selectInboxRow(0)
+
+        setConnected(false)
+        try assertArchiveButtonOffered(enabled: false, "after the connection is lost")
+        try detailArchiveButton().performClick(nil)
+        XCTAssertEqual(log.ids, [])
+
+        setConnected(true)
+        try assertArchiveButtonOffered(enabled: true, "after reconnecting")
+
+        setConnected(false)
+        sut.selectTodayRow(0)
+        sut.selectInboxRow(0)
+        try assertArchiveButtonOffered(enabled: false, "for a message opened while disconnected")
+    }
+
+    func testTheArchiveButtonFollowsTheStoresAvailabilityWhileTheSameMessageStaysOpen() throws {
+        let log = ArchiveLog()
+        let (store, _) = try detailButtonRig(log)
+        sut.selectInboxRow(0)
+
+        store.setAvailability(.disconnected)
+        settle()
+        try assertArchiveButtonOffered(enabled: false, "store disconnected")
+
+        store.setAvailability(.needsConsent)
+        settle()
+        try assertArchiveButtonOffered(enabled: true, "needs consent")
+        XCTAssertEqual(try detailArchiveButton().toolTip, "Needs permission to change your mailbox")
+
+        store.setAvailability(.ready)
+        settle()
+        try assertArchiveButtonOffered(enabled: true, "ready again")
+        XCTAssertEqual(try detailArchiveButton().toolTip, "Archive (\u{2303}\u{2318}A)")
+    }
+
+    func testAnAvailabilityChangeKeepsTheOpenDetailAndThePromptBeingEdited() throws {
+        let log = ArchiveLog()
+        let (store, fake) = try detailButtonRig(log)
+        sut.selectInboxRow(0)
+        let detail = try XCTUnwrap(sut.detailView)
+        detail.beginSeed()
+        detail.promptText = "my edited prompt"
+
+        setConnected(false)
+        try assertArchiveButtonOffered(enabled: false)
+        setConnected(true)
+        store.setAvailability(.disconnected)
+        settle()
+        try assertArchiveButtonOffered(enabled: false)
+
+        XCTAssertTrue(sut.detailView === detail)
+        XCTAssertTrue(detail.isConfirming)
+        XCTAssertEqual(detail.promptText, "my edited prompt")
+        XCTAssertEqual(detail.displayedBody, "Hello Bob,\nNumbers attached.")
+        XCTAssertEqual(fake.requested, ["mail:m-0"])
+    }
+
+    func testOnlyAnOutlookMessagesDetailShowsTheArchiveButton() throws {
+        let log = ArchiveLog()
+        let (store, _) = try detailButtonRig(log)
+        sut.selectInboxRow(0)
+        try assertArchiveButtonOffered(enabled: true, "Outlook mail")
+
+        for (name, open) in [("Gmail", { self.sut.selectInboxRow(1) }), ("event", { self.sut.selectTodayRow(0) })] {
+            open()
+            XCTAssertTrue(try detailArchiveButton().isHidden, name)
+            store.setAvailability(.needsConsent)
+            settle()
+            XCTAssertTrue(try detailArchiveButton().isHidden, "\(name), after the permission changed")
+            setConnected(false)
+            XCTAssertTrue(try detailArchiveButton().isHidden, "\(name), disconnected")
+            setConnected(true)
+            store.setAvailability(.ready)
+            settle()
+        }
+    }
+
+    func testAMessageOpenedFromANeedsYouRowOffersTheArchiveButton() throws {
+        let log = ArchiveLog()
+        _ = try detailButtonRig(log)
+        sut.model = FredSurfaceModel(
+            mailbox: sut.model.mailbox,
+            needsYou: FredNeedsYouSnapshot(rows: [NeedsYouRow(id: "mail:m-0", source: .mail, kind: .unreadMail,
+                                                              title: "first")],
+                                           count: 1, summary: .hasItems))
+        settle()
+        sut.selectNeedsYouRow(0)
+
+        try assertArchiveButtonOffered(enabled: true, "with no Inbox row selected")
+        try detailArchiveButton().performClick(nil)
+        XCTAssertEqual(log.ids, ["m-0"])
+    }
 }
