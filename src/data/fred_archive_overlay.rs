@@ -89,8 +89,12 @@ impl ArchiveEntry {
     /// Whether `other` could be this message under another id. Graph gives a
     /// message a new id on every move, so only its content can tell.
     fn looks_like(&self, other: &MailboxItem) -> bool {
-        other.id != self.original_id
-            && self.item.received_at.is_some()
+        other.id != self.original_id && self.same_content(other)
+    }
+
+    /// Whether `other` has this message's time, sender and subject.
+    fn same_content(&self, other: &MailboxItem) -> bool {
+        self.item.received_at.is_some()
             && other.received_at == self.item.received_at
             && other.from == self.item.from
             && other.subject == self.item.subject
@@ -308,6 +312,27 @@ impl ArchiveOverlay {
             .iter()
             .find(|e| e.original_id == original_id)
             .cloned()
+    }
+
+    /// The ids among `listed`, read from the Inbox, that could be the message
+    /// `original_id` moved back there: the same time, sender and subject, not
+    /// listed there before the move back, and not another entry's.
+    pub fn arrivals(&self, original_id: &str, listed: &[MailboxItem]) -> Vec<String> {
+        let inner = self.lock();
+        let Some(entry) = inner.entries.iter().find(|e| e.original_id == original_id) else {
+            return Vec::new();
+        };
+        let taken = |id: &str| {
+            inner.entries.iter().any(|e| {
+                e.original_id != original_id
+                    && (e.original_id == id || e.inbox_id.as_deref() == Some(id))
+            })
+        };
+        listed
+            .iter()
+            .filter(|i| entry.same_content(i) && !entry.lookalikes.contains(&i.id) && !taken(&i.id))
+            .map(|i| i.id.clone())
+            .collect()
     }
 
     /// An archive was committed for `item` (keyed by `item.id`): `Pending`.
