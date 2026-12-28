@@ -331,4 +331,47 @@ final class ClientMsgTests: XCTestCase {
         XCTAssertEqual(dict["task_id"] as? String, hostile)
         XCTAssertEqual(dict.count, 4)
     }
+
+    // MARK: - fred_archive / fred_undo_archive (swipe to archive)
+
+    /// The client frame of this `type` in the fixture shared with the daemon.
+    private func fredArchiveFixtureFrame(_ type: String) throws -> [String: Any] {
+        var root = URL(fileURLWithPath: #filePath)
+        for _ in 0..<5 { root.deleteLastPathComponent() }
+        let data = try Data(contentsOf: root.appendingPathComponent("tests/fixtures/fred/fred-archive-frames.json"))
+        let all = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let client = try XCTUnwrap(all["client"] as? [[String: Any]])
+        return try XCTUnwrap(client.first { $0["type"] as? String == type }, "no \(type) frame in the fixture")
+    }
+
+    func testFredArchiveEncodesAsTheSharedFixtureFrame() throws {
+        let dict = try encode(ClientFredArchive(
+            requestId: "req-archive-1", messageId: "AAMk-FAKE-0001",
+            committedAtMs: 1_796_914_800_000, operatorNonce: "nonce-FAKE-0000"
+        ))
+        XCTAssertEqual(dict as NSDictionary, try fredArchiveFixtureFrame("fred_archive") as NSDictionary)
+    }
+
+    func testFredUndoArchiveWithoutANonceEncodesAsTheSharedFixtureFrame() throws {
+        // The fixture frame has no `operator_nonce` key, so a `null` would fail here.
+        let dict = try encode(ClientFredUndoArchive(
+            requestId: "req-undo-1", messageId: "work:AAMk-FAKE-0002",
+            requestedAtMs: 1_796_914_803_000, operatorNonce: nil
+        ))
+        XCTAssertEqual(dict as NSDictionary, try fredArchiveFixtureFrame("fred_undo_archive") as NSDictionary)
+    }
+
+    func testFredArchiveWithoutANonceOmitsTheKey() throws {
+        let dict = try encode(ClientFredArchive(
+            requestId: "r", messageId: "m", committedAtMs: 1, operatorNonce: nil
+        ))
+        XCTAssertEqual(Set(dict.keys), ["type", "request_id", "message_id", "committed_at_ms"], "\(dict)")
+    }
+
+    func testFredUndoArchiveCarriesItsNonce() throws {
+        let dict = try encode(ClientFredUndoArchive(
+            requestId: "r", messageId: "m", requestedAtMs: 1, operatorNonce: "nonce-FAKE-0000"
+        ))
+        XCTAssertEqual(dict["operator_nonce"] as? String, "nonce-FAKE-0000", "\(dict)")
+    }
 }

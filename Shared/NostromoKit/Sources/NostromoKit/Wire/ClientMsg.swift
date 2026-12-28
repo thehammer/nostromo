@@ -185,6 +185,47 @@ public struct ClientClosePane: Encodable {
     enum CodingKeys: String, CodingKey { case type_ = "type", tag, paneId = "pane_id" }
 }
 
+/// Move one mail message to the Archive folder. Only the operator's Mac app sends it.
+/// The daemon answers `fred_archive_result`.
+public struct ClientFredArchive: Encodable {
+    let type_ = "fred_archive"
+    public let requestId: String
+    public let messageId: String
+    /// When the person committed, in ms since 1970.
+    public let committedAtMs: Int64
+    public let operatorNonce: String?
+    public init(requestId: String, messageId: String, committedAtMs: Int64, operatorNonce: String?) {
+        self.requestId = requestId
+        self.messageId = messageId
+        self.committedAtMs = committedAtMs
+        self.operatorNonce = operatorNonce
+    }
+    enum CodingKeys: String, CodingKey {
+        case type_ = "type", requestId = "request_id", messageId = "message_id",
+             committedAtMs = "committed_at_ms", operatorNonce = "operator_nonce"
+    }
+}
+
+/// Move an archived message back. Answered as `ClientFredArchive` is.
+public struct ClientFredUndoArchive: Encodable {
+    let type_ = "fred_undo_archive"
+    public let requestId: String
+    public let messageId: String
+    /// When the person asked, in ms since 1970.
+    public let requestedAtMs: Int64
+    public let operatorNonce: String?
+    public init(requestId: String, messageId: String, requestedAtMs: Int64, operatorNonce: String?) {
+        self.requestId = requestId
+        self.messageId = messageId
+        self.requestedAtMs = requestedAtMs
+        self.operatorNonce = operatorNonce
+    }
+    enum CodingKeys: String, CodingKey {
+        case type_ = "type", requestId = "request_id", messageId = "message_id",
+             requestedAtMs = "requested_at_ms", operatorNonce = "operator_nonce"
+    }
+}
+
 /// Interrupt the turn a session is running (the Stop button) without killing the
 /// session. Distinct from `ClientSessionControl`'s `"stop"`, which does kill it.
 public struct ClientSessionInterrupt: Encodable {
