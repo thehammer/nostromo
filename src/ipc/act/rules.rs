@@ -1095,6 +1095,22 @@ mod tests {
     }
 
     #[test]
+    fn arming_auto_mode_spends_no_message_token_but_does_spend_an_hourly_slot() {
+        let t0 = Instant::now();
+        let mut l = DeviceLimits::new(t0);
+        assert!(l.take_action(ActKind::PerriAuto, t0));
+        assert_eq!(l.hour.len(), 1, "it is still counted against the hour");
+        assert!(
+            l.take_action(ActKind::Send, t0),
+            "the message allowance is untouched"
+        );
+        assert!(
+            l.take_action(ActKind::PerriAuto, t0),
+            "a spent message allowance does not hold it back"
+        );
+    }
+
+    #[test]
     fn a_refused_answer_spends_no_hourly_slot() {
         let t0 = Instant::now();
         let mut l = DeviceLimits::new(t0);
