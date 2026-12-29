@@ -1,10 +1,13 @@
 import XCTest
+import NostromoKit
 
-// `AppStore.swift` is not compiled into the host-less NostromoTests bundle, so
-// this is a source-as-text fitness function (same pattern as
-// DynamicFocusViewWiringTests): it pins that `AppStore.handle(_:)` forwards the
-// Teri/Fred work frames to `WorkStore.shared`. Without the forwarding the
-// daemon's data would decode and then go nowhere.
+// Two kinds of test. The source-as-text ones are fitness functions (same pattern
+// as DynamicFocusViewWiringTests): they pin that `AppStore.handle(_:)` forwards
+// the Teri/Fred work frames to `WorkStore.shared`, without which the daemon's
+// data would decode and then go nowhere. The `fredArchive` ones are behavioural:
+// `AppStore.swift` is compiled into the test bundle, so they drive
+// `AppStore.shared` and observe the app's one `FredArchiveStore`.
+// Synthetic data only.
 final class TeriFredWiringTests: XCTestCase {
 
     func testAppStoreForwardsWorkFramesToWorkStore() throws {
@@ -78,6 +81,292 @@ final class TeriFredWiringTests: XCTestCase {
                       "a source's Retry wakes that source with reason retry")
         XCTAssertTrue(fred.contains("fredSource: .calendar, fredReason: .opened"),
                       "Fred coming on screen asks for a calendar refresh with reason opened")
+    }
+
+    // MARK: - Fred archive: availability
+
+    @MainActor
+    func testArchiveIsDisconnectedWithoutAConnectionEvenWhenTheMailboxGrantsIt() throws {
+        let store = AppStore.shared
+        store.resetFredArchiveForTesting()
+        defer { store.resetFredArchiveForTesting() }
+        XCTAssertEqual(store.fredArchive.availability, .disconnected)
+
+        try applyMailbox(archive: "granted")
+
+        XCTAssertEqual(store.fredArchive.availability, .disconnected)
+    }
+
+    @MainActor
+    func testArchiveIsReadyWhenConnectedAndGrantedInEitherOrder() throws {
+        let store = AppStore.shared
+        store.resetFredArchiveForTesting()
+        defer { store.resetFredArchiveForTesting() }
+
+        try applyMailbox(archive: "granted")
+        store.setDaemonConnectedForTesting(true)
+        XCTAssertEqual(store.fredArchive.availability, .ready, "granted, then connected")
+
+        store.resetFredArchiveForTesting()
+        store.setDaemonConnectedForTesting(true)
+        try applyMailbox(archive: "granted")
+        XCTAssertEqual(store.fredArchive.availability, .ready, "connected, then granted")
+    }
+
+    @MainActor
+    func testArchiveNeedsConsentWhenConnectedWithoutAGrant() throws {
+        let store = AppStore.shared
+        store.resetFredArchiveForTesting()
+        defer { store.resetFredArchiveForTesting() }
+
+        store.setDaemonConnectedForTesting(true)
+        XCTAssertEqual(store.fredArchive.availability, .needsConsent, "no mailbox at all")
+
+        for status in ["needs_consent", "off", "declined", "admin_approval_required", nil] as [String?] {
+            try applyMailbox(archive: "granted")
+            XCTAssertEqual(store.fredArchive.availability, .ready)
+
+            try applyMailbox(archive: status)
+
+            XCTAssertEqual(store.fredArchive.availability, .needsConsent,
+                           status ?? "no archive key (an older daemon)")
+        }
+    }
+
+    @MainActor
+    func testArchiveFollowsTheConnectionAsItDropsAndReturns() throws {
+        let store = AppStore.shared
+        store.resetFredArchiveForTesting()
+        defer { store.resetFredArchiveForTesting() }
+        try applyMailbox(archive: "granted")
+        store.setDaemonConnectedForTesting(true)
+
+        store.setDaemonConnectedForTesting(false)
+        XCTAssertEqual(store.fredArchive.availability, .disconnected)
+
+        store.setDaemonConnectedForTesting(true)
+        XCTAssertEqual(store.fredArchive.availability, .ready)
+
+        store.daemonDisconnectedForTesting()
+        XCTAssertEqual(store.fredArchive.availability, .disconnected)
+    }
+
+    // MARK: - Fred archive: the daemon's answers
+
+    @MainActor
+    func testASuccessfulArchiveAnswerKeepsTheMessageArchivedWithNoNotice() throws {
+        let store = AppStore.shared
+        store.resetFredArchiveForTesting()
+        defer { store.resetFredArchiveForTesting() }
+        let requestId = try archiveOneMessage()
+
+        answer(requestId, .archive, ok: true)
+
+        XCTAssertTrue(store.fredArchive.wasArchived(Self.messageId))
+        XCTAssertNil(store.fredArchive.notice(for: Self.windowId))
+    }
+
+    @MainActor
+    func testEveryArchiveRefusalPutsTheMessageBackAndSaysWhy() throws {
+        let store = AppStore.shared
+        defer { store.resetFredArchiveForTesting() }
+        let cases: [(FredArchiveResult.Reason, String)] = [
+            (.needsPermission, FredArchiveWording.permission),
+            (.alreadyGone, FredArchiveWording.gone),
+            (.notInInbox, FredArchiveWording.gone),
+            (.throttled, FredArchiveWording.throttled),
+            (.serverError, FredArchiveWording.server),
+            (.network, FredArchiveWording.network),
+            (.signInExpired, FredArchiveWording.signInExpired),
+            (.notOperatorApp, FredArchiveWording.server),
+            (.invalidRequest, FredArchiveWording.server),
+            (.notMicrosoft, FredArchiveWording.server),
+            (.undoNotAllowed, FredArchiveWording.server),
+            (.inArchiveFolder, FredArchiveWording.server),
+            (.unknown, FredArchiveWording.server),
+        ]
+        for (reason, text) in cases {
+            store.resetFredArchiveForTesting()
+            let requestId = try archiveOneMessage()
+
+            answer(requestId, .archive, ok: false, reason: reason)
+
+            XCTAssertFalse(store.fredArchive.wasArchived(Self.messageId), "\(reason)")
+            XCTAssertEqual(store.fredArchive.notice(for: Self.windowId)?.text, text, "\(reason)")
+        }
+    }
+
+    @MainActor
+    func testASuccessfulUndoAnswerMovesTheMessageBack() throws {
+        let store = AppStore.shared
+        store.resetFredArchiveForTesting()
+        defer { store.resetFredArchiveForTesting() }
+        let requestId = try archiveOneMessage()
+        XCTAssertTrue(store.fredArchive.undo())
+
+        answer(requestId, .undo, ok: true)
+
+        XCTAssertFalse(store.fredArchive.wasArchived(Self.messageId))
+        XCTAssertNil(store.fredArchive.notice(for: Self.windowId))
+    }
+
+    @MainActor
+    func testAnUndoOfAMessageThatIsAlreadyGoneSaysSo() throws {
+        let store = AppStore.shared
+        store.resetFredArchiveForTesting()
+        defer { store.resetFredArchiveForTesting() }
+        let requestId = try archiveOneMessage()
+        XCTAssertTrue(store.fredArchive.undo())
+
+        answer(requestId, .undo, ok: false, reason: .alreadyGone)
+
+        XCTAssertFalse(store.fredArchive.wasArchived(Self.messageId))
+        XCTAssertEqual(store.fredArchive.notice(for: Self.windowId)?.text, FredArchiveWording.undoGone)
+    }
+
+    @MainActor
+    func testAnyOtherUndoRefusalGivesUpAndLeavesTheMessageArchived() throws {
+        let store = AppStore.shared
+        defer { store.resetFredArchiveForTesting() }
+        let reasons: [FredArchiveResult.Reason] = [
+            .inArchiveFolder, .needsPermission, .notInInbox, .throttled, .serverError, .network,
+            .signInExpired, .notOperatorApp, .invalidRequest, .notMicrosoft, .undoNotAllowed, .unknown,
+        ]
+        for reason in reasons {
+            store.resetFredArchiveForTesting()
+            let requestId = try archiveOneMessage()
+            XCTAssertTrue(store.fredArchive.undo(), "\(reason)")
+
+            answer(requestId, .undo, ok: false, reason: reason)
+
+            XCTAssertTrue(store.fredArchive.wasArchived(Self.messageId), "\(reason)")
+            XCTAssertFalse(store.fredArchive.isMovingBack(Self.messageId), "\(reason)")
+            XCTAssertEqual(store.fredArchive.notice(for: Self.windowId)?.text,
+                           FredArchiveWording.undoGaveUp, "\(reason)")
+        }
+    }
+
+    @MainActor
+    func testAnUndoAnswerIsNeverTakenAsTheArchivesAnswer() throws {
+        let store = AppStore.shared
+        store.resetFredArchiveForTesting()
+        defer { store.resetFredArchiveForTesting() }
+        let requestId = try archiveOneMessage()
+
+        answer(requestId, .undo, ok: true)
+        answer(requestId, .undo, ok: false, reason: .network)
+
+        XCTAssertTrue(store.fredArchive.wasArchived(Self.messageId))
+        XCTAssertNil(store.fredArchive.notice(for: Self.windowId))
+
+        answer(requestId, .archive, ok: false, reason: .throttled)
+        XCTAssertEqual(store.fredArchive.notice(for: Self.windowId)?.text, FredArchiveWording.throttled,
+                       "the archive was still waiting for its own answer")
+    }
+
+    @MainActor
+    func testAnAnswerForAnOperationThisAppDoesNotKnowIsIgnored() throws {
+        let store = AppStore.shared
+        store.resetFredArchiveForTesting()
+        defer { store.resetFredArchiveForTesting() }
+        let requestId = try archiveOneMessage()
+
+        answer(requestId, .unknown, ok: false, reason: .network)
+
+        XCTAssertTrue(store.fredArchive.wasArchived(Self.messageId))
+        XCTAssertNil(store.fredArchive.notice(for: Self.windowId))
+    }
+
+    // MARK: - Fred archive: a send that fails
+
+    @MainActor
+    func testAnArchiveTheClientCannotSendComesBackWithTheNetworkNotice() throws {
+        let store = AppStore.shared
+        defer { store.resetFredArchiveForTesting() }
+        let senders: [(String, ((FredArchiveResult.Op, String, String) -> Bool)?)] = [
+            ("the real client with no socket", nil),
+            ("a sender that fails", { _, _, _ in false }),
+        ]
+        for (name, sender) in senders {
+            store.resetFredArchiveForTesting()
+            try makeArchiveReady()
+            store.fredArchiveSender = sender
+
+            _ = store.fredArchive.commit(Self.message, origin: .swipe, windowId: Self.windowId)
+            drainMainQueue()
+
+            XCTAssertFalse(store.fredArchive.wasArchived(Self.messageId), name)
+            XCTAssertEqual(store.fredArchive.notice(for: Self.windowId)?.text,
+                           FredArchiveWording.network, name)
+        }
+    }
+
+    @MainActor
+    func testAnUndoThatCannotBeSentIsRefusedAndNothingStartsMovingBack() throws {
+        let store = AppStore.shared
+        store.resetFredArchiveForTesting()
+        defer { store.resetFredArchiveForTesting() }
+        _ = try archiveOneMessage()
+        store.fredArchiveSender = { _, _, _ in false }
+
+        XCTAssertFalse(store.fredArchive.undo())
+
+        XCTAssertFalse(store.fredArchive.isMovingBack(Self.messageId))
+        XCTAssertTrue(store.fredArchive.wasArchived(Self.messageId))
+    }
+
+    // MARK: - Fred archive helpers
+
+    private static let messageId = "work:synthetic-message-1"
+    private static let windowId = "synthetic-window-1"
+    private static let message = FredArchiveMessage(id: messageId, subject: "Synthetic subject")
+
+    /// A `fred_state` frame whose mailbox reports `archive` as given; nil leaves the key out.
+    @MainActor
+    private func applyMailbox(archive status: String?) throws {
+        let mailbox = status.map { #"{"archive":{"status":"\#($0)"}}"# } ?? "{}"
+        let raw = Data(#"{"type":"fred_state","mailbox":\#(mailbox),"calendar":{}}"#.utf8)
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: raw) as? [String: Any])
+        let frame = NostromodClient(socketPath: "/dev/null").decode(type_: "fred_state", json: object, raw: raw)
+        guard case .fredState = frame else { return XCTFail("got \(frame)") }
+        AppStore.shared.applyForTesting(frame)
+    }
+
+    /// Connected and granted, with any queued connection deliveries already run.
+    @MainActor
+    private func makeArchiveReady() throws {
+        AppStore.shared.setDaemonConnectedForTesting(true)
+        try applyMailbox(archive: "granted")
+        drainMainQueue()
+        XCTAssertEqual(AppStore.shared.fredArchive.availability, .ready)
+    }
+
+    /// Archives `message` through a capturing sender and returns the request id that was sent.
+    @MainActor
+    private func archiveOneMessage() throws -> String {
+        let store = AppStore.shared
+        try makeArchiveReady()
+        var sent: [(op: FredArchiveResult.Op, requestId: String, messageId: String)] = []
+        store.fredArchiveSender = { op, requestId, messageId in
+            sent.append((op, requestId, messageId))
+            return true
+        }
+        XCTAssertEqual(store.fredArchive.commit(Self.message, origin: .swipe, windowId: Self.windowId), .sent)
+        XCTAssertEqual(sent.map(\.op), [.archive])
+        XCTAssertEqual(sent.map(\.messageId), [Self.messageId])
+        return try XCTUnwrap(sent.first).requestId
+    }
+
+    @MainActor
+    private func answer(_ requestId: String, _ op: FredArchiveResult.Op, ok: Bool, reason: FredArchiveResult.Reason? = nil) {
+        AppStore.shared.applyForTesting(.fredArchiveResult(
+            FredArchiveResult(requestId: requestId, op: op, ok: ok, reason: reason)))
+    }
+
+    private func drainMainQueue() {
+        let drained = expectation(description: "main queue drained")
+        DispatchQueue.main.async { drained.fulfill() }
+        wait(for: [drained], timeout: 2)
     }
 
     // MARK: - Helpers
