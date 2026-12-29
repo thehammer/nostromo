@@ -74,6 +74,9 @@ ALLOWED = {
     # The iOS app's own content cache and hosted-chat cache (both in its sandbox container, one shared
     # directory helper); no Mac code constructs them.
     "Shared/NostromoKit/Sources/NostromoKit/Store/ContentCache.swift": {".applicationSupportDirectory": 1},
+    # Display only: the `.claude` and `.nostromo` names in the sentence a `protected_target` approval
+    # card shows. No path is built from them.
+    "Shared/NostromoKit/Sources/NostromoKit/Act/ActCopy.swift": {PATH_LITERAL: 2},
     # Help text naming the rules file (a string shown to the operator), not a path that is opened.
     "Shared/NostromoKit/Sources/NostromoKit/Approvals/PersistedRulesText.swift": {'"~/.nostromo': 1},
 }
