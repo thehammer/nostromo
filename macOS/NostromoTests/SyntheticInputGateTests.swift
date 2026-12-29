@@ -728,7 +728,9 @@ extension SyntheticInputGateTests {
         var verdict: HumanGestureVerdict?
         onTheNextTurn {
             XCTAssertEqual(SyntheticInputGate.depth, 0, "precondition: the request is over")
-            XCTAssertNoThrow(try self.requireAppControlEvent(NSApp.currentEvent, .leftMouseUp, in: window))
+            // `do`/`catch`, not `XCTAssertNoThrow(try …)`: a `try` in there makes this closure a throwing one.
+            do { try self.requireAppControlEvent(NSApp.currentEvent, .leftMouseUp, in: window) }
+            catch { XCTFail("precondition: \(error)") }
             verdict = HumanGesture.permit(NSApp.currentEvent, control: view)
         }
         return verdict
