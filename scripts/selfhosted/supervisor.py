@@ -13,7 +13,8 @@ Apple's licence):
 3. `tart run --no-graphics [--net-softnet] --dir=jit:<dir>:ro <vm>`.
 4. Delete the config file once the runner is online, or after 120 s.
 5. When the VM exits, or after MAX_JOB_MINUTES, or after IDLE_TIMEOUT_MIN with no job: stop and
-   delete the VM, delete the runner registration, remove the directory.
+   delete the VM, delete the runner registration, remove the directory. After MAX_START_FAILURES
+   VMs in a row whose runner never came online, pause the pool until `runnerctl resume`.
 6. Every 60 s, write the heartbeat variable `SELF_HOSTED_MACOS_HB_<HOST_ID>` =
    `"<epoch> <slots that may start now> <own VMs running a job> <jobs queued on the label>"`, without
    the last two when the queue was not read in the last 120 s; the `changes` job routes to the pool
@@ -59,6 +60,9 @@ QUEUE_API_BUDGET_PER_HOUR = 3000
 QUEUE_FRESH_S = 120
 # What the heartbeat format holds (trust.py `_HEARTBEAT`); a longer number would invalidate it.
 MAX_QUEUED_REPORTED = 99999
+# Failed starts in a row after which the host pauses itself instead of advertising slots.
+MAX_START_FAILURES = 3
+AUTO_PAUSE_PREFIX = "auto:"
 LOG_MAX_BYTES = 10 * 1024 * 1024
 TART_CACHE_MAX_AGE_DAYS = 7
 # Repo-level runner group "Default".
@@ -263,9 +267,12 @@ class Log:
         if value and value not in self._secrets:
             self._secrets.append(value)
 
+    def redact(self, text):
+        return redact(text, self._secrets)
+
     def __call__(self, message):
         line = "%s %s\n" % (time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(self.clock())),
-                            redact(str(message), self._secrets))
+                            self.redact(str(message)))
         os.makedirs(os.path.dirname(self.path), mode=0o700, exist_ok=True)
         try:
             if os.path.getsize(self.path) + len(line) > self.max_bytes:
@@ -363,7 +370,7 @@ class GitHub:
 
     def __init__(self, repo, token, transport=urllib_transport, base=API):
         self.repo = repo
-        self._token = token
+        self.token = token
         self.transport = transport
         self.base = base
         self.last_queue_calls = 0
@@ -371,7 +378,7 @@ class GitHub:
     def call(self, method, path, body=None, ok=(200, 201, 204)):
         headers = {
             "Accept": "application/vnd.github+json",
-            "Authorization": "Bearer " + self._token,
+            "Authorization": "Bearer " + self.token,
             "X-GitHub-Api-Version": "2022-11-28",
         }
         data = None
@@ -617,6 +624,7 @@ class Vm:
         self.process = None
         self.jit_dir = None
         self.jit_file = None
+        self.online_seen = False
         self.busy_seen = False
 
 
@@ -643,7 +651,9 @@ class Supervisor:
         self.queued = 0
         self.last_queue_poll = None  # the last successful one, which read `queued`
         self.wanted_since = None  # since when queued jobs have been without a runner to take them
+        self.start_failures = 0  # in a row
         self.exit_requested = False
+        log.add_secret(github.token)
 
     # -- capacity and heartbeat -------------------------------------------------------------------
     def capacity(self):
@@ -718,18 +728,46 @@ class Supervisor:
         reason = self._end_reason(vm, now, stop)
         if reason:
             self.teardown(vm, reason)
+            self._count_start(vm, reason)
             return
         age = now - vm.started
         status_read, runner = self._runner_status(vm)
         if runner is not None and runner.get("busy"):
             vm.busy_seen = True
         online = runner is not None and runner.get("status") == "online"
+        if online and not vm.online_seen:  # only the first time: a long job must not hide failures beside it
+            vm.online_seen = True
+            self.start_failures = 0
         if vm.jit_file is not None and (online or age >= JIT_ONLINE_GRACE_S):
             self._remove_jit_file(vm)
         idle_limit = not self.config.warm or stop is not None
         # Only with a status actually read: during a GitHub outage a job may be running unseen.
         if status_read and idle_limit and not vm.busy_seen and age >= self.config.idle_timeout_s:
-            self.teardown(vm, "no job within IDLE_TIMEOUT_MIN")
+            reason = "no job within IDLE_TIMEOUT_MIN"
+            self.teardown(vm, reason)
+            self._count_start(vm, reason)
+
+    def _count_start(self, vm, reason):
+        """After a VM is gone: count it as a failed start unless its runner was ever online (or the
+        host is stopping), and pause the pool after MAX_START_FAILURES in a row. Otherwise a host that
+        cannot start a VM keeps advertising slots, and the jobs routed to it wait for a runner that
+        never comes."""
+        if vm.online_seen or self.exit_requested or self._stop_mode() is not None:
+            return
+        self.start_failures += 1
+        if self.start_failures < MAX_START_FAILURES or os.path.exists(self.paths.pause_flag):
+            return
+        why = " ".join(self.log.redact(reason).split())[:200]
+        text = "%s %d VM starts failed in a row (%s); run runnerctl selftest, then runnerctl resume" % (
+            AUTO_PAUSE_PREFIX, self.start_failures, why)
+        self.log("pausing the pool: %s" % text)
+        try:
+            write_private(self.paths.pause_flag, text + "\n")
+        except OSError as exc:
+            self.log("could not write the pause flag: %s" % exc.strerror)
+            return
+        self.start_failures = 0
+        self.heartbeat()
 
     def _end_reason(self, vm, now, stop):
         """Why this VM must go now (it exited, was stopped or ran too long), else None."""
@@ -804,6 +842,7 @@ class Supervisor:
         except Exception as exc:  # noqa: BLE001 - never leave a half-started VM
             self.log("slot %d: start failed: %s" % (slot, exc))
             self.teardown(vm, "start failed")
+            self._count_start(vm, "start failed: %s" % exc)
             return None
         return vm
 
@@ -868,7 +907,11 @@ class Supervisor:
             self.log("%s: delete failed: %s" % (vm.name, exc))
         if vm.runner_id is not None:
             try:
-                self.github.delete_runner(vm.runner_id)
+                if not self.github.delete_runner(vm.runner_id):
+                    # Already gone: an ephemeral runner removes itself after its job, so it did come
+                    # online, however briefly.
+                    vm.online_seen = True
+                    self.start_failures = 0
             except Exception as exc:  # noqa: BLE001
                 self.log("%s: could not delete runner registration: %s" % (vm.name, exc))
         if vm.jit_dir is not None:

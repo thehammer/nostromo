@@ -490,6 +490,13 @@ def cmd_status(ctx, _args):
     config = _config(ctx)
     _say(ctx, "host %s, repo %s, image %s, %d slot(s)" % (config.host_id, config.repo, config.image, config.slots))
     _say(ctx, "stopped: %s, paused: %s" % (os.path.exists(ctx.paths.stop_flag), os.path.exists(ctx.paths.pause_flag)))
+    try:
+        with open(ctx.paths.pause_flag, "r", encoding="utf-8") as f:
+            why = f.read().strip()
+        if why.startswith(sv.AUTO_PAUSE_PREFIX):
+            _say(ctx, why)
+    except OSError:
+        pass
     blocker = sv.start_blocker(config, ctx.paths, ctx.host())
     _say(ctx, "new VMs: %s" % ("blocked (%s)" % blocker if blocker else "allowed"))
     try:
