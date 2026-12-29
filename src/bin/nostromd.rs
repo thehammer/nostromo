@@ -2670,6 +2670,7 @@ fn start_authored_prs(
         clock: authored_prs_clock(),
         state_root: Some(state_root),
         exclude_orgs,
+        ready_notice: config.authored_prs_auto_tell,
     });
     {
         let mut mgr = session_mgr.lock().unwrap();

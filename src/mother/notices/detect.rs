@@ -14,6 +14,10 @@ use crate::mother::MotherJob;
 /// it is worked out from the authored-PR list, not reported by GitHub.
 pub const PULL_NEEDS_ATTENTION: &str = "pull_request.needs_attention";
 
+/// The kind of the event that says a PR is ready to merge. Nostromo's own,
+/// like [`PULL_NEEDS_ATTENTION`].
+pub const PULL_READY: &str = "pull_request.ready";
+
 /// One change to a job, as a notice names it (`state` / `since` tokens).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -32,6 +36,8 @@ pub enum JobEvent {
     /// The job's PR has failing checks, requested changes or unanswered
     /// review comments (the authored-PR list's "needs you").
     PrNeedsAttention,
+    /// The job's PR is ready to merge.
+    PrReady,
 }
 
 impl JobEvent {
@@ -50,6 +56,7 @@ impl JobEvent {
             Self::PrMerged => "pr_merged",
             Self::PrClosed => "pr_closed",
             Self::PrNeedsAttention => "pr_needs_attention",
+            Self::PrReady => "pr_ready",
         }
     }
 
@@ -69,13 +76,14 @@ impl JobEvent {
             Self::PrMerged => jonesy_github::PULL_MERGED,
             Self::PrClosed => jonesy_github::PULL_CLOSED,
             Self::PrNeedsAttention => PULL_NEEDS_ATTENTION,
+            Self::PrReady => PULL_READY,
         }
     }
 
     /// The change an event of `kind` reports; `None` for a kind notices do
     /// not name.
     pub fn from_kind(kind: &str) -> Option<Self> {
-        const ALL: [JobEvent; 12] = [
+        const ALL: [JobEvent; 13] = [
             JobEvent::Queued,
             JobEvent::Ready,
             JobEvent::Running,
@@ -88,6 +96,7 @@ impl JobEvent {
             JobEvent::PrMerged,
             JobEvent::PrClosed,
             JobEvent::PrNeedsAttention,
+            JobEvent::PrReady,
         ];
         ALL.into_iter().find(|e| e.kind() == kind)
     }
@@ -103,6 +112,7 @@ impl JobEvent {
                 | Self::Cancelled
                 | Self::PrMerged
                 | Self::PrNeedsAttention
+                | Self::PrReady
         )
     }
 

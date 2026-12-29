@@ -74,6 +74,7 @@ final class WakeMarkerTextTests: XCTestCase {
         let words: [(state: String, words: String)] = [
             ("succeeded", "succeeded"), ("failed", "failed"), ("cancelled", "cancelled"), ("awaiting", "needs you"),
             ("pr_merged", "PR merged"), ("pr_opened", "PR opened"), ("running", "running"), ("queued", "queued"),
+            ("pr_ready", "PR ready to merge"),
         ]
         for (state, expected) in words {
             let content = WakeMarkerText.motherNotice([item(title: "T", state: state)])
@@ -464,7 +465,7 @@ final class WakeMarkerTextTests: XCTestCase {
 
     func testEachStateHasItsStyle() {
         let expected: [(String, MotherNoticeStyle)] = [
-            ("succeeded", .succeeded), ("pr_merged", .succeeded), ("failed", .failed), ("awaiting", .attention),
+            ("succeeded", .succeeded), ("pr_merged", .succeeded), ("pr_ready", .succeeded), ("failed", .failed), ("awaiting", .attention),
             ("running", .running), ("queued", .running), ("pr_opened", .running), ("cancelled", .cancelled),
             ("canceled", .cancelled), ("hovering", .neutral), ("", .neutral),
         ]

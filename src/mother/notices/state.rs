@@ -36,8 +36,12 @@
 //! `changed`) and return [`Effect`]s for the engine to run once the lock is
 //! released (see the lock-order note in the module docs).
 
+mod ready;
+
 use std::collections::{BTreeMap, BTreeSet};
 
+pub(super) use self::ready::UnwantedReady;
+use self::ready::{FreeTurn, ReadyNote};
 use jonesy_core::{
     Audit, Author, Claim, DropWhy, Event, EventItem, Host, Hub, Level, Observed, ObserverId,
     Outcome, Policy, Reason, Record, Signal, Source, Status, Turn, MAIN_LANE,
@@ -45,7 +49,7 @@ use jonesy_core::{
 use jonesy_github::{PullOutcome, Pulls};
 
 use super::calendar_source::{self, CalendarRead, CalendarSource, ReadOutcome, SeriesActivityRead};
-use super::detect::JobEvent;
+use super::detect::{JobEvent, PULL_READY};
 use super::element::{self, job_id_of};
 use super::peer_traffic::{self, PeerLedger, TurnKind};
 use super::pr_claims::{
@@ -66,6 +70,8 @@ use super::{
     gen_of, FocusNoticeState, HeldSummary, NoticeHistoryEntry, NoticeReason, NoticeScope,
     NoticeStatus, SettingsError, HISTORY_MAX,
 };
+use crate::data::authored_prs::auto_tell::JobPhase;
+use crate::data::authored_prs::notice::JobEnd;
 use crate::data::authored_prs::snapshot::valid_login;
 use crate::data::perri_current_pr::BUILTIN_PERRI_TAG;
 use crate::data::perri_queue_targeted::logins_match;
@@ -335,10 +341,14 @@ fn audit_of(audit: Audit) -> MotherAuditEvent {
 /// says was told may never have reached the focus. Forgetting more than the
 /// dropped item can make a later summary or relay repeat say again something
 /// told earlier; it can never swallow news.
+///
+/// The fourth is the ready notices (`State::ready`): the hub's record of an item
+/// that carries one is what became of it.
 struct Jobs<'a>(
     &'a mut BTreeMap<String, JobRecord>,
     &'a mut BTreeMap<String, PrRecord>,
     &'a mut BTreeMap<String, Ledger>,
+    &'a mut BTreeMap<String, ReadyNote>,
 );
 
 impl Host<EventItem> for Jobs<'_> {
@@ -371,6 +381,11 @@ impl Host<EventItem> for Jobs<'_> {
     }
 
     fn record(&mut self, subject: &str, rec: Record<'_, String>) -> bool {
+        if rec.states.iter().any(|s| s == PULL_READY) {
+            if let Some(note) = self.3.get_mut(subject) {
+                note.settle(rec.status, rec.at_ms);
+            }
+        }
         if let Some(pr) = self.1.get_mut(subject) {
             if pr.status == rec.status && !rec.history {
                 return false;
@@ -480,6 +495,24 @@ enum SubscriptionFault {
 }
 
 pub(super) struct State {
+    /// Focuses whose running notice turn only says PRs are ready to merge.
+    ready_only_turns: BTreeSet<String>,
+    /// The ready notices handed over, by the subject of the item each is part
+    /// of (see `ready`). In memory only, like the six below.
+    ready: BTreeMap<String, ReadyNote>,
+    /// When each PR last changed so that an earlier read says nothing about
+    /// its readiness, by PR subject.
+    pr_moved: BTreeMap<String, i64>,
+    /// When each focus's turns that only said PRs are ready started.
+    ready_turns: BTreeMap<String, Vec<i64>>,
+    /// The newest such turn of each focus, until its next turn starts.
+    free_turns: BTreeMap<String, FreeTurn>,
+    /// The focuses whose session is between turns, as far as its events say.
+    idle: BTreeSet<String>,
+    /// The newest generation handed to each focus's session, by tag and lane.
+    handed: BTreeMap<(String, String), u64>,
+    /// When this state was made.
+    started_ms: i64,
     /// Who hears what, and when: Jonesy's claims and delivery engine.
     hub: Hub,
     /// The job feed as a source, and what it knows of each job.
@@ -568,7 +601,7 @@ impl State {
     /// State over a loaded `store`; `existed` is whether its file did.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
-        store: Store,
+        mut store: Store,
         existed: bool,
         now: i64,
         pr_routing: bool,
@@ -577,6 +610,9 @@ impl State {
         subscriptions: bool,
         peer_messages: bool,
     ) -> Self {
+        for focuses in [&mut store.focuses, &mut store.pr_focuses] {
+            ready::forget_restored(focuses, &mut store.jobs);
+        }
         let mut mother = MotherSource::new(store.jobs, existed);
         // Messages in flight died with the previous daemon's queue: the
         // delivery engine makes them wait for the session's next turn.
@@ -695,6 +731,7 @@ impl State {
         // A PR notice that waited through the restart is still drawn as one.
         let mut prs = BTreeMap::new();
         let mut told = BTreeMap::new();
+        let mut ready = BTreeMap::new();
         for lane_name in [PR_LANE, REVIEW_LANE] {
             let Some(lane) = hub.lane(lane_name) else {
                 continue;
@@ -717,14 +754,14 @@ impl State {
         // Claims are not stored: the records say who queued what.
         let claims = mother.claims();
         hub.apply(
-            &mut Jobs(&mut mother.jobs, &mut prs, &mut told),
+            &mut Jobs(&mut mother.jobs, &mut prs, &mut told, &mut ready),
             claims,
             now,
         );
         // Perri's one standing claim: every review requested of the user.
         if review_wake {
             hub.apply(
-                &mut Jobs(&mut mother.jobs, &mut prs, &mut told),
+                &mut Jobs(&mut mother.jobs, &mut prs, &mut told, &mut ready),
                 vec![Signal::Claim(Claim::new(BUILTIN_PERRI_TAG, REVIEW_CLAIM))],
                 now,
             );
@@ -737,7 +774,7 @@ impl State {
             for (subject, record) in store.pr_claims {
                 if is_tag_like(&record.tag) {
                     hub.apply(
-                        &mut Jobs(&mut mother.jobs, &mut prs, &mut told),
+                        &mut Jobs(&mut mother.jobs, &mut prs, &mut told, &mut ready),
                         vec![Signal::Claim(Claim::new(&record.tag, &subject))],
                         now,
                     );
@@ -746,6 +783,14 @@ impl State {
             }
         }
         Self {
+            ready_only_turns: BTreeSet::new(),
+            ready,
+            pr_moved: BTreeMap::new(),
+            ready_turns: BTreeMap::new(),
+            free_turns: BTreeMap::new(),
+            idle: BTreeSet::new(),
+            handed: BTreeMap::new(),
+            started_ms: now,
             hub,
             mother,
             prs,
@@ -914,8 +959,10 @@ impl State {
     /// `tag` just queued a job, created at `created_ms` when known. It is
     /// notice-born (loop guard) if `tag` is in a notice turn, or if it was
     /// created inside the turn that just ended and the feed showed it late.
-    pub(super) fn note_job_origin(&mut self, tag: &str, created_ms: Option<i64>) {
-        self.hub.delivery_mut().note_origin(tag, created_ms);
+    pub(super) fn note_job_origin(&mut self, tag: &str, now: i64) {
+        // Nothing to run: with no creation time only a running turn counts.
+        let _ = self.caused_in_free_turn(tag, None, now);
+        self.hub.delivery_mut().note_origin(tag, None);
     }
 
     /// Apply what a source reported. (What observers would be shown is
@@ -925,6 +972,12 @@ impl State {
     /// origin book after a restart) gives up its claims; what the release
     /// takes back is returned.
     fn apply(&mut self, signals: Vec<Signal>, now: i64) -> Vec<LaneEffect> {
+        let mut effects = Vec::new();
+        for signal in &signals {
+            if let Signal::Caused { actor, at_ms } = signal {
+                effects.extend(self.caused_in_free_turn(actor, *at_ms, now));
+            }
+        }
         let closed: Vec<String> = signals
             .iter()
             .filter_map(|signal| match signal {
@@ -933,11 +986,15 @@ impl State {
             })
             .collect();
         self.hub.apply(
-            &mut Jobs(&mut self.mother.jobs, &mut self.prs, &mut self.told),
+            &mut Jobs(
+                &mut self.mother.jobs,
+                &mut self.prs,
+                &mut self.told,
+                &mut self.ready,
+            ),
             signals,
             now,
         );
-        let mut effects = Vec::new();
         for tag in closed {
             effects.extend(self.release_claims_of(&tag, now));
         }
@@ -999,9 +1056,10 @@ impl State {
             return Vec::new();
         };
         let subject = source::pr_subject(job_id, rec);
+        let mut effects = self.pr_moved(&subject, now);
         // Before the outcome: the hub would route it to a plain claim on the
         // subject as an item with no reason and no update.
-        let effects = self.release_claim(&subject, now);
+        effects.extend(self.release_claim(&subject, now));
         let signals = Pulls.ingest(
             PullOutcome {
                 subject: &subject,
@@ -1045,7 +1103,12 @@ impl State {
         }
         self.apply(claims, now);
         self.hub.publish(
-            &mut Jobs(&mut self.mother.jobs, &mut self.prs, &mut self.told),
+            &mut Jobs(
+                &mut self.mother.jobs,
+                &mut self.prs,
+                &mut self.told,
+                &mut self.ready,
+            ),
             event,
             now,
         );
@@ -1074,6 +1137,71 @@ impl State {
         reason: &str,
         now: i64,
     ) -> (bool, Vec<LaneEffect>) {
+        let tag = self.job_focus(job_id);
+        let mut effects = tag.map_or_else(Vec::new, |tag| self.yield_ready(&tag, now));
+        let (routed, more) = self.pr_change(job_id, reason, JobEvent::PrNeedsAttention, now);
+        effects.extend(more);
+        (routed, effects)
+    }
+
+    /// `job_id`'s PR is ready to merge, for `reason`: `state="pr_ready"`,
+    /// otherwise as [`State::pr_attention`]. Also true when there is someone to
+    /// tell and it may not go now (`Outcome::Later`).
+    pub(super) fn pr_ready(
+        &mut self,
+        job_id: &str,
+        reason: &str,
+        now: i64,
+    ) -> (bool, Vec<LaneEffect>) {
+        let (Some(tag), Some(pr)) = (self.job_focus(job_id), self.job_pr(job_id)) else {
+            return (false, Vec::new());
+        };
+        let subject = element::job_subject(job_id);
+        if !self.note_ready(&subject, pr, &tag, now) {
+            return (true, Vec::new());
+        }
+        let (routed, effects) = self.pr_change(job_id, reason, JobEvent::PrReady, now);
+        if !routed {
+            self.ready.remove(&subject);
+        }
+        (routed, effects)
+    }
+
+    /// Where the job is, for a ready notice to wait on. A failed or cancelled
+    /// job whose own notice is still held counts as running, so that its
+    /// failure reason is not replaced (a held ready notice came after it).
+    pub(super) fn job_phase(&self, job_id: &str) -> JobPhase {
+        let Some(rec) = self.mother.jobs.get(job_id) else {
+            return JobPhase::Unknown;
+        };
+        let end = match rec.state.as_str() {
+            "succeeded" => JobEnd::Succeeded,
+            "failed" => JobEnd::Failed,
+            "cancelled" => JobEnd::Cancelled,
+            _ => return JobPhase::Running,
+        };
+        if end != JobEnd::Succeeded
+            && rec.notice.status == NoticeStatus::Held
+            && rec.notice.last_state != Some(JobEvent::PrReady)
+        {
+            return JobPhase::Running;
+        }
+        JobPhase::Ended(end)
+    }
+
+    /// The focus that queued `job_id`.
+    fn job_focus(&self, job_id: &str) -> Option<String> {
+        self.mother.jobs.get(job_id)?.focus.clone()
+    }
+
+    /// A change of `job_id`'s PR that the authored-PR list worked out.
+    fn pr_change(
+        &mut self,
+        job_id: &str,
+        reason: &str,
+        change: JobEvent,
+        now: i64,
+    ) -> (bool, Vec<LaneEffect>) {
         let Some(rec) = self.mother.jobs.get(job_id) else {
             return (false, Vec::new());
         };
@@ -1092,18 +1220,23 @@ impl State {
         let event = Event {
             id: None,
             source: jonesy_github::SOURCE.to_owned(),
-            kind: JobEvent::PrNeedsAttention.kind().to_owned(),
+            kind: change.kind().to_owned(),
             subject: source::pr_subject(job_id, rec),
             time_ms: now,
             facts: Default::default(),
             content: None,
-            waking: JobEvent::PrNeedsAttention.is_waking(),
+            waking: change.is_waking(),
             stage: None,
             append: false,
         };
         self.apply(claims, now);
         let routed = self.hub.publish(
-            &mut Jobs(&mut self.mother.jobs, &mut self.prs, &mut self.told),
+            &mut Jobs(
+                &mut self.mother.jobs,
+                &mut self.prs,
+                &mut self.told,
+                &mut self.ready,
+            ),
             &event,
             now,
         ) > 0;
@@ -1143,13 +1276,14 @@ impl State {
             }
             shown.extend(self.hub.observed(&event));
             self.note_pr_push(&event, now);
+            effects.extend(self.ready_after_relay(&event, now));
             effects.extend(self.route_review_request(&event, now));
             if event.stage.is_some() {
                 // Before the outcome: the hub would route it to the PR lane
                 // as an item with no reason and no update.
                 effects.extend(self.release_claim(&event.subject, now));
             } else {
-                self.route_pr_event(&event, now);
+                effects.extend(self.route_pr_event(&event, now));
                 continue;
             }
             let job_ids: Vec<String> = self
@@ -1177,7 +1311,12 @@ impl State {
             source: jonesy_github::SOURCE.to_owned(),
         };
         self.hub.apply(
-            &mut Jobs(&mut self.mother.jobs, &mut self.prs, &mut self.told),
+            &mut Jobs(
+                &mut self.mother.jobs,
+                &mut self.prs,
+                &mut self.told,
+                &mut self.ready,
+            ),
             vec![gap],
             now,
         )
@@ -1198,7 +1337,12 @@ impl State {
         now: i64,
     ) {
         self.hub.delivered(
-            &mut Jobs(&mut self.mother.jobs, &mut self.prs, &mut self.told),
+            &mut Jobs(
+                &mut self.mother.jobs,
+                &mut self.prs,
+                &mut self.told,
+                &mut self.ready,
+            ),
             tag,
             lane,
             gen,
@@ -1235,7 +1379,12 @@ impl State {
         let mut effects = Vec::new();
         for subject in subjects {
             effects.extend(self.hub.retract(
-                &mut Jobs(&mut self.mother.jobs, &mut self.prs, &mut self.told),
+                &mut Jobs(
+                    &mut self.mother.jobs,
+                    &mut self.prs,
+                    &mut self.told,
+                    &mut self.ready,
+                ),
                 tag,
                 &subject,
                 now,
@@ -1280,7 +1429,12 @@ impl State {
         );
         let lane = self.hub.lane_mut(PR_LANE).expect("the PR lane");
         lane.route(
-            &mut Jobs(&mut self.mother.jobs, &mut self.prs, &mut self.told),
+            &mut Jobs(
+                &mut self.mother.jobs,
+                &mut self.prs,
+                &mut self.told,
+                &mut self.ready,
+            ),
             &subject,
             tag,
             None,
@@ -1378,13 +1532,28 @@ impl State {
                 TurnEvent::Peer(_) | TurnEvent::SessionStarted => {}
             }
         }
-        let effects = self.hub.on_turn(
-            &mut Jobs(&mut self.mother.jobs, &mut self.prs, &mut self.told),
-            tag,
-            began_by(event),
-            turn_of(event),
-            now,
-        );
+        match event {
+            TurnEvent::Completed | TurnEvent::Discarded => self.idle.insert(tag.to_owned()),
+            _ => self.idle.remove(tag),
+        };
+        let mut effects = Vec::new();
+        // What an exit loses waits again, and is looked at by the next tick.
+        if !matches!(event, TurnEvent::Exited) {
+            effects.extend(self.expire_ready(Some((tag, event)), now));
+        }
+        self.before_turn(tag, event, now);
+        // Decided before the hub sees the start: it takes the items out of
+        // flight.
+        let ready_alone = self.is_ready_alone(tag, event);
+        if self.is_ready_only_turn(tag, event) {
+            self.ready_only_turns.insert(tag.to_owned());
+        } else {
+            self.ready_only_turns.remove(tag);
+        }
+        effects.extend(self.hub_turn(tag, began_by(event), turn_of(event), now));
+        if ready_alone {
+            self.free_turn(tag, event, now);
+        }
         if matches!(event, TurnEvent::Exited) {
             // Following ends with the follower's session: what the terminal
             // lane still held for it is never handed to a later session.
@@ -1393,21 +1562,72 @@ impl State {
         effects
     }
 
+    /// Is `event` the start of a notice turn that only says PRs are ready to
+    /// merge? Every item of its generation (and any older one still untold, so
+    /// that doubt counts toward the loop guard) has `ready` as its newest state
+    /// and holds nothing to act on: no attention, failure or question, and no
+    /// relay entry asking for something.
+    fn is_ready_only_turn(&self, tag: &str, event: &TurnEvent) -> bool {
+        let TurnEvent::Started {
+            author: TurnAuthor::Injected { key, .. },
+        } = event
+        else {
+            return false;
+        };
+        let delivery = match began_by(event) {
+            Some(MAIN_LANE) => Some(self.hub.delivery()),
+            Some(PR_LANE) => self.hub.lane(PR_LANE),
+            _ => None,
+        };
+        let (Some(actor), Some(gen)) = (delivery.and_then(|d| d.actors().get(tag)), gen_of(key))
+        else {
+            return false;
+        };
+        let mut items = actor
+            .bucket
+            .inflight
+            .iter()
+            .filter(|f| f.gen == gen || (!f.told && f.gen < gen))
+            .peekable();
+        items.peek().is_some()
+            && items.all(|f| {
+                f.item.states.last().is_some_and(|s| s == PULL_READY)
+                    && !f.item.states.iter().any(|s| {
+                        s == PR_ATTENTION_KIND
+                            || s == JobEvent::Failed.kind()
+                            || s == JobEvent::Awaiting.kind()
+                    })
+                    && !f.item.entries.iter().any(pr_notice::asks_for_action)
+            })
+    }
+
     /// `tag`'s session started: what was held because it was not running is
     /// delivered (Quiet still waits for a turn).
     pub(super) fn session_started(&mut self, tag: &str, now: i64) -> Vec<LaneEffect> {
-        self.hub.session_started(
-            &mut Jobs(&mut self.mother.jobs, &mut self.prs, &mut self.told),
+        let mut effects = self.expire_ready(None, now);
+        effects.extend(self.hub.session_started(
+            &mut Jobs(
+                &mut self.mother.jobs,
+                &mut self.prs,
+                &mut self.told,
+                &mut self.ready,
+            ),
             tag,
             now,
-        )
+        ));
+        effects
     }
 
     pub(super) fn on_registry(&mut self, present: &[String], departed: &[String], now: i64) {
         // The hub first: its `drop_all` takes everything waiting for a
         // departed focus, so the releases below find nothing to retract.
         self.hub.on_registry(
-            &mut Jobs(&mut self.mother.jobs, &mut self.prs, &mut self.told),
+            &mut Jobs(
+                &mut self.mother.jobs,
+                &mut self.prs,
+                &mut self.told,
+                &mut self.ready,
+            ),
             present,
             departed,
             now,
@@ -1445,8 +1665,15 @@ impl State {
             keep_peer_audits(&mut self.extra_audits, ledger.tick(now));
         }
         let (mut effects, shown) = self.calendar_due(now);
+        effects.extend(self.expire_ready(None, now));
+        self.prune_ready(now);
         effects.extend(self.hub.tick(
-            &mut Jobs(&mut self.mother.jobs, &mut self.prs, &mut self.told),
+            &mut Jobs(
+                &mut self.mother.jobs,
+                &mut self.prs,
+                &mut self.told,
+                &mut self.ready,
+            ),
             now,
         ));
         let forgotten = self.mother.forget_absent(now);
@@ -1535,7 +1762,12 @@ impl State {
         enabled: Option<bool>,
         now: i64,
     ) -> Result<Vec<LaneEffect>, SettingsError> {
-        let host = &mut Jobs(&mut self.mother.jobs, &mut self.prs, &mut self.told);
+        let host = &mut Jobs(
+            &mut self.mother.jobs,
+            &mut self.prs,
+            &mut self.told,
+            &mut self.ready,
+        );
         let mut out = Vec::new();
         match scope {
             NoticeScope::Focus => {
@@ -1592,7 +1824,12 @@ impl State {
         self.terminal_seq += 1;
         let item = terminal_lane::item(terminal_id, self.terminal_seq, text, now);
         let subject = item.subject.clone();
-        let host = &mut Jobs(&mut self.mother.jobs, &mut self.prs, &mut self.told);
+        let host = &mut Jobs(
+            &mut self.mother.jobs,
+            &mut self.prs,
+            &mut self.told,
+            &mut self.ready,
+        );
         let Some(lane) = self.hub.lane_mut(TERMINAL_LANE) else {
             return Vec::new();
         };
@@ -1625,7 +1862,12 @@ impl State {
         now: i64,
     ) -> Vec<LaneEffect> {
         self.hub.retract(
-            &mut Jobs(&mut self.mother.jobs, &mut self.prs, &mut self.told),
+            &mut Jobs(
+                &mut self.mother.jobs,
+                &mut self.prs,
+                &mut self.told,
+                &mut self.ready,
+            ),
             tag,
             &terminal_lane::subject(terminal_id),
             now,
@@ -1651,7 +1893,12 @@ impl State {
         for subject in subjects {
             // Its effects would hand the rest to the same dead session.
             self.hub.retract(
-                &mut Jobs(&mut self.mother.jobs, &mut self.prs, &mut self.told),
+                &mut Jobs(
+                    &mut self.mother.jobs,
+                    &mut self.prs,
+                    &mut self.told,
+                    &mut self.ready,
+                ),
                 tag,
                 &subject,
                 now,
@@ -1682,43 +1929,98 @@ impl State {
         reason: &str,
         facts: &PrNoticeFacts,
         now: i64,
+    ) -> (bool, Vec<LaneEffect>) {
+        if !is_tag_like(tag) || reason.trim().is_empty() {
+            return (false, Vec::new());
+        }
+        let Some(subject) = pr_subject_of(repo, number) else {
+            return (false, Vec::new());
+        };
+        let effects = self.yield_ready(tag, now);
+        let item = EventItem {
+            facts: pr_notice::facts_of(repo, number, url, reason),
+            ..EventItem::new(subject.clone())
+        };
+        if !self.route_own_pr(tag, &subject, item, PR_ATTENTION_KIND, now) {
+            return (false, effects);
+        }
+        // Noted as told only when the switch did not throw it away.
+        if self.pr_routing && !self.route_refused(&subject, now) {
+            self.told.entry(subject).or_default().record_summary(facts);
+        }
+        (true, effects)
+    }
+
+    /// `tag`'s own PR `repo#number` is ready to merge: one waking entry of the
+    /// PR in the PR lane, routed as a relay update is. Nothing goes into the
+    /// told ledger. Also true when it may not go now (`Outcome::Later`).
+    pub(super) fn pr_ready_notice(
+        &mut self,
+        tag: &str,
+        repo: &str,
+        number: u64,
+        url: &str,
+        reason: &str,
+        now: i64,
     ) -> bool {
         if !is_tag_like(tag) || reason.trim().is_empty() {
             return false;
         }
-        let Some((owner, name)) = jonesy_github::split_repo(repo) else {
+        let Some(subject) = pr_subject_of(repo, number) else {
             return false;
         };
-        let subject = jonesy_github::pull_subject(owner, name, number);
+        if !self.note_ready(&subject, subject.clone(), tag, now) {
+            return true;
+        }
+        let mut item = EventItem {
+            facts: pr_notice::update_facts_of(repo, number, url),
+            entries: vec![pr_notice::ready_entry(reason, now)],
+            ..EventItem::new(subject.clone())
+        };
+        self.carry_waiting_reason(tag, &subject, &mut item);
+        let routed = self.route_own_pr(tag, &subject, item, PULL_READY, now);
+        if !routed {
+            self.ready.remove(&subject);
+        }
+        routed
+    }
+
+    /// Record `tag` as the owner of `subject` and route `item` to it in the PR
+    /// lane as a waking `kind`. `false` when there is no PR lane.
+    fn route_own_pr(
+        &mut self,
+        tag: &str,
+        subject: &str,
+        item: EventItem,
+        kind: &str,
+        now: i64,
+    ) -> bool {
         self.prs.insert(
-            subject.clone(),
+            subject.to_owned(),
             PrRecord {
                 tag: tag.to_owned(),
                 status: Status::None,
                 at_ms: now,
             },
         );
-        let item = EventItem {
-            facts: pr_notice::facts_of(repo, number, url, reason),
-            ..EventItem::new(subject.clone())
-        };
         let Some(lane) = self.hub.lane_mut(PR_LANE) else {
             return false;
         };
         lane.route(
-            &mut Jobs(&mut self.mother.jobs, &mut self.prs, &mut self.told),
-            &subject,
+            &mut Jobs(
+                &mut self.mother.jobs,
+                &mut self.prs,
+                &mut self.told,
+                &mut self.ready,
+            ),
+            subject,
             tag,
             None,
             item,
-            PR_ATTENTION_KIND.to_owned(),
+            kind.to_owned(),
             true,
             now,
         );
-        // Noted as told only when the switch did not throw it away.
-        if self.pr_routing && !self.route_refused(&subject, now) {
-            self.told.entry(subject).or_default().record_summary(facts);
-        }
         true
     }
 
@@ -1772,6 +2074,8 @@ impl State {
         }
         let caused: Vec<Signal> = actors
             .into_iter()
+            // A turn that was only told a PR is ready caused nothing to guard.
+            .filter(|actor| !self.ready_only_turns.contains(actor))
             .map(|actor| Signal::Caused {
                 actor,
                 at_ms: Some(now),
@@ -1834,7 +2138,12 @@ impl State {
                     },
                 );
                 self.hub.publish(
-                    &mut Jobs(&mut self.mother.jobs, &mut self.prs, &mut self.told),
+                    &mut Jobs(
+                        &mut self.mother.jobs,
+                        &mut self.prs,
+                        &mut self.told,
+                        &mut self.ready,
+                    ),
                     &derived,
                     now,
                 );
@@ -1864,7 +2173,12 @@ impl State {
         };
         let subject = format!("{REVIEW_SUBJECT_PREFIX}{rest}");
         self.hub.retract(
-            &mut Jobs(&mut self.mother.jobs, &mut self.prs, &mut self.told),
+            &mut Jobs(
+                &mut self.mother.jobs,
+                &mut self.prs,
+                &mut self.told,
+                &mut self.ready,
+            ),
             BUILTIN_PERRI_TAG,
             &subject,
             now,
@@ -2081,7 +2395,12 @@ impl State {
             .iter()
             .flat_map(|subject| {
                 self.hub.retract(
-                    &mut Jobs(&mut self.mother.jobs, &mut self.prs, &mut self.told),
+                    &mut Jobs(
+                        &mut self.mother.jobs,
+                        &mut self.prs,
+                        &mut self.told,
+                        &mut self.ready,
+                    ),
                     focus,
                     subject,
                     now,
@@ -2162,7 +2481,12 @@ impl State {
             };
             self.note_subscription_record(&derived.subject, &sub.focus, now);
             self.hub.publish(
-                &mut Jobs(&mut self.mother.jobs, &mut self.prs, &mut self.told),
+                &mut Jobs(
+                    &mut self.mother.jobs,
+                    &mut self.prs,
+                    &mut self.told,
+                    &mut self.ready,
+                ),
                 &derived,
                 now,
             );
@@ -2218,7 +2542,12 @@ impl State {
         for subject in subjects {
             for sub in self.matching_subscriptions(subject) {
                 effects.extend(self.hub.retract(
-                    &mut Jobs(&mut self.mother.jobs, &mut self.prs, &mut self.told),
+                    &mut Jobs(
+                        &mut self.mother.jobs,
+                        &mut self.prs,
+                        &mut self.told,
+                        &mut self.ready,
+                    ),
                     &sub.focus,
                     &subscription::derived_subject(&sub.name, subject),
                     now,
@@ -2404,7 +2733,12 @@ impl State {
             return false;
         };
         lane.route(
-            &mut Jobs(&mut self.mother.jobs, &mut self.prs, &mut self.told),
+            &mut Jobs(
+                &mut self.mother.jobs,
+                &mut self.prs,
+                &mut self.told,
+                &mut self.ready,
+            ),
             &subject,
             &u.tag,
             None,
@@ -2573,6 +2907,9 @@ impl State {
         let Some(held) = self.pr_claims.remove(subject) else {
             return Vec::new();
         };
+        // First, so that a ready notice is "later" (another owner may be told),
+        // not dropped.
+        let mut effects = self.take_back_ready_about(subject, now);
         self.told.remove(subject);
         self.claims_dirty = true;
         let mut signals = vec![Signal::Release {
@@ -2589,9 +2926,14 @@ impl State {
                 signals.extend(source::claims_of(id, rec));
             }
         }
-        let mut effects = self.apply(signals, now);
+        effects.extend(self.apply(signals, now));
         effects.extend(self.hub.retract(
-            &mut Jobs(&mut self.mother.jobs, &mut self.prs, &mut self.told),
+            &mut Jobs(
+                &mut self.mother.jobs,
+                &mut self.prs,
+                &mut self.told,
+                &mut self.ready,
+            ),
             &held.tag,
             subject,
             now,
@@ -2634,16 +2976,43 @@ impl State {
     /// PR lane (never the hub's `publish`, which would also hand it to a focus
     /// that only follows the PR because of a job). Facts decide everything;
     /// the PR title is never looked at.
-    fn route_pr_event(&mut self, event: &Event, now: i64) {
+    fn route_pr_event(&mut self, event: &Event, now: i64) -> Vec<LaneEffect> {
         if !self.pr_routing {
-            return;
+            return Vec::new();
         }
-        for subject in self.claimed_subjects(event) {
-            self.route_to_claim(&subject, event, now);
+        self.claimed_subjects(event)
+            .iter()
+            .flat_map(|subject| self.route_to_claim(subject, event, now))
+            .collect()
+    }
+
+    /// An update replaces the item's facts, so the summary's reason is carried
+    /// as a fact: a message that replaces the unwritten summary keeps it. It is
+    /// drawn only where the item's states include the summary's, never in an
+    /// update-only message.
+    fn carry_waiting_reason(&self, tag: &str, subject: &str, item: &mut EventItem) {
+        let Some(actor) = self
+            .hub
+            .lane(PR_LANE)
+            .and_then(|lane| lane.actors().get(tag))
+        else {
+            return;
+        };
+        let bucket = &actor.bucket;
+        let waiting = bucket.items.iter().find(|p| p.item.subject == subject);
+        // One subject can have an untold entry in more than one generation: the
+        // newest holds the reason last given.
+        let inflight = bucket
+            .inflight
+            .iter()
+            .filter(|f| !f.told && f.item.subject == subject)
+            .max_by_key(|f| f.gen);
+        if let Some(older) = waiting.map(|p| &p.item).or(inflight.map(|f| &f.item)) {
+            pr_notice::carry_reason(item, older);
         }
     }
 
-    fn route_to_claim(&mut self, subject: &str, event: &Event, now: i64) {
+    fn route_to_claim(&mut self, subject: &str, event: &Event, now: i64) -> Vec<LaneEffect> {
         let text = |key: &str| {
             event
                 .facts
@@ -2655,7 +3024,7 @@ impl State {
         // head the claim had before it.
         let (held, learned) = {
             let Some(held) = self.pr_claims.get_mut(subject) else {
-                return;
+                return Vec::new();
             };
             let before = held.clone();
             if let Some(author) = text("author") {
@@ -2684,9 +3053,15 @@ impl State {
                     .entry(subject.to_owned())
                     .or_default()
                     .record(&entry);
-                return;
+                return Vec::new();
             }
-            _ => return,
+            _ => return Vec::new(),
+        };
+        // Before the item is made: it carries over what still waits.
+        let effects = if pr_notice::asks_for_action(&entry) {
+            self.yield_ready(&held.tag, now)
+        } else {
+            Vec::new()
         };
         let repo = text("repo").unwrap_or(held.repo.as_str()).to_owned();
         let url = format!("https://github.com/{repo}/pull/{}", held.number);
@@ -2695,27 +3070,7 @@ impl State {
             entries: vec![entry.clone()],
             ..EventItem::new(subject)
         };
-        // An update replaces the item's facts, so the summary's reason is
-        // carried as a fact: a message that replaces the unwritten summary
-        // keeps it. It is drawn only where the item's states include the
-        // summary's, never in an update-only message.
-        if let Some(lane) = self.hub.lane(PR_LANE) {
-            if let Some(actor) = lane.actors().get(&held.tag) {
-                let bucket = &actor.bucket;
-                let waiting = bucket.items.iter().find(|p| p.item.subject == subject);
-                // One subject can have an untold entry in more than one
-                // generation: the newest holds the reason last given.
-                let inflight = bucket
-                    .inflight
-                    .iter()
-                    .filter(|f| !f.told && f.item.subject == subject)
-                    .max_by_key(|f| f.gen);
-                let older = waiting.map(|p| &p.item).or(inflight.map(|f| &f.item));
-                if let Some(older) = older {
-                    pr_notice::carry_reason(&mut item, older);
-                }
-            }
-        }
+        self.carry_waiting_reason(&held.tag, subject, &mut item);
         match self.prs.get_mut(subject) {
             Some(record) => record.tag = held.tag.clone(),
             None => {
@@ -2730,10 +3085,15 @@ impl State {
             }
         }
         let Some(lane) = self.hub.lane_mut(PR_LANE) else {
-            return;
+            return effects;
         };
         lane.route(
-            &mut Jobs(&mut self.mother.jobs, &mut self.prs, &mut self.told),
+            &mut Jobs(
+                &mut self.mother.jobs,
+                &mut self.prs,
+                &mut self.told,
+                &mut self.ready,
+            ),
             subject,
             &held.tag,
             None,
@@ -2749,6 +3109,7 @@ impl State {
                 .or_default()
                 .record(&entry);
         }
+        effects
     }
 }
 

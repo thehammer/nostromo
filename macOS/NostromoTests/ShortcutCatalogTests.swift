@@ -47,6 +47,15 @@ final class ShortcutCatalogTests: XCTestCase {
         }
     }
 
+    func testCommandZForFredsArchiveUndoIsListedOnceAndDeclaresThatItShadowsUndo() {
+        let found = ShortcutCatalog.entries.filter {
+            $0.keys.key == "z" && $0.keys.modifiers == NSEvent.ModifierFlags.command.rawValue
+        }
+        XCTAssertEqual(found.count, 1, "expected exactly one command-Z entry")
+        XCTAssertEqual(found.first?.sources.contains("FredSurfaceView.swift"), true)
+        XCTAssertEqual(found.first?.shadows, "Undo")
+    }
+
     // MARK: The checker itself
 
     private func fixtureMenu() -> NSMenu {

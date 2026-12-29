@@ -135,6 +135,8 @@ struct FakePort {
     withdrawn_subscriptions: Mutex<Vec<String>>,
     withdrawn_terminals: Mutex<Vec<String>>,
     replies: Mutex<HashMap<String, Reply>>,
+    /// The keys that still wait in a queue, for `is_queued`.
+    queued: Mutex<Vec<String>>,
 }
 
 impl SessionPort for FakePort {
@@ -169,6 +171,10 @@ impl SessionPort for FakePort {
             Reply::Replaced => Ok(NoticeDelivery::Replaced),
             Reply::Down => Err(anyhow::anyhow!("no live session")),
         }
+    }
+
+    fn is_queued(&self, _tag: &str, key: &str) -> bool {
+        self.queued.lock().unwrap().iter().any(|k| k == key)
     }
 
     fn withdraw(&self, tag: &str) {

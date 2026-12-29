@@ -55,7 +55,7 @@ use tokio::sync::{mpsc, watch};
 use wiremock::matchers::any;
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
-use nostromo::data::authored_prs::auto_tell::{AutoTell, Outcome, Teller};
+use nostromo::data::authored_prs::auto_tell::{AutoTell, JobPhase, Outcome, Teller};
 use nostromo::data::authored_prs::merge::MergeDone;
 use nostromo::data::authored_prs::ownership::PrKey;
 use nostromo::data::authored_prs::snapshot::MergeVia;
@@ -162,6 +162,21 @@ pub struct FakePr {
     /// The tip commit of the BASE branch (`baseRef { target { oid } }`), sent
     /// only when the query asks for `baseRef`.
     pub base_tip: String,
+    /// Classic protection of the base branch: `(required check names, requires
+    /// an approving review)`. Sent only when the query asks for it.
+    pub protection: Option<(Vec<String>, bool)>,
+    /// Ruleset rule nodes of the base branch.
+    pub rules: Vec<Value>,
+    /// GitHub could not resolve `baseRef.rules` (`null` beside an error).
+    pub rules_error: bool,
+    /// `reviewDecision`, when a test sets it. Unset, it is `REVIEW_REQUIRED`
+    /// where protection or a ruleset asks for a review, else `null`.
+    pub review_decision: Option<Option<String>>,
+    /// The boolean fields of the classic protection rule that are on
+    /// (`requiresConversationResolution`, `lockBranch`, ...).
+    pub protection_flags: Vec<&'static str>,
+    /// The `PULL_REQUEST` ruleset rule requires resolved review threads.
+    pub rules_thread_resolution: bool,
 }
 
 impl FakePr {
@@ -206,6 +221,12 @@ impl FakePr {
             base_queue_error: false,
             detail_repo: None,
             base_tip: "0".repeat(40),
+            protection: None,
+            rules: Vec::new(),
+            rules_error: false,
+            review_decision: None,
+            protection_flags: Vec::new(),
+            rules_thread_resolution: false,
         }
     }
 
@@ -291,6 +312,56 @@ impl FakePr {
     pub fn head(mut self, head_ref: &str, sha: &str) -> Self {
         self.head_ref = head_ref.to_owned();
         self.head_sha = sha.to_owned();
+        self
+    }
+    /// The base branch's classic protection requires these checks.
+    pub fn requires(mut self, names: &[&str]) -> Self {
+        let p = self.protection.get_or_insert_default();
+        p.0 = names.iter().map(|n| (*n).to_owned()).collect();
+        self
+    }
+    /// The base branch's classic protection requires an approving review.
+    pub fn requires_review(mut self) -> Self {
+        self.protection.get_or_insert_default().1 = true;
+        self
+    }
+    /// A ruleset on the base branch requires these checks.
+    pub fn ruleset_requires(mut self, names: &[&str]) -> Self {
+        let checks: Vec<Value> = names.iter().map(|n| json!({ "context": n })).collect();
+        self.rules.push(json!({
+            "type": "REQUIRED_STATUS_CHECKS",
+            "parameters": {
+                "__typename": "RequiredStatusChecksParameters",
+                "requiredStatusChecks": checks
+            }
+        }));
+        self
+    }
+    /// A ruleset rule of type `kind` (`PULL_REQUEST`, `REQUIRED_SIGNATURES`, ...).
+    pub fn ruleset_rule(mut self, kind: &str) -> Self {
+        self.rules.push(json!({"type": kind, "parameters": null}));
+        self
+    }
+    /// The classic protection rule has `field` on (one of
+    /// `requiresConversationResolution`, `requiresCommitSignatures`,
+    /// `requiresDeployments`, `lockBranch`, `restrictsPushes`).
+    pub fn protection_has(mut self, field: &'static str) -> Self {
+        self.protection.get_or_insert_default();
+        self.protection_flags.push(field);
+        self
+    }
+    /// The `PULL_REQUEST` ruleset rule requires every review thread resolved.
+    pub fn ruleset_requires_resolved_threads(mut self) -> Self {
+        self.rules_thread_resolution = true;
+        self
+    }
+    /// What GitHub answers as `reviewDecision` (`None`: `null`).
+    pub fn review_decision(mut self, decision: Option<&str>) -> Self {
+        self.review_decision = Some(decision.map(str::to_owned));
+        self
+    }
+    pub fn rules_field_error(mut self) -> Self {
+        self.rules_error = true;
         self
     }
     pub fn passing(mut self, name: &str) -> Self {
@@ -622,6 +693,20 @@ fn pr_graphql(pr: &FakePr, query: &str) -> Value {
     if asks_cross_repo {
         out["isCrossRepository"] = json!(pr.cross_repo);
     }
+    if query.contains("reviewDecision") {
+        out["reviewDecision"] = match &pr.review_decision {
+            Some(set) => json!(set),
+            None => {
+                let classic = pr.protection.as_ref().is_some_and(|(_, review)| *review);
+                let ruleset = pr.rules.iter().any(|r| r["type"] == "PULL_REQUEST");
+                if classic || ruleset {
+                    json!("REVIEW_REQUIRED")
+                } else {
+                    Value::Null
+                }
+            }
+        };
+    }
     if query.contains("isInMergeQueue") {
         out["id"] = json!(pr.node_id);
         out["isInMergeQueue"] = json!(pr.in_queue.is_some());
@@ -646,6 +731,53 @@ fn pr_graphql(pr: &FakePr, query: &str) -> Value {
     }
     if regex::Regex::new(r"baseRef\s*\{").unwrap().is_match(query) {
         out["baseRef"] = json!({"target": {"oid": pr.base_tip}});
+        if query.contains("refUpdateRule") {
+            out["baseRef"]["refUpdateRule"] = match &pr.protection {
+                Some((names, _)) => json!({"requiredStatusCheckContexts": names}),
+                None => Value::Null,
+            };
+        }
+        if query.contains("branchProtectionRule") {
+            out["baseRef"]["branchProtectionRule"] = match &pr.protection {
+                Some((names, review)) => json!({
+                    "requiresStatusChecks": !names.is_empty(),
+                    "requiredStatusCheckContexts": names,
+                    "requiresApprovingReviews": review
+                }),
+                None => Value::Null,
+            };
+            if pr.protection.is_some() {
+                for field in [
+                    "requiresConversationResolution",
+                    "requiresCommitSignatures",
+                    "requiresDeployments",
+                    "lockBranch",
+                    "restrictsPushes",
+                ] {
+                    if query.contains(field) {
+                        out["baseRef"]["branchProtectionRule"][field] =
+                            json!(pr.protection_flags.contains(&field));
+                    }
+                }
+            }
+        }
+        if query.contains("rules(") {
+            out["baseRef"]["rules"] = if pr.rules_error {
+                Value::Null
+            } else {
+                let mut nodes = pr.rules.clone();
+                if query.contains("PullRequestParameters") {
+                    for node in nodes.iter_mut().filter(|n| n["type"] == "PULL_REQUEST") {
+                        node["parameters"] = json!({"__typename": "PullRequestParameters"});
+                        if query.contains("requiredReviewThreadResolution") {
+                            node["parameters"]["requiredReviewThreadResolution"] =
+                                json!(pr.rules_thread_resolution);
+                        }
+                    }
+                }
+                json!({"totalCount": nodes.len(), "nodes": nodes})
+            };
+        }
     }
     if asks_merge_state {
         out["mergeable"] = json!(pr.mergeable);
@@ -907,6 +1039,12 @@ fn respond(state: &Arc<Mutex<State>>, req: &Request) -> ResponseTemplate {
                     field_errors.push(json!({
                         "type": "INTERNAL", "message": "Something went wrong",
                         "path": [format!("p{}", &c[1]), "pullRequest", "mergeQueue"]
+                    }));
+                }
+                if query.contains("rules(") && found.as_ref().is_some_and(|p| p.rules_error) {
+                    field_errors.push(json!({
+                        "type": "INTERNAL", "message": "Something went wrong",
+                        "path": [format!("p{}", &c[1]), "pullRequest", "baseRef", "rules"]
                     }));
                 }
                 let value = match found {
@@ -1246,6 +1384,8 @@ pub struct RigOpts {
     pub wall_jump: Option<WallJump>,
     /// How the engine looks for a token again when it started without one.
     pub token_resolver: Option<TokenResolver>,
+    /// `authored_prs_auto_tell`: the engine works out readiness.
+    pub ready_notice: bool,
     /// `authored_prs_exclude_orgs`.
     pub exclude_orgs: Vec<String>,
     /// The Merge verb's waits before reading again a PR whose mergeability
@@ -1265,6 +1405,7 @@ impl Default for RigOpts {
             token: true,
             wall_jump: None,
             token_resolver: None,
+            ready_notice: false,
             exclude_orgs: Vec::new(),
             mergeability_waits: Vec::new(),
             plane: false,
@@ -1490,6 +1631,7 @@ impl Rig {
         };
         let handle = AuthoredPrsSource::spawn(Deps {
             state_root: Some(state_root.clone()),
+            ready_notice: opts.ready_notice,
             exclude_orgs: nostromo::data::authored_prs::exclude::ExcludedOrgs::new(
                 &opts.exclude_orgs,
             ),
@@ -1962,10 +2104,19 @@ impl Rig {
             let prs = self.published[driver.seen].1.prs.clone();
             driver.seen += 1;
             driver.auto.on_snapshot(&prs, &driver.teller, now_ms);
+            driver.auto.on_ready(&prs, &driver.teller, now_ms);
+            driver.last = prs;
         }
+        // The daemon also looks again, with no new list, on every engine
+        // change and on its minute tick.
+        driver.auto.on_ready(&driver.last, &driver.teller, now_ms);
         for mark in driver.auto.settle(&driver.teller, now_ms) {
             self.actions
                 .record_told_key(&mark.repo, mark.number, &mark.tag, &mark.attention_key);
+        }
+        for mark in driver.auto.settle_ready(&driver.teller, now_ms) {
+            self.actions
+                .record_ready_told(&mark.repo, mark.number, &mark.tag, &mark.head);
         }
     }
 
@@ -1989,6 +2140,7 @@ pub struct AutoDriver {
     auto: AutoTell,
     teller: RecordingTeller,
     seen: usize,
+    last: Vec<nostromo::data::authored_prs::snapshot::AuthoredPr>,
 }
 
 impl AutoDriver {
@@ -1997,6 +2149,7 @@ impl AutoDriver {
             auto: AutoTell::new(),
             teller: RecordingTeller::default(),
             seen: 0,
+            last: Vec::new(),
         }
     }
 
@@ -2011,7 +2164,27 @@ impl AutoDriver {
         self.teller.prs.lock().unwrap().clone()
     }
 
-    /// Every notice handed over, whichever way.
+    /// `(job id, reason)` of each ready-to-merge notice handed over for a job.
+    pub fn ready_jobs(&self) -> Vec<(String, String)> {
+        self.teller.ready_jobs.lock().unwrap().clone()
+    }
+
+    /// `(focus tag, "repo#number" in lower case, reason)` of each ready-to-merge
+    /// notice handed over for a PR its focus opened itself.
+    pub fn ready_prs(&self) -> Vec<(String, String, String)> {
+        self.teller.ready_prs.lock().unwrap().clone()
+    }
+
+    /// Where the notice engine says `job_id` is (unknown until said).
+    pub fn job_is(&self, job_id: &str, phase: JobPhase) {
+        self.teller
+            .phases
+            .lock()
+            .unwrap()
+            .insert(job_id.to_owned(), phase);
+    }
+
+    /// Every attention notice handed over, whichever way.
     pub fn told_count(&self) -> usize {
         self.told_jobs().len() + self.told_prs().len()
     }
@@ -2027,9 +2200,38 @@ impl Default for AutoDriver {
 struct RecordingTeller {
     jobs: Mutex<Vec<(String, String)>>,
     prs: Mutex<Vec<(String, String, String)>>,
+    ready_jobs: Mutex<Vec<(String, String)>>,
+    ready_prs: Mutex<Vec<(String, String, String)>>,
+    phases: Mutex<HashMap<String, JobPhase>>,
 }
 
 impl Teller for RecordingTeller {
+    fn job_phase(&self, job_id: &str) -> JobPhase {
+        self.phases
+            .lock()
+            .unwrap()
+            .get(job_id)
+            .copied()
+            .unwrap_or(JobPhase::Unknown)
+    }
+    fn tell_ready(&self, job_id: &str, reason: &str) -> bool {
+        self.ready_jobs
+            .lock()
+            .unwrap()
+            .push((job_id.to_owned(), reason.to_owned()));
+        true
+    }
+    fn ready_outcome(&self, _job_id: &str, _since_ms: i64) -> Outcome {
+        Outcome::Told
+    }
+    fn tell_pr_ready(&self, tag: &str, repo: &str, number: u64, _url: &str, reason: &str) -> bool {
+        self.ready_prs.lock().unwrap().push((
+            tag.to_owned(),
+            format!("{}#{number}", repo.to_ascii_lowercase()),
+            reason.to_owned(),
+        ));
+        true
+    }
     fn tell(&self, job_id: &str, reason: &str) -> bool {
         self.jobs
             .lock()

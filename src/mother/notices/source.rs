@@ -18,7 +18,7 @@
 //! same records hold each job's notice record, which the delivery engine
 //! writes through its host (`state::Jobs`).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use jonesy_core::{About, Claim, Event, Signal, Source};
 
@@ -110,6 +110,8 @@ pub(super) struct MotherSource {
     fed: bool,
     /// The jobs in the newest feed (a job not in it has left the feed).
     in_feed: HashSet<String>,
+    /// When this source first saw each ended job as ended (a retry clears it).
+    ended: HashMap<String, i64>,
     /// The job records need writing.
     pub(super) dirty: bool,
     /// Something the app or the feed shows changed.
@@ -137,6 +139,7 @@ impl MotherSource {
             restart_check: existed,
             fed: false,
             in_feed: HashSet::new(),
+            ended: HashMap::new(),
             dirty: migrated,
             changed: false,
         }
@@ -159,6 +162,12 @@ impl MotherSource {
     /// Is `job_id` in the newest feed?
     pub(super) fn in_feed(&self, job_id: &str) -> bool {
         self.in_feed.contains(job_id)
+    }
+
+    /// When `job_id` was first seen ended; `None` when it was not, by this
+    /// source.
+    pub(super) fn ended_ms(&self, job_id: &str) -> Option<i64> {
+        self.ended.get(job_id).copied()
     }
 
     /// Do the job records need writing? Clears the flag.
@@ -186,6 +195,7 @@ impl MotherSource {
             .collect();
         for id in &gone {
             self.jobs.remove(id);
+            self.ended.remove(id);
             self.dirty = true;
         }
         gone.iter()
@@ -251,6 +261,13 @@ impl Source for MotherSource {
     fn ingest(&mut self, jobs: &[MotherJob], now: i64) -> Vec<Signal> {
         self.fed = true;
         self.in_feed = jobs.iter().map(|j| j.id.clone()).collect();
+        for job in jobs {
+            if matches!(job.state.as_str(), "succeeded" | "failed" | "cancelled") {
+                self.ended.entry(job.id.clone()).or_insert(now);
+            } else {
+                self.ended.remove(&job.id);
+            }
+        }
         if !self.bootstrapped {
             self.bootstrap(jobs, now);
             return self.claims();

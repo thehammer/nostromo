@@ -408,6 +408,18 @@ impl AuthoredPrActions {
         });
     }
 
+    /// The owner of the PR was told it is ready to merge at `head`: remember
+    /// it and publish. Reads nothing from GitHub.
+    pub fn record_ready_told(&self, repo: &str, number: u64, tag: &str, head: &str) {
+        self.store
+            .ready_told(&key_string(repo, number), tag, head, self.clock.now());
+        // Not `pr_changed`: that would cost a GitHub read.
+        self.board.pr_acked(PrKey {
+            repo: repo.to_ascii_lowercase(),
+            number,
+        });
+    }
+
     /// Acknowledge the open PR's comments and threads: what they hold of it in
     /// Needs you stops holding it until something new arrives. Reads nothing
     /// from GitHub, writes nothing there, tells no focus and leaves the told

@@ -160,6 +160,8 @@ enum ShortcutCatalog {
             entry("In the Fred Inbox or an open email", "a", [.control, .command], "Archive the message",
                   "FredSurfaceView.swift"),
             entry("On a revealed Archive action", esc, [], "Close it without archiving", "FredSurfaceView.swift"),
+            entry("While Fred's Undo message is showing", "z", cmd, "Move the archived email back to the Inbox",
+                  "FredSurfaceView.swift", shadows: "Undo"),
             entry("In the Settings window", "w", cmd, "Close the window", "SettingsWindowController.swift"),
             entry("In the Settings window", esc, [], "Close the window", "SettingsWindowController.swift"),
             entry("In the Approvals and Approval Rules windows", esc, [], "Close the window",

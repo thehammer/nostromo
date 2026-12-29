@@ -23,6 +23,7 @@ pub mod memory;
 pub mod merge;
 pub mod notice;
 pub mod ownership;
+pub mod readiness;
 mod safe_read;
 pub mod snapshot;
 pub mod usage;
@@ -269,6 +270,9 @@ pub struct Deps {
     /// Owners (`authored_prs_exclude_orgs`) whose PRs never enter the list.
     /// Empty changes nothing.
     pub exclude_orgs: exclude::ExcludedOrgs,
+    /// Work out whether each PR is ready to merge, to tell its owner
+    /// (`authored_prs_auto_tell`). Off: the queries are unchanged.
+    pub ready_notice: bool,
 }
 
 /// The GitHub client the engine currently holds (it can find a token after it
