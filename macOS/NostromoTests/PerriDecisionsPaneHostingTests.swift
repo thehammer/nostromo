@@ -102,7 +102,7 @@ final class PerriDecisionsPaneHostingTests: MouseQueueTestCase {
         addTeardownBlock { @MainActor in
             window.contentView = nil
             window.close()
-            _ = (transport, store)
+            _ = (transport, store)   // kept alive until the test ends
         }
         relayout(rig)
         DSS.pump()
@@ -152,14 +152,15 @@ final class PerriDecisionsPaneHostingTests: MouseQueueTestCase {
                         line: UInt = #line) -> Geometry {
         var last = geometry(rig)
         var calm = 0
+        let calmTurns = 8
         let deadline = Date().addingTimeInterval(timeout)
-        while calm < 8, Date() < deadline {
+        while calm < calmTurns, Date() < deadline {
             relayout(rig)
             spin(0.03)
             let now = geometry(rig)
             if now == last { calm += 1 } else { calm = 0; last = now }
         }
-        XCTAssertGreaterThanOrEqual(calm, 8, "the layout never settled", file: file, line: line)
+        XCTAssertGreaterThanOrEqual(calm, calmTurns, "the layout never settled", file: file, line: line)
         guard let last else {
             XCTFail("no pane in the hosted queue", file: file, line: line)
             return Geometry(paneTop: 0, paneBottom: 0, paneWidth: 0, contentBottom: 0, belowTop: -1)

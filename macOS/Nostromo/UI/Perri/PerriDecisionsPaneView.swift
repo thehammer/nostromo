@@ -172,7 +172,11 @@ struct PerriDecisionsPaneHost: NSViewRepresentable {
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: PerriDecisionsPaneView, context: Context) -> CGSize? {
-        let width = max(proposal.width ?? 480, 240)
+        // A probe with no width (or an infinite one) keeps the width the pane is measured at.
+        guard let offered = proposal.width, offered.isFinite else {
+            return CGSize(width: nsView.offeredWidth, height: max(height, 1))
+        }
+        let width = max(offered, 240)
         nsView.offeredWidth = width
         return CGSize(width: width, height: max(height, 1))
     }
