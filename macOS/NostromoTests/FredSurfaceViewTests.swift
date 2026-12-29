@@ -5462,7 +5462,8 @@ extension FredSurfaceViewTests {
     @discardableResult
     private func consentSurface(_ capability: FredArchiveCapability = .off, isConnected: Bool = true,
                                 mailbox: MailboxSnapshot? = nil, prompt: DeviceFlowPrompt? = nil,
-                                log: ConsentLog? = nil) -> FredSurfaceView {
+                                log: ConsentLog? = nil,
+                                archive: FredArchiveStore? = nil) -> FredSurfaceView {
         let clock = self.clock
         let actions = log.map { log in
             FredArchiveConsentActions(grant: { log.grants += 1 }, turnOff: { log.turnOffs += 1 })
@@ -5474,6 +5475,7 @@ extension FredSurfaceViewTests {
             pasteboard: pasteboard,
             timeZone: TimeZone(identifier: "America/Chicago")!,
             scheduler: fakeScheduler.scheduler,
+            archive: archive,
             archiveConsent: actions,
             archiveGate: PersonGate(voiceOverEnabled: { false }, allowsSynthetic: { false }))
         _ = NSApplication.shared
@@ -5924,5 +5926,246 @@ extension FredSurfaceViewTests {
         c = try grantAndSignIn(ConsentLog())
         consentUpdate(.adminApprovalRequired)
         try assertLegibleKeyAndResigned(c, "needs admin")
+    }
+}
+
+
+// MARK: - Inbox options menu
+//
+// The pull-down on the Inbox pane header that turns archive on and off. Item 0 is the button's own title,
+// item 1 the one archive item; an item is chosen the way AppKit sends it.
+
+@MainActor
+extension FredSurfaceViewTests {
+
+    private var offCapabilities: [FredArchiveCapability] { [.off, .signingIn, .failed, .adminApprovalRequired] }
+
+    private func inboxMenuButton(file: StaticString = #filePath, line: UInt = #line) throws -> NSPopUpButton {
+        try requireView("fred.inbox.menu", file: file, line: line)
+    }
+
+    private func archiveItem(file: StaticString = #filePath, line: UInt = #line) throws -> NSMenuItem {
+        let button = try inboxMenuButton(file: file, line: line)
+        XCTAssertEqual(button.numberOfItems, 2, "the title and one archive item", file: file, line: line)
+        return try XCTUnwrap(button.item(at: 1), file: file, line: line)
+    }
+
+    private func chooseArchiveItem(file: StaticString = #filePath, line: UInt = #line) throws {
+        let menu = try XCTUnwrap(try inboxMenuButton(file: file, line: line).menu, file: file, line: line)
+        menu.update()
+        menu.performActionForItem(at: 1)
+        consentPump()
+    }
+
+    func testTheInboxHasAPullDownOptionsButton() throws {
+        consentSurface(log: ConsentLog())
+        let button = try inboxMenuButton()
+
+        XCTAssertTrue(visible(button))
+        XCTAssertGreaterThan(button.frame.width, 0)
+        XCTAssertGreaterThan(button.frame.height, 0)
+        XCTAssertTrue(button.pullsDown)
+        XCTAssertEqual(button.accessibilityLabel(), "Inbox options")
+        XCTAssertEqual(button.item(at: 0)?.attributedTitle?.string, "\u{22EF}")
+    }
+
+    func testTheMenuOffersEnableArchiveUntilArchiveIsOnAndThenTurnOffArchive() throws {
+        consentSurface(log: ConsentLog())
+        for capability in offCapabilities + [.on] {
+            consentUpdate(capability)
+            let item = try archiveItem()
+            XCTAssertTrue(visible(try inboxMenuButton()), "\(capability)")
+            XCTAssertEqual(item.title,
+                           capability == .on ? FredArchiveWording.turnOffArchive : FredArchiveWording.enableArchive,
+                           "\(capability)")
+            try inboxMenuButton().menu?.update()
+            XCTAssertTrue(item.isEnabled, "\(capability)")
+        }
+    }
+
+    func testChoosingEnableArchiveOpensTheConsentSheetWithoutGrantingAnything() throws {
+        for capability in offCapabilities {
+            let log = ConsentLog()
+            consentSurface(capability, log: log)
+
+            try chooseArchiveItem()
+
+            let sheet = try XCTUnwrap(sut.archiveConsentController, "\(capability)")
+            XCTAssertTrue(sheet.window.sheetParent === window, "\(capability)")
+            XCTAssertEqual(log.grants, 0, "\(capability)")
+            XCTAssertEqual(log.turnOffs, 0, "\(capability)")
+        }
+    }
+
+    func testChoosingTurnOffArchiveTurnsItOffAtOnceWithNoSheetOrConfirmation() throws {
+        let log = ConsentLog()
+        consentSurface(.on, log: log)
+
+        try chooseArchiveItem()
+
+        XCTAssertEqual(log.turnOffs, 1)
+        XCTAssertEqual(log.grants, 0)
+        XCTAssertNil(sut.archiveConsentController)
+        XCTAssertNil(window?.attachedSheet)
+    }
+
+    func testTheTitleStaysTurnOffArchiveUntilTheDaemonReportsTheChange() throws {
+        consentSurface(.on, log: ConsentLog())
+
+        try chooseArchiveItem()
+        sut.refreshClock()
+        XCTAssertEqual(try archiveItem().title, FredArchiveWording.turnOffArchive)
+
+        consentUpdate(.off)
+        XCTAssertEqual(try archiveItem().title, FredArchiveWording.enableArchive)
+    }
+
+    func testThereIsNoOptionsButtonWhenTheDaemonCannotArchive() throws {
+        consentSurface(.on, log: ConsentLog())
+        consentUpdate(.unsupported)
+        XCTAssertFalse(visible(try inboxMenuButton()))
+
+        consentUpdate(.off)
+        XCTAssertTrue(visible(try inboxMenuButton()), "it comes back")
+    }
+
+    func testThereIsNoOptionsButtonWithoutConsentActions() throws {
+        for capability in offCapabilities + [.on, .unsupported] {
+            consentSurface(capability, log: nil)
+            XCTAssertFalse(visible(try inboxMenuButton()), "\(capability)")
+        }
+    }
+
+    func testWhileDisconnectedTheItemIsDisabledSaysWhyAndDoesNothing() throws {
+        for capability in offCapabilities + [.on] {
+            let log = ConsentLog()
+            consentSurface(capability, isConnected: false, log: log)
+            try inboxMenuButton().menu?.update()
+            let item = try archiveItem()
+
+            XCTAssertFalse(item.isEnabled, "\(capability)")
+            XCTAssertEqual(item.toolTip, "Not connected to nostromd", "\(capability)")
+            try chooseArchiveItem()
+            XCTAssertNil(sut.archiveConsentController, "\(capability)")
+            XCTAssertNil(window?.attachedSheet, "\(capability)")
+            XCTAssertEqual(log.turnOffs, 0, "\(capability)")
+            XCTAssertEqual(log.grants, 0, "\(capability)")
+
+            sut.model.isConnected = true
+            consentPump()
+            try inboxMenuButton().menu?.update()
+            XCTAssertTrue(try archiveItem().isEnabled, "\(capability), reconnected")
+        }
+    }
+
+    func testRerenderingUpdatesTheSameButtonAndItemSoAnOpenMenuStaysOpen() throws {
+        consentSurface(log: ConsentLog())
+        let button = try inboxMenuButton()
+        let menu = try XCTUnwrap(button.menu)
+        let item = try archiveItem()
+
+        func assertSame(_ step: String) throws {
+            XCTAssertTrue(try inboxMenuButton() === button, step)
+            XCTAssertTrue(button.menu === menu, step)
+            XCTAssertTrue(try archiveItem() === item, step)
+        }
+        for capability in [FredArchiveCapability.signingIn, .on, .failed, .unsupported, .adminApprovalRequired] {
+            consentUpdate(capability)
+            try assertSame("\(capability)")
+        }
+        sut.model.isConnected = false
+        consentPump()
+        try assertSame("disconnected")
+        sut.refreshClock()
+        try assertSame("30 s refresh")
+    }
+
+    func testTheHeaderTextNeverRunsUnderTheButtonAndGetsTheWidthBackWithoutIt() throws {
+        let many = try mailbox(unread: 1_234_567_890, items: [Mail(from: "Ann <a@x.com>", subject: "hello")])
+        consentSurface(mailbox: many, log: ConsentLog())
+
+        for width in [CGFloat(900), 320] {
+            window?.setContentSize(NSSize(width: width, height: 420))
+            consentUpdate(.off)
+            sut.layoutSubtreeIfNeeded()
+            let button = try inboxMenuButton()
+            let header: NSTextField = try requireView("fred.inbox.header")
+            let pane: NSView = try requireView("fred.inbox.pane")
+            let buttonFrame = frameInSurface(button)
+            let withButton = header.frame.width
+
+            XCTAssertTrue(visible(button), "width \(width)")
+            XCTAssertGreaterThan(buttonFrame.width, 0, "width \(width)")
+            XCTAssertTrue(frameInSurface(pane).insetBy(dx: -0.5, dy: -0.5).contains(buttonFrame), "width \(width)")
+            XCTAssertFalse(frameInSurface(header).intersects(buttonFrame), "width \(width)")
+
+            consentUpdate(.unsupported)
+            sut.layoutSubtreeIfNeeded()
+            XCTAssertGreaterThan(header.frame.width, withButton, "width \(width)")
+        }
+    }
+
+    func testTheButtonTitleIsLegibleOnTheDarkPaneInAnyAppearance() throws {
+        consentSurface(log: ConsentLog())
+        let title = try XCTUnwrap(try inboxMenuButton().item(at: 0)?.attributedTitle)
+        XCTAssertGreaterThan(title.length, 0)
+        guard title.length > 0 else { return }
+        let color = try XCTUnwrap(title.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor)
+
+        func resolved(_ name: NSAppearance.Name) -> NSColor? {
+            var out: NSColor?
+            NSAppearance(named: name)?.performAsCurrentDrawingAppearance { out = color.usingColorSpace(.sRGB) }
+            return out
+        }
+        XCTAssertEqual(resolved(.aqua), resolved(.darkAqua), "not a dynamic colour")
+        for background in [Theme.bg, Theme.bgBar] {
+            XCTAssertGreaterThanOrEqual(TerminalChromeModel.contrastRatio(color, background), 4.5)
+        }
+    }
+
+    func testTheMenuHasNoKeyEquivalentsAndNoArchiveCommand() throws {
+        consentSurface(log: ConsentLog())
+        for capability in offCapabilities + [.on] {
+            consentUpdate(capability)
+            let items = try XCTUnwrap(try inboxMenuButton().menu).items
+            for item in items {
+                XCTAssertEqual(item.keyEquivalent, "", "\(capability): \(item.title)")
+                XCTAssertNotEqual(item.title, "Archive", "\(capability)")
+            }
+        }
+    }
+
+    func testOnlyTheInboxPaneHasTheOptionsButton() throws {
+        consentSurface(.on, log: ConsentLog())
+        func buttons(in view: NSView) -> [NSPopUpButton] {
+            let own = (view as? NSPopUpButton).map { [$0] } ?? []
+            return own + view.subviews.flatMap { buttons(in: $0) }
+        }
+        let inboxPane: NSView = try requireView("fred.inbox.pane")
+
+        let found = buttons(in: sut).filter { $0.accessibilityIdentifier() == "fred.inbox.menu" }
+        XCTAssertEqual(found.count, 1)
+        XCTAssertTrue(found.first?.isDescendant(of: inboxPane) ?? false)
+        for id in ["fred.today.menu", "fred.calendar.menu", "fred.needs.menu"] {
+            XCTAssertNil(find(id, in: sut), id)
+        }
+    }
+
+    func testAfterPermissionIsWithdrawnTheNextArchiveAttemptOpensTheConsentSheet() throws {
+        let sent = ArchiveLog()
+        let consent = ConsentLog()
+        let store = recordingStore(sent)
+        consentSurface(.on, mailbox: try inbox(2), log: consent, archive: store)
+        sut.archivePermit = { _, _, _ in .human(sourcePid: nil, sourceState: nil) }
+
+        store.setAvailability(.needsConsent)
+        consentUpdate(.off)
+        sut.requestArchive(messageId: "m-0", origin: .menu, event: nil, control: sut)
+        consentPump()
+
+        let sheet = try XCTUnwrap(sut.archiveConsentController)
+        XCTAssertTrue(sheet.window.sheetParent === window)
+        XCTAssertEqual(sent.ids, [], "nothing is archived")
+        XCTAssertEqual(consent.grants, 0)
     }
 }
