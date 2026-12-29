@@ -2106,6 +2106,12 @@ final class FredUndoToastView: NSView {
 
 // MARK: - Inbox rows
 
+/// The Inbox swipe action's fills. Fixed sRGB, at least 4.5:1 against the white title AppKit draws.
+enum FredSwipeFill {
+    static let archive = NSColor(srgbRed: 0.11, green: 0.45, blue: 0.25, alpha: 1)
+    static let needsConsent = NSColor(srgbRed: 0.40, green: 0.40, blue: 0.40, alpha: 1)
+}
+
 private final class FredInboxRows: NSObject, NSTableViewDataSource, NSTableViewDelegate {
     static let rowHeight: CGFloat = 44
 
@@ -2120,18 +2126,14 @@ private final class FredInboxRows: NSObject, NSTableViewDataSource, NSTableViewD
     var availability: ((MailboxItem) -> FredArchiveAvailability)?
     var onSwipeArchive: ((String, NSTableView) -> Void)?
 
-    // Fixed sRGB, at least 4.5:1 against the white title AppKit draws.
-    private static let archiveFill = NSColor(srgbRed: 0.11, green: 0.45, blue: 0.25, alpha: 1)
-    private static let needsConsentFill = NSColor(srgbRed: 0.40, green: 0.40, blue: 0.40, alpha: 1)
-
     func tableView(_ tableView: NSTableView, rowActionsForRow row: Int,
                    edge: NSTableView.RowActionEdge) -> [NSTableViewRowAction] {
         guard edge == .trailing, items.indices.contains(row) else { return [] }
         let item = items[row]
         let fill: NSColor
         switch availability?(item) ?? .notOffered {
-        case .available: fill = Self.archiveFill
-        case .needsConsent: fill = Self.needsConsentFill
+        case .available: fill = FredSwipeFill.archive
+        case .needsConsent: fill = FredSwipeFill.needsConsent
         case .disconnected, .notOffered: return []
         }
         let messageId = item.id   // not the row: the list can change under a revealed action
