@@ -419,6 +419,8 @@ class AppStore: ObservableObject {
 
     /// `claude_login_state` frames (CL2), for `ClaudeLoginStore`. Not `@Published`, like approvals.
     let claudeLoginEvents = PassthroughSubject<ClaudeLoginStateFrame, Never>()
+    /// `fred_archive_result` frames. Not `@Published`: each is one answer, matched by `request_id`.
+    let fredArchiveResults = PassthroughSubject<FredArchiveResult, Never>()
     /// A daemon-announced focus that this client asked to have selected
     /// (`select_for_client`). Each window's `MainLayout` switches to it only if
     /// it is the key window.
@@ -2106,6 +2108,9 @@ class AppStore: ObservableObject {
 
         case .slackResult(let result):
             slackRequests.deliver(result)
+
+        case .fredArchiveResult(let result):
+            fredArchiveResults.send(result)
 
         case .slackConversation(let frame):
             // Handed to the view that asked (by `request_id`); the store keeps no message.
