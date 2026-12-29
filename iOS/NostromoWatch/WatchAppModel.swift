@@ -5,6 +5,9 @@
 // `WatchListModel`), whether the phone is reachable now (never a stale "connected"), what a mirrored
 // notification action asked for, and which host a tapped notification named.
 //
+// The complication: reloaded only when what it shows would change, and refreshed in the background about
+// every 15 minutes through the phone. With no reply nothing is written and nothing reloaded.
+//
 // Mirrored actions: once this app is installed, "Answer…" or "Deny" tapped on a phone notification shown
 // on the watch can be delivered HERE. The watch answers nothing: it shows "Open on iPhone" with the host
 // and sends nothing (`WatchNotificationResponder`).
@@ -13,10 +16,18 @@ import Foundation
 import Combine
 import LocalAuthentication
 import UserNotifications
+import WatchKit
+import WidgetKit
 import NostromoKit
 
 @MainActor
 final class WatchAppModel: NSObject, ObservableObject {
+
+    /// One per process: a background launch has no scene to own it.
+    static let shared = WatchAppModel()
+
+    static let refreshIdentifier = "needs-you-refresh"
+    private static let refreshInterval: TimeInterval = 15 * 60
 
     /// "Open on iPhone", for the host a mirrored action named.
     struct OpenOnPhone: Identifiable, Equatable {
@@ -35,7 +46,8 @@ final class WatchAppModel: NSObject, ObservableObject {
 
     /// Where the list keeps `summary.json` for the complication: the app group.
     private let sharedDirectory = FileManager.default.containerURL(
-        forSecurityApplicationGroupIdentifier: "group.com.hammer.nostromo.ios.watch")
+        forSecurityApplicationGroupIdentifier: WidgetSummary.watchAppGroup)
+    private let complication: ComplicationReloader
 
     private let relay: PhoneRelay
     private let store: any WatchCredentialStoring
@@ -50,6 +62,9 @@ final class WatchAppModel: NSObject, ObservableObject {
         })
         self.store = store
         self.pairing = WatchPairingModel(relay: relay, store: store)
+        self.complication = ComplicationReloader(directory: sharedDirectory) {
+            WidgetCenter.shared.reloadTimelines(ofKind: ComplicationState.widgetKind)
+        }
         super.init()
         relay.onReachability = { [weak self] reachable in
             self?.phoneReachable = reachable
@@ -75,6 +90,23 @@ final class WatchAppModel: NSObject, ObservableObject {
         transport?.refreshNow()
     }
 
+    /// Asks the system to wake the app again.
+    func scheduleBackgroundRefresh() {
+        WKApplication.shared().scheduleBackgroundRefresh(
+            withPreferredDate: Date().addingTimeInterval(Self.refreshInterval),
+            userInfo: Self.refreshIdentifier as NSString) { _ in }
+    }
+
+    /// One background wake: a snapshot through the phone. The list writes the summary when one arrives.
+    func backgroundRefresh() async {
+        scheduleBackgroundRefresh()
+        // A background launch gets here before WatchConnectivity has activated.
+        for _ in 0..<60 where !relay.isActivated {
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        await transport?.refreshToCompletion()
+    }
+
     private func pairingChanged(_ state: WatchPairingModel.State) {
         guard case .paired = state, let credential = store.load() else {
             removalWatch = nil
@@ -83,6 +115,7 @@ final class WatchAppModel: NSObject, ObservableObject {
             list = nil
             // Nothing of a watch that is not paired stays on its face, even from an earlier run.
             WatchListModel.removeFiles(in: sharedDirectory)
+            complication.update()
             return
         }
         guard transport == nil else { return }
@@ -90,7 +123,10 @@ final class WatchAppModel: NSObject, ObservableObject {
         removalWatch = transport.$status.sink { [weak self] status in
             if status == .removed { self?.pairing.removed() }
         }
-        list = WatchListModel(transport: transport, primaryName: credential.primaryName, directory: sharedDirectory)
+        list = WatchListModel(transport: transport, primaryName: credential.primaryName, directory: sharedDirectory,
+                              onSummaryWritten: { [complication] in
+                                  MainActor.assumeIsolated { complication.update() }
+                              })
         self.transport = transport
         if relay.isActivated { transport.start() }
     }

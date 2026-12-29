@@ -138,6 +138,13 @@ longer paired. `unknown` means there was no waiting list and nothing else to go 
 all clear. `NeedsYouRule.state` gives the state from the waiting list and the sessions; a held approval makes it `red`,
 and a missing waiting list turns `quiet` into `unknown`.
 
+**The complication** (`iOS/NostromoWatchWidgets`, all four accessory families and the Smart Stack) draws what Kit's
+`ComplicationState` makes of that file: a count beside a filled (red), outlined (amber) or dashed (quiet) circle, a
+clock once the data is 10 minutes old, and "–" with no file, when unknown, or after an hour. Its timeline already holds
+those two instants. The watch app reloads it only when what it shows would change (`ComplicationReloader`) and asks to
+be woken about every 15 minutes to fetch a snapshot through the iPhone; watchOS decides when that happens, and with the
+phone out of reach nothing is written. Tapping opens the app. It has no buttons or intents and no names.
+
 ## The HTTP surface
 
 HTTP/1.1, one request per connection, `Connection: close`. Responses are JSON with `Cache-Control: no-store`.

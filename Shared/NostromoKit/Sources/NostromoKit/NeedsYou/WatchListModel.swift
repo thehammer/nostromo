@@ -33,14 +33,17 @@ public final class WatchListModel: ObservableObject {
     private let transport: WatchRelayTransport
     private let primaryName: String
     private let directory: URL?
+    private let onSummaryWritten: () -> Void
     private var roster = HostRoster()
     private var bag = Set<AnyCancellable>()
 
     /// `directory` holds the summary and the roster (the app passes its app group; `nil` keeps neither).
-    public init(transport: WatchRelayTransport, primaryName: String, directory: URL?) {
+    public init(transport: WatchRelayTransport, primaryName: String, directory: URL?,
+                onSummaryWritten: @escaping () -> Void = {}) {
         self.transport = transport
         self.primaryName = primaryName
         self.directory = directory
+        self.onSummaryWritten = onSummaryWritten
         if let url = directory?.appendingPathComponent(Self.rosterFileName), let data = try? Data(contentsOf: url),
            let kept = try? JSONDecoder().decode(HostRoster.self, from: data) {
             roster = kept
@@ -87,6 +90,7 @@ public final class WatchListModel: ObservableObject {
         write(WidgetSummary(count: content.badge, state: content.state,
                             asOfMs: Int64((asOf.timeIntervalSince1970 * 1000).rounded())),
               to: WidgetSummary.fileName)
+        onSummaryWritten()
     }
 
     private func write(_ value: some Encodable, to name: String) {

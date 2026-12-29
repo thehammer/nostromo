@@ -129,6 +129,10 @@
 		CD200000000000000000000D /* PerformanceSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = CD200000000000000000000C /* PerformanceSettingsView.swift */; };
 		CD200000000000000000000F /* DiagControllerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = CD200000000000000000000E /* DiagControllerTests.swift */; };
 		CD2000000000000000000011 /* MetricKitMappingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = CD2000000000000000000010 /* MetricKitMappingTests.swift */; };
+		WW0000000000000000000001 /* NostromoWatchWidgets.swift in Sources */ = {isa = PBXBuildFile; fileRef = WW0000000000000000000011 /* NostromoWatchWidgets.swift */; };
+		WW0000000000000000000002 /* NeedsYouEntryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = WW0000000000000000000012 /* NeedsYouEntryView.swift */; };
+		WW0000000000000000000003 /* NostromoKit in Frameworks */ = {isa = PBXBuildFile; productRef = WW0000000000000000000020 /* NostromoKit */; };
+		WW0000000000000000000004 /* NostromoWatchWidgets.appex in Embed Watch Extensions */ = {isa = PBXBuildFile; fileRef = WW0000000000000000000015 /* NostromoWatchWidgets.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -153,6 +157,13 @@
 			remoteGlobalIDString = AA000001000000000000003A;
 			remoteInfo = Nostromo;
 		};
+		WW0000000000000000000030 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = AA000001000000000000004A /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = WW0000000000000000000040;
+			remoteInfo = NostromoWatchWidgets;
+		};
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXCopyFilesBuildPhase section */
@@ -176,6 +187,17 @@
 				BP1600000000000000000006 /* NostromoNotificationService.appex in Embed Foundation Extensions */,
 			);
 			name = "Embed Foundation Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		WW0000000000000000000031 /* Embed Watch Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				WW0000000000000000000004 /* NostromoWatchWidgets.appex in Embed Watch Extensions */,
+			);
+			name = "Embed Watch Extensions";
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXCopyFilesBuildPhase section */
@@ -310,6 +332,11 @@
 		CD200000000000000000000C /* PerformanceSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PerformanceSettingsView.swift; sourceTree = "<group>"; };
 		CD200000000000000000000E /* DiagControllerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DiagControllerTests.swift; sourceTree = "<group>"; };
 		CD2000000000000000000010 /* MetricKitMappingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MetricKitMappingTests.swift; sourceTree = "<group>"; };
+		WW0000000000000000000011 /* NostromoWatchWidgets.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NostromoWatchWidgets.swift; sourceTree = "<group>"; };
+		WW0000000000000000000012 /* NeedsYouEntryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NeedsYouEntryView.swift; sourceTree = "<group>"; };
+		WW0000000000000000000013 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		WW0000000000000000000014 /* NostromoWatchWidgets.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = NostromoWatchWidgets.entitlements; sourceTree = "<group>"; };
+		WW0000000000000000000015 /* NostromoWatchWidgets.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = NostromoWatchWidgets.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -352,6 +379,14 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		WW0000000000000000000032 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				WW0000000000000000000003 /* NostromoKit in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
@@ -389,6 +424,7 @@
 				BP1600000000000000000005 /* NostromoNotificationService.appex */,
 				TV0000000000000000000007 /* NostromoTV.app */,
 				WA0000000000000000000008 /* NostromoWatch.app */,
+				WW0000000000000000000015 /* NostromoWatchWidgets.appex */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -499,6 +535,7 @@
 				BP1600000000000000000007 /* NostromoNotificationService */,
 				TV000000000000000000000D /* NostromoTV */,
 				WA000000000000000000000C /* NostromoWatch */,
+				WW0000000000000000000033 /* NostromoWatchWidgets */,
 				BT1800000000000000000001 /* Version.xcconfig */,
 				AA000001000000000000002A /* Products */,
 			);
@@ -602,6 +639,17 @@
 			path = Diagnostics;
 			sourceTree = "<group>";
 		};
+		WW0000000000000000000033 /* NostromoWatchWidgets */ = {
+			isa = PBXGroup;
+			children = (
+				WW0000000000000000000011 /* NostromoWatchWidgets.swift */,
+				WW0000000000000000000012 /* NeedsYouEntryView.swift */,
+				WW0000000000000000000013 /* Info.plist */,
+				WW0000000000000000000014 /* NostromoWatchWidgets.entitlements */,
+			);
+			path = NostromoWatchWidgets;
+			sourceTree = "<group>";
+		};
 /* End PBXGroup section */
 
 /* Begin PBXNativeTarget section */
@@ -694,10 +742,12 @@
 				WA0000000000000000000011 /* Sources */,
 				WA0000000000000000000012 /* Frameworks */,
 				WA0000000000000000000013 /* Resources */,
+				WW0000000000000000000031 /* Embed Watch Extensions */,
 			);
 			buildRules = (
 			);
 			dependencies = (
+				WW0000000000000000000034 /* PBXTargetDependency */,
 			);
 			name = NostromoWatch;
 			packageProductDependencies = (
@@ -706,6 +756,25 @@
 			productName = NostromoWatch;
 			productReference = WA0000000000000000000008 /* NostromoWatch.app */;
 			productType = "com.apple.product-type.application";
+		};
+		WW0000000000000000000040 /* NostromoWatchWidgets */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = WW0000000000000000000041 /* Build configuration list for PBXNativeTarget "NostromoWatchWidgets" */;
+			buildPhases = (
+				WW0000000000000000000035 /* Sources */,
+				WW0000000000000000000032 /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = NostromoWatchWidgets;
+			packageProductDependencies = (
+				WW0000000000000000000020 /* NostromoKit */,
+			);
+			productName = NostromoWatchWidgets;
+			productReference = WW0000000000000000000015 /* NostromoWatchWidgets.appex */;
+			productType = "com.apple.product-type.app-extension";
 		};
 /* End PBXNativeTarget section */
 
@@ -727,6 +796,9 @@
 						CreatedOnToolsVersion = 16.0;
 					};
 					WA000000000000000000000D = {
+						CreatedOnToolsVersion = 16.0;
+					};
+					WW0000000000000000000040 = {
 						CreatedOnToolsVersion = 16.0;
 					};
 					AC000001000000000000000A = {
@@ -756,6 +828,7 @@
 				BP160000000000000000000C /* NostromoNotificationService */,
 				TV000000000000000000000E /* NostromoTV */,
 				WA000000000000000000000D /* NostromoWatch */,
+				WW0000000000000000000040 /* NostromoWatchWidgets */,
 			);
 		};
 /* End PBXProject section */
@@ -966,6 +1039,15 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		WW0000000000000000000035 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				WW0000000000000000000001 /* NostromoWatchWidgets.swift in Sources */,
+				WW0000000000000000000002 /* NeedsYouEntryView.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */
@@ -983,6 +1065,11 @@
 			isa = PBXTargetDependency;
 			target = WA000000000000000000000D /* NostromoWatch */;
 			targetProxy = WA0000000000000000000015 /* PBXContainerItemProxy */;
+		};
+		WW0000000000000000000034 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = WW0000000000000000000040 /* NostromoWatchWidgets */;
+			targetProxy = WW0000000000000000000030 /* PBXContainerItemProxy */;
 		};
 /* End PBXTargetDependency section */
 
@@ -1368,6 +1455,56 @@
 			};
 			name = Release;
 		};
+		WW0000000000000000000042 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = NostromoWatchWidgets/NostromoWatchWidgets.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = NostromoWatchWidgets/Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = Nostromo;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = "$(APP_BUNDLE_IDENTIFIER).watchkitapp.widgets";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = watchos;
+				SKIP_INSTALL = YES;
+				SUPPORTED_PLATFORMS = "watchos watchsimulator";
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 5.9;
+				TARGETED_DEVICE_FAMILY = 4;
+				WATCHOS_DEPLOYMENT_TARGET = 11.0;
+			};
+			name = Debug;
+		};
+		WW0000000000000000000043 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = NostromoWatchWidgets/NostromoWatchWidgets.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = NostromoWatchWidgets/Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = Nostromo;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = "$(APP_BUNDLE_IDENTIFIER).watchkitapp.widgets";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = watchos;
+				SKIP_INSTALL = YES;
+				SUPPORTED_PLATFORMS = "watchos watchsimulator";
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 5.9;
+				TARGETED_DEVICE_FAMILY = 4;
+				WATCHOS_DEPLOYMENT_TARGET = 11.0;
+			};
+			name = Release;
+		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -1425,6 +1562,15 @@
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;
 		};
+		WW0000000000000000000041 /* Build configuration list for PBXNativeTarget "NostromoWatchWidgets" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				WW0000000000000000000042 /* Debug */,
+				WW0000000000000000000043 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
 /* End XCConfigurationList section */
 
 /* Begin XCLocalSwiftPackageReference section */
@@ -1451,6 +1597,11 @@
 			productName = NostromoKit;
 		};
 		WA000000000000000000000B /* NostromoKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = AA00000100000000000000A9 /* XCLocalSwiftPackageReference "../Shared/NostromoKit" */;
+			productName = NostromoKit;
+		};
+		WW0000000000000000000020 /* NostromoKit */ = {
 			isa = XCSwiftPackageProductDependency;
 			package = AA00000100000000000000A9 /* XCLocalSwiftPackageReference "../Shared/NostromoKit" */;
 			productName = NostromoKit;

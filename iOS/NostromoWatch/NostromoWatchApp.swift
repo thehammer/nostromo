@@ -8,12 +8,15 @@ import NostromoKit
 
 @main
 struct NostromoWatchApp: App {
-    @StateObject private var model = WatchAppModel()
+    @StateObject private var model = WatchAppModel.shared
 
     var body: some Scene {
         WindowGroup {
             RootView(pairing: model.pairing)
                 .environmentObject(model)
+        }
+        .backgroundTask(.appRefresh(WatchAppModel.refreshIdentifier)) {
+            await WatchAppModel.shared.backgroundRefresh()
         }
     }
 }
@@ -34,6 +37,7 @@ private struct RootView: View {
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active { model.becameActive() }
+            if phase == .background { model.scheduleBackgroundRefresh() }
         }
         .sheet(item: $model.openOnPhone) { request in
             OpenOnPhoneView(host: request.host)
