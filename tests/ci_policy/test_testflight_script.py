@@ -17,6 +17,8 @@ import textwrap
 import unittest
 from pathlib import Path
 
+from pbxproj_fixtures import COMMITTED_PBXPROJ, PBXPROJ_PATH, WATCH_DEPENDENCY, WATCH_EMBED_PHASE, add_widgets_target
+
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts" / "testflight.sh"
 
@@ -49,7 +51,11 @@ SHIM_PRELUDE = textwrap.dedent(
 
 FAKE_BUILD_TOOL = SHIM_PRELUDE + textwrap.dedent(
     '''\
-    record()
+    project = opt("-project")
+    pbxproj = None
+    if project and os.path.isfile(os.path.join(project, "project.pbxproj")):
+        pbxproj = open(os.path.join(project, "project.pbxproj")).read()
+    record(pbxproj=pbxproj)
     if "-authenticationKeyPath" in argv or "-authenticationKeyID" in argv or "-authenticationKeyIssuerID" in argv:
         violation("xcodebuild must not carry the App Store Connect key")
     TV_APP = os.path.join("Products", "Applications", "NostromoTV.app")
@@ -72,6 +78,10 @@ FAKE_BUILD_TOOL = SHIM_PRELUDE + textwrap.dedent(
         with zipfile.ZipFile(os.path.join(opt("-exportPath"), "NostromoTV.ipa"), "w") as z:
             z.writestr("Payload/NostromoTV.app/Info.plist", "x")
     elif "archive" in argv:
+        if pbxproj is None:
+            violation("there is no project at -project " + str(project))
+        if os.environ.get("FAKE_ARCHIVE_FAIL"):
+            sys.exit(65)
         build = [a.split("=", 1)[1] for a in argv if a.startswith("CURRENT_PROJECT_VERSION=")][0]
         app = os.path.join(opt("-archivePath"), "Products", "Applications", "Nostromo.app")
         ext = os.path.join(app, "PlugIns", "NostromoNotificationService.appex")
@@ -86,6 +96,12 @@ FAKE_BUILD_TOOL = SHIM_PRELUDE + textwrap.dedent(
                 plistlib.dump(info, fh)
             if not (bundle == ext and os.environ.get("FAKE_NO_EXT_MANIFEST")):
                 open(os.path.join(bundle, "PrivacyInfo.xcprivacy"), "w").write("x")
+        embeds_watch = "WA0000000000000000000014 /* Embed Watch Content */," in pbxproj
+        if embeds_watch or os.environ.get("FAKE_ARCHIVE_WATCH"):
+            watch = os.path.join(app, "Watch", "NostromoWatch.app")
+            os.makedirs(watch)
+            if "name = NostromoWatchWidgets;" in pbxproj:
+                os.makedirs(os.path.join(watch, "PlugIns", "NostromoWatchWidgets.appex"))
     elif "-exportArchive" in argv:
         with open(opt("-exportOptionsPlist"), "rb") as fh:
             dest = plistlib.load(fh)["destination"]
@@ -96,6 +112,12 @@ FAKE_BUILD_TOOL = SHIM_PRELUDE + textwrap.dedent(
             z.writestr("Payload/Nostromo.app/Info.plist", "x")
             if not os.environ.get("FAKE_NO_APPEX"):
                 z.writestr("Payload/Nostromo.app/PlugIns/NostromoNotificationService.appex/Info.plist", "x")
+            archived = os.path.join(opt("-archivePath"), "Products", "Applications", "Nostromo.app", "Watch")
+            widgets = os.path.join(archived, "NostromoWatch.app", "PlugIns", "NostromoWatchWidgets.appex")
+            if (os.path.isdir(archived) or os.environ.get("FAKE_EXPORT_WATCH")) and not os.environ.get("FAKE_EXPORT_NO_WATCH"):
+                z.writestr("Payload/Nostromo.app/Watch/NostromoWatch.app/Info.plist", "x")
+                if os.path.isdir(widgets) and not os.environ.get("FAKE_EXPORT_NO_WIDGETS"):
+                    z.writestr("Payload/Nostromo.app/Watch/NostromoWatch.app/PlugIns/NostromoWatchWidgets.appex/Info.plist", "x")
     '''
 )
 
@@ -168,20 +190,30 @@ SIGNING = {
     "NOSTROMO_PROFILE_NSE": "Test NSE Profile",
 }
 
+WATCH_PROFILE = "Test Watch Profile"
+WIDGETS_PROFILE = "Test Widgets Profile"
+WATCH = {"NOSTROMO_PROFILE_WATCH": WATCH_PROFILE}
+BOTH_WATCH = {**WATCH, "NOSTROMO_PROFILE_WATCH_WIDGETS": WIDGETS_PROFILE}
+MISSING_WATCH = r"NOSTROMO_PROFILE_WATCH(?!_)"
+MISSING_WIDGETS = r"NOSTROMO_PROFILE_WATCH_WIDGETS"
+
 TV_PROFILE = "Test TV Profile"
 TV_APP_IDENTIFIER = "656WFH973S.com.hammer.nostromo.ios"
 
-# `--dry-run` for iOS, byte for byte, as it was before --platform existed.
+# The default `--dry-run` for iOS, byte for byte: the watch app is left out.
 IOS_DRY_RUN = (
     "dry run: nothing below is executed\n"
     "commit:       {head}\n"
     "build number: 3\n"
-    "1. xcodebuild archive -project {repo}/iOS/Nostromo.xcodeproj -scheme Nostromo -configuration Release"
+    "watch app:    not in this build (set NOSTROMO_PROFILE_WATCH to include it; see docs/testflight.md)\n"
+    "0. copy HEAD to {out}/without-watch and remove the watch app from that copy of the project\n"
+    "1. xcodebuild archive -project {out}/without-watch/iOS/Nostromo.xcodeproj -scheme Nostromo -configuration Release"
     " -destination generic/platform=iOS -archivePath {out}/Nostromo.xcarchive CURRENT_PROJECT_VERSION=3"
     " CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY={identity} DEVELOPMENT_TEAM=656WFH973S"
     " PROVISIONING_PROFILE_SPECIFIER=$(NOSTROMO_PROFILE_FOR_$(TARGET_NAME))"
     " NOSTROMO_PROFILE_FOR_Nostromo={app}"
-    " NOSTROMO_PROFILE_FOR_NostromoNotificationService={nse}\n"
+    " NOSTROMO_PROFILE_FOR_NostromoNotificationService={nse}"
+    " {identity_settings}\n"
     "2. verify the archive: clean commit, matching versions, privacy manifests, encryption declaration\n"
     "3. xcodebuild -exportArchive -archivePath {out}/Nostromo.xcarchive -exportPath {out}/export"
     " -exportOptionsPlist {out}/ExportOptions.export.plist (manual signing: the certificate and profiles"
@@ -216,9 +248,11 @@ class TestflightScriptTests(unittest.TestCase):
         git(self.tmp, "init", "--bare", "-b", "main", str(origin))
         git(self.tmp, "clone", str(origin), str(self.repo))
         git(self.repo, "checkout", "-b", "main")
+        (self.repo / PBXPROJ_PATH).parent.mkdir(parents=True)
+        (self.repo / PBXPROJ_PATH).write_text(COMMITTED_PBXPROJ.read_text())
         for n in range(3):
             (self.repo / "f.txt").write_text(str(n))
-            git(self.repo, "add", "f.txt")
+            git(self.repo, "add", "f.txt", PBXPROJ_PATH)
             git(self.repo, "commit", "-m", f"c{n}")
         git(self.repo, "push", "origin", "main")
         self.bin = self.tmp / "bin"
@@ -239,7 +273,8 @@ class TestflightScriptTests(unittest.TestCase):
         self.key.chmod(0o600)
         profiles = self.home / "Library" / "Developer" / "Xcode" / "UserData" / "Provisioning Profiles"
         profiles.mkdir(parents=True)
-        for i, name in enumerate((SIGNING["NOSTROMO_PROFILE_APP"], SIGNING["NOSTROMO_PROFILE_NSE"])):
+        for i, name in enumerate((SIGNING["NOSTROMO_PROFILE_APP"], SIGNING["NOSTROMO_PROFILE_NSE"],
+                                  WATCH_PROFILE, WIDGETS_PROFILE)):
             (profiles / f"p{i}.mobileprovision").write_text(name)
 
     def head(self):
@@ -864,7 +899,14 @@ class TestflightScriptTests(unittest.TestCase):
         return IOS_DRY_RUN.format(
             head=self.head(), repo=self.repo, out=self.out, identity=SIGNING["NOSTROMO_DIST_IDENTITY"],
             app=SIGNING["NOSTROMO_PROFILE_APP"], nse=SIGNING["NOSTROMO_PROFILE_NSE"],
+            identity_settings=" ".join(self.build_identity()),
             step5=IOS_DRY_RUN_UPLOAD if upload else "5. no upload (--no-upload)")
+
+    def build_identity(self):
+        env = {k: v for k, v in os.environ.items() if not k.startswith("NOSTROMO_BUILD_")}
+        env["SRCROOT"] = str(self.repo)
+        return subprocess.run(["/bin/bash", str(ROOT / "scripts" / "build-identity.sh"), "print"], env=env,
+                              check=True, capture_output=True, text=True).stdout.split()
 
     def test_the_default_dry_run_output_is_unchanged(self):
         for args, upload in ((("--dry-run",), True), (("--dry-run", "--no-upload"), False)):
@@ -1236,6 +1278,249 @@ class TestflightScriptTests(unittest.TestCase):
         r = self.run_script("--since-last")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("no upload recorded", r.stdout)
+
+    # ---- the watch app
+
+    def add_widgets(self):
+        f = self.repo / PBXPROJ_PATH
+        f.write_text(add_widgets_target(f.read_text()))
+        git(self.repo, "add", PBXPROJ_PATH)
+        git(self.repo, "commit", "-m", "widgets target")
+        git(self.repo, "push", "origin", "main")
+
+    def archive_record(self):
+        found = [r for r in self.records() if r["tool"] == "xcodebuild" and "archive" in r["argv"]]
+        self.assertEqual(len(found), 1, self.tool_calls())
+        return found[0]
+
+    def export_profiles(self):
+        with open(self.out / "ExportOptions.export.plist", "rb") as fh:
+            return plistlib.load(fh)["provisioningProfiles"]
+
+    def watch_lines(self, r):
+        return [l for l in r.stdout.splitlines() if l.startswith("watch app:")]
+
+    def assert_tree_clean(self):
+        self.assertEqual(git(self.repo, "status", "--porcelain", "--untracked-files=no"), "")
+
+    def assert_left_out(self, r):
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        rec = self.archive_record()
+        argv = rec["argv"]
+        self.assertEqual(argv[argv.index("-project") + 1], f"{self.out}/without-watch/iOS/Nostromo.xcodeproj")
+        for entry in (f"{WATCH_EMBED_PHASE} /* Embed Watch Content */,", f"{WATCH_DEPENDENCY} /* PBXTargetDependency */,"):
+            self.assertNotIn(entry, rec["pbxproj"])
+        self.assertEqual([a for a in argv if "NostromoWatch" in a or "Watch Profile" in a or "Widgets Profile" in a], [])
+        self.assertFalse(any("watchkitapp" in k for k in self.export_profiles()))
+
+    def assert_included(self, r, widgets=False):
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        argv = self.archive_record()["argv"]
+        self.assertEqual(argv[argv.index("-project") + 1], f"{self.repo}/iOS/Nostromo.xcodeproj")
+        self.assertEqual([a for a in argv if a.startswith("NOSTROMO_BUILD_") or "without-watch" in a], [])
+        self.assertIn("NOSTROMO_PROFILE_FOR_NostromoWatch=" + WATCH_PROFILE, argv)
+        expected = {
+            "com.hammer.nostromo.ios": SIGNING["NOSTROMO_PROFILE_APP"],
+            "com.hammer.nostromo.ios.NotificationService": SIGNING["NOSTROMO_PROFILE_NSE"],
+            "com.hammer.nostromo.ios.watchkitapp": WATCH_PROFILE,
+        }
+        widgets_setting = "NOSTROMO_PROFILE_FOR_NostromoWatchWidgets=" + WIDGETS_PROFILE
+        if widgets:
+            self.assertIn(widgets_setting, argv)
+            expected["com.hammer.nostromo.ios.watchkitapp.widgets"] = WIDGETS_PROFILE
+        else:
+            self.assertEqual([a for a in argv if "NostromoWatchWidgets" in a], [])
+        self.assertEqual(self.export_profiles(), expected)
+
+    def test_by_default_the_archive_is_made_from_a_copy_of_head_without_the_watch_app(self):
+        before = (self.repo / PBXPROJ_PATH).read_bytes()
+        r = self.run_script("--no-upload")
+        self.assert_left_out(r)
+        argv = self.archive_record()["argv"]
+        last_profile = max(i for i, a in enumerate(argv) if a.startswith("NOSTROMO_PROFILE_FOR_"))
+        self.assertEqual(argv[last_profile + 1:], self.build_identity())
+        self.assertFalse((self.out / "without-watch").exists(), "the copy is removed afterwards")
+        self.assertEqual((self.repo / PBXPROJ_PATH).read_bytes(), before)
+        self.assert_tree_clean()
+
+    def test_the_copy_is_removed_when_the_archive_fails(self):
+        r = self.run_script(env={"FAKE_ARCHIVE_FAIL": "1"})
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn(f"{self.out}/without-watch/iOS/Nostromo.xcodeproj", self.archive_record()["argv"])
+        self.assertFalse((self.out / "without-watch").exists())
+        self.assertEqual(self.exports(), [])
+        self.assert_tree_clean()
+
+    def test_a_release_without_the_watch_app_uploads_and_says_so_once(self):
+        r = self.run_script()
+        self.assert_left_out(r)
+        self.assertEqual(len(self.altool_uploads()), 1)
+        lines = self.watch_lines(r)
+        self.assertEqual(len(lines), 1, r.stdout)
+        self.assertIn("not in this build", lines[0])
+
+    def test_an_empty_watch_profile_variable_counts_as_unset(self):
+        self.assert_left_out(self.run_script("--no-upload", env={"NOSTROMO_PROFILE_WATCH": ""}))
+
+    def test_the_watch_profile_includes_the_watch_app(self):
+        r = self.run_script(env=WATCH)
+        self.assert_included(r)
+        self.assertEqual(len(self.altool_uploads()), 1)
+        lines = self.watch_lines(r)
+        self.assertEqual(len(lines), 1, r.stdout)
+        self.assertIn("included in this build", lines[0])
+        self.assertFalse((self.out / "without-watch").exists())
+
+    def test_a_widgets_profile_is_ignored_when_there_is_no_widgets_target(self):
+        self.assert_included(self.run_script("--no-upload", env=BOTH_WATCH))
+
+    def test_with_a_widgets_target_both_profiles_include_the_watch_app_and_widgets(self):
+        self.add_widgets()
+        self.assert_included(self.run_script("--no-upload", env=BOTH_WATCH), widgets=True)
+
+    def test_with_a_widgets_target_and_no_watch_profiles_the_watch_app_is_left_out(self):
+        self.add_widgets()
+        self.assert_left_out(self.run_script("--no-upload"))
+
+    def assert_refused_before_any_tool(self, env, missing):
+        for args in (("--dry-run",), ("--no-upload",), ()):
+            r = self.run_script(*args, env=env)
+            self.assertNotEqual(r.returncode, 0, (args, r.stdout))
+            self.assertRegex(r.stderr, missing, args)
+            self.assertEqual(self.tool_calls(), [], args)
+            self.assertFalse(self.out.exists(), args)
+
+    def test_a_widgets_profile_alone_is_refused_naming_the_watch_variable(self):
+        self.assert_refused_before_any_tool({"NOSTROMO_PROFILE_WATCH_WIDGETS": WIDGETS_PROFILE}, MISSING_WATCH)
+
+    def test_with_a_widgets_target_a_watch_profile_alone_is_refused(self):
+        self.add_widgets()
+        self.assert_refused_before_any_tool(WATCH, MISSING_WIDGETS)
+
+    def test_with_a_widgets_target_a_widgets_profile_alone_is_refused(self):
+        self.add_widgets()
+        self.assert_refused_before_any_tool({"NOSTROMO_PROFILE_WATCH_WIDGETS": WIDGETS_PROFILE}, MISSING_WATCH)
+
+    def dry_run_watch_line(self, r):
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = r.stdout.splitlines()
+        at = next(i for i, l in enumerate(out) if l.startswith("build number:"))
+        self.assertTrue(out[at + 1].startswith("watch app:"), r.stdout)
+        self.assertEqual(len(self.watch_lines(r)), 1, r.stdout)
+        self.assertEqual(self.tool_calls(), [])
+        self.assertFalse(self.out.exists())
+        return out[at + 1]
+
+    def test_a_dry_run_with_the_watch_app_included_archives_the_committed_project(self):
+        r = self.run_script("--dry-run", env=WATCH)
+        self.assertIn("included in this build", self.dry_run_watch_line(r))
+        self.assertIn(f"-project {self.repo}/iOS/Nostromo.xcodeproj ", r.stdout)
+        self.assertNotIn("without-watch", r.stdout)
+        self.assertNotRegex(r.stdout, r"(?m)^0\. ")
+        self.assertNotIn("NOSTROMO_BUILD_", r.stdout)
+        self.assertIn("NOSTROMO_PROFILE_FOR_NostromoWatch=" + WATCH_PROFILE, r.stdout)
+        step3 = next(l for l in r.stdout.splitlines() if l.startswith("3. "))
+        self.assertRegex(step3, MISSING_WATCH)
+        self.assertNotIn("NOSTROMO_PROFILE_WATCH_WIDGETS", step3)
+
+    def test_a_dry_run_with_widgets_included_names_both_watch_variables(self):
+        self.add_widgets()
+        r = self.run_script("--dry-run", env=BOTH_WATCH)
+        self.assertIn("included in this build", self.dry_run_watch_line(r))
+        step3 = next(l for l in r.stdout.splitlines() if l.startswith("3. "))
+        self.assertRegex(step3, MISSING_WATCH)
+        self.assertRegex(step3, MISSING_WIDGETS)
+
+    def test_a_dry_run_with_a_widgets_target_asks_for_both_variables(self):
+        self.add_widgets()
+        line = self.dry_run_watch_line(self.run_script("--dry-run"))
+        self.assertEqual(line, "watch app:    not in this build (set NOSTROMO_PROFILE_WATCH and "
+                               "NOSTROMO_PROFILE_WATCH_WIDGETS to include it; see docs/testflight.md)")
+
+    def assert_nothing_uploaded_for_the_watch(self, r):
+        self.assertNotEqual(r.returncode, 0, r.stdout)
+        self.assertRegex(r.stderr, r"(?i)watch")
+        self.assertEqual(self.uploads(), [])
+        self.assertFalse(self.record.exists())
+
+    def test_an_export_holding_the_watch_app_that_was_left_out_fails(self):
+        self.assert_nothing_uploaded_for_the_watch(self.run_script(env={"FAKE_EXPORT_WATCH": "1"}))
+
+    def test_an_archive_holding_the_watch_app_that_was_left_out_fails_before_the_export(self):
+        self.assert_nothing_uploaded_for_the_watch(self.run_script(env={"FAKE_ARCHIVE_WATCH": "1"}))
+        self.assertEqual(self.exports(), [])
+
+    def test_an_export_missing_the_included_watch_app_fails(self):
+        self.assert_nothing_uploaded_for_the_watch(self.run_script(env={**WATCH, "FAKE_EXPORT_NO_WATCH": "1"}))
+
+    def test_an_export_missing_the_included_widgets_fails(self):
+        self.add_widgets()
+        self.assert_nothing_uploaded_for_the_watch(self.run_script(env={**BOTH_WATCH, "FAKE_EXPORT_NO_WIDGETS": "1"}))
+
+    def test_a_project_without_the_expected_watch_entries_stops_before_xcodebuild(self):
+        f = self.repo / PBXPROJ_PATH
+        f.write_text(f.read_text().replace("NostromoWatch", "OtherApp"))
+        git(self.repo, "add", PBXPROJ_PATH)
+        git(self.repo, "commit", "-m", "no watch")
+        git(self.repo, "push", "origin", "main")
+        r = self.run_script()
+        self.assertNotEqual(r.returncode, 0, r.stdout)
+        self.assertIn("ios_without_watch:", r.stderr)
+        self.assertEqual([c for c in self.tool_calls() if c[0] == "xcodebuild"], [])
+        self.assertEqual(self.uploads(), [])
+        self.assertFalse((self.out / "without-watch").exists())
+
+    def assert_check_lines_only(self, r):
+        for l in self.lines(r):
+            self.assertRegex(l, r"^(OK|FAIL|NOTE) ")
+        self.assertLessEqual(len(self.lines(r, "NOTE ")), 1)
+
+    def assert_check_names_missing(self, env, missing):
+        r = self.check(env=env)
+        self.assertNotEqual(r.returncode, 0, r.stdout)
+        self.assertTrue(any(re.search(missing, l) for l in self.lines(r, "FAIL ")), (env, r.stdout))
+        self.assert_check_lines_only(r)
+
+    def test_check_fails_for_a_widgets_profile_alone(self):
+        self.assert_check_names_missing({"NOSTROMO_PROFILE_WATCH_WIDGETS": WIDGETS_PROFILE}, MISSING_WATCH)
+
+    def test_check_fails_for_either_watch_profile_alone_when_there_is_a_widgets_target(self):
+        self.add_widgets()
+        self.assert_check_names_missing(WATCH, MISSING_WIDGETS)
+        self.assert_check_names_missing({"NOSTROMO_PROFILE_WATCH_WIDGETS": WIDGETS_PROFILE}, MISSING_WATCH)
+
+    def test_check_lists_the_watch_profile_when_the_watch_app_is_included(self):
+        r = self.check(env=WATCH)
+        self.assert_check_clean(r)
+        self.assert_check_lines_only(r)
+        oks = self.lines(r, "OK ")
+        self.assertTrue(any(re.search(MISSING_WATCH + " is set", l) for l in oks), r.stdout)
+        self.assertTrue(any(re.search(MISSING_WATCH + ".*installed", l) for l in oks), r.stdout)
+
+    def test_check_lists_both_watch_profiles_when_there_is_a_widgets_target(self):
+        self.add_widgets()
+        r = self.check(env=BOTH_WATCH)
+        self.assert_check_clean(r)
+        for name in (MISSING_WATCH, MISSING_WIDGETS):
+            self.assertTrue(any(re.search(name + ".*installed", l) for l in self.lines(r, "OK ")), (name, r.stdout))
+
+    def test_check_fails_when_a_watch_profile_is_not_installed(self):
+        r = self.check(env={"NOSTROMO_PROFILE_WATCH": "Some Other Profile"})
+        self.assert_check_failed(r, "NOSTROMO_PROFILE_WATCH", "no installed")
+
+    def test_tvos_ignores_the_watch_variables(self):
+        self.add_widgets()
+        for args in (("--dry-run",), ("--check",)):
+            env = {"NOSTROMO_TESTFLIGHT_MIN_FREE_GB": "1"}
+            plain = self.run_tv(*args, env=env)
+            self.assertEqual(plain.returncode, 0, plain.stdout + plain.stderr)
+            self.assertNotIn("watch app:", plain.stdout)
+            for extra in (WATCH, {"NOSTROMO_PROFILE_WATCH_WIDGETS": WIDGETS_PROFILE}, BOTH_WATCH):
+                r = self.run_tv(*args, env={**env, **extra})
+                self.assertEqual((r.returncode, r.stdout, r.stderr), (0, plain.stdout, plain.stderr), (args, extra))
+        r = self.run_tv("--no-upload", env={"NOSTROMO_PROFILE_WATCH_WIDGETS": WIDGETS_PROFILE})
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("watch app:", r.stdout)
 
     # ---- the Makefile
 

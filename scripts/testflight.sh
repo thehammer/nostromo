@@ -18,13 +18,18 @@
 #
 # The archive is signed at archive time (the entitlements are embedded then; an unsigned archive loses them and the
 # export is rejected) and exported once with MANUAL signing: an Apple Distribution certificate in the
-# login keychain and two App Store provisioning profiles installed on this Mac. Nothing depends on Xcode being
+# login keychain and App Store provisioning profiles installed on this Mac. Nothing depends on Xcode being
 # signed in to an Apple account, and the API key is never used for signing (cloud signing needs an Admin key).
 # The signing setup comes from the environment (names only, no secrets):
 #   NOSTROMO_DIST_IDENTITY   the certificate's name, e.g. "Apple Distribution: Your Name (TEAMID)"
 #   NOSTROMO_PROFILE_APP     the App Store profile's name for the app (com.hammer.nostromo.ios)
 #   NOSTROMO_PROFILE_NSE     the App Store profile's name for the notification extension
 #   NOSTROMO_PROFILE_TV      --platform tvos only, instead of the two above: the tvOS App Store profile's name
+# The watch app is LEFT OUT of the iOS upload unless these are set: the script then archives a temporary copy of
+# HEAD (scripts/ios_without_watch.py) whose project does not build or embed it; the committed project is untouched.
+#   NOSTROMO_PROFILE_WATCH          the watch app's App Store profile (com.hammer.nostromo.ios.watchkitapp)
+#   NOSTROMO_PROFILE_WATCH_WIDGETS  its widgets' profile (...watchkitapp.widgets); needed, together with the one
+#                                   above, only when the project has a NostromoWatchWidgets target
 # Uploading
 # sends that .ipa with `xcrun altool --upload-app` (iTMSTransporter if this Xcode's altool cannot upload),
 # authenticating with an App Store Connect API key from the environment:
@@ -119,6 +124,14 @@ run_check() {
     fi
   else
     bad "key file not checked: ASC_KEY_ID and ASC_KEY_PATH are both needed"
+  fi
+
+  if [ "$platform" = ios ]; then
+    if [ -n "$watch_missing" ]; then
+      bad "$watch_missing is not set: set both watch profile variables, or neither to leave the watch app out (see $DOCS)"
+    else
+      ok "$watch_line"
+    fi
   fi
 
   for n in NOSTROMO_DIST_IDENTITY "${profile_vars[@]}"; do
@@ -237,6 +250,33 @@ else
   source_names="iOS/ or Shared/"
   check_flags=()
 fi
+# The watch app is in the iOS build only when every profile it needs is named; otherwise a copy without it is built.
+watch=0 widgets=0 watch_missing="" watch_line=""
+if [ "$platform" = ios ]; then
+  grep -q 'name = NostromoWatchWidgets;' "$REPO/iOS/Nostromo.xcodeproj/project.pbxproj" 2>/dev/null && widgets=1
+  watch_vars=NOSTROMO_PROFILE_WATCH
+  if [ "$widgets" = 1 ]; then
+    watch_vars="NOSTROMO_PROFILE_WATCH and NOSTROMO_PROFILE_WATCH_WIDGETS"
+  fi
+  if [ -n "${NOSTROMO_PROFILE_WATCH:-}" ]; then
+    if [ "$widgets" = 1 ] && [ -z "${NOSTROMO_PROFILE_WATCH_WIDGETS:-}" ]; then
+      watch_missing=NOSTROMO_PROFILE_WATCH_WIDGETS
+    else
+      watch=1
+    fi
+  elif [ -n "${NOSTROMO_PROFILE_WATCH_WIDGETS:-}" ]; then
+    watch_missing=NOSTROMO_PROFILE_WATCH
+  fi
+  if [ "$watch" = 1 ]; then
+    watch_line="watch app:    included in this build"
+    targets+=(NostromoWatch:NOSTROMO_PROFILE_WATCH)
+    if [ "$widgets" = 1 ]; then
+      targets+=(NostromoWatchWidgets:NOSTROMO_PROFILE_WATCH_WIDGETS)
+    fi
+  else
+    watch_line="watch app:    not in this build (set $watch_vars to include it; see $DOCS)"
+  fi
+fi
 profile_vars=("${targets[@]#*:}")
 OUT="${NOSTROMO_TESTFLIGHT_OUT:-$REPO/iOS/build/$out_name}"
 
@@ -248,6 +288,8 @@ if [ "$check" = 1 ]; then
   run_check
   exit $?
 fi
+
+[ -z "$watch_missing" ] || die "$watch_missing is not set: set both watch profile variables, or neither to leave the watch app out (see $DOCS)"
 
 # Tracked edits only, the same notion of dirty as NostromoBuildDirty (scripts/build-identity.sh).
 if [ -n "$(git -C "$REPO" status --porcelain --untracked-files=no 2>/dev/null)" ]; then
@@ -276,6 +318,11 @@ build="$(build_number)" || exit 1
 archive="$OUT/$scheme.xcarchive"
 export_dir="$OUT/export"
 project="$REPO/iOS/Nostromo.xcodeproj"
+staged=""
+if [ "$platform" = ios ] && [ "$watch" = 0 ]; then
+  staged="$OUT/without-watch"
+  project="$staged/iOS/Nostromo.xcodeproj"
+fi
 
 # Each target picks its own profile: the specifier expands NOSTROMO_PROFILE_FOR_<target name> (set just below).
 team_id="$(python3 -I -c 'import plistlib,sys; print(plistlib.load(open(sys.argv[1], "rb")).get("teamID", ""))' "$HERE/ExportOptions.plist" 2>/dev/null)"
@@ -292,6 +339,12 @@ archive_cmd=(xcodebuild archive -project "$project" -scheme "$scheme" -configura
 for target in "${targets[@]}"; do
   archive_cmd+=("NOSTROMO_PROFILE_FOR_${target%%:*}=$(signing_value "${target#*:}")")
 done
+# The copy has no .git of its own, so the build identity is read here, from the checkout it was made from.
+if [ -n "$staged" ]; then
+  while IFS= read -r setting; do
+    archive_cmd+=("$setting")
+  done < <(SRCROOT="$REPO" "$HERE/build-identity.sh" print)
+fi
 export_cmd=(xcodebuild -exportArchive -archivePath "$archive" -exportPath "$export_dir"
   -exportOptionsPlist "$OUT/ExportOptions.export.plist")
 
@@ -299,6 +352,8 @@ if [ "$dry" = 1 ]; then
   echo "dry run: nothing below is executed"
   echo "commit:       $head_sha"
   echo "build number: $build"
+  [ -z "$watch_line" ] || echo "$watch_line"
+  [ -z "$staged" ] || echo "0. copy HEAD to $staged and remove the watch app from that copy of the project"
   echo "1. ${archive_cmd[*]}"
   signing_names="NOSTROMO_DIST_IDENTITY$(printf ', %s' "${profile_vars[@]}")"
   if [ "$platform" = tvos ]; then
@@ -330,10 +385,17 @@ fi
 rm -rf "$OUT"
 mkdir -p "$OUT" || die "cannot create the output directory"
 
+if [ -n "$staged" ]; then
+  trap 'rm -rf "$staged"' EXIT
+  python3 -I "$HERE/ios_without_watch.py" stage "$REPO" "$staged" || die "cannot make the copy without the watch app; nothing was built"
+fi
+
 "${archive_cmd[@]}" || die "the archive failed"
+if [ -n "$staged" ]; then rm -rf "$staged"; fi
 
 # The TV target stamps no build commit: the clean-tree and HEAD guards above are what vouch for it.
 if [ "$platform" = tvos ]; then commit_check=(); else commit_check=(--commit "$head_sha"); fi
+if [ -n "$staged" ]; then commit_check+=(--no-watch); fi
 "${CHECK[@]}" archive "$archive" ${check_flags[@]+"${check_flags[@]}"} ${commit_check[@]+"${commit_check[@]}"} --build "$build" || die "the archive failed verification; nothing was exported"
 
 profile_names=()
@@ -355,6 +417,13 @@ if [ "$platform" = ios ]; then
   appex="$(find "$app/PlugIns" -maxdepth 1 -name '*.appex' 2>/dev/null | head -n 1)"
   [ -n "$appex" ] || die "the exported app holds no notification extension"
   codesign -d --entitlements :- "$appex" 2>/dev/null | "${CHECK[@]}" entitlement --no-push || die "the exported notification extension lacks the shared app group entitlement"
+  # The shape that was announced is the shape that ships.
+  if [ "$watch" = 0 ]; then
+    [ ! -e "$app/Watch" ] || die "the exported app holds a Watch directory, but the watch app was to be left out"
+  else
+    [ -d "$app/Watch/NostromoWatch.app" ] || die "the exported app holds no watch app"
+    [ "$widgets" = 0 ] || [ -d "$app/Watch/NostromoWatch.app/PlugIns/NostromoWatchWidgets.appex" ] || die "the exported watch app holds no widgets extension"
+  fi
 fi
 
 summary="$("${CHECK[@]}" summary "$archive" ${check_flags[@]+"${check_flags[@]}"})" || exit 1
@@ -382,5 +451,6 @@ else
 fi
 
 echo "$result"
+[ -z "$watch_line" ] || echo "$watch_line"
 echo "$summary" | sed -e 's/^version=/marketing version: /' -e 's/^build=/build number:      /' -e 's/^commit=/commit:            /'
 echo "TestFlight builds expire after 90 days: upload a fresh build before then."

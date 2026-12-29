@@ -1154,7 +1154,7 @@ jobs:
     name: ${{ github.event_name == 'workflow_dispatch' && 'iOS simulator build (dispatch)' || 'iOS simulator build' }}
     # Linux when the classifier skipped the Swift steps: see "Runner choice" above.
     runs-on: ${{ needs.changes.outputs.ios == 'true' && needs.rust-fmt.result != 'failure' && (needs.changes.outputs.sh_rest == 'true' && 'nostromo-macos-vm' || 'macos-26') || 'ubuntu-24.04' }}
-    timeout-minutes: 30
+    timeout-minutes: 40
     concurrency:
       group: ios-simulator-build-${{ github.event_name }}-${{ github.ref }}
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -1221,6 +1221,25 @@ jobs:
           python3 -I scripts/ios_archive_check.py archive "$RUNNER_TEMP/Nostromo.xcarchive"
           python3 -I scripts/ios_archive_check.py entitlements-file iOS/Nostromo/Nostromo.entitlements
 
+      # What `make testflight` uploads while the watch app has no signing profiles (docs/testflight.md): the
+      # same unsigned archive, from a copy of HEAD whose project leaves the watch app out. The step above
+      # still archives the committed project, watch app included.
+      - name: Archive without the watch app (unsigned), as TestFlight uploads it
+        if: needs.changes.outputs.ios == 'true' && needs.changes.outputs.archive == 'true'
+        run: |
+          set -o pipefail
+          python3 -I scripts/ios_without_watch.py stage . "$RUNNER_TEMP/without-watch"
+          identity=()
+          while IFS= read -r setting; do identity+=("$setting"); done < <(SRCROOT="$PWD" scripts/build-identity.sh print)
+          xcodebuild archive -project "$RUNNER_TEMP/without-watch/iOS/Nostromo.xcodeproj" -scheme Nostromo \
+            -configuration Release -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/Nostromo-without-watch.xcarchive" \
+            -derivedDataPath "$RUNNER_TEMP/ios-without-watch-derived" \
+            "${identity[@]}" \
+            CODE_SIGNING_ALLOWED=NO 2>&1 | tee "$RUNNER_TEMP/ios-archive-without-watch.log" | grep -E "error:|warning:|\*\* ARCHIVE"
+          python3 -I scripts/ios_archive_check.py archive "$RUNNER_TEMP/Nostromo-without-watch.xcarchive" \
+            --no-watch --commit "$(git rev-parse HEAD)"
+
       # L5 (docs/ios-verification.md): the hosted NostromoTests bundle, run inside the app on an
       # iOS Simulator. The same command a developer runs locally; the job keeps its name so the
       # required check does not change. Only backplane runtime behaviour belongs in it.
@@ -1236,6 +1255,7 @@ jobs:
           path: |
             ${{ runner.temp }}/ios-build.log
             ${{ runner.temp }}/ios-archive.log
+            ${{ runner.temp }}/ios-archive-without-watch.log
             iOS/build/ios-test-full.log
           if-no-files-found: warn
           retention-days: 14

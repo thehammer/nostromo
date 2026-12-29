@@ -1020,7 +1020,7 @@ real name, and skips the rest.
 | `pymac` | `Python tooling tests (macOS-only set)` | in the `pymac` list below (docs, Rust, the Swift app and test sources, fixtures, Python suites without a macOS-only test) |
 | `rsmac` | `Rust macOS (platform code)` | skippable under the `rsmac` rules below |
 | `bundle` | `Distributed app bundle` | skippable under the `bundle` and `archive` rules below |
-| `archive` | the step `Archive for TestFlight (unsigned) and check it` of `iOS simulator build` (the step needs `ios` too) | skippable under the `bundle` and `archive` rules below |
+| `archive` | the steps `Archive for TestFlight (unsigned) and check it` and `Archive without the watch app (unsigned), as TestFlight uploads it` of `iOS simulator build` (they need `ios` too) | skippable under the `bundle` and `archive` rules below |
 
 The base list, skippable for all three Swift groups: `docs/**`, `.claude/**`, `src/**`, `build.rs`,
 `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `tests/**/*.rs` outside `tests/fixtures/`, and the
@@ -1053,7 +1053,7 @@ run every Swift job** until someone adds the script to the list. `_SWIFT_JOB_SCR
 Swift jobs run or read, which must never be on the list: `scripts/ci_changes.py` (the gate itself),
 `scripts/mac_shards.py` (`make mac-test SHARD=n`, the shard report), `scripts/ci_mac_aggregate.py` (the
 `Swift tests (Mac app)` aggregate, which runs even when `mac` is `false`), `scripts/build-identity.sh` (the run-script
-phase of both Xcode projects), `scripts/ci_watchos_sdk.sh` (Kit and iOS), `scripts/ios_archive_check.py` (iOS), and, for the `changes` job,
+phase of both Xcode projects), `scripts/ci_watchos_sdk.sh` (Kit and iOS), `scripts/ios_archive_check.py` and `scripts/ios_without_watch.py` (iOS), and, for the `changes` job,
 `scripts/ci_mac_runner.py`, `scripts/selfhosted/trust.py`, `scripts/ci_push_base.py` and `scripts/ci_main_runs.py`.
 `code`, `pymac` and `rsmac` do not change: a script still runs the Python jobs, and the Rust macOS job where it
 already did.
@@ -1118,8 +1118,9 @@ on macOS), beyond `tests/run_orphan_sweep.rs`. Compile-only on macOS: `src/termi
 same ACK trick) and `tests/linux_startup.rs` (Linux-only).
 
 **The `bundle` and `archive` gates.** `Distributed app bundle` (52.6 minutes: a 34-minute link-time-optimised Rust
-release build of five binaries and a 10-minute Release app build) and the TestFlight archive step (6.2 of the iOS
-job's 18 minutes) check packaging. Most source changes cannot break packaging, so each has its own gate. Both run by
+release build of five binaries and a 10-minute Release app build) and the TestFlight archive steps (the committed
+project's is 6.2 of the iOS job's 18 minutes; a second one archives without the watch app, and the job's limit is 40
+minutes) check packaging. Most source changes cannot break packaging, so each has its own gate. Both run by
 default: a gate is `false` only when every changed path is on its explicit skippable list and is not a trigger.
 
 | Changed paths | `bundle` | `archive` |
@@ -1128,7 +1129,7 @@ default: a gate is `false` only when every changed path is on its explicit skipp
 | `build.rs`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `src/bin/**` | T | F |
 | `macOS/Nostromo.xcodeproj/**`, `macOS/Nostromo/Info.plist`, `macOS/LaunchAgents/**`, `macOS/signing/**`, `macOS/scripts/bundle-daemon.sh`, `macOS/scripts/verify-bundle.sh`, `Makefile` | T | F |
 | `iOS/Nostromo.xcodeproj/**`, `iOS/Version.xcconfig`, any `Info.plist`, `*.entitlements` or `PrivacyInfo.xcprivacy` under `iOS/` | F | T |
-| `Package.swift` or `PrivacyInfo.xcprivacy` under `Shared/`; `scripts/ios_archive_check.py`, `scripts/testflight.sh`, `scripts/ExportOptions.plist` | F | T |
+| `Package.swift` or `PrivacyInfo.xcprivacy` under `Shared/`; `scripts/ios_archive_check.py`, `scripts/ios_without_watch.py`, `scripts/testflight.sh`, `scripts/ExportOptions.plist` | F | T |
 | `scripts/build-identity.sh`; `.cargo/**`; `.github/**`; the scripts that decide what runs (`_GATE_WIRING_SCRIPTS`) | T | T |
 | `README.md`, an unknown path, an empty or malformed list | T | T |
 

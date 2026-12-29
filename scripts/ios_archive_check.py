@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
 """Checks behind scripts/testflight.sh and the CI archive step. Standard library only, no network.
 
-  ios_archive_check.py archive <X.xcarchive> [--tvos] [--commit <full sha>] [--build N] [--require-signed-identity]
+  ios_archive_check.py archive <X.xcarchive> [--tvos] [--no-watch] [--commit <full sha>] [--build N]
       The archive's app and extension agree on version, both carry PrivacyInfo.xcprivacy, both
       declare ITSAppUsesNonExemptEncryption = NO. With --commit the app's NostromoBuildCommit is
       that commit and NostromoBuildDirty is 0; with --build both targets carry that build number.
       With --tvos there is an app only (no extension) and no privacy manifest is asked for.
+      With --no-watch the app holds no Watch directory (the watch app was left out of this build).
   ios_archive_check.py entitlements-file <path>   the committed entitlements file exists and carries aps-environment
   ios_archive_check.py entitlement          read an entitlements plist on stdin: aps-environment must be production
   ios_archive_check.py key-file <path> <key id>   the file exists, only its owner can read it (never reads it)
       and it keeps the name Apple gave it, AuthKey_<key id>.p8 (altool finds the key by that name)
-  ios_archive_check.py export-options <in> <out> export <cert> <app profile> [<ext profile>]   copy ExportOptions.plist, destination and manual signing set
+  ios_archive_check.py export-options <in> <out> export <cert> <app profile> [<ext profile> [<watch profile> [<widgets profile>]]]
+      copy ExportOptions.plist, destination and manual signing set
   ios_archive_check.py profile-installed <name> [--tvos <ExportOptions.plist>]   an installed, unexpired provisioning
       profile has that name; with --tvos it is also a tvOS profile for the app's bundle id under that plist's team
   ios_archive_check.py summary <X.xcarchive> [--tvos]   print `key=value` lines: version, build, commit (not for tvOS)
@@ -36,6 +38,8 @@ import tempfile
 
 APP_ID = "com.hammer.nostromo.ios"
 NSE_ID = "com.hammer.nostromo.ios.NotificationService"
+WATCH_ID = "com.hammer.nostromo.ios.watchkitapp"
+WIDGETS_ID = "com.hammer.nostromo.ios.watchkitapp.widgets"
 PROFILE_DIRS = (
     "~/Library/Developer/Xcode/UserData/Provisioning Profiles",
     "~/Library/MobileDevice/Provisioning Profiles",
@@ -96,10 +100,12 @@ def _bundles(archive, tvos=False):
     return app, os.path.join(plugins, appexes[0]), []
 
 
-def check_archive(archive, commit=None, build=None, tvos=False):
+def check_archive(archive, commit=None, build=None, tvos=False, no_watch=False):
     app, ext, problems = _bundles(archive, tvos)
     if problems:
         return problems
+    if no_watch and os.path.lexists(os.path.join(app, "Watch")):
+        problems.append("the watch app was to be left out, but the app holds a Watch directory")
     infos = {}
     bundles = [("app", app)] if tvos else [("app", app), ("extension", ext)]
     for label, bundle in bundles:
@@ -253,10 +259,12 @@ def main(argv):
         opts = {"--commit": None, "--build": None}
         path = None
         it = iter(rest)
-        tvos = False
+        tvos = no_watch = False
         for a in it:
             if a == "--tvos":
                 tvos = True
+            elif a == "--no-watch":
+                no_watch = True
             elif a in opts:
                 opts[a] = next(it, None)
             else:
@@ -264,7 +272,7 @@ def main(argv):
         if not path:
             print("usage: archive <X.xcarchive> [--commit SHA] [--build N]", file=sys.stderr)
             return 2
-        problems = check_archive(path, opts["--commit"], opts["--build"], tvos)
+        problems = check_archive(path, opts["--commit"], opts["--build"], tvos, no_watch)
     elif cmd == "entitlement":
         problems = check_entitlement(sys.stdin.buffer.read(), push="--no-push" not in rest)
     elif cmd == "entitlements-file" and len(rest) == 1:
@@ -279,12 +287,12 @@ def main(argv):
         lines, problems = read_record(*rest)
         if lines:
             print("\n".join(lines))
-    elif cmd == "export-options" and len(rest) in (5, 6) and rest[2] == "export":
+    elif cmd == "export-options" and 5 <= len(rest) <= 8 and rest[2] == "export":
         opts = _plist(rest[0])
         opts["destination"] = rest[2]
         opts["signingStyle"] = "manual"
         opts["signingCertificate"] = rest[3]
-        opts["provisioningProfiles"] = dict(zip((APP_ID, NSE_ID), rest[4:]))
+        opts["provisioningProfiles"] = dict(zip((APP_ID, NSE_ID, WATCH_ID, WIDGETS_ID), rest[4:]))
         with open(rest[1], "wb") as fh:
             plistlib.dump(opts, fh)
     elif cmd == "profile-installed" and (len(rest) == 1 or len(rest) == 3 and rest[1] == "--tvos"):
