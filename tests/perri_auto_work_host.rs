@@ -832,7 +832,6 @@ async fn the_card_goes_to_paired_iphones_and_ipads_and_to_no_other_network_peer(
     card_in(&mut waiting.conn, PERSONAL, AutoStatus::Off).await;
     let wrist_after = watch::snapshot_frames(port, &wrist.token).await;
     let wall = watch::exchange(port, &watch::post("/v1/tv/wall", tv_token.as_deref(), "{}")).await;
-    assert_eq!(wall.status, 200, "{}", wall.text());
     raw.settle().await;
     tcp.sync().await;
 
@@ -869,6 +868,7 @@ async fn the_card_goes_to_paired_iphones_and_ipads_and_to_no_other_network_peer(
     }
     let digest = work.auto.state().scope_digest;
     assert!(!wall.text().contains(CARD) && !wall.text().contains(&digest));
+    assert_eq!(wall.status, 200, "{}", wall.text());
     // The frame's type, not the feature word of the same stem in a Welcome.
     let quoted = format!("\"{CARD}\"");
     let to_a_mac: Vec<&Value> = raw
