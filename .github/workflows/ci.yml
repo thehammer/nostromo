@@ -26,6 +26,19 @@ on:
 permissions:
   contents: read
 
+# Pushes to `main` run one at a time: they share one group, and GitHub keeps one running and one
+# pending run per group. A newer push replaces the PENDING push run (which concludes `cancelled`),
+# never the running one, so at most two `main` push runs exist and the newest commit is always
+# verified next. The replaced run's changes are not lost: a push is classified from the last green
+# run on `main`, not from the previous push (`Classify changed paths` below). `true` here would let
+# every merge kill the running run, and on a busy day no push run would ever finish.
+# Every other event gets a group of its own (`github.run_id`), so this block never touches a pull
+# request or a dispatch; those are handled by the per-job groups below. The per-job groups need no
+# change for pushes: only one push run is ever active, so they never contend.
+concurrency:
+  group: ${{ github.event_name == 'push' && format('ci-{0}-{1}', github.event_name, github.ref) || format('ci-{0}-{1}', github.event_name, github.run_id) }}
+  cancel-in-progress: false
+
 env:
   CARGO_TERM_COLOR: always
   # The runner's disk is the limit: `cargo build --all-targets` + clippy + test over ~90 test
@@ -35,21 +48,27 @@ env:
   CARGO_INCREMENTAL: "0"
 
 jobs:
-  # Decides which job groups below can be skipped, with six outputs:
+  # Decides which job groups below can be skipped, with eight outputs:
   #   mac:  the Mac app shards (and the `Swift tests (Mac app)` aggregate);
   #   kit:  `Swift tests (NostromoKit)`;
   #   ios:  `iOS simulator build`;
   #   code: the Rust jobs (fmt, clippy, tests) and `Python tooling tests (Linux)`;
   #   pymac: `Python tooling tests (macOS-only set)`, the only Python job on a macOS runner;
   #   rsmac: `Rust macOS (platform code)`, the only Rust job on a macOS runner (false unless a file
-  #          with a target_os/target_vendor cfg, a Cargo/toolchain file or the job's wiring changed).
-  # A group is skipped only on a pull request whose every changed path is
-  # provably irrelevant to it (see scripts/ci_changes.py: default-run, short
-  # allow-lists, per-group app-area rules). Push and dispatch events always run
-  # everything, so the post-merge run on `main` is the safety net for a wrong
-  # skip. The job always succeeds, so it never blocks a merge by itself; if the
-  # classification fails for any reason all six outputs are `true` and
-  # everything runs.
+  #          with a target_os/target_vendor cfg, a Cargo/toolchain file or the job's wiring changed);
+  #   bundle: `Distributed app bundle` (false unless a packaging, project or Cargo file changed);
+  #   archive: the TestFlight archive step of `iOS simulator build` (it needs `ios` as well).
+  # A group is skipped only when every changed path is provably irrelevant to it (see
+  # scripts/ci_changes.py: default-run, short allow-lists, per-group app-area rules). What counts as
+  # changed:
+  #   * pull request: what the PR changes;
+  #   * push to `main`: everything since the last green run on `main` (scripts/ci_push_base.py), so a
+  #     push run that was replaced or failed leaves no hole, and a red `main` keeps re-testing what
+  #     broke. A force push, no green run in reach, or any error runs everything;
+  #   * dispatches, including the scheduled full run: always everything, no classification.
+  # The scheduled full run (ci-scheduled-full.yml: every 4 hours when `main` moved, and nightly) is the
+  # safety net for a wrong skip. The job always succeeds, so it never blocks a merge by itself; if the
+  # classification fails for any reason all eight outputs are `true` and everything runs.
   changes:
     name: ${{ github.event_name == 'workflow_dispatch' && 'Detect changed paths (dispatch)' || 'Detect changed paths' }}
     # Pinned, not ubuntu-latest: a moving image broke the PTY tests on 2026-11-16; bump on purpose, after the tests tolerate it.
@@ -68,6 +87,8 @@ jobs:
       code: ${{ steps.classify.outputs.code }}
       pymac: ${{ steps.classify.outputs.pymac }}
       rsmac: ${{ steps.classify.outputs.rsmac }}
+      bundle: ${{ steps.classify.outputs.bundle }}
+      archive: ${{ steps.classify.outputs.archive }}
       # Self-hosted macOS pool (docs/self-hosted-runners.md): `true` sends that group's macOS jobs to
       # the `nostromo-macos-vm` label instead of `macos-26`. Anything else (unset included) is hosted.
       sh_pymac: ${{ steps.pool.outputs.sh_pymac }}
@@ -86,6 +107,12 @@ jobs:
         id: classify
         env:
           EVENT_NAME: ${{ github.event_name }}
+          # For scripts/ci_push_base.py (pushes only).
+          REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.sha }}
+          BEFORE: ${{ github.event.before }}
+          FORCED: ${{ github.event.forced }}
         run: |
           # pipefail: a `git diff` that dies after printing some paths must not hand the classifier
           # a partial list (it would say `false`); the failed pipeline leaves every output `true`.
@@ -96,17 +123,35 @@ jobs:
           code=true
           pymac=true
           rsmac=true
+          bundle=true
+          archive=true
+          # What to compare HEAD with; empty means "run everything".
+          base=""
           if [ "$EVENT_NAME" = pull_request ] && git rev-parse --verify --quiet 'HEAD^2' >/dev/null; then
+            base='HEAD^1'
+          elif [ "$EVENT_NAME" = push ]; then
+            # Only one exact `base=<sha>` line from a clean exit counts, and only if it is an ancestor.
+            base_out=$(python3 -I scripts/ci_push_base.py) || base_out=""
+            if [[ "$base_out" =~ ^base=[0-9a-f]{40}$ ]] && git merge-base --is-ancestor "${base_out#base=}" HEAD; then
+              base=${base_out#base=}
+              echo "Push classified over $base..HEAD: $(git rev-list --count "$base..HEAD") commit(s) since the last green run on main"
+            else
+              echo "Push not classified (no usable green run on main, see above): everything runs"
+            fi
+          fi
+          if [ -n "$base" ]; then
             # --no-renames lists both sides of a rename; -z keeps odd filenames unquoted.
             # Each output is taken only from an exact `<name>=false` line, so any other
             # result (an error, a missing line, unexpected text) leaves it `true`.
-            if out=$(git diff -z --no-renames --name-only 'HEAD^1' HEAD | python3 scripts/ci_changes.py); then
+            if out=$(git diff -z --no-renames --name-only "$base" HEAD | python3 scripts/ci_changes.py); then
               printf '%s\n' "$out" | grep -qx 'mac=false' && mac=false
               printf '%s\n' "$out" | grep -qx 'kit=false' && kit=false
               printf '%s\n' "$out" | grep -qx 'ios=false' && ios=false
               printf '%s\n' "$out" | grep -qx 'code=false' && code=false
               printf '%s\n' "$out" | grep -qx 'pymac=false' && pymac=false
               printf '%s\n' "$out" | grep -qx 'rsmac=false' && rsmac=false
+              printf '%s\n' "$out" | grep -qx 'bundle=false' && bundle=false
+              printf '%s\n' "$out" | grep -qx 'archive=false' && archive=false
             fi
           fi
           # shellcheck disable=SC2129 # one line per output keeps each name greppable
@@ -116,13 +161,17 @@ jobs:
           echo "code=$code" >> "$GITHUB_OUTPUT"
           echo "pymac=$pymac" >> "$GITHUB_OUTPUT"
           echo "rsmac=$rsmac" >> "$GITHUB_OUTPUT"
+          echo "bundle=$bundle" >> "$GITHUB_OUTPUT"
+          echo "archive=$archive" >> "$GITHUB_OUTPUT"
           echo "Mac shards needed: $mac"
           echo "NostromoKit tests needed: $kit"
           echo "iOS build needed: $ios"
           echo "Rust and Python jobs needed: $code"
           echo "Python macOS-only set needed: $pymac"
           echo "Rust macOS job needed: $rsmac"
-          git diff --no-renames --name-only 'HEAD^1' HEAD 2>/dev/null | head -50 || true
+          echo "Distributed app bundle needed: $bundle"
+          echo "iOS archive check needed: $archive"
+          git diff --no-renames --name-only "${base:-HEAD^1}" HEAD 2>/dev/null | head -50 || true
 
       # Routes this run's macOS jobs to the self-hosted pool or to hosted `macos-26`, once per run,
       # all or nothing (scripts/ci_mac_runner.py, rules in scripts/selfhosted/trust.py). Hosted unless
@@ -150,6 +199,7 @@ jobs:
           IOS: ${{ steps.classify.outputs.ios }}
           PYMAC: ${{ steps.classify.outputs.pymac }}
           RSMAC: ${{ steps.classify.outputs.rsmac }}
+          BUNDLE: ${{ steps.classify.outputs.bundle }}
         run: |
           # shellcheck disable=SC2129 # one line per output keeps each name greppable
           echo "sh_pymac=false" >> "$GITHUB_OUTPUT"
@@ -349,9 +399,14 @@ jobs:
   # cannot compile or run a `target_os = "macos"` branch. This job type-checks EVERY target for macOS
   # (clippy) and runs only the tests of the files that hold a platform cfg (scripts/ci_rust_macos.py,
   # which reads the same file list as the gate). The runner follows `rsmac`
-  # (scripts/ci_changes.py): a pull request that changes none of those files, Cargo/toolchain files or
+  # (scripts/ci_changes.py): a change that touches none of those files, Cargo/toolchain files or
   # this wiring runs the job on Linux with every step skipped (a `success`, no macOS runner), like
-  # `python-tooling-macos`. Pushes to `main` and dispatches always run it. It feeds `Build & Lint`.
+  # `python-tooling-macos`. That holds for pull requests and for pushes to `main` (everything since the
+  # last green run); dispatches, including the scheduled full run, always run it. It feeds `Build & Lint`.
+  # Clippy stays `--all-targets`, although it is a third of the job. Checking only the platform files'
+  # targets is not sound: an ordinary test can call an item that has one version per OS, and a change to
+  # the macOS version then breaks that test on macOS only, where no other job compiles it (docs/ci.md,
+  # "Measured and not shipped").
   # No cargo cache, for the same reason as the Linux jobs (docs/ci.md, "Where the time goes"); the
   # measured macOS times are recorded there.
   rust-macos:
@@ -460,9 +515,9 @@ jobs:
   # passing test, which is the exact bug class this suite exists to catch. Both parts run
   # scripts/ci_python_skips.py on their own log, and the allowlist of three skips stays strict.
   # tests/ci_policy/test_python_platforms.py fails when a test that names a macOS tool is not
-  # registered or explained. Pushes to `main` and dispatches set every output `true`, so the
-  # macOS-only set runs on every `main` push and the bulk runs on Linux; the macOS job does not
-  # re-run the bulk.
+  # registered or explained. A push to `main` runs the macOS-only set when something since the last
+  # green run can affect it; dispatches, including the scheduled full run, set every output `true` and
+  # always run it. The bulk runs on Linux; the macOS job does not re-run it.
   # ---------------------------------------------------------------------------
   python-tooling-linux:
     needs: changes
@@ -589,13 +644,19 @@ jobs:
   #     raw, unevaluated `name:` expression (measured: PR #370), so a required
   #     `Swift tests (Mac app)` would stay "Expected" and block the PR. With
   #     step-level gating the job still starts, reports success under its real
-  #     name in seconds and does none of the work. The gate skips only on a pull
-  #     request whose EVERY changed path is on the short allow-list in
-  #     scripts/ci_changes.py; anything unknown, an empty diff or a classifier
-  #     failure runs the jobs. Pushes to `main` and dispatches always run them.
+  #     name in seconds and does none of the work. The gate skips only when EVERY
+  #     changed path is on the short allow-list in scripts/ci_changes.py; anything
+  #     unknown, an empty diff or a classifier failure runs the jobs. That holds
+  #     for a pull request and for a push to `main`, which is compared with the
+  #     last green run on `main`. Dispatches, including the scheduled full run,
+  #     always run them.
   #   * Three Swift gates, one per job group (scripts/ci_changes.py): the shards and their
   #     aggregate use `mac`, NostromoKit uses `kit`, iOS uses `ios`. A Mac-only change runs
   #     the shards and leaves Kit and iOS on Linux; an iOS-only change runs only iOS.
+  #   * Two narrower gates for Release packaging work that a source change cannot break in a way the
+  #     other jobs miss often enough to pay for: `bundle` for `Distributed app bundle` (not `mac`: a view
+  #     change does not need a 34-minute Rust release build) and `archive`, together with `ios`, for the
+  #     one step `Archive for TestFlight (unsigned) and check it`. The scheduled full run always does both.
   #   * Runner choice: `runs-on` of the shard, NostromoKit and iOS jobs is
   #     `needs.changes.outputs.<own output> == 'true' && 'macos-26' || 'ubuntu-24.04'`
   #     (`needs` is available in a job's `runs-on`). When the gate skips every
@@ -626,15 +687,18 @@ jobs:
   #   * `macos-26` + an explicitly selected Xcode, same pins as
   #     macos-launch-smoke.yml, so a runner-image rollover shows up as a diff
   #     here rather than as an unexplained red.
-  #   * Concurrency is per job, event and ref, cancelling superseded *pull
-  #     request* runs only. Runs on `main` are never cancelled, so every merge
-  #     commit gets a verdict. The event name is in the group because GitHub
-  #     keeps at most one *pending* run per group and drops the older pending
-  #     one even with cancel-in-progress false: without it, a dispatch on
-  #     `main` would share a group with `main` pushes and could displace a
-  #     pending push run. A dispatch on a feature branch (`refs/heads/x`) never
-  #     shares a group with that branch's PR runs (`refs/pull/N/merge`). Two
-  #     dispatches on one branch queue; a third replaces the pending second.
+  #   * Concurrency, two levels. The workflow-level block at the top of this file
+  #     runs pushes to `main` one at a time and lets a newer push replace the
+  #     pending one, so not every merge commit gets its own verdict: the next push
+  #     run covers everything since the last green run. The per-job groups are per
+  #     job, event and ref and cancel superseded *pull request* runs only. The
+  #     event name is in the group because GitHub keeps at most one *pending* run
+  #     per group and drops the older pending one even with cancel-in-progress
+  #     false: without it, a dispatch on `main` (the scheduled full run) would
+  #     share a group with `main` pushes and could displace a push run's job. A
+  #     dispatch on a feature branch (`refs/heads/x`) never shares a group with
+  #     that branch's PR runs (`refs/pull/N/merge`). Two dispatches on one branch
+  #     queue; a third replaces the pending second.
   #   * `workflow_dispatch` (see `only` above): every job's `if:` maps the
   #     selector to jobs, and push / PR events always run every job. Each job's
   #     `name:` is unchanged for push and PR but gets a ` (dispatch)` suffix on
@@ -813,12 +877,19 @@ jobs:
   # plist under Contents/Library/LaunchAgents, every signature valid (ad hoc here; the release job signs with
   # the real identity). Its own job: a release build of the daemon plus a Release app build does not fit in
   # a test shard's time box. Not part of the `swift-tests-mac` aggregate.
+  # Gated on `bundle`, not `mac`: only a packaging, project, Cargo or wiring change runs it on a pull request
+  # or a push (scripts/ci_changes.py). A Release build that only a source change breaks is found by the
+  # scheduled full run, which starts at most 4 hours later. Not a required check.
   mac-bundle-check:
     needs: [changes, rust-fmt]
     if: ${{ !cancelled() && needs.changes.result == 'success' && (github.event_name != 'workflow_dispatch' || contains(fromJSON('["all","swift","mac"]'), inputs.only)) }}
     name: ${{ github.event_name == 'workflow_dispatch' && 'Distributed app bundle (dispatch)' || 'Distributed app bundle' }}
-    runs-on: ${{ needs.changes.outputs.mac == 'true' && needs.rust-fmt.result != 'failure' && (needs.changes.outputs.sh_rest == 'true' && 'nostromo-macos-vm' || 'macos-26') || 'ubuntu-24.04' }}
+    runs-on: ${{ needs.changes.outputs.bundle == 'true' && needs.rust-fmt.result != 'failure' && (needs.changes.outputs.sh_rest == 'true' && 'nostromo-macos-vm' || 'macos-26') || 'ubuntu-24.04' }}
     timeout-minutes: 60
+    concurrency:
+      group: mac-bundle-check-${{ github.event_name }}-${{ github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
     steps:
       - name: Stop when Rust format failed
         if: needs.rust-fmt.result == 'failure'
@@ -831,17 +902,17 @@ jobs:
           persist-credentials: false
 
       - name: Select Xcode
-        if: needs.changes.outputs.mac == 'true'
+        if: needs.changes.outputs.bundle == 'true'
         run: sudo xcode-select -s /Applications/Xcode_26.4.1.app
 
       - name: Install Rust toolchain
-        if: needs.changes.outputs.mac == 'true'
+        if: needs.changes.outputs.bundle == 'true'
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master 2026-11-15 (no release tags)
         with:
           toolchain: 1.100.0
 
       - name: Build the app with the daemon bundled and verify it
-        if: needs.changes.outputs.mac == 'true'
+        if: needs.changes.outputs.bundle == 'true'
         run: make mac-bundle-check
 
   # The `Swift tests (Mac app)` check, an aggregate of the shards (same pattern as
@@ -1013,9 +1084,11 @@ jobs:
       # TestFlight readiness (docs/testflight.md): a Release archive with no signing and no upload
       # (nothing here calls Apple). Asserts what the archive must carry for an upload to be accepted:
       # both privacy manifests, matching app and extension versions, the encryption declaration, and
-      # the committed entitlements file. Rides on this job because macOS runners are scarce.
+      # the committed entitlements file. Rides on this job because macOS runners are scarce. It is 6 of the
+      # job's 18 minutes, so it runs only when a packaging file changed too (`archive`), and on every
+      # dispatch, including the scheduled full run.
       - name: Archive for TestFlight (unsigned) and check it
-        if: needs.changes.outputs.ios == 'true'
+        if: needs.changes.outputs.ios == 'true' && needs.changes.outputs.archive == 'true'
         run: |
           set -o pipefail
           cd iOS

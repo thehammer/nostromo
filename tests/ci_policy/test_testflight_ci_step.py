@@ -27,6 +27,11 @@ class TestflightCiStepTests(unittest.TestCase):
         job = CI[CI.index("  ios-simulator-build:"):]
         self.assertIn(STEP, job)
 
+    def test_the_step_runs_only_when_the_ios_build_and_the_archive_check_are_both_needed(self):
+        conditions = re.findall(r"(?m)^        if:[ \t]*(.*?)[ \t]*$", step_body())
+        self.assertEqual(
+            conditions, ["needs.changes.outputs.ios == 'true' && needs.changes.outputs.archive == 'true'"])
+
     def test_no_workflow_signs_uploads_or_holds_an_app_store_connect_key(self):
         for wf in (ROOT / ".github" / "workflows").glob("*.yml"):
             text = wf.read_text()

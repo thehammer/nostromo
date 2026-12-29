@@ -1,0 +1,81 @@
+name: CI main alert
+
+# Keeps one GitHub issue open while the PR checks are red on `main`: one for push runs, one for the
+# scheduled full run. A real failure opens it or comments on it; the next green run of that kind closes
+# it. A superseded run, a person's cancel and a lost runner that is about to be re-run never open one (the
+# script in the step below decides; docs/ci.md, "main: push runs, the scheduled full run and the red-main
+# issue"). It can also be dispatched by hand with a run id, as a dry run by default, to try it on a past
+# run.
+#
+# Security: a `workflow_run` workflow runs from the default branch with a token that can write issues,
+# even when the `CI` run came from a pull request. So this workflow never checks out or runs code from
+# the pull request: it checks out three files of `main` (the script and the two it imports), by explicit
+# ref, without persisting credentials, passes only the run id (from the event or the dispatch input; the
+# script accepts digits only) and the two dispatch flags to the script, through `env:`, and the script
+# reads everything else from the API and refuses anything but a `main` run of this repository.
+# tests/ci_policy/test_ci_main_alert.py guards these properties: no other trigger, no checkout of any
+# other ref, no expression inside `run:`.
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Id of the `CI` run of `main` to look at
+        type: string
+        required: true
+      dry_run:
+        description: Print what would happen and write nothing
+        type: boolean
+        default: true
+      replay:
+        description: Also look at a run that a newer one has replaced (needs dry_run)
+        type: boolean
+        default: false
+
+# `issues: write` to open, comment on and close the issue; `actions` and `checks` to read the run, its
+# jobs and their annotations; `contents` for the checkout of main and to compare commits.
+permissions:
+  issues: write
+  actions: read
+  checks: read
+  contents: read
+
+# A group per run, so no later run's alert can replace a red run's pending one. Two attempts of one run
+# share it, and the newer attempt's state wins. Alerts of different runs may overlap; the script settles a
+# duplicate issue.
+concurrency:
+  group: ci-main-alert-${{ github.event.workflow_run.id || inputs.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  alert:
+    name: Update the red-main issue
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.head_branch == 'main' &&
+      (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_dispatch'))
+    # Pinned, not ubuntu-latest: a moving image broke the PTY tests on 2026-11-16; bump on purpose, after the tests tolerate it.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: main
+          persist-credentials: false
+          sparse-checkout: |
+            scripts/ci_main_alert.py
+            scripts/ci_main_runs.py
+            scripts/ci_rerun_lost_runners.py
+          sparse-checkout-cone-mode: false
+
+      - name: Open, comment on or close the red-main issue
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id || inputs.run_id }}
+          ALERT_DRY_RUN: ${{ inputs.dry_run }}
+          ALERT_REPLAY: ${{ inputs.replay }}
+        run: python3 -I scripts/ci_main_alert.py --repo "$GITHUB_REPOSITORY" --run-id "$RUN_ID"

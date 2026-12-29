@@ -39,9 +39,9 @@ import test_ci_dispatch as d
 
 CI_YML = Path(d.CI_YML_PATH)
 RUNNER_JOBS = (d.SHARD_JOB, "swift-tests-kit", "ios-simulator-build")
-ALL_OUTPUTS = ("swift", "mac", "kit", "ios", "code", "pymac", "rsmac")
+ALL_OUTPUTS = ("swift", "mac", "kit", "ios", "code", "pymac", "rsmac", "bundle", "archive")
 CLASSIFIER_OUTPUT = r"outputs\.(?:swift|mac|kit|ios)\b"
-ANY_CLASSIFIER_OUTPUT = r"outputs\.(?:swift|mac|kit|ios|code|pymac|rsmac)\b"
+ANY_CLASSIFIER_OUTPUT = r"outputs\.(?:swift|mac|kit|ios|code|pymac|rsmac|bundle|archive)\b"
 RUST_MACOS = d.RUST_MACOS
 PY_LINUX, PY_MACOS, PY_AGGREGATE, PY_PARTS = d.PY_LINUX, d.PY_MACOS, d.PY_AGGREGATE, d.PY_PARTS
 PY_NAME = {
@@ -427,6 +427,10 @@ def check_no_job_is_gated_on_the_wrong_output(text):
     for key in RUNNER_JOBS + (d.MAC_AGGREGATE,):
         own = d.OWN_OUTPUT[key]
         for other in ALL_OUTPUTS:
+            # The one second output: the iOS job's archive step also reads `archive` (test_ci_dispatch.py
+            # pins which step may carry it).
+            if (key, other) == ("ios-simulator-build", "archive"):
+                continue
             if other != own and re.search(r"outputs\.%s\b" % other, blocks.get(key, "")):
                 out.append("Swift job `%s` reads the `%s` output; it may read only `%s`" % (key, other, own))
     for key in d.CODE_JOBS:
@@ -616,6 +620,14 @@ class RustMacosBitesTests(unittest.TestCase):
     def test_another_job_reading_rsmac_fails(self):
         mutated = mutate_job(self.text, "build", lambda b: b.replace("    steps:", "    env:\n      X: ${{ needs.changes.outputs.rsmac }}\n    steps:", 1))
         self.assertTrue(check_no_job_is_gated_on_the_wrong_output(mutated))
+
+    def test_only_the_ios_job_may_read_archive_and_no_swift_job_may_read_bundle(self):
+        for job, output in (("swift-tests-kit", "archive"), ("swift-tests-mac", "archive"),
+                            ("swift-tests-mac-shard", "bundle"), ("ios-simulator-build", "bundle")):
+            with self.subTest(job=job, output=output):
+                mutated = mutate_job(self.text, job, lambda b: b.replace(
+                    "    steps:", "    env:\n      X: ${{ needs.changes.outputs.%s }}\n    steps:" % output, 1))
+                self.assertTrue(check_no_job_is_gated_on_the_wrong_output(mutated))
 
     def test_the_required_check_names_are_unchanged(self):
         self.assertEqual(set(REQUIRED), {

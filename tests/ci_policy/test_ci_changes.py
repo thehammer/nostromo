@@ -114,6 +114,18 @@ def rsmac_needed(paths, read=None):
     return _mod().rsmac_jobs_needed(list(paths), read)
 
 
+def bundle_needed(paths):
+    return _mod().bundle_jobs_needed(list(paths))
+
+
+def archive_needed(paths):
+    return _mod().archive_jobs_needed(list(paths))
+
+
+# The CLI's output names, in line order.
+CLI_OUTPUTS = ("mac", "kit", "ios", "code", "pymac", "rsmac", "bundle", "archive")
+
+
 def run_cli(stdin_bytes):
     return subprocess.run(
         [sys.executable, CI_CHANGES_PATH],
@@ -193,12 +205,14 @@ class DefaultRunTests(unittest.TestCase):
         # with or without that file.
         self.assertEqual(
             result.stdout.splitlines(),
-            [b"mac=false", b"kit=false", b"ios=true", b"code=true", b"pymac=false", b"rsmac=false"],
+            [b"mac=false", b"kit=false", b"ios=true", b"code=true", b"pymac=false", b"rsmac=false",
+             b"bundle=false", b"archive=true"],
         )
         without_python = run_cli(nul(*[p for p in parts if not p.endswith(".py")]))
         self.assertEqual(
             without_python.stdout.splitlines(),
-            [b"mac=false", b"kit=false", b"ios=true", b"code=true", b"pymac=false", b"rsmac=false"],
+            [b"mac=false", b"kit=false", b"ios=true", b"code=true", b"pymac=false", b"rsmac=false",
+             b"bundle=false", b"archive=true"],
         )
 
     def test_shared_kit_source_runs_swift(self):
@@ -918,6 +932,11 @@ class GroupGateTableTests(unittest.TestCase):
         (41, ["README.md", "Shared/NostromoKit/Sources/X.swift"], T, T, T, T),
         (41, ["macOS/icon/x.svg", "iOS/Nostromo/X.swift"], F, F, T, T),
         (41, [".gitignore", "scripts/ci_remote.py", "iOS/Nostromo/X.swift"], F, F, T, T),
+        # The `main` run scripts: two are run by the `changes` job (everything), two by their own workflows.
+        (38, ["scripts/ci_push_base.py"], T, T, T, T),
+        (38, ["scripts/ci_main_runs.py"], T, T, T, T),
+        (37, ["scripts/ci_scheduled_full.py"], F, F, F, T),
+        (37, ["scripts/ci_main_alert.py"], F, F, F, T),
     ]
 
     def test_every_row_gets_the_expected_verdicts(self):
@@ -934,8 +953,9 @@ class GroupGateTableTests(unittest.TestCase):
             with self.subTest(row=row):
                 out = run_cli(nul(*paths)).stdout.decode().splitlines()
                 want = ["%s=%s" % (n, "true" if v else "false")
-                        for n, v in zip(("mac", "kit", "ios", "code", "pymac", "rsmac"),
-                                        (mac, kit, ios, code, pymac_needed(paths), rsmac_needed(paths)))]
+                        for n, v in zip(CLI_OUTPUTS,
+                                        (mac, kit, ios, code, pymac_needed(paths), rsmac_needed(paths),
+                                         bundle_needed(paths), archive_needed(paths)))]
                 self.assertEqual(out, want)
 
 
@@ -1962,7 +1982,293 @@ class RustPlatformBitesTests(unittest.TestCase):
 # ---------------------------------------------------------------------------
 # CLI: stdin NUL-separated paths -> exactly five lines (`mac=`, `kit=`, `ios=`, `code=`, `pymac=`), exit 0.
 # ---------------------------------------------------------------------------
-ALL_TRUE = "mac=true\nkit=true\nios=true\ncode=true\npymac=true\nrsmac=true\n"
+# ---------------------------------------------------------------------------
+# The `bundle` and `archive` gates (docs/ci.md). Both are default-run.
+# ---------------------------------------------------------------------------
+
+_T, _F = True, False
+
+# Changed to run both gates: the wiring of the classifier itself and of the jobs.
+_GATE_WIRING = (
+    ".github/workflows/ci.yml",
+    ".github/workflows/ci-main-alert.yml",
+    "scripts/ci_changes.py",
+    "scripts/ci_mac_runner.py",
+    "scripts/selfhosted/trust.py",
+    "scripts/ci_push_base.py",
+    "scripts/ci_main_runs.py",
+)
+
+# (changed paths, bundle, archive)
+BUNDLE_ARCHIVE_ROWS = [
+    # the table of the plan
+    (["macOS/Nostromo/UI/X.swift"], _F, _F),
+    (["iOS/Nostromo/Views/Y.swift"], _F, _F),
+    (["iOS/Nostromo/Info.plist"], _F, _T),
+    (["src/lib.rs"], _F, _F),
+    (["src/bin/nostromd.rs"], _T, _F),
+    (["Cargo.lock"], _T, _F),
+    (["macOS/Nostromo.xcodeproj/project.pbxproj"], _T, _F),
+    (["macOS/scripts/verify-bundle.sh"], _T, _F),
+    (["Makefile"], _T, _F),
+    ([".github/workflows/ci.yml"], _T, _T),
+    (["docs/ci.md"], _F, _F),
+    (["README.md"], _T, _T),
+    ([], _T, _T),
+    (["scripts/testflight.sh"], _F, _T),
+] + [([path], _T, _T) for path in _GATE_WIRING] + [
+    # Rust build inputs: bundle only
+    ([path], _T, _F) for path in (
+        "build.rs", "Cargo.toml", "rust-toolchain.toml", "src/bin/nostromo-guard/main.rs",
+    )
+] + [
+    # not skipped by the iOS build, so the archive step (which needs `ios` too) stays on
+    ([".cargo/config.toml"], _T, _T),
+] + [
+    ([path], _F, _T) for path in (
+        "tests/fixtures/a.json", "scripts/mac_shards.py", "scripts/ci_mac_aggregate.py", "scripts/ci_watchos_sdk.sh",
+    )
+] + [
+    # packaging: bundle only
+    ([path], _T, _F) for path in (
+        "macOS/scripts/bundle-daemon.sh",
+        "macOS/LaunchAgents/dev.nostromo.nostromd.app.plist",
+        "macOS/Nostromo/Info.plist",
+        "macOS/signing/Nostromo.installed.entitlements",
+    )
+] + [
+    (["scripts/build-identity.sh"], _T, _T),
+] + [
+    # skipped by both
+    ([path], _F, _F) for path in (
+        ".claude/notes/n.md",
+        ".gitignore",
+        "src/ipc/protocol.rs",
+        "tests/foo.rs",
+        "tests/ci_policy/test_x.py",
+        "macOS/NostromoTests/XTests.swift",
+        "macOS/icon/nostromo-icon.svg",
+        "macOS/ci/mac-shards.json",
+        "macOS/scripts/launch-smoke-validate.sh",
+        "macOS/scripts/ps-time-seconds.awk",
+        "macOS/scripts/transcript-load-report.py",
+        "macOS/scripts/transcript-load-test.sh",
+        "macOS/scripts/testdata/x.txt",
+        "iOS/NostromoTests/XTests.swift",
+        "Shared/NostromoKit/Sources/NostromoKit/Wire.swift",
+        "scripts/ci_remote.py",
+        "scripts/qa/lib/x.sh",
+        "scripts/ci_scheduled_full.py",
+        "scripts/ci_main_alert.py",
+    )
+] + [
+    # packaging of the iOS archive: archive only
+    ([path], _F, _T) for path in (
+        "iOS/Nostromo.xcodeproj/project.pbxproj",
+        "iOS/Version.xcconfig",
+        "iOS/NostromoTV/Info.plist",
+        "iOS/Nostromo/Nostromo.entitlements",
+        "iOS/NostromoNotificationService/PrivacyInfo.xcprivacy",
+        "Shared/NostromoKit/Package.swift",
+        "Shared/A2UI/Package.swift",
+        "Shared/A2UI/Sources/PrivacyInfo.xcprivacy",
+        "scripts/ios_archive_check.py",
+        "scripts/ExportOptions.plist",
+    )
+] + [
+    # unknown paths and lookalikes run both
+    ([path], _T, _T) for path in (
+        "bin/x", "dist/x", "brand-new-dir/x", "scripts/brand_new_script.py", "README.md.bak",
+    )
+] + [
+    # an unknown file next to the bundle scripts runs the bundle: `macOS/` as a whole is not skippable
+    (["macOS/scripts/brand_new_tool.sh"], _T, _F),
+] + [
+    # not plain repo paths: nothing is reasoned about
+    ([path], _T, _T) for path in (
+        "docs/../macOS/x", "/docs/a.md", "./docs/a.md", "docs//a.md", "docs\\a.md", "",
+    )
+] + [
+    # one relevant path among skippable ones turns a gate on, in any position
+    (["docs/a.md", "Cargo.lock", "src/lib.rs"], _T, _F),
+    (["iOS/Nostromo/Info.plist", "docs/a.md"], _F, _T),
+    (["docs/a.md", "macOS/Nostromo/X.swift", "iOS/Nostromo/Y.swift"], _F, _F),
+    (["docs/a.md", "README.md"], _T, _T),
+]
+
+
+class BundleArchiveGateTableTests(unittest.TestCase):
+    def test_every_row_gets_the_expected_bundle_and_archive_verdicts(self):
+        for paths, bundle, archive in BUNDLE_ARCHIVE_ROWS:
+            with self.subTest(paths=paths):
+                self.assertEqual((bundle_needed(paths), archive_needed(paths)), (bundle, archive))
+
+    def test_the_cli_prints_the_verdicts_on_the_seventh_and_eighth_lines(self):
+        for paths, bundle, archive in BUNDLE_ARCHIVE_ROWS[:14]:
+            if not paths:
+                continue
+            with self.subTest(paths=paths):
+                lines = run_cli(nul(*paths)).stdout.decode().splitlines()
+                self.assertEqual(
+                    lines[6:], ["bundle=%s" % str(bundle).lower(), "archive=%s" % str(archive).lower()])
+
+    def test_both_default_to_true_for_an_unknown_a_malformed_or_no_path_at_all(self):
+        for paths in ([], ["brand-new-dir/x"], ["docs/a.md", "../x"]):
+            with self.subTest(paths=paths):
+                self.assertIs(bundle_needed(paths), True)
+                self.assertIs(archive_needed(paths), True)
+
+    def test_five_thousand_skippable_paths_skip_both_and_one_unknown_runs_both(self):
+        paths = ["docs/p%d.md" % i for i in range(5000)]
+        self.assertEqual((bundle_needed(paths), archive_needed(paths)), (False, False))
+        self.assertEqual((bundle_needed(paths + ["zzz"]), archive_needed(paths + ["zzz"])), (True, True))
+
+
+class MainRunScriptListTests(unittest.TestCase):
+    """The `changes` job runs two of the new scripts (a change to them runs everything); the other two
+    belong to their own workflows."""
+
+    def test_the_scripts_the_changes_job_runs_are_swift_job_scripts(self):
+        for path in ("scripts/ci_push_base.py", "scripts/ci_main_runs.py"):
+            with self.subTest(path=path):
+                self.assertIn(path, _mod()._SWIFT_JOB_SCRIPTS)
+
+    def test_the_scripts_of_the_other_workflows_are_listed_as_not_read_by_swift(self):
+        for path in ("scripts/ci_scheduled_full.py", "scripts/ci_main_alert.py"):
+            with self.subTest(path=path):
+                self.assertIn(path, _mod()._SCRIPTS_NOT_READ_BY_SWIFT)
+
+
+# ---------------------------------------------------------------------------
+# Drift guards for the two gates: what the bundle check and the archive step read
+# is derived from the files that read it, and every such file must turn its gate on.
+# ---------------------------------------------------------------------------
+_PATH_TOKEN_RE = re.compile(r"[A-Za-z0-9_.$(){}/+-]+")
+_SRCROOT_RE = re.compile(r"^\$[({]?SRCROOT[)}]?/")
+
+
+def repo_paths_in(text, base, tracked):
+    """The tracked files that the shell or recipe `text` names.
+
+    A token is resolved against `base` (the directory its commands run in) and the repo root;
+    `$SRCROOT/` means `base`; `<app>/Contents/...` names the file of that basename under macOS/ (the
+    build copies it in); a `.xcodeproj` directory means its project file. Other variables are ignored.
+    """
+    found = set()
+    text = "\n".join(l for l in text.splitlines() if not l.lstrip().startswith("#"))
+    for token in _PATH_TOKEN_RE.findall(text):
+        bases = (base, "")
+        if _SRCROOT_RE.match(token):
+            token, bases = _SRCROOT_RE.sub("", token), (base,)
+        if "$" in token:
+            if "/Contents/" in token:
+                name = posixpath.basename(token)
+                found.update(f for f in tracked if f.startswith("macOS/") and posixpath.basename(f) == name)
+            continue
+        token = token.strip("()")
+        for root in bases:
+            candidate = posixpath.normpath(posixpath.join(root, token))
+            if candidate in tracked:
+                found.add(candidate)
+            elif candidate.endswith(".xcodeproj") and candidate + "/project.pbxproj" in tracked:
+                found.add(candidate + "/project.pbxproj")
+    return found
+
+
+def makefile_recipe(makefile, target):
+    m = re.search(r"(?m)^%s:.*\n((?:\t.*\n)+)" % re.escape(target), makefile)
+    assert m, "no recipe for %s" % target
+    return m.group(1)
+
+
+def run_script_phases(pbxproj):
+    """The shell text and input paths of every run-script build phase."""
+    out = []
+    for block in re.findall(r"isa = PBXShellScriptBuildPhase;(.*?)\n\t\t\};", pbxproj, re.S):
+        inputs = re.search(r"inputPaths = \((.*?)\);", block, re.S)
+        script = re.search(r'shellScript = "((?:[^"\\]|\\.)*)";', block)
+        if inputs:
+            out.append(inputs.group(1))
+        if script:
+            out.append(script.group(1).replace("\\n", "\n").replace('\\"', '"'))
+    return "\n".join(out)
+
+
+def _read_repo(rel):
+    with open(os.path.join(REPO_ROOT, rel), encoding="utf-8") as f:
+        return f.read()
+
+
+def bundle_inputs(tracked, recipe=None):
+    """Repo files the distributed-app bundle check reads, derived."""
+    recipe = makefile_recipe(_read_repo("Makefile"), "mac-bundle-check") if recipe is None else recipe
+    found = repo_paths_in(recipe, "macOS", tracked)
+    for script in ("macOS/scripts/bundle-daemon.sh", "macOS/scripts/verify-bundle.sh"):
+        found |= repo_paths_in(_read_repo(script), "macOS", tracked)
+    for project in ("macOS", "iOS"):
+        phases = run_script_phases(_read_repo(project + "/Nostromo.xcodeproj/project.pbxproj"))
+        assert phases.strip(), "no run-script phase found in the %s project" % project
+        found |= repo_paths_in(phases, project, tracked)
+    return found
+
+
+def archive_check_inputs(tracked, workflow):
+    """Repo files `scripts/ios_archive_check.py` is run from or pointed at in the workflow."""
+    lines = [l for l in workflow.splitlines() if "ios_archive_check.py" in l and not l.lstrip().startswith("#")]
+    return repo_paths_in("\n".join(lines), "", tracked)
+
+
+def unguarded(paths, needed):
+    return sorted(p for p in paths if not needed([p]))
+
+
+class BundleGateDriftTests(unittest.TestCase):
+    def test_every_file_the_bundle_check_reads_is_a_bundle_trigger(self):
+        found = bundle_inputs(set(tracked_files()))
+        self.assertEqual(unguarded(found, bundle_needed), [], "add them to the bundle triggers in ci_changes.py")
+
+    def test_the_derivation_finds_the_known_reads(self):
+        found = bundle_inputs(set(tracked_files()))
+        for path in (
+            "macOS/Nostromo.xcodeproj/project.pbxproj",
+            "macOS/scripts/bundle-daemon.sh",
+            "macOS/scripts/verify-bundle.sh",
+            "macOS/Nostromo/Info.plist",
+            "macOS/LaunchAgents/dev.nostromo.nostromd.app.plist",
+            "scripts/build-identity.sh",
+        ):
+            self.assertIn(path, found)
+
+    def test_bites_when_the_recipe_starts_reading_a_skippable_file(self):
+        tracked = set(tracked_files())
+        recipe = "\tcd macOS && scripts/launch-smoke-validate.sh\n"
+        found = bundle_inputs(tracked, recipe)
+        self.assertIn("macOS/scripts/launch-smoke-validate.sh", found)
+        self.assertEqual(unguarded(found, bundle_needed), ["macOS/scripts/launch-smoke-validate.sh"])
+
+    def test_bites_when_a_read_file_stops_being_a_trigger(self):
+        found = bundle_inputs(set(tracked_files()))
+        lost = "macOS/scripts/verify-bundle.sh"
+        self.assertEqual(unguarded(found, lambda paths: paths != [lost] and bundle_needed(paths)), [lost])
+
+
+class ArchiveGateDriftTests(unittest.TestCase):
+    def found(self, workflow=None):
+        workflow = _read_repo(".github/workflows/ci.yml") if workflow is None else workflow
+        return archive_check_inputs(set(tracked_files()), workflow)
+
+    def test_every_file_the_archive_check_is_pointed_at_is_an_archive_trigger(self):
+        found = self.found()
+        self.assertIn("scripts/ios_archive_check.py", found)
+        self.assertIn("iOS/Nostromo/Nostromo.entitlements", found)
+        self.assertEqual(unguarded(found, archive_needed), [], "add them to the archive triggers in ci_changes.py")
+
+    def test_bites_when_the_step_is_pointed_at_a_skippable_file(self):
+        found = self.found("  python3 -I scripts/ios_archive_check.py entitlements-file docs/ci.md\n")
+        self.assertEqual(unguarded(found, archive_needed), ["docs/ci.md"])
+
+
+ALL_TRUE = "".join("%s=true\n" % name for name in CLI_OUTPUTS)
 
 
 class InternalErrorFailSafeTests(unittest.TestCase):
@@ -2000,10 +2306,16 @@ class InternalErrorFailSafeTests(unittest.TestCase):
         # The swift gate already said `false` for a docs-only change: the error must still turn it back.
         self.assertEqual(self.run_main_with_failing("code_jobs_needed"), (0, ALL_TRUE))
 
-    def test_an_error_in_the_rsmac_gate_prints_all_six_true_not_a_half_answer(self):
+    def test_an_error_in_the_bundle_gate_prints_all_eight_true_not_a_half_answer(self):
+        self.assertEqual(self.run_main_with_failing("bundle_jobs_needed"), (0, ALL_TRUE))
+
+    def test_an_error_in_the_archive_gate_prints_all_eight_true_not_a_half_answer(self):
+        self.assertEqual(self.run_main_with_failing("archive_jobs_needed"), (0, ALL_TRUE))
+
+    def test_an_error_in_the_rsmac_gate_prints_all_eight_true_not_a_half_answer(self):
         self.assertEqual(self.run_main_with_failing("rsmac_jobs_needed"), (0, ALL_TRUE))
 
-    def test_an_error_in_the_pymac_gate_prints_all_six_true_not_a_half_answer(self):
+    def test_an_error_in_the_pymac_gate_prints_all_eight_true_not_a_half_answer(self):
         # Every other gate already said `false` for this docs-only change; the error must turn them all back.
         self.assertEqual(self.run_main_with_failing("pymac_jobs_needed"), (0, ALL_TRUE))
 
@@ -2018,7 +2330,10 @@ class CliTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
         lines = result.stdout.decode("ascii").splitlines()
         self.assertEqual(lines[:5], ["mac=%s" % mac, "kit=%s" % kit, "ios=%s" % ios, "code=%s" % code, "pymac=%s" % pymac])
-        self.assertEqual(len(lines), 6, lines)
+        self.assertEqual(len(lines), 8, lines)
+        # The `bundle` and `archive` verdicts are in BundleArchiveGateTableTests; here they must be present.
+        self.assertRegex(lines[6], r"^bundle=(true|false)$")
+        self.assertRegex(lines[7], r"^archive=(true|false)$")
         # The `rsmac` rows are in RsmacGateTableTests; here it must be present, and `true` where asked.
         self.assertRegex(lines[5], r"^rsmac=(true|false)$")
         if rsmac is not None:
@@ -2083,12 +2398,12 @@ class CliTests(unittest.TestCase):
         # Undecodable bytes in a docs path are just a docs path: nothing odd about it.
         self.assert_cli(b"docs/\xff\xfe.md\0", "false", "false")
 
-    def test_output_is_exactly_six_lines_in_a_fixed_order(self):
+    def test_output_is_exactly_eight_lines_in_a_fixed_order(self):
         for stdin_bytes in (nul("docs/a.md"), nul("src/lib.rs"), b"", nul("Makefile")):
             with self.subTest(stdin=stdin_bytes):
                 lines = run_cli(stdin_bytes).stdout.decode("ascii").splitlines()
-                self.assertEqual(len(lines), 6, lines)
-                for line, name in zip(lines, ("mac", "kit", "ios", "code", "pymac", "rsmac")):
+                self.assertEqual(len(lines), 8, lines)
+                for line, name in zip(lines, CLI_OUTPUTS):
                     self.assertRegex(line, r"^%s=(true|false)$" % name)
 
     def test_five_thousand_docs_paths_on_stdin(self):
@@ -4191,6 +4506,9 @@ KNOWN_SWIFT_JOB_SCRIPTS = frozenset(
         "scripts/build-identity.sh",
         "scripts/ci_watchos_sdk.sh",
         "scripts/ios_archive_check.py",
+        # run by the `changes` job on a push (the second through the first)
+        "scripts/ci_push_base.py",
+        "scripts/ci_main_runs.py",
     )
 )
 
@@ -4600,8 +4918,6 @@ class SwiftGateCarveOutTests(unittest.TestCase):
         (["macOS/icon/x.svg", "iOS/Nostromo/X.swift"], F, F, T, T, T, F),
         ([".gitignore", "scripts/ci_remote.py", "scripts/debug/space-watch.sh"], F, F, F, T, T, T),
     ]
-    NAMES = ("mac", "kit", "ios", "code", "pymac", "rsmac")
-
     def verdicts(self, paths):
         return (mac_needed(paths), kit_needed(paths), ios_needed(paths), code_needed(paths),
                 pymac_needed(paths), rsmac_needed(paths))
@@ -4615,7 +4931,8 @@ class SwiftGateCarveOutTests(unittest.TestCase):
         for paths, *want in self.ROWS:
             with self.subTest(paths=paths):
                 out = run_cli(nul(*paths)).stdout.decode().splitlines()
-                self.assertEqual(out, ["%s=%s" % (n, "true" if v else "false") for n, v in zip(self.NAMES, want)])
+                verdicts = list(want) + [bundle_needed(paths), archive_needed(paths)]
+                self.assertEqual(out, ["%s=%s" % (n, "true" if v else "false") for n, v in zip(CLI_OUTPUTS, verdicts)])
 
     def test_each_script_a_swift_job_runs_runs_every_swift_group_alone_and_in_a_crowd(self):
         for script in sorted(_mod()._SWIFT_JOB_SCRIPTS):

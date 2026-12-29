@@ -54,7 +54,7 @@ trust = _load("redd_selfhosted_trust", TRUST_PATH)
 cmr = _load("redd_ci_mac_runner", RUNNER_PATH)
 
 NOW = 1_800_000_000
-GATES_ALL = {"mac": True, "kit": True, "ios": True, "pymac": True, "rsmac": True}
+GATES_ALL = {"mac": True, "kit": True, "ios": True, "pymac": True, "rsmac": True, "bundle": True}
 GATES_NONE = {k: False for k in GATES_ALL}
 HB = "SELF_HOSTED_MACOS_HB_"
 
@@ -343,8 +343,10 @@ class PlannedJobsTests(unittest.TestCase):
         self.assertEqual(trust.planned_jobs({"mac"}, gates(mac=True)), 3)
 
     def test_the_rest_group_is_bundle_check_kit_ios_tvos_and_rust_macos(self):
-        # mac-bundle-check rides the `mac` gate, ios and tvos both ride `ios`.
-        self.assertEqual(trust.planned_jobs({"rest"}, gates(mac=True)), 1)
+        # mac-bundle-check rides the `bundle` gate, ios and tvos both ride `ios`.
+        self.assertEqual(trust.planned_jobs({"rest"}, gates(bundle=True)), 1)
+        # A Mac shard change alone no longer plans the bundle job.
+        self.assertEqual(trust.planned_jobs({"rest"}, gates(mac=True)), 0)
         self.assertEqual(trust.planned_jobs({"rest"}, gates(kit=True)), 1)
         self.assertEqual(trust.planned_jobs({"rest"}, gates(ios=True)), 2)
         self.assertEqual(trust.planned_jobs({"rest"}, gates(rsmac=True)), 1)
@@ -356,8 +358,8 @@ class PlannedJobsTests(unittest.TestCase):
                 self.assertEqual(trust.planned_jobs({group}, GATES_NONE), 0)
         self.assertEqual(trust.planned_jobs({"pymac", "mac", "rest"}, GATES_NONE), 0)
         # A gate of another group does not leak in.
-        self.assertEqual(trust.planned_jobs({"pymac"}, gates(mac=True, kit=True, ios=True, rsmac=True)), 0)
-        self.assertEqual(trust.planned_jobs({"mac"}, gates(pymac=True, kit=True, ios=True, rsmac=True)), 0)
+        self.assertEqual(trust.planned_jobs({"pymac"}, gates(mac=True, kit=True, ios=True, rsmac=True, bundle=True)), 0)
+        self.assertEqual(trust.planned_jobs({"mac"}, gates(pymac=True, kit=True, ios=True, rsmac=True, bundle=True)), 0)
         self.assertEqual(trust.planned_jobs({"rest"}, gates(pymac=True)), 0)
 
     def test_groups_add_up(self):
@@ -370,6 +372,7 @@ class PlannedJobsTests(unittest.TestCase):
     def test_a_missing_gate_counts_as_false(self):
         self.assertEqual(trust.planned_jobs({"pymac", "mac", "rest"}, {}), 0)
         self.assertEqual(trust.planned_jobs({"mac"}, {"mac": True}), 3)
+        self.assertEqual(trust.planned_jobs({"rest"}, {"mac": True, "kit": True}), 1)  # no `bundle` key
 
 
 class SaturationTests(unittest.TestCase):
@@ -684,6 +687,7 @@ def env(tier="all", event=None, vars_json=BIG_POOL, **over):
         "IOS": "true",
         "PYMAC": "true",
         "RSMAC": "true",
+        "BUNDLE": "true",
         "GH_TOKEN": "ghs_SECRETSECRETSECRET",
         "GITHUB_RUN_ID": "100",
         "GITHUB_API_URL": "https://api.example.test",
@@ -761,7 +765,7 @@ class MainOutputContractTests(unittest.TestCase):
         # Tier shards, one host with 2 slots (limit 4): the pymac and mac gates plan 1 + 3 = 4.
         fake = FakeGitHub(runs=[])
         base = env("shards", vars_json=pool("MACA"))
-        code, out, _ = call_main(dict(base, KIT="false", IOS="false", RSMAC="false"), fake)
+        code, out, _ = call_main(dict(base, KIT="false", IOS="false", RSMAC="false", BUNDLE="false"), fake)
         self.assertEqual(outputs(out), {"sh_pymac": "true", "sh_mac": "true", "sh_rest": "false"})
         code, out, _ = call_main(dict(base, MAC="false"), fake)  # plans 1 only
         self.assertEqual(outputs(out)["sh_pymac"], "true")
@@ -774,10 +778,38 @@ class MainOutputContractTests(unittest.TestCase):
             with self.subTest(value=value):
                 _, out, _ = call_main(
                     dict(env("pilot", vars_json=pool("MACA")), PYMAC=value, MAC="false", KIT="false", IOS="false",
-                         RSMAC="false"),
+                         RSMAC="false", BUNDLE="false"),
                     fake,
                 )
                 self.assertEqual(out, ALL_HOSTED)
+
+
+class BundleGateRoutingTests(unittest.TestCase):
+    """The bundle job is counted from `BUNDLE`, its own gate, not from `MAC`. The pool decision is
+    all-or-nothing, so the count shows at the saturation limit: tier all, one 2-slot host (limit 4)."""
+
+    def outputs_for(self, busy, **over):
+        e = env("all", vars_json=pool("MACA"), MAC="false", KIT="false", IOS="false", PYMAC="false",
+                RSMAC="false", BUNDLE="false")
+        e.update(over)
+        for key in [k for k, value in e.items() if value is None]:
+            del e[key]
+        fake = FakeGitHub(runs=[run(7)], jobs={7: [job("queued")] * busy})
+        code, out, _ = call_main(e, fake)
+        self.assertEqual(code, 0)
+        return out
+
+    def test_the_bundle_gate_alone_plans_exactly_one_job(self):
+        self.assertEqual(self.outputs_for(3, BUNDLE="true"), ALL_POOL)
+        self.assertEqual(self.outputs_for(4, BUNDLE="true"), ALL_HOSTED)
+
+    def test_the_mac_gate_plans_the_three_shards_and_no_bundle_job(self):
+        self.assertEqual(self.outputs_for(1, MAC="true"), ALL_POOL)
+        self.assertEqual(self.outputs_for(1, MAC="true", BUNDLE="true"), ALL_HOSTED)
+
+    def test_a_missing_bundle_input_counts_as_false_like_every_other_gate(self):
+        self.assertEqual(self.outputs_for(0, BUNDLE=None), ALL_HOSTED)
+        self.assertEqual(self.outputs_for(1, BUNDLE=None, MAC="true"), ALL_POOL)
 
 
 class MainRoutingTableTests(unittest.TestCase):
@@ -845,7 +877,8 @@ class MainRoutingTableTests(unittest.TestCase):
 
     def test_the_boundary_through_the_api(self):
         # Tier pilot, one gate, one 2-slot host: limit 4. Other runs hold 3 or 4 pool jobs.
-        e = dict(env("pilot", vars_json=pool("MACA")), MAC="false", KIT="false", IOS="false", RSMAC="false")
+        e = dict(env("pilot", vars_json=pool("MACA")), MAC="false", KIT="false", IOS="false", RSMAC="false",
+                 BUNDLE="false")
         for busy, want in ((3, ALL_HOSTED.replace("sh_pymac=false", "sh_pymac=true")), (4, ALL_HOSTED)):
             with self.subTest(busy=busy):
                 fake = FakeGitHub(runs=[run(7), run(100)], jobs={7: [job("queued")] * busy, 100: [job("queued")] * 9})

@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
-"""Decide which PR-check job groups a pull request's changed paths can affect.
+"""Decide which PR-check job groups a set of changed paths can affect.
 
     git diff -z --name-only --no-renames HEAD^1 HEAD | python3 scripts/ci_changes.py
-    # prints exactly six lines, in this order:
-    #   mac=  kit=  ios=  code=  pymac=  rsmac=   (each true|false)
+    # prints exactly eight lines, in this order:
+    #   mac=  kit=  ios=  code=  pymac=  rsmac=  bundle=  archive=   (each true|false)
 
-Used by the `changes` job in `.github/workflows/ci.yml`. Six independent gates:
+Used by the `changes` job in `.github/workflows/ci.yml`, for a pull request's own changes and for a
+push to `main` over everything since the last green run on `main` (scripts/ci_push_base.py). A
+dispatch, including the scheduled full run (ci-scheduled-full.yml, every 4 hours when `main` moved,
+and nightly), never asks: it runs everything, and is the net for a wrong skip. Eight independent gates:
 
   * `mac` gates the Mac app shards (and their aggregate `Swift tests (Mac app)`).
   * `kit` gates `Swift tests (NostromoKit)`.
@@ -15,13 +18,16 @@ Used by the `changes` job in `.github/workflows/ci.yml`. Six independent gates:
     runner (see "The `pymac` gate" below).
   * `rsmac` gates `Rust macOS (platform code)`, the only Rust job on a macOS runner (see "The
     `rsmac` gate" below).
+  * `bundle` gates `Distributed app bundle` (see "The `bundle` and `archive` gates" below).
+  * `archive` gates one step of `iOS simulator build`, the unsigned TestFlight archive check. The step
+    needs `ios` too, so `archive` alone never starts anything.
 
 A gated job is skipped only when its output is `false`.
 
 Default-run by construction: a path is skippable only if it matches the short
 allow-lists below, and a gate runs its jobs when ANY changed path is not
 skippable for it. An unknown path, a malformed path or an empty list all mean
-"run". Any internal error prints all six as `true`. Adding a new top-level
+"run". Any internal error prints all eight as `true`. Adding a new top-level
 directory therefore never silently skips the Mac compile gate or the Rust tests.
 
 Paths that no Swift group reads (all of mac, kit and ios are `false` when ALL
@@ -42,8 +48,8 @@ changed paths are in this set):
     `scripts/<dir>/` prefixes (see "Scripts" below). A script on no list runs every Swift group.
 
 Scripts. `_SWIFT_JOB_SCRIPTS` names the scripts the Swift jobs run or read (this gate, `mac_shards.py`,
-`ci_mac_aggregate.py`, `build-identity.sh`, `ci_watchos_sdk.sh`, `ios_archive_check.py`, and the runner-pool
-step's `ci_mac_runner.py` and `selfhosted/trust.py`); they are never
+`ci_mac_aggregate.py`, `build-identity.sh`, `ci_watchos_sdk.sh`, `ios_archive_check.py`, the runner-pool
+step's `ci_mac_runner.py` and `selfhosted/trust.py`, and `ci_push_base.py` with its `ci_main_runs.py`); they are never
 skippable. The classifier does not decide from that set: it skips a script only when it is on
 `_SCRIPTS_NOT_READ_BY_SWIFT`. The rule is NOT "`scripts/**` minus a keep-list": a new script, a new
 directory, `scripts/__pycache__/...`, a lookalike (`Scripts/x`, `scripts/ci_remote.py.bak`) and a bare
@@ -153,9 +159,37 @@ Skippable: `docs/**`, `.claude/**`, `macOS/**`, `iOS/**`, `Shared/**`, `tests/fi
 `bin/**`, `dist/**`, other `scripts/**`, Python suite paths, and any other `.rs` (or other) file
 under `src/` or `tests/`. `tests/ci_policy/test_ci_changes.py` derives the platform files from the
 tree and fails when one is missing from `_RUST_PLATFORM_FILES`.
-It does NOT catch: a change to an unlisted file that breaks a listed macOS branch (the post-merge
+It does NOT catch: a change to an unlisted file that breaks a listed macOS branch (the scheduled full
 run on `main`, where every output is `true`, is the net), nor behaviour that differs on macOS in
 code with no platform cfg (POSIX code), beyond `tests/run_orphan_sweep.rs`.
+
+The `bundle` and `archive` gates. Both jobs re-check, in a Release build, what a change to packaging
+can break; ordinary source is compiled and tested by the other jobs. A gate is `false` only when EVERY
+changed path is on its explicit skippable list and is not one of its triggers.
+  * `bundle` triggers: `build.rs`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/**`,
+    `src/bin/**`, `Makefile`, `scripts/build-identity.sh`, the two bundle scripts, the Mac project,
+    launch agent, `Info.plist` and signing files. `src/**` outside `src/bin/` is deliberately not one:
+    it would put a 52-minute macOS job on every Rust change. What that can miss (release-only code, a
+    link-time-optimisation failure) the next scheduled full run finds. To change that, add
+    "src/" to `_BUNDLE_TRIGGER_PREFIXES`.
+  * `archive` triggers: the iOS project, `Version.xcconfig`, every `Info.plist`, `*.entitlements` and
+    `PrivacyInfo.xcprivacy` under `iOS/`, `Package.swift` and `PrivacyInfo.xcprivacy` under `Shared/`,
+    and the archive and TestFlight scripts.
+  * Both: `.github/**` and the scripts that decide what runs (`_GATE_WIRING_SCRIPTS`).
+Truth table (changed paths -> bundle archive):
+  macOS/Nostromo/UI/X.swift                      F F
+  iOS/Nostromo/Views/Y.swift                     F F
+  iOS/Nostromo/Info.plist                        F T
+  src/lib.rs                                     F F
+  src/bin/nostromd.rs                            T F
+  Cargo.lock                                     T F
+  macOS/Nostromo.xcodeproj/project.pbxproj       T F
+  macOS/scripts/verify-bundle.sh                 T F
+  Makefile                                       T F   (the archive step runs no make target)
+  .github/workflows/ci.yml                       T T
+  docs/ci.md                                     F F
+  scripts/testflight.sh                          F T
+  README.md, an unknown path, an empty list      T T
 
 Pass `--no-renames` to git: a rename is then two paths (old and new), so moving a
 file out of `macOS/` into `docs/` still counts the deleted `macOS/` path.
@@ -194,6 +228,8 @@ _SWIFT_JOB_SCRIPTS = frozenset(
         "scripts/ios_archive_check.py",  # iOS job: archive and entitlements checks
         "scripts/ci_mac_runner.py",  # the `changes` job's pool step picks every macOS job's runner
         "scripts/selfhosted/trust.py",  # the pool step's rules (imported by ci_mac_runner.py)
+        "scripts/ci_push_base.py",  # the `changes` job: what a push to main is compared with
+        "scripts/ci_main_runs.py",  # imported by ci_push_base.py
     )
 )
 
@@ -206,11 +242,13 @@ _SWIFT_JOB_SCRIPTS = frozenset(
 _SCRIPTS_NOT_READ_BY_SWIFT = frozenset(
     (
         "scripts/ExportOptions.plist",
+        "scripts/ci_main_alert.py",
         "scripts/ci_python_skips.py",
         "scripts/ci_remote.py",
         "scripts/ci_rerun_lost_runners.py",
         "scripts/ci_rust_macos.py",
         "scripts/ci_rust_test_filter.py",
+        "scripts/ci_scheduled_full.py",
         "scripts/doctor-preflight.sh",
         "scripts/install-operator-app.sh",
         "scripts/mother-contract.py",
@@ -374,6 +412,77 @@ _RSMAC_ROOT_FILES = frozenset(("Cargo.toml", "Cargo.lock", "build.rs", "rust-too
 _RSMAC_OWN_SCRIPTS = frozenset(("scripts/ci_changes.py", "scripts/ci_rust_macos.py"))
 _RSMAC_SKIPPABLE_PREFIXES = ("docs/", ".claude/", "macOS/", "iOS/", "Shared/", "tests/fixtures/", "bin/", "dist/")
 
+# The `bundle` and `archive` gates. Every list is an explicit allow-list or trigger list: a path on none
+# of them keeps the gate on. A trigger wins over a skippable prefix.
+_GATE_WIRING_SCRIPTS = (
+    "scripts/ci_changes.py",
+    "scripts/ci_mac_runner.py",
+    "scripts/selfhosted/trust.py",
+    "scripts/ci_push_base.py",
+    "scripts/ci_main_runs.py",
+)
+_BUNDLE_TRIGGER_FILES = frozenset(
+    (
+        "build.rs",
+        "Cargo.toml",
+        "Cargo.lock",
+        "rust-toolchain.toml",
+        "Makefile",
+        "macOS/Nostromo/Info.plist",
+        "macOS/scripts/bundle-daemon.sh",
+        "macOS/scripts/verify-bundle.sh",
+        "scripts/build-identity.sh",
+    )
+    + _GATE_WIRING_SCRIPTS
+)
+_BUNDLE_TRIGGER_PREFIXES = (
+    ".cargo/",
+    ".github/",
+    "src/bin/",
+    "macOS/LaunchAgents/",
+    "macOS/Nostromo.xcodeproj/",
+    "macOS/signing/",
+)
+_BUNDLE_SKIPPABLE_PREFIXES = (
+    "docs/",
+    ".claude/",
+    "src/",
+    "tests/",
+    "iOS/",
+    "Shared/",
+    "macOS/Nostromo/",
+    "macOS/NostromoTests/",
+    "macOS/ci/",
+    "macOS/icon/",
+    "macOS/scripts/testdata/",
+)
+_BUNDLE_SKIPPABLE_FILES = frozenset(
+    (
+        ".gitignore",
+        "macOS/scripts/launch-smoke-validate.sh",
+        "macOS/scripts/ps-time-seconds.awk",
+        "macOS/scripts/transcript-load-report.py",
+        "macOS/scripts/transcript-load-test.sh",
+        "scripts/ci_mac_aggregate.py",
+        "scripts/ci_watchos_sdk.sh",
+        "scripts/ios_archive_check.py",
+        "scripts/mac_shards.py",
+    )
+)
+_ARCHIVE_TRIGGER_FILES = frozenset(
+    (
+        "iOS/Version.xcconfig",
+        "scripts/ExportOptions.plist",
+        "scripts/build-identity.sh",
+        "scripts/ios_archive_check.py",
+        "scripts/testflight.sh",
+    )
+    + _GATE_WIRING_SCRIPTS
+)
+_ARCHIVE_TRIGGER_PREFIXES = (".github/", "iOS/Nostromo.xcodeproj/")
+# Not read by the archive step, which calls xcodebuild itself. The iOS gate keeps it on for `make ios-test`.
+_ARCHIVE_SKIPPABLE_FILES = frozenset(("Makefile",))
+
 
 def has_platform_cfg(text):
     return _PLATFORM_CFG_RE.search(text) is not None
@@ -427,6 +536,16 @@ def rsmac_jobs_needed(paths, read=None):
         return True
     reader = read or _read_text
     return not all(_rsmac_skippable(p, reader) for p in paths)
+
+
+def bundle_jobs_needed(paths):
+    """True unless every path is provably irrelevant to `Distributed app bundle`."""
+    return _needed(paths, _bundle_skippable)
+
+
+def archive_jobs_needed(paths):
+    """True unless every path is provably irrelevant to the unsigned TestFlight archive check."""
+    return _needed(paths, _archive_skippable)
 
 
 def _read_text(path):
@@ -568,6 +687,33 @@ def _rsmac_skippable(path, read):
     return True
 
 
+def _bundle_skippable(path):
+    if not _is_plain_repo_path(path):
+        return False
+    if path in _BUNDLE_TRIGGER_FILES or path.startswith(_BUNDLE_TRIGGER_PREFIXES):
+        return False
+    return (
+        path in _BUNDLE_SKIPPABLE_FILES
+        or path.startswith(_BUNDLE_SKIPPABLE_PREFIXES)
+        or _script_not_read_by_swift(path)
+    )
+
+
+def _is_archive_trigger(path):
+    if path in _ARCHIVE_TRIGGER_FILES or path.startswith(_ARCHIVE_TRIGGER_PREFIXES):
+        return True
+    name = path.rsplit("/", 1)[-1]
+    if path.startswith("iOS/"):
+        return name in ("Info.plist", "PrivacyInfo.xcprivacy") or name.endswith(".entitlements")
+    return path.startswith("Shared/") and name in ("Package.swift", "PrivacyInfo.xcprivacy")
+
+
+def _archive_skippable(path):
+    if not _is_plain_repo_path(path) or _is_archive_trigger(path):
+        return False
+    return path in _ARCHIVE_SKIPPABLE_FILES or path.startswith(("iOS/", "Shared/")) or _ios_skippable(path)
+
+
 def main():
     try:
         paths = parse_nul_separated(sys.stdin.buffer.read())
@@ -577,8 +723,10 @@ def main():
         code = code_jobs_needed(paths)
         pymac = pymac_jobs_needed(paths)
         rsmac = rsmac_jobs_needed(paths)
+        bundle = bundle_jobs_needed(paths)
+        archive = archive_jobs_needed(paths)
     except Exception:  # fail safe: run everything
-        mac = kit = ios = code = pymac = rsmac = True
+        mac = kit = ios = code = pymac = rsmac = bundle = archive = True
     for name, value in (
         ("mac", mac),
         ("kit", kit),
@@ -586,6 +734,8 @@ def main():
         ("code", code),
         ("pymac", pymac),
         ("rsmac", rsmac),
+        ("bundle", bundle),
+        ("archive", archive),
     ):
         print("%s=%s" % (name, "true" if value else "false"))
     return 0

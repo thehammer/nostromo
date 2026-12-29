@@ -71,7 +71,8 @@ is the PR author's. This design is acceptable only because of four layers togeth
    no clipboard with the host and sees only one read-only directory holding its own single-use JIT config.
 2. **Untrusted triggers route hosted.** Only a push to `main`, a `workflow_dispatch` (write access needed)
    and a `pull_request` from a branch of this repository, not opened or triggered by `dependabot[bot]`, can
-   route to the pool. Fork PRs, Dependabot, `pull_request_target`, `merge_group`, `schedule`,
+   route to the pool. The scheduled full run of `main` reaches the pool because it is a `workflow_dispatch`
+   made by `ci-scheduled-full.yml`; `ci.yml` has no `schedule` trigger. Fork PRs, Dependabot, `pull_request_target`, `merge_group`, `schedule`,
    `workflow_run`, `issue_comment` and anything else are hosted.
 3. **The in-VM hook is the boundary, not the routing.** A fork PR's workflow file comes from the fork, so
    it can say `runs-on: nostromo-macos-vm` whatever the routing step decides: routing in the repo is a
@@ -139,7 +140,8 @@ A run goes self-hosted only if all of these hold, else every job is hosted (all 
   code change;
 - **the pool is not saturated:** busy + planned ≤ 2 × capacity. "Busy" is the number of jobs on the label
   that are queued or in progress across active `CI` runs (read with the run's own token, `actions: read`;
-  at most 16 API calls in 15 s); "planned" is this run's tier jobs whose path gate is `true`.
+  at most 16 API calls in 15 s); "planned" is this run's tier jobs whose path gate is `true`. `Distributed app bundle` has its own
+  gate, `bundle`, and is not counted on the shards' `mac`.
 
 Any error (API failure, timeout, bad JSON, the call cap) means hosted, and the step cannot fail the job:
 its outputs are written `false` before the script runs. The step logs one line per group, for example
