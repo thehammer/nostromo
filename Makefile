@@ -115,6 +115,8 @@ python-test:
 ## slow for the extra targets; tests/gates/test_python_test_split.py fails if the recipe and the
 ## two lists ever disagree, so nothing can drop out. The `-par` targets run a list in parallel
 ## (scripts/python-test-parallel.sh, PY_JOBS=4 by default); each suite's output is printed whole.
+## PY_JOBS is also how many test files `python-test-linux` runs at once.
+PY_JOBS ?= 4
 PY_FAST_SUITES := tests/transcript_load tests/doctor tests/doctor_preflight tests/ios_policy tests/hit_test_policy tests/state_path_policy tests/vendor_policy tests/app_control tests/launch_smoke scripts/tracker/tests tests/gates tests/restart_guard tests/selfhosted tests/mac_release
 PY_SLOW_SUITES := tests/fake_mother tests/fake_claude_perm tests/mother_contract tests/mother_policy tests/qa_instance tests/ci_policy tests/operator_pin tests/ci_remote tests/mac_shards scripts/qa/tests
 
@@ -133,10 +135,10 @@ python-test-slow-par:
 python-test-par:
 	scripts/python-test-parallel.sh $(PY_SLOW_SUITES) $(PY_FAST_SUITES)
 
-## Linux PR checks: every suite minus the registered macOS-only tests (tests/python_platforms.py).
-## The excluded tests are never run-and-skipped; see docs/ci.md "Python tooling on Linux".
+## Linux PR checks: every suite minus the registered macOS-only tests (tests/python_platforms.py),
+## one process per test file, PY_JOBS at once. The excluded tests are never run-and-skipped; see docs/ci.md "Python tooling on Linux".
 python-test-linux:
-	set -e; for d in $(PY_FAST_SUITES) $(PY_SLOW_SUITES); do python3 scripts/python_test_select.py run --platform linux --suite $$d; done
+	python3 scripts/python_test_select.py run-all --platform linux --jobs $(PY_JOBS) $(PY_FAST_SUITES) $(PY_SLOW_SUITES)
 
 ## macOS PR checks: only the registered macOS-only tests.
 python-test-macos-only:

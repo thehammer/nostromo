@@ -281,6 +281,7 @@ impl ModelHub {
             families: catalog.families_wire(),
             stale: catalog.stale,
             fetched_at: catalog.fetched_at,
+            newer: catalog.newer_wire(),
         }
     }
 

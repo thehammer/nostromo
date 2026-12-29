@@ -25,7 +25,7 @@ gate is on; otherwise it takes `ubuntu-24.04` and skips its steps.
 | `Rust macOS (platform code)` | macos-26 (ubuntu-24.04 when `rsmac` is `false`, where every step is skipped) | `cargo clippy --all-targets -- -D warnings` on macOS (every target, every macOS cfg), then `python3 scripts/ci_rust_macos.py run`: only the tests of the files that hold a `target_os` cfg (four `cargo test` commands, never the full suite; the count of code-identity tests that could not be exercised is reported, see below). Feeds `Build & Lint`. | none: the operator does not run cargo on the Mac; `Rust tests` stays on Linux | see "Where the time goes" |
 | `Detect changed paths` | ubuntu-24.04 | `scripts/ci_changes.py` over the PR's changed paths, or on a push to `main` over everything since the last green run; publishes `mac`, `kit`, `ios`, `code`, `pymac`, `rsmac`, `bundle` and `archive` | n/a | ~10 s |
 | `Python tooling tests` | ubuntu-24.04 | **the aggregate of the two Python parts below**: succeeds only if both did. This is the required check name, unchanged. | n/a | seconds after the slower part |
-| `Python tooling tests (Linux)` | ubuntu-24.04 | `make python-test-linux`: every Python suite minus the registered macOS-only tests, then `scripts/ci_python_skips.py` (fails on any unallowed skip). Pinned shellcheck 0.11.0 (sha256-checked). | `make python-test-linux` | ~3-4 min |
+| `Python tooling tests (Linux)` | ubuntu-24.04 | `make python-test-linux`: every Python suite minus the registered macOS-only tests, per test file, in parallel (`PY_JOBS`), then `scripts/ci_python_skips.py` (fails on any unallowed skip). Pinned shellcheck 0.11.0 (sha256-checked). | `make python-test-linux` | ~2.5-3 min |
 | `Python tooling tests (macOS-only set)` | macos-26 (ubuntu-24.04 when `pymac` is `false`, where every step is skipped) | `make python-test-macos-only`: only the tests registered in `tests/python_platforms.py` (about 64 of about 3,000), then the same skip check | `make python-test-macos-only` | ~1 min of tests |
 | `Mac tests shard 1/3`, `2/3`, `3/3` | macos-26 (x3, parallel) | `make mac-test SHARD=<n>`: one third of the `NostromoTests` classes (~10,450 tests in all, serial inside a shard); shard 1 also runs the compile gate | `make mac-test` (all classes) or `make mac-test SHARD=<n>` | see "Where the time goes" |
 | `Swift tests (Mac app)` | ubuntu-24.04 | **the aggregate of the three Mac shards** (`scripts/ci_mac_aggregate.py`): green only if every shard ran, passed and reported tests, and the total reaches the floor in `macOS/ci/mac-shards.json`. Takes no macOS slot. | n/a | seconds after the last shard |
@@ -95,8 +95,11 @@ commit subject in the issue) and merge that PR; it needs no macOS runner, and th
 
 - A Swift PR that does not compile can merge. Its push run on `main` fails and the issue opens; until it is
   reverted, branches cut from `main` are broken too.
-- The alert is late: it fires when the whole run ends. A starved run can wait about 3 hours, be re-run once and
-  wait again, and one stuck push run also holds back later ones.
+- The alert is late: the red-main issue fires when the whole run ends. A starved run can wait about 3 hours, be
+  re-run once and wait again, and one stuck push run also holds back later ones. When a newer push run exists there
+  is no re-run at all. The [unverified-main issue](#the-unverified-main-issue) is the backstop: it opens once a
+  merge has gone 8 hours without a green run. Until a run is green, all the deferred work is unchecked: Swift, and
+  also the macOS-only Rust, the macOS Python tests and the app bundle.
 - Not every merge gets its own verdict (pushes are classified by path and a pending run is replaced), so an issue
   names a range. The full suite runs every 4 hours if `main` moved, and nightly.
 - `Launch smoke (advisory)` failures on `main` still open no issue: the alert watches only the `CI` workflow.
@@ -665,7 +668,8 @@ directly and prints nothing.
 
 ### Local quick set and parallel Python suites
 
-`make python-test` is unchanged (every suite, serially: it is what CI runs). Extra
+`make python-test` is unchanged (every suite, serially). The PR checks run `make python-test-linux`
+and `make python-test-macos-only` instead (next section). Extra
 targets for local and gate use, over the same suites:
 
 | Target | What it runs | Time |
@@ -718,8 +722,32 @@ and exits 1. When tests were discovered but none is selected the run still passe
 filter explains it: on Linux when every discovered test is registered macOS-only (`tests/operator_pin`),
 on macOS when the suite has no registered test. A second line,
 `selection: suite=... discovered=N selected=M left-to-the-other-platform=K`, shows it in the log.
-An import error counts as a discovered test (the `_FailedTest` entry runs and fails). One process per suite. `python3 scripts/python_test_select.py list
+An import error counts as a discovered test (the `_FailedTest` entry runs and fails). `python3 scripts/python_test_select.py list
 --platform macos` prints the selected ids.
+
+**Linux runs one process per test file, in parallel.** `make python-test-linux` calls
+`scripts/python_test_select.py run-all --platform linux --jobs $(PY_JOBS) <every suite>`. It first runs
+`plan` on each suite, which keeps the suite-level checks (no tests, a stale key, an import layout that a
+per-file run would miss) and counts the selected tests of each file. If a plan fails, nothing runs. Then
+each file runs as its own `run --suite <dir> --pattern <file>` process, `PY_JOBS` at once. A file fails
+the job when its tests fail, when it takes more than 10 minutes, or when it selects a different number
+of tests than the plan counted, so a per-file run can never quietly run fewer tests. Logs are printed whole, in suite
+order, followed by a `=== summary` with the seconds of each file. The macOS-only set still runs one
+process per suite, serially.
+
+`ci.yml` passes `PY_JOBS=4`, one per vCPU of the ubuntu-24.04 runner (`nproc` is 4). Measured there on
+2026-12-28 with 132 files and 5,448 tests: 159-163 s at 4, 170 s at 6 and 180 s at 8, against 369-497 s for
+the serial loop. More workers than cores only slows the timing-sensitive QA scripts down. Five repeats at 4 were all green
+(143-159 s, median 149 s), which makes the job about 2.5-3 minutes. The total work divided by four cores is the limit, not
+one file: the longest is about 65-75 s (`tests/ci_policy/test_testflight_script.py`).
+
+**If a file fails only in the parallel run,** find what it shares with the others (a fixed port or path,
+or a wall-clock budget) and fix that in the test: a temp directory, or port 0. To compare, run
+it alone with `python3 scripts/python_test_select.py run --platform linux --suite <dir> --pattern <file>`,
+or everything serially with `make python-test-linux PY_JOBS=1`. If the cause is CPU contention on a time budget, make that file
+serial: add a tuple of such files to `scripts/python_test_select.py`, each with its reason, that `run-all` runs one at a time
+after the parallel phase, with a test that they still run and count. No file needs this today. Never skip the
+test or raise its timeout.
 
 **The skip check.** `scripts/ci_python_skips.py --log <file>` replaces the inline step: it matches how
 unittest reports a skip (`... skipped` per test, `(skipped=N)` in the summary), not the bare word, and
@@ -1649,11 +1677,12 @@ It is a dispatcher, not a `schedule:` trigger on `ci.yml`, because the self-host
 Two issues, because a green push run says nothing about what only the full run checks. The body names each failing check
 with its job, and the range since the last green run of that kind (compare link and up to 30 commits), and how to
 revert a change. A new issue is assigned to the repository owner, so the notification does not depend on watch
-settings.
+settings. If GitHub refuses the assignee, the issue opens unassigned.
 
 It does nothing for a run with a newer finished run of its kind, a pull request, a fork or a person's
 dispatch. The required-check aggregates are listed as "follows its parts"; an aggregate that failed although
-every part passed counts as a failure of its own.
+every part passed counts as a failure of its own (not in a cancelled run that no lost runner explains, where the
+aggregates fail because of the cancel).
 
 **Lost and timed-out macOS jobs.** While the automatic re-run is about to retry a run (see "Automatic re-run of
 a lost macOS runner"), the alert stays quiet. When no re-run follows (attempt 2 or later, or anything else in
@@ -1662,11 +1691,15 @@ was not re-run. So a test that hangs every time, or a `Distributed app bundle` t
 minutes, opens the issue on attempt 2. One exception: if a newer push cancelled part of the run and nothing
 else really failed, the newer run decides.
 
-**Cancelled runs** (a replaced push run, or a person's cancel) do nothing, with one exception: GitHub reports a
-job that reaches its own time limit, or that no runner ever acquired, as `cancelled`, and often the whole run
-too. Such a run is treated like a failed one when a macOS job carries a lost-runner or time-limit annotation
-(`INFRA_EVIDENCE` in `scripts/ci_rerun_lost_runners.py`) and no job says a person cancelled it. Attempt 1 stays
-quiet for the automatic re-run; attempt 2 opens the issue, so a starved `main` is not silently unverified.
+**Cancelled runs** (a replaced push run, or a person's cancel). A cancel is not a failure, but a check that had
+already really failed in the run still opens the issue, whoever cancelled the rest; the body says the run was
+cancelled, so other checks may not have finished. A job that a person cancelled is never counted, even if it
+reports `failure`. GitHub also reports a job that reaches its own time limit, or that no runner ever acquired, as
+`cancelled`, and often the whole run too. Such a lost macOS job counts when it carries a lost-runner or time-limit
+annotation (`INFRA_EVIDENCE` in `scripts/ci_rerun_lost_runners.py`) and no job says a person cancelled the run.
+Attempt 1 stays quiet for the automatic re-run, and attempt 2 opens the issue. Attempt 2 never comes when a newer
+push run exists, because the re-run declines then; the [unverified-main issue](#the-unverified-main-issue) covers
+that.
 
 **One issue per kind.** An issue counts only if it has the exact title **and** was opened by
 `github-actions[bot]` (the repo is public, so anyone can open one with the same title). Do not rename it.
@@ -1684,13 +1717,16 @@ gh workflow run ci-main-alert.yml -f run_id=<run id> -f replay=true   # also for
 A hand dispatch goes through the same checks as the automatic one (a `main` push run or scheduled full run of
 this repository, digits only). `dry_run=false` writes for real; `replay` is refused without a dry run.
 
-Failures that open **no** issue, so look at the run itself:
+Failures that open **no** red-main issue, so look at the run itself. The
+[unverified-main issue](#the-unverified-main-issue) reports the first four after 8 hours, unless a later run is green:
 
 - A Linux job that GitHub reports as `cancelled` because it hit the job's time limit.
 - A macOS job that was cancelled with no lost-runner or timeout annotation (it may have been a person).
-- A full run that a person re-ran: it then counts as that person's dispatch. If the re-run is green, the issue stays open
-  until the next scheduled full run is green.
+- A push run that was replaced while pending, or a starved run whose re-run was declined because a newer push run exists.
 - If the re-run workflow itself fails to start the re-run, the alert has already stayed quiet for attempt 1.
+
+One more is not a silent failure: a full run that a person re-ran counts as that person's dispatch. If the re-run is
+green, the red-main issue stays open until the next scheduled full run is green.
 
 Alerts of different runs can overlap, so an older red run's alert that is still running when a newer green one
 finishes can leave the issue open until the next green run.
@@ -1699,6 +1735,64 @@ Security: like the lost-runner re-run, it runs from `main` with a write token (`
 three scripts from `main` without persisting credentials, and passes only the run id and the two dispatch flags,
 through `env:`. Commit subjects appear as code, so a `@name` in one notifies nobody.
 `tests/ci_policy/test_ci_main_alert.py` guards all of it.
+
+### The unverified-main issue
+
+A red run is not the only way to lose a verdict. A run can be starved of macOS runners, replaced while pending or
+cancelled, and none of those is a failure. So `.github/workflows/ci-main-unverified.yml`
+(`scripts/ci_main_unverified.py`) does not ask why runs did not finish. It reads the run history and keeps one issue
+open, titled `main has had no green run for 8 hours (macOS checks unverified)`, while the oldest merge that no green
+run includes is 8 hours old.
+
+**The rule.**
+
+- **Verified** means a completed push run or scheduled full run of `main` that concluded `success`. A green push run
+  covers everything since the previous green run (see "Push runs"), so it verifies every merge up to its head. A
+  failed run does not count, because some of its macOS jobs may never have run.
+- **Last verified** is the green run of either kind that was *created* last, not finished last: a merge made while a
+  run was going is not in it.
+- **Unverified since** is when the earliest later push run with another head was created. A head of `main` with no
+  push run (`[skip ci]`) counts from its commit date, but never from before the green run. A head that equals the
+  last verified head is never overdue.
+- With no green run in the history read (200 runs of each kind), it counts from the oldest push run read and says
+  "at least since"; with no push run either, from the head's commit date.
+
+**Why 8 hours.** The five newest green push runs took 2.0 to 4.8 hours. A starved attempt takes about 3 hours and its
+automatic re-run about 3 more, so 8 hours lets the normal recovery finish first. A merge that just misses one run
+waits for two, so two very slow green runs in a row can exceed 8 hours; that issue is true when it opens, and it
+closes itself. The number of replaced runs is not part of the rule, because ten merges in an hour replace most of
+their runs on a healthy day. The issue body counts them.
+
+**Lifecycle.** It checks when a `CI` run of `main` completes, and at minute 37 of every hour. When overdue, it opens
+the issue, assigned to the repository owner, or updates the body of the open one without commenting, so an hourly
+check does not notify every hour. The body names the last verified commit and run, the "unverified since" time, the
+head, a compare link and the runs since then. When nothing is 8 hours old any more, it comments and closes the
+issue. An API error fails the run and writes nothing. To get a verdict sooner:
+
+```bash
+gh workflow run ci-scheduled-full.yml -f force=true
+```
+
+Also check whether a run is stuck waiting for a macOS runner.
+
+**Trying it by hand** (the workflow only on the default branch; a dry run unless you say otherwise):
+
+```bash
+gh workflow run ci-main-unverified.yml                      # the log says what it would do
+GITHUB_TOKEN="$(gh auth token)" python3 -I scripts/ci_main_unverified.py --repo thehammer/nostromo --dry-run
+```
+
+**Limits.**
+
+- The issue can come up to about an hour after the 8-hour mark, or later if GitHub delays the schedule.
+- A `main` that stays red for 8 hours gets this issue as well as the red-main one.
+- With no green run in the history read, an open issue is left open.
+- If the check's own run fails, it opens no issue about itself.
+- `Launch smoke (advisory)` is not covered.
+
+Security: it runs from `main` with `issues: write`, `actions: read` and `contents: read`, checks out only its four
+scripts from `main` without persisting credentials, and takes only the dry-run switch, through `env:`.
+`tests/ci_policy/test_ci_main_unverified.py` guards it.
 
 ## `macos-launch-smoke` (advisory)
 

@@ -326,15 +326,18 @@ private struct Lossy<T: Decodable>: Decodable {
     }
 }
 
-/// The body of `model_catalog`. A missing `stale` is false, and a family entry this build
-/// cannot read is skipped: one bad entry must not cost the whole catalogue.
+/// The body of `model_catalog`. A missing `stale` is false, a missing `newer` (an older
+/// daemon) is empty, and a row this build cannot read is skipped: one bad entry must not cost
+/// the whole catalogue.
 public struct ModelCatalogFrame: Decodable, Equatable {
     public let families: [ModelFamilyWire]
     public let stale: Bool
     public let fetchedAt: String?
+    /// Pinned versions newer than their family's default; each row's `alias` is a full name.
+    public let newer: [ModelFamilyWire]
 
     enum CodingKeys: String, CodingKey {
-        case families, stale
+        case families, stale, newer
         case fetchedAt = "fetched_at"
     }
 
@@ -343,6 +346,7 @@ public struct ModelCatalogFrame: Decodable, Equatable {
         families = (try c.decodeIfPresent([Lossy<ModelFamilyWire>].self, forKey: .families) ?? []).compactMap(\.value)
         stale = (try? c.decodeIfPresent(Bool.self, forKey: .stale)) ?? false
         fetchedAt = try? c.decodeIfPresent(String.self, forKey: .fetchedAt)
+        newer = (try c.decodeIfPresent([Lossy<ModelFamilyWire>].self, forKey: .newer) ?? []).compactMap(\.value)
     }
 }
 

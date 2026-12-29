@@ -618,7 +618,8 @@ jobs:
   # (Mach-O/codesign/lipo/csrutil, the macOS install recipes, BSD `ps` and macOS awk): they are
   # registered in tests/python_platforms.py (`MACOS_ONLY`, a reason per key). The split:
   #   * `python-tooling-linux`: every suite MINUS the registered tests, on ubuntu-24.04
-  #     (the `python-test-linux` make target), gated by `code`;
+  #     (the `python-test-linux` make target), one process per test file, PY_JOBS files at once,
+  #     gated by `code`;
   #   * `python-tooling-macos`: ONLY the registered tests, on macos-26 (the `python-test-macos-only`
   #     make target), gated by `pymac` (scripts/ci_changes.py), which is false for a PR that cannot
   #     affect them;
@@ -639,6 +640,8 @@ jobs:
     name: ${{ github.event_name == 'workflow_dispatch' && 'Python tooling tests (Linux) (dispatch)' || 'Python tooling tests (Linux)' }}
     # Pinned, not ubuntu-latest: a moving image broke the PTY tests on 2026-11-16; bump on purpose, after the tests tolerate it.
     runs-on: ubuntu-24.04
+    # A normal run takes a few minutes; the runner script stops one hung test file after 10.
+    timeout-minutes: 15
     # A newer push to a PR supersedes this job. Per event, and only pull_request runs are
     # cancelled: a main push or a dispatch run is never cancelled by another run.
     concurrency:
@@ -667,13 +670,13 @@ jobs:
       - name: Tool versions
         if: needs.changes.outputs.code == 'true'
         run: |
-          python3 --version; bash --version | head -1; shellcheck --version; awk -W version 2>&1 | head -1 || true; ps --version || true
+          nproc; python3 --version; bash --version | head -1; shellcheck --version; awk -W version 2>&1 | head -1 || true; ps --version || true
 
       - name: Python tooling tests (Linux)
         if: needs.changes.outputs.code == 'true'
         run: |
           set -o pipefail
-          make python-test-linux 2>&1 | tee /tmp/pytests.txt
+          make python-test-linux PY_JOBS=4 2>&1 | tee /tmp/pytests.txt
           python3 scripts/ci_python_skips.py --log /tmp/pytests.txt
 
   python-tooling-macos:

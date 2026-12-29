@@ -1,0 +1,68 @@
+name: CI main unverified
+
+# Keeps one GitHub issue open while a merge to `main` has gone 8 hours without a green run, so that a
+# `main` whose runs are starved, replaced or cancelled is not silently unverified on macOS (the script
+# in the step below decides; docs/ci.md, "The unverified-main issue"). It runs when a `CI` run of `main`
+# completes, and hourly for when nothing completes. It can also be dispatched by hand, as a dry run by
+# default.
+#
+# No `concurrency:` on purpose: a group keeps one pending run, so the skipped run for a pull request's
+# `CI` could replace a pending check of `main`. Overlap is safe: the script settles a duplicate issue.
+#
+# Security: a `workflow_run` workflow runs from the default branch with a token that can write issues,
+# even when the `CI` run came from a pull request. So this workflow never checks out or runs code from
+# the pull request: it checks out four files of `main` (the script and the three it imports), by
+# explicit ref, without persisting credentials, passes only the dry-run switch to the script, through
+# `env:`, and the script reads everything else from the API.
+# tests/ci_policy/test_ci_main_unverified.py guards these properties: no other trigger, no checkout of
+# any other ref, no expression inside `run:`.
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+  schedule:
+    - cron: "37 * * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Print what would happen and write nothing
+        type: boolean
+        default: true
+
+# `issues: write` to open, update, comment on and close the issue; `actions` to read the runs;
+# `contents` for the checkout of main and to read its head commit.
+permissions:
+  issues: write
+  actions: read
+  contents: read
+
+jobs:
+  check:
+    name: Check that main is verified
+    if: >-
+      github.event_name == 'schedule' ||
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.head_branch == 'main' &&
+      (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_dispatch'))
+    # Pinned, not ubuntu-latest: a moving image broke the PTY tests on 2026-11-16; bump on purpose, after the tests tolerate it.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: main
+          persist-credentials: false
+          sparse-checkout: |
+            scripts/ci_main_unverified.py
+            scripts/ci_main_alert.py
+            scripts/ci_main_runs.py
+            scripts/ci_rerun_lost_runners.py
+          sparse-checkout-cone-mode: false
+
+      - name: Open, update or close the unverified-main issue
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          ALERT_DRY_RUN: ${{ inputs.dry_run }}
+        run: python3 -I scripts/ci_main_unverified.py --repo "$GITHUB_REPOSITORY"

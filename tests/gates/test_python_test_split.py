@@ -27,22 +27,36 @@ def _list(name):
     return m.group(1).split()
 
 
-def selector_recipe_problems(makefile_text, target, platform):
-    """What is wrong with the `target` recipe: it must run every suite of both lists, through the platform
-    selector (`scripts/python_test_select.py run --platform <platform> --suite $$d`), stopping at the first
-    failing suite. Empty list when it is right."""
+SUITE_LISTS = ["$(PY_FAST_SUITES)", "$(PY_SLOW_SUITES)"]
+LINUX_RECIPE = ("python3 scripts/python_test_select.py run-all --platform linux --jobs $(PY_JOBS) "
+                "$(PY_FAST_SUITES) $(PY_SLOW_SUITES)")
+
+
+def _recipe(makefile_text, target):
+    """The recipe lines of `target`, tabs kept, or None."""
     m = re.search(r"^%s:\n((?:\t.*\n)+)" % re.escape(target), makefile_text, re.M)
-    if m is None:
+    return None if m is None else m.group(1).splitlines()
+
+
+def selector_recipe_problems(makefile_text, target, platform):
+    """What is wrong with the `target` recipe: it must run every suite of both lists through the platform
+    selector (`scripts/python_test_select.py`) and fail when a suite fails. Linux is one `run-all` command
+    (parallel, one process per test file); macOS is a serial `set -e` loop over `run`. Empty list when right."""
+    lines = _recipe(makefile_text, target)
+    if lines is None:
         return ["no `%s` recipe" % target]
-    lines = m.group(1).splitlines()
     problems = []
     if len(lines) != 1:
-        problems.append("the recipe has %d lines, expected exactly one loop" % len(lines))
+        problems.append("the recipe has %d lines, expected exactly one" % len(lines))
+    if platform == "linux":
+        if lines[0] != "\t" + LINUX_RECIPE:
+            problems.append("the recipe is %r, expected %r" % (lines[0].strip(), LINUX_RECIPE))
+        return problems
     body = " ".join(lines)
     loop = re.search(r"for d in (.*?); do (.*?); done", body)
     if loop is None:
         return problems + ["the recipe is not a `for d in ...; do ...; done` loop"]
-    if loop.group(1).split() != ["$(PY_FAST_SUITES)", "$(PY_SLOW_SUITES)"]:
+    if loop.group(1).split() != SUITE_LISTS:
         problems.append("the loop iterates %r, expected exactly $(PY_FAST_SUITES) $(PY_SLOW_SUITES)" % loop.group(1))
     want = "python3 scripts/python_test_select.py run --platform %s --suite $$d" % platform
     if loop.group(2).strip() != want:
@@ -52,12 +66,20 @@ def selector_recipe_problems(makefile_text, target, platform):
     return problems
 
 
+def py_jobs_default_problems(makefile_text):
+    """`PY_JOBS ?= <positive integer>`: the Linux recipe needs a number when the caller passes none."""
+    found = re.findall(r"^PY_JOBS[ \t]*\?=[ \t]*(.*?)[ \t]*$", makefile_text, re.M)
+    if len(found) == 1 and re.fullmatch(r"[1-9]\d*", found[0]):
+        return []
+    return ["expected one `PY_JOBS ?= <positive integer>`, found %r" % found]
+
+
 class PythonTestSelectorRecipeTests(unittest.TestCase):
     """`python-test-linux` and `python-test-macos-only` run every suite of both lists through the selector."""
 
     TARGETS = {"python-test-linux": "linux", "python-test-macos-only": "macos"}
 
-    def test_each_selector_recipe_iterates_both_suite_lists_through_the_selector(self):
+    def test_each_selector_recipe_runs_both_suite_lists_through_the_selector(self):
         for target, platform in self.TARGETS.items():
             with self.subTest(target=target):
                 self.assertEqual(selector_recipe_problems(_makefile(), target, platform), [])
@@ -67,37 +89,71 @@ class PythonTestSelectorRecipeTests(unittest.TestCase):
         for target in self.TARGETS:
             self.assertIn(target, phony)
 
-    def test_the_two_targets_use_different_platforms_and_the_same_suites(self):
-        text = _makefile()
-        bodies = {t: re.search(r"^%s:\n((?:\t.*\n)+)" % t, text, re.M).group(1) for t in self.TARGETS}
-        self.assertEqual(
-            bodies["python-test-linux"].replace("--platform linux", "--platform macos"),
-            bodies["python-test-macos-only"])
-
-    def test_the_check_bites_when_a_suite_list_is_dropped_or_the_platform_is_wrong(self):
-        text = _makefile()
+    def test_the_two_targets_use_their_own_platform_and_the_same_suites(self):
         for target, platform in self.TARGETS.items():
-            other = "macos" if platform == "linux" else "linux"
-            mutations = {
-                "slow list dropped": ("$(PY_FAST_SUITES) $(PY_SLOW_SUITES);", "$(PY_FAST_SUITES);"),
-                "fast list dropped": ("$(PY_FAST_SUITES) $(PY_SLOW_SUITES);", "$(PY_SLOW_SUITES);"),
-                "wrong platform": ("--platform %s" % platform, "--platform %s" % other),
-                "no suite argument": (" --suite $$d", ""),
-                "no set -e": ("set -e; ", ""),
-                "serial recipe instead": ("python3 scripts/python_test_select.py run --platform %s --suite $$d" % platform,
-                                          "python3 -m unittest discover -s $$d -v"),
-            }
-            for name, (old, new) in mutations.items():
-                with self.subTest(target=target, mutation=name):
-                    head, _, tail = text.partition("\n%s:\n" % target)
-                    self.assertTrue(tail, "no %s recipe" % target)
-                    recipe, sep, rest = tail.partition("\n\n")
-                    self.assertIn(old, recipe)
-                    mutated = head + "\n%s:\n" % target + recipe.replace(old, new, 1) + sep + rest
-                    self.assertTrue(selector_recipe_problems(mutated, target, platform))
+            with self.subTest(target=target):
+                body = " ".join(_recipe(_makefile(), target))
+                self.assertEqual(re.findall(r"\$\(PY_\w*SUITES\)", body), SUITE_LISTS)
+                self.assertEqual(re.findall(r"--platform (\w+)", body), [platform])
+
+    def test_the_makefile_gives_py_jobs_a_positive_default(self):
+        self.assertEqual(py_jobs_default_problems(_makefile()), [])
+
+    def test_the_py_jobs_check_bites(self):
+        for bad in ("", "PY_JOBS ?= 0\n", "PY_JOBS ?=\n", "PY_JOBS := 4\n", "PY_JOBS ?= $(shell nproc)\n"):
+            with self.subTest(text=bad):
+                self.assertTrue(py_jobs_default_problems(bad))
+        self.assertEqual(py_jobs_default_problems("PY_JOBS ?= 12\n"), [])
+
+    def assert_each_mutation_bites(self, target, mutations):
+        """`mutations` maps a name to a function of the recipe text; each result must be reported."""
+        text = _makefile()
+        platform = self.TARGETS[target]
+        self.assertEqual(selector_recipe_problems(text, target, platform), [])
+        head, sep0, tail = text.partition("\n%s:\n" % target)
+        self.assertTrue(tail, "no %s recipe" % target)
+        recipe, sep, rest = tail.partition("\n\n")
+        for name, mutate in mutations.items():
+            with self.subTest(target=target, mutation=name):
+                changed = mutate(recipe)
+                self.assertNotEqual(changed, recipe, "the mutation did nothing")
+                self.assertTrue(selector_recipe_problems(head + sep0 + changed + sep + rest, target, platform))
+
+    def test_the_linux_check_bites(self):
+        def swap(old, new):
+            return lambda recipe: recipe.replace(old, new, 1)
+
+        def loop(command):
+            return lambda recipe: "\tset -e; for d in $(PY_FAST_SUITES) $(PY_SLOW_SUITES); do %s; done" % command
+
+        self.assert_each_mutation_bites("python-test-linux", {
+            "slow list dropped": swap(" $(PY_SLOW_SUITES)", ""),
+            "fast list dropped": swap(" $(PY_FAST_SUITES)", ""),
+            "wrong platform": swap("--platform linux", "--platform macos"),
+            "no --jobs": swap(" --jobs $(PY_JOBS)", ""),
+            "the old serial loop": loop("python3 scripts/python_test_select.py run --platform linux --suite $$d"),
+            "plain unittest discover": loop("python3 -m unittest discover -s $$d -v"),
+            "make ignores the exit status": swap("\t", "\t-"),
+            "a second line": lambda recipe: recipe + "\n\ttrue",
+        })
+
+    def test_the_macos_check_bites(self):
+        def swap(old, new):
+            return lambda recipe: recipe.replace(old, new, 1)
+
+        run = "python3 scripts/python_test_select.py run --platform macos --suite $$d"
+        self.assert_each_mutation_bites("python-test-macos-only", {
+            "slow list dropped": swap("$(PY_FAST_SUITES) $(PY_SLOW_SUITES);", "$(PY_FAST_SUITES);"),
+            "fast list dropped": swap("$(PY_FAST_SUITES) $(PY_SLOW_SUITES);", "$(PY_SLOW_SUITES);"),
+            "wrong platform": swap("--platform macos", "--platform linux"),
+            "no suite argument": swap(" --suite $$d", ""),
+            "no set -e": swap("set -e; ", ""),
+            "serial recipe instead": swap(run, "python3 -m unittest discover -s $$d -v"),
+        })
 
     def test_a_missing_recipe_is_reported(self):
-        self.assertTrue(selector_recipe_problems("all:\n\ttrue\n", "python-test-linux", "linux"))
+        for target, platform in self.TARGETS.items():
+            self.assertTrue(selector_recipe_problems("all:\n\ttrue\n", target, platform))
 
 
 class PythonTestSplitTests(unittest.TestCase):

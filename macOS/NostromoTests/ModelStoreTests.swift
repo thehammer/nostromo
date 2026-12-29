@@ -69,7 +69,7 @@ final class ModelFrameDecodeTests: XCTestCase {
           {"alias":"haiku","display_name":"Haiku","resolved":"claude-haiku-4-5-20251001","efforts":[],"rank":1},
           {"alias":"opus","display_name":"Opus","resolved":"claude-opus-5-5","efforts":["low","medium","high","xhigh","max"],"rank":3}]}
         """
-        guard case let .modelCatalog(families, stale, fetchedAt) = try decode(json) else { return XCTFail("expected .modelCatalog") }
+        guard case let .modelCatalog(families, stale, fetchedAt, _) = try decode(json) else { return XCTFail("expected .modelCatalog") }
         XCTAssertEqual(families.map(\.alias), ["haiku", "opus"])
         guard families.count == 2 else { return }
         XCTAssertEqual(families[1].resolved, "claude-opus-5-5")
@@ -207,7 +207,7 @@ final class ModelFrameDecodeTests: XCTestCase {
 
     func testACatalogueWithoutAStaleKeyDecodesAsNotStale() throws {
         let json = #"{"type":"model_catalog","families":[{"alias":"opus","display_name":"Opus","efforts":["low"],"rank":3}]}"#
-        guard case let .modelCatalog(families, stale, _) = try decode(json) else { return XCTFail("expected .modelCatalog") }
+        guard case let .modelCatalog(families, stale, _, _) = try decode(json) else { return XCTFail("expected .modelCatalog") }
         XCTAssertEqual(families.map(\.alias), ["opus"])
         XCTAssertFalse(stale)
     }
@@ -222,7 +222,7 @@ final class ModelFrameDecodeTests: XCTestCase {
           null,
           {"alias":"opus","display_name":"Opus","resolved":"claude-opus-5-5","efforts":["low","high"],"rank":3}]}
         """
-        guard case let .modelCatalog(families, _, _) = try decode(json) else {
+        guard case let .modelCatalog(families, _, _, _) = try decode(json) else {
             return XCTFail("a bad family must not turn the whole frame into .unknown")
         }
         XCTAssertEqual(families.map(\.alias), ["haiku", "opus"])
@@ -230,11 +230,46 @@ final class ModelFrameDecodeTests: XCTestCase {
 
     func testACatalogueWhoseEveryFamilyIsMalformedIsAnEmptyCatalogueNotUnknown() throws {
         let json = #"{"type":"model_catalog","stale":true,"families":[{"display_name":"x"},"y",7]}"#
-        guard case let .modelCatalog(families, stale, _) = try decode(json) else {
+        guard case let .modelCatalog(families, stale, _, _) = try decode(json) else {
             return XCTFail("expected .modelCatalog with no families, not .unknown")
         }
         XCTAssertEqual(families.map(\.alias), [])
         XCTAssertTrue(stale)
+    }
+
+    // MARK: Versions newer than the default
+
+    func testModelCatalogDecodesTheNewerVersions() throws {
+        let json = """
+        {"type":"model_catalog","stale":false,"families":[{"alias":"sonnet","display_name":"Sonnet","rank":2}],"newer":[
+          {"alias":"claude-sonnet-5-6","display_name":"Sonnet 5.6","resolved":"claude-sonnet-5-6","efforts":["low","high"],"rank":2}]}
+        """
+        guard case let .modelCatalog(families, _, _, newer) = try decode(json) else { return XCTFail("expected .modelCatalog") }
+        XCTAssertEqual(families.map(\.alias), ["sonnet"], "a newer version is not a family")
+        XCTAssertEqual(newer, [ModelFamilyWire(alias: "claude-sonnet-5-6", displayName: "Sonnet 5.6",
+                                               resolved: "claude-sonnet-5-6", efforts: ["low", "high"], rank: 2)])
+    }
+
+    func testACatalogueWithoutANewerKeyHasNothingNewer() throws {
+        let json = #"{"type":"model_catalog","stale":false,"families":[{"alias":"opus","display_name":"Opus","rank":3}]}"#
+        guard case let .modelCatalog(families, _, _, newer) = try decode(json) else { return XCTFail("expected .modelCatalog") }
+        XCTAssertEqual(families.map(\.alias), ["opus"])
+        XCTAssertEqual(newer, [])
+    }
+
+    func testAMalformedNewerRowIsSkippedAndTheRestOfTheCatalogueSurvives() throws {
+        let json = """
+        {"type":"model_catalog","stale":false,"families":[{"alias":"opus","display_name":"Opus","rank":3}],"newer":[
+          {"display_name":"No alias"},
+          "not an object",
+          null,
+          {"alias":"claude-opus-5-6","display_name":"Opus 5.6","rank":3}]}
+        """
+        guard case let .modelCatalog(families, _, _, newer) = try decode(json) else {
+            return XCTFail("a bad newer row must not turn the whole frame into .unknown")
+        }
+        XCTAssertEqual(families.map(\.alias), ["opus"])
+        XCTAssertEqual(newer.map(\.alias), ["claude-opus-5-6"])
     }
 
     func testAMalformedDefaultsEntryIsSkippedAndTheRestKept() throws {
@@ -342,6 +377,16 @@ final class ModelStoreTests: XCTestCase {
         store.ingest(.modelCatalog(families: [family("haiku", rank: 1)], stale: false, fetchedAt: nil))
         XCTAssertEqual(store.catalog?.families.map(\.alias), ["haiku"])
         XCTAssertEqual(store.catalog?.stale, false)
+    }
+
+    func testTheNewerVersionsAreStoredInTheOrderSentAndForgottenByTheNextCatalogue() {
+        let sent = [family("claude-opus-5-6", rank: 3), family("claude-opus-5-7", rank: 3)]
+        store.ingest(.modelCatalog(families: [family("opus", rank: 3)], stale: false, fetchedAt: nil, newer: sent))
+        XCTAssertEqual(store.catalog?.newer.map(\.alias), ["claude-opus-5-6", "claude-opus-5-7"])
+        XCTAssertEqual(store.catalog?.families.map(\.alias), ["opus"])
+
+        store.ingest(.modelCatalog(families: [family("opus", rank: 3)], stale: false, fetchedAt: nil))
+        XCTAssertEqual(store.catalog?.newer, [])
     }
 
     func testDefaultsAreStored() {

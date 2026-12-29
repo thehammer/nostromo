@@ -340,7 +340,7 @@ final class ModelPopoverViewController: NSViewController {
     private func effortAfterSwitching(to alias: String, state: SessionModelStateWire?) -> String? {
         let effort = ModelPresentation.currentEffort(state: state)
         guard effort != "default",
-              let target = store.catalog?.families.first(where: { $0.alias == alias }),
+              let target = store.catalog?.row(for: alias),
               !target.efforts.contains(effort) else { return nil }
         return "default"
     }
