@@ -3448,6 +3448,111 @@ extension FredSurfaceViewTests {
         XCTAssertFalse(isShown(toastID))
     }
 
+    // MARK: ⌘Z
+
+    /// A surface in a key window, its gate replaced by `verdict`.
+    private func commandZRig(_ store: FredArchiveStore,
+                             verdict: HumanGestureVerdict = .human(sourcePid: nil, sourceState: nil),
+                             asked: @escaping (NSEvent?) -> Void = { _ in }) throws -> ArchiveKeyWindow {
+        makeView(mailbox: try numberedInbox(4), archive: store, undoPermit: { event, _ in
+            asked(event)
+            return verdict
+        })
+        return hostInKeyWindow()
+    }
+
+    private func commandZ(in w: NSWindow, _ modifiers: NSEvent.ModifierFlags = .command) -> NSEvent {
+        NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers,
+                         timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: w.windowNumber,
+                         context: nil, characters: "z", charactersIgnoringModifiers: "z",
+                         isARepeat: false, keyCode: 6)!
+    }
+
+    func testCommandZUndoesTheArchiveOnceEvenWithATextFieldFocused() throws {
+        let log = RequestLog(); let store = archiveStore(log)
+        var asked: [NSEvent?] = []
+        let w = try commandZRig(store, asked: { asked.append($0) })
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 100, height: 22))
+        sut.addSubview(field)
+        XCTAssertTrue(w.makeFirstResponder(field))
+        let request = commit("m-1", store, log)
+        settle()
+
+        let event = commandZ(in: w)
+        XCTAssertTrue(sut.performKeyEquivalent(with: event))
+        settle()
+        XCTAssertEqual(log.undos, ["\(request) m-1"])
+        XCTAssertEqual(asked.count, 1)
+        XCTAssertTrue(asked.first.flatMap { $0 } === event, "the gate judges the key press itself")
+
+        XCTAssertFalse(sut.performKeyEquivalent(with: commandZ(in: w)), "the Edit menu gets the next one")
+        settle()
+        XCTAssertEqual(log.undos.count, 1)
+    }
+
+    func testCommandZIsLeftAloneWithoutALiveToastOfThisWindow() throws {
+        let log = RequestLog(); let store = archiveStore(log)
+        let w = try commandZRig(store)
+        func assertIgnored(_ why: String, line: UInt = #line) {
+            XCTAssertFalse(sut.performKeyEquivalent(with: commandZ(in: w)), why, line: line)
+            settle()
+            XCTAssertEqual(log.undos, [], why, line: line)
+        }
+
+        assertIgnored("nothing archived")
+        _ = commit("m-0", store, log, windowId: "another-window")
+        settle()
+        assertIgnored("another window's toast")
+        _ = commit("m-1", store, log)
+        settle()
+        fireToastExpiry()
+        assertIgnored("expired toast")
+
+        _ = commit("m-2", store, log)
+        settle()
+        XCTAssertTrue(sut.performKeyEquivalent(with: commandZ(in: w)), "control: a live toast takes it")
+    }
+
+    func testCommandZIsLeftAloneUnlessItIsThisKeyWindowsPlainCommandZOnAVisibleToast() throws {
+        let log = RequestLog(); let store = archiveStore(log)
+        let w = try commandZRig(store)
+        let elsewhere = GestureFixtures.offscreenWindow()
+        addTeardownBlock { @MainActor in elsewhere.close() }
+        _ = commit("m-1", store, log)
+        settle()
+        func assertIgnored(_ event: NSEvent, _ why: String, line: UInt = #line) {
+            XCTAssertFalse(sut.performKeyEquivalent(with: event), why, line: line)
+            settle()
+            XCTAssertEqual(log.undos, [], why, line: line)
+        }
+
+        assertIgnored(commandZ(in: w, [.command, .shift]), "⇧⌘Z is Redo")
+        assertIgnored(commandZ(in: elsewhere), "a key press from another window")
+        w.reportsKey = false
+        assertIgnored(commandZ(in: w), "not the key window")
+        w.reportsKey = true
+        sut.isHidden = true
+        assertIgnored(commandZ(in: w), "hidden surface")
+        sut.isHidden = false
+        sut.layoutSubtreeIfNeeded()
+
+        XCTAssertTrue(sut.performKeyEquivalent(with: commandZ(in: w)), "control: the same toast takes plain ⌘Z")
+    }
+
+    func testARefusedCommandZUndoesNothingAndIsNotClaimed() throws {
+        let log = RequestLog(); let store = archiveStore(log)
+        var asked = 0
+        let w = try commandZRig(store, verdict: .refused(reason: .appControl), asked: { _ in asked += 1 })
+        _ = commit("m-1", store, log)
+        settle()
+
+        XCTAssertFalse(sut.performKeyEquivalent(with: commandZ(in: w)))
+        settle()
+        XCTAssertEqual(asked, 1, "the key goes through the undo gate")
+        XCTAssertEqual(log.undos, [])
+        _ = try toastView()
+    }
+
     // MARK: Contrast (AC43)
 
     /// What was read back from one rendering of the surface with the toast up.
@@ -3610,7 +3715,7 @@ extension FredSurfaceViewTests {
     }
 
     /// A window whose key state the test chooses, so the shortcut's key-window check can pass or fail.
-    private final class ArchiveKeyWindow: NSWindow {
+    fileprivate final class ArchiveKeyWindow: NSWindow {
         var reportsKey = true
         override var isKeyWindow: Bool { reportsKey }
     }
