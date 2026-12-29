@@ -1708,6 +1708,24 @@ class NostromodClient {
         }
     }
 
+    /// Move one message to the Archive folder. False = nothing was sent, and nothing is queued.
+    @discardableResult
+    func fredArchive(requestId: String, messageId: String, committedAtMs: Int64) -> Bool {
+        sendOperatorNonceVerb("fred_archive", requiring: nil) {
+            FredArchiveRequest(requestId: requestId, messageId: messageId, committedAtMs: committedAtMs,
+                               operatorNonce: $0)
+        }
+    }
+
+    /// Move an archived message back. Sent, or not, as `fredArchive` is.
+    @discardableResult
+    func fredUndoArchive(requestId: String, messageId: String, requestedAtMs: Int64) -> Bool {
+        sendOperatorNonceVerb("fred_undo_archive", requiring: nil) {
+            FredUndoArchiveRequest(requestId: requestId, messageId: messageId, requestedAtMs: requestedAtMs,
+                                   operatorNonce: $0)
+        }
+    }
+
     /// Start the sign-in that lets Fred archive mail, or turn archive off. There is no reply: the
     /// outcome is the next `fred_state`. False = nothing was sent, and nothing is queued.
     @discardableResult
