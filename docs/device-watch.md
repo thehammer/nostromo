@@ -115,6 +115,29 @@ marked "as of <time>" once it is over a minute old. With the phone away the watc
 pocket answers live has not been measured. With the app open and the phone reachable, the screen shows "as of" but
 does not refresh on its own: a refresh happens when the app comes to the front or the phone's reachability changes.
 
+**The list.** What needs you, grouped by host, red first, then amber, oldest first
+(`NeedsYou/WatchNeedsYou.swift`). The number is `push_waiting.badge` and the rows come only from `push_waiting`; the
+other frames lend a focus label, a Mother job's reason and the host's kind. Red (a filled mark) is a waiting approval;
+amber (an outlined mark) is anything else. A session with a counted problem turns its host and the whole list red,
+with no number if nothing waits. An approval row says "Waiting for approval: answer it on your iPhone or <host>" and
+has no control. A work host, or a satellite of unknown kind, gets fixed words and "Details stay on <host>.". No
+prompt, view name, job title, repository or PR reference is drawn. When the system hides private content, names and
+reasons are redacted and counts stay. A satellite the watch has heard of that the primary no longer lists reads "not
+heard from" with when it was last seen. With no `push_waiting` frame the count is unknown: no number, and no host
+says "nothing waiting". Tapping a notification opens the list at its host.
+
+**A held approval the list can't show.** The primary puts an approval in `push_waiting` only for a watch that may
+answer it, but the snapshot's `approval_pending` counts it anyway. A host with a count above zero and no approval row
+reads "<host>: approval waiting, see iPhone" and is red, as is the whole list; the count makes no row and adds nothing
+to the number, and no tool, label or text comes from it. A host not heard from keeps that line, and stays red.
+
+**For the complication.** After each successful snapshot the watch writes `summary.json`
+(`{count, state, as_of_ms}`, `count` left out when unknown, `state` one of `red`, `amber`, `quiet`, `unknown`) to its
+app group, beside `roster.json` (the satellites heard of: name, kind, last seen). Both are removed when the watch is no
+longer paired. `unknown` means there was no waiting list and nothing else to go on: a reader must **never** show it as
+all clear. `NeedsYouRule.state` gives the state from the waiting list and the sessions; a held approval makes it `red`,
+and a missing waiting list turns `quiet` into `unknown`.
+
 ## The HTTP surface
 
 HTTP/1.1, one request per connection, `Connection: close`. Responses are JSON with `Cache-Control: no-store`.
@@ -182,7 +205,7 @@ the grant id and challenge to confirm), and `push_waiting` (below). A watch igno
 
 **`push_waiting`: "Waiting on you".** The snapshot ends with exactly one `push_waiting {items, badge}` frame
 (`badge == items.len()`), appended after the session's frames: the push engine's list for **this watch**. The phone's
-app-icon badge (Queue + Sessions tab badges) is the count of its own `push_waiting` list, and a watch has no push
+app-icon badge (Sessions + Queue + Perri tab badges) is the count of its own `push_waiting` list, and a watch has no push
 registration, so asking the engine as a device would give the wrong list (no approvals, default switches). Instead the
 engine runs the **same single filter** a phone's list goes through, for the watch:
 
@@ -210,14 +233,16 @@ to open connections) and does not touch the sent log. When push is not running a
 the frame is omitted and the watch shows "–". Item fields are the phone's: `item_ref`, `kind`, `host` (a host label),
 `ref?`, `may_answer?`, `agent_class?`, `since?`, `deadline?`, `request_id?`, `tag?`.
 
-**What the wrist count covers.** The phone's app-icon badge (Queue + Sessions tab badges) is the count of the primary's
-`push_waiting` list for that phone (`TabBadges.queue(waiting:)`); the snapshot's `push_waiting.badge` is that count
-computed for the watch as above, so the wrist count equals the phone's app-icon badge (Queue + Sessions tab badges) at
-the same moment for every item the watch itself may see (see the differences above: a read-only watch or a host that
-does not accept it shows fewer approvals, and a host whose uplink is down is not counted). It does **not** cover Perri: PRs waiting for the operator's review are the phone's separate
-Perri badge (`TabBadges.perri`), built from `perri_state`, which a snapshot does not carry. A watch that shows
-"0 needs you" says nothing about reviews waiting. PRs the operator approved that only drew replies (the Perri queue's Approved, replies group) are in no badge or count. No transcripts, pane content, approval cards, Fred, Teri, mail,
-calendar or PR text. Nothing of a snapshot is logged: only a count of frames.
+**What the wrist count covers.** The phone's app-icon badge is the count of the primary's `push_waiting` list for
+that phone: the Sessions, Queue and Perri tab badges together (`TabBadges.sessions`, `.queue` and `.perri`). The
+snapshot's `push_waiting.badge` is that count computed for the watch as above, so the wrist count equals the phone's
+app-icon badge at the same moment for every item the watch itself may see (see the differences above: a read-only
+watch or a host that does not accept it shows fewer approvals, and a host whose uplink is down is not counted). It
+**includes** reviews (`review` items): PRs waiting for the operator's review that the list holds. PRs the operator
+approved that only drew replies (the Perri queue's Approved, replies group) are in no badge or count. An approval the
+list leaves out is not in the count either, though the watch still says it from `approval_pending` (see "The list"
+above). No transcripts, pane content, approval cards, Fred, Teri, mail, calendar or PR text. Nothing of a snapshot is
+logged: only a count of frames.
 
 ### `POST /v1/watch/attach`
 

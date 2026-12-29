@@ -14,6 +14,8 @@ enum FredBindings {
             calendar: store.fredCalendar,
             isConnected: store.client.connected.value,
             needsYou: store.fredNeedsYou, sources: store.fredSources, slackState: store.slackState),
+            // The app's one archive store, so every window sees the same archived mail. AppKit calls this on main.
+            archive: MainActor.assumeIsolated { store.fredArchive },
             detail: detailActions(store),
             slack: slackActions(store),
             // The existing manual-refresh frame with `fred: true`: the daemon wakes

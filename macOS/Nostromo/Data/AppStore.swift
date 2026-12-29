@@ -304,6 +304,9 @@ class AppStore: ObservableObject {
     @Published private(set) var fredArchivePrompt: DeviceFlowPrompt?
     private var fredArchiveGrant = FredArchiveGrantTracker()
     private var fredArchiveStore: FredArchiveStore?
+    /// Sent archives with no result yet, by request id: the daemon has already dropped their rows, so a
+    /// lost connection puts them back. Memory only, never logged.
+    private var fredUnconfirmedArchives: [String: MailboxItem] = [:]
     /// Test seam: replaces the daemon connection for archive and undo sends when set.
     var fredArchiveSender: ((_ op: FredArchiveResult.Op, _ requestId: String, _ messageId: String) -> Bool)?
     /// Fred's Slack state and conversation list (the verified Mac app only). Replaced whole by each
@@ -1844,6 +1847,7 @@ class AppStore: ObservableObject {
         client.connected.send(false)
         fredArchiveSender = nil
         fredArchiveStore = nil
+        fredUnconfirmedArchives = [:]
         fredArchiveGrant = FredArchiveGrantTracker()
         publishFredArchive()
         fredMailbox = nil
@@ -1885,7 +1889,10 @@ class AppStore: ObservableObject {
         let sent = fredArchiveSender?(.archive, requestId, messageId)
             ?? client.fredArchive(requestId: requestId, messageId: messageId,
                                   committedAtMs: Int64(committedAt.timeIntervalSince1970 * 1000))
-        guard !sent else { return }
+        if sent {
+            fredUnconfirmedArchives[requestId] = fredMailbox?.items.first { $0.id == messageId }
+            return
+        }
         // The store records the request only once its sender returns, so settle it on the next turn.
         DispatchQueue.main.async { [weak self] in
             self?.fredArchive.archiveOutcome(requestId: requestId, .network)
@@ -1900,6 +1907,7 @@ class AppStore: ObservableObject {
     }
 
     @MainActor private func settleFredArchive(_ result: FredArchiveResult) {
+        fredUnconfirmedArchives[result.requestId] = nil
         switch result.op {
         case .archive?:
             fredArchive.archiveOutcome(requestId: result.requestId, Self.archiveOutcome(of: result))
@@ -1925,6 +1933,14 @@ class AppStore: ObservableObject {
     private static func undoOutcome(of result: FredArchiveResult) -> FredUndoOutcome {
         if result.ok { return .ok }
         return result.reason == .alreadyGone ? .gone : .gaveUp
+    }
+
+    /// Lists the unconfirmed archives again until the next `fred_state` says what really happened.
+    private func restoreUnconfirmedFredArchives() {
+        let items = fredUnconfirmedArchives.values
+        fredUnconfirmedArchives = [:]
+        guard !items.isEmpty, let mailbox = fredMailbox else { return }
+        fredMailbox = items.reduce(mailbox) { $0.restoring($1) }
     }
 
     private func publishFredArchiveAvailability(mailbox: MailboxSnapshot?) {
@@ -1998,6 +2014,8 @@ class AppStore: ObservableObject {
         fredArchiveGrant.disconnected()
         publishFredArchive()
         MainActor.assumeIsolated { fredArchive.setAvailability(.disconnected) }
+        // After the store, so a restored row is no longer marked as archived.
+        restoreUnconfirmedFredArchives()
         slackRequests.failAll(reason: .network)
         perriQueueRequests.failAll()
         if keepAwakeState != nil { keepAwakeState = nil }
