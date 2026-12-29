@@ -157,6 +157,8 @@ enum ShortcutCatalog {
             entry("In a Fred email or event", "o", cmd, "Open it in Outlook, Gmail or Google Calendar", "FredDetailView.swift"),
             entry("In a Fred prompt editor", ret, [], "Confirm the prompt (⇧Return inserts a new line)", "FredDetailView.swift"),
             entry("In a Fred prompt editor", esc, [], "Cancel", "FredDetailView.swift"),
+            entry("While Fred's Undo message is showing", "z", cmd, "Move the archived email back to the Inbox",
+                  "FredSurfaceView.swift", shadows: "Undo"),
             entry("In the Settings window", "w", cmd, "Close the window", "SettingsWindowController.swift"),
             entry("In the Settings window", esc, [], "Close the window", "SettingsWindowController.swift"),
             entry("In the Approvals and Approval Rules windows", esc, [], "Close the window",
