@@ -5926,3 +5926,236 @@ extension FredSurfaceViewTests {
         try assertLegibleKeyAndResigned(c, "needs admin")
     }
 }
+
+// MARK: - Undo button keyboard
+//
+// The toast's Undo is reachable and usable from the keyboard with Full Keyboard Access off. Keys go through the
+// window to whatever has focus; only `window.firstResponder` says where focus is.
+
+@MainActor
+extension FredSurfaceViewTests {
+
+    private enum UndoKey {
+        static let tab: (UInt16, String) = (48, "\t")
+        static let backTab: (UInt16, String) = (48, "\u{19}")
+        static let space: (UInt16, String) = (49, " ")
+        static let returnKey: (UInt16, String) = (36, "\r")
+        static let enter: (UInt16, String) = (76, "\u{3}")
+    }
+
+    private func typeKey(_ key: (UInt16, String), in w: NSWindow, _ modifiers: NSEvent.ModifierFlags = [],
+                         isARepeat: Bool = false) {
+        w.sendEvent(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers,
+                                     timestamp: ProcessInfo.processInfo.systemUptime,
+                                     windowNumber: w.windowNumber, context: nil, characters: key.1,
+                                     charactersIgnoringModifiers: key.1, isARepeat: isARepeat, keyCode: key.0)!)
+        settle()
+    }
+
+    /// Needs you, Inbox and Calendar all have rows, in a key window, showing `tab`.
+    private func tabbedRig(_ store: FredArchiveStore, tab: FredTab) throws -> ArchiveKeyWindow {
+        let w = try commandZRig(store)
+        let rows: [[String: Any]] = [["id": "mail:m-3", "source": "mail", "kind": "unread_mail", "title": "subject 3",
+                                      "from": "Sender 3", "at": isoOut.string(from: now), "dimmed": false]]
+        sut.model = FredSurfaceModel(
+            mailbox: try numberedInbox(4),
+            calendar: try calendar(events: [engSync]),
+            needsYou: try decode(FredNeedsYouSnapshot.self, ["rows": rows, "count": 1, "summary": "has_items"]),
+            sources: try decode([FredSourceStatus].self, json: #"[{"source":"mail","state":"live","has_data":true}]"#))
+        sut.selectTab(tab)
+        settle()
+        return w
+    }
+
+    private func assertFocus(_ identifier: String, in w: NSWindow, _ why: String = "",
+                             file: StaticString = #filePath, line: UInt = #line) throws {
+        let view: NSView = try requireView(identifier, file: file, line: line)
+        XCTAssertTrue(w.firstResponder === view,
+                      "focus should be on \(identifier), is on \(describeFocus(w)). \(why)", file: file, line: line)
+    }
+
+    private func describeFocus(_ w: NSWindow) -> String {
+        guard let responder = w.firstResponder else { return "nothing" }
+        return (responder as? NSView).map { "\(type(of: $0)) \($0.accessibilityIdentifier())" }
+            ?? "\(type(of: responder))"
+    }
+
+    /// Tab from `table` to the toast's Undo.
+    private func tabToUndo(from table: String, in w: NSWindow,
+                           file: StaticString = #filePath, line: UInt = #line) throws {
+        try focus(table)
+        typeKey(UndoKey.tab, in: w)
+        try assertFocus("fred.undo.toast.button", in: w, "Tab from \(table)", file: file, line: line)
+    }
+
+    private var leftTables: [(tab: FredTab, table: String)] {
+        [(.mail, "fred.inbox.table"), (.needsYou, "fred.needs.table"), (.calendar, "fred.calendar.table")]
+    }
+
+    func testTabFromEachLeftPaneListReachesUndoAndShiftTabReturnsToThatList() throws {
+        let log = RequestLog(); let store = archiveStore(log)
+        let w = try tabbedRig(store, tab: .mail)
+        _ = commit("m-1", store, log)
+        settle()
+
+        for (tab, table) in leftTables {
+            sut.selectTab(tab)
+            settle()
+            try tabToUndo(from: table, in: w)
+            typeKey(UndoKey.backTab, in: w, .shift)
+            try assertFocus(table, in: w, "Shift-Tab from Undo")
+        }
+        XCTAssertEqual(log.undos, [], "moving focus undoes nothing")
+    }
+
+    func testTabDoesNotReachUndoWhenThereIsNoToast() throws {
+        let log = RequestLog(); let store = archiveStore(log)
+        let w = try tabbedRig(store, tab: .mail)
+        func assertTabAvoidsUndo(_ why: String, line: UInt = #line) throws {
+            for (tab, table) in leftTables {
+                sut.selectTab(tab)
+                settle()
+                try focus(table)
+                typeKey(UndoKey.tab, in: w)
+                XCTAssertFalse(try undoButton() === w.firstResponder, "\(why): \(table)", line: line)
+            }
+        }
+
+        try assertTabAvoidsUndo("nothing archived")
+        _ = commit("m-1", store, log)
+        settle()
+        fireToastExpiry()
+        try assertTabAvoidsUndo("toast expired")
+    }
+
+    func testSpaceReturnAndKeypadEnterOnUndoEachUndoExactlyOnce() throws {
+        let log = RequestLog(); let store = archiveStore(log)
+        let w = try commandZRig(store)
+
+        for (i, key) in [UndoKey.space, UndoKey.returnKey, UndoKey.enter].enumerated() {
+            let request = commit("m-\(i)", store, log)
+            settle()
+            try tabToUndo(from: "fred.inbox.table", in: w)
+            typeKey(key, in: w)
+            XCTAssertEqual(log.undos.count, i + 1, "keyCode \(key.0)")
+            XCTAssertEqual(log.undos.last, "\(request) m-\(i)", "keyCode \(key.0)")
+        }
+    }
+
+    func testAHeldKeyOnUndoUndoesNothing() throws {
+        let log = RequestLog(); let store = archiveStore(log)
+        let w = try commandZRig(store)
+        _ = commit("m-1", store, log)
+        settle()
+        try tabToUndo(from: "fred.inbox.table", in: w)
+
+        for key in [UndoKey.space, UndoKey.returnKey, UndoKey.enter] {
+            typeKey(key, in: w, isARepeat: true)
+            XCTAssertEqual(log.undos, [], "keyCode \(key.0)")
+        }
+        _ = try toastView()
+    }
+
+    func testShowingTheUndoToastNeverMovesFocus() throws {
+        let log = RequestLog(); let store = archiveStore(log)
+        let w = try tabbedRig(store, tab: .mail)
+        XCTAssertTrue(w.makeFirstResponder(nil))
+        _ = commit("m-0", store, log)
+        settle()
+        XCTAssertTrue(w.firstResponder === w, "focus is on \(describeFocus(w))")
+
+        fireToastExpiry()
+        try focus("fred.today.table")
+        _ = commit("m-1", store, log)
+        settle()
+        try assertFocus("fred.today.table", in: w)
+    }
+
+    func testWhenTheToastExpiresOrIsUndoneUnderFocusFocusMovesToTheInboxList() throws {
+        let log = RequestLog(); let store = archiveStore(log)
+        let w = try commandZRig(store)
+
+        _ = commit("m-1", store, log)
+        settle()
+        try tabToUndo(from: "fred.inbox.table", in: w)
+        fireToastExpiry()
+        try assertFocus("fred.inbox.table", in: w, "after expiry")
+
+        _ = commit("m-2", store, log)
+        settle()
+        try tabToUndo(from: "fred.inbox.table", in: w)
+        typeKey(UndoKey.space, in: w)
+        try assertFocus("fred.inbox.table", in: w, "after Undo")
+    }
+
+    func testWhenAnErrorNoticeReplacesTheToastUnderFocusFocusMovesToTheInboxList() throws {
+        let log = RequestLog(); let store = archiveStore(log)
+        let w = try commandZRig(store)
+        let request = commit("m-1", store, log)
+        settle()
+        try tabToUndo(from: "fred.inbox.table", in: w)
+
+        store.archiveOutcome(requestId: request, .network)
+        settle()
+
+        XCTAssertFalse(isShown(toastID), "precondition: the notice took the toast's place")
+        try assertFocus("fred.inbox.table", in: w)
+    }
+
+    func testWhenTheToastGoesWithTheInboxHiddenFocusMovesToTheVisibleList() throws {
+        let log = RequestLog(); let store = archiveStore(log)
+        let w = try tabbedRig(store, tab: .mail)
+
+        for (i, (tab, table)) in leftTables.filter({ $0.tab != .mail }).enumerated() {
+            sut.selectTab(.mail)
+            _ = commit("m-\(i)", store, log)
+            settle()
+            try tabToUndo(from: "fred.inbox.table", in: w)
+            sut.selectTab(tab)
+            settle()
+            fireToastExpiry()
+            try assertFocus(table, in: w)
+        }
+    }
+
+    func testWhenTheToastGoesInTheSlackTabNothingKeepsFocus() throws {
+        let log = RequestLog(); let store = archiveStore(log)
+        let w = try tabbedRig(store, tab: .mail)
+        _ = commit("m-1", store, log)
+        settle()
+        try tabToUndo(from: "fred.inbox.table", in: w)
+        sut.selectTab(.slack)
+        settle()
+
+        fireToastExpiry()
+
+        XCTAssertTrue(w.firstResponder === w, "focus is on \(describeFocus(w))")
+    }
+
+    func testTheToastGoingAwayLeavesFocusElsewhereAlone() throws {
+        let log = RequestLog(); let store = archiveStore(log)
+        let w = try tabbedRig(store, tab: .mail)
+        _ = commit("m-1", store, log)
+        settle()
+        try focus("fred.today.table")
+
+        fireToastExpiry()
+
+        try assertFocus("fred.today.table", in: w)
+    }
+
+    func testANewerArchiveKeepsFocusOnUndo() throws {
+        let log = RequestLog(); let store = archiveStore(log)
+        let w = try commandZRig(store)
+        _ = commit("m-1", store, log, subject: "Budget")
+        settle()
+        try tabToUndo(from: "fred.inbox.table", in: w)
+
+        let newer = commit("m-2", store, log, subject: "Lunch")
+        settle()
+
+        try assertFocus("fred.undo.toast.button", in: w)
+        typeKey(UndoKey.returnKey, in: w)
+        XCTAssertEqual(log.undos, ["\(newer) m-2"])
+    }
+}

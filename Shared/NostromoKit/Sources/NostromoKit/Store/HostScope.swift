@@ -153,8 +153,8 @@ public enum HostScopeOptions {
 }
 
 /// The satellites the phone has heard of, kept across a disconnect.
-public struct HostRoster: Equatable, Sendable {
-    public struct Record: Equatable, Sendable {
+public struct HostRoster: Codable, Equatable, Sendable {
+    public struct Record: Codable, Equatable, Sendable {
         public var egress: HostEgress
         public var connected: Bool
         public var lastSeen: Date?
