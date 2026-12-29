@@ -28,6 +28,9 @@ MAIN_REF = "refs/heads/main"
 WORKFLOW_FILE = ".github/workflows/ci.yml"
 HEARTBEAT_PREFIX = "SELF_HOSTED_MACOS_HB_"
 HEARTBEAT_MAX_AGE_S = 600
+# Its job counts are trusted for less long (it is written every 60 s): a host that died right after
+# saying "idle" would otherwise switch the saturation limit off for ten minutes.
+COUNTS_MAX_AGE_S = 180
 # A heartbeat stamped further ahead than this is a broken clock, not a fresh host.
 HEARTBEAT_MAX_SKEW_S = 120
 # Apple's macOS licence: two extra macOS copies in VMs per Mac.
@@ -51,7 +54,9 @@ GROUP_NAMES = {
 
 _REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _HOST_ID = re.compile(r"^[A-Z0-9_]{1,32}$")
-_HEARTBEAT = re.compile(r"^([0-9]{1,12}) ([0-9]{1,3})$")
+# "<epoch> <slots> <running> <queued>", or "<epoch> <slots> <running>" when the host has not just read
+# the whole queue. "<epoch> <slots>" is still read.
+_HEARTBEAT = re.compile(r"^([0-9]{1,12}) ([0-9]{1,3})(?: ([0-9]{1,3})(?: ([0-9]{1,5}))?)?$")
 
 
 # ---------------------------------------------------------------------------
@@ -109,9 +114,10 @@ def _vars(vars_json):
     return data if isinstance(data, dict) else {}
 
 
-def heartbeats(vars_json, now):
-    """[(host_id, slots, age_s, fresh)] for every heartbeat variable, valid or not
-    (an invalid one is listed with slots 0 and fresh False)."""
+def _heartbeats(vars_json, now):
+    """[(host_id, slots, age_s, fresh, counts)]; `counts` is (running, queued), with `queued` None when
+    the host did not say, or None without counts or when the heartbeat is not recent (whatever its
+    slots)."""
     out = []
     for name, value in sorted(_vars(vars_json).items()):
         if not isinstance(name, str) or not name.startswith(HEARTBEAT_PREFIX):
@@ -119,30 +125,58 @@ def heartbeats(vars_json, now):
         host = name[len(HEARTBEAT_PREFIX):]
         m = _HEARTBEAT.match(value) if isinstance(value, str) else None
         if not _HOST_ID.match(host) or m is None:
-            out.append((host, 0, None, False))
+            out.append((host, 0, None, False, None))
             continue
         stamp, slots = int(m.group(1)), int(m.group(2))
         age = now - stamp
-        fresh = -HEARTBEAT_MAX_SKEW_S <= age <= HEARTBEAT_MAX_AGE_S and 0 < slots <= MAX_SLOTS_PER_HOST
-        out.append((host, slots if fresh else 0, age, fresh))
+        recent = -HEARTBEAT_MAX_SKEW_S <= age <= HEARTBEAT_MAX_AGE_S and slots <= MAX_SLOTS_PER_HOST
+        fresh = recent and slots > 0
+        counts = None
+        if recent and m.group(3) is not None:
+            counts = (int(m.group(3)), None if m.group(4) is None else int(m.group(4)))
+        out.append((host, slots if fresh else 0, age, fresh, counts))
     return out
 
 
+def heartbeats(vars_json, now):
+    """[(host_id, slots, age_s, fresh)] for every heartbeat variable, valid or not
+    (an invalid one is listed with slots 0 and fresh False)."""
+    return [beat[:4] for beat in _heartbeats(vars_json, now)]
+
+
+def heartbeat_busy(vars_json, now):
+    """Queued or running pool jobs according to the fresh heartbeats, or None when they cannot say
+    (no fresh host, or one without both counts or with counts over COUNTS_MAX_AGE_S old). `running` is each
+    host's own, so it adds up; `queued` is the whole pool's queue as each host saw it, so the largest
+    one counts."""
+    counts = [c if age <= COUNTS_MAX_AGE_S else None
+              for _host, _slots, age, fresh, c in _heartbeats(vars_json, now) if fresh]
+    if not counts or any(c is None or c[1] is None for c in counts):
+        return None
+    return sum(running for running, _queued in counts) + max(queued for _running, queued in counts)
+
+
+def pool_working(vars_json, now):
+    """Whether some host is running a job now, even one that offers no slots at the moment (paused, or
+    over a guard's limit, which its own VMs can cause)."""
+    return any(c is not None and c[0] > 0 for _host, _slots, _age, _fresh, c in _heartbeats(vars_json, now))
+
+
 def pool_capacity(vars_json, now):
-    """Sum of the slots of every fresh heartbeat (`"<epoch seconds> <slots>"`, at most 600 s
-    old, 1-2 slots). A missing, stale, zero or malformed heartbeat adds nothing."""
+    """Sum of the slots of every fresh heartbeat (at most 600 s old, 1-2 slots). A missing, stale,
+    zero or malformed heartbeat adds nothing."""
     return sum(slots for _host, slots, _age, fresh in heartbeats(vars_json, now) if fresh)
 
 
 def planned_jobs(groups, gates):
     """How many self-hosted jobs this run would create for `groups`, given the path gates
     (`gates[name]` true when that group's steps will run; a false gate runs on Linux)."""
-    g = {k: bool(gates.get(k)) for k in ("mac", "kit", "ios", "pymac", "rsmac")}
+    g = {k: bool(gates.get(k)) for k in ("mac", "kit", "ios", "pymac", "rsmac", "bundle")}
     per_group = {
         "pymac": 1 if g["pymac"] else 0,
         "mac": 3 if g["mac"] else 0,  # three shards
-        # mac-bundle-check (mac), swift-tests-kit (kit), iOS and tvOS (ios), rust-macos (rsmac)
-        "rest": int(g["mac"]) + int(g["kit"]) + 2 * int(g["ios"]) + int(g["rsmac"]),
+        # mac-bundle-check (bundle), swift-tests-kit (kit), iOS and tvOS (ios), rust-macos (rsmac)
+        "rest": int(g["bundle"]) + int(g["kit"]) + 2 * int(g["ios"]) + int(g["rsmac"]),
     }
     return sum(per_group[x] for x in groups)
 

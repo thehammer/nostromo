@@ -55,6 +55,15 @@ class DecideMatrixTests(unittest.TestCase):
                 ok, _ = agg.decide("false", result, {}, FLOOR)
                 self.assertTrue(ok)
 
+    def test_mac_false_success_says_the_work_may_have_been_deferred_to_main(self):
+        # An unlabelled pull request has mac=false although Mac paths changed; the message must not
+        # claim that nothing Mac-relevant changed.
+        ok, reasons = agg.decide("false", "success", {}, FLOOR)
+        self.assertTrue(ok)
+        message = " ".join(reasons).replace("`", "")
+        self.assertIn("deferred to main", message)
+        self.assertIn("Detect changed paths", message)
+
     def test_mac_false_still_fails_when_a_shard_failed_or_was_cancelled(self):
         for result in ("failure", "cancelled"):
             with self.subTest(shards_result=result):

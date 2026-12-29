@@ -1,0 +1,20 @@
+[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 0.10s
+────────────
+[32;1m Nextest run[0m ID [1m9918801a-0c47-4208-83fc-54eb3690708e[0m with nextest profile: [1mdefault[0m
+[32;1m    Starting[0m [1m6[0m tests across [1m2[0m binaries ([1m20[0m tests [33;1mskipped[0m)
+[32;1m        PASS[0m [   0.003s] (1/6) [35;1mnostromo::graph_client[0m [34;1mretry_after_is_capped_at_fifteen_minutes[0m
+[32;1m        PASS[0m [   0.004s] (2/6) [35;1mnostromo::graph_client[0m [34;1mget_paged_treats_a_200_error_object_without_value_as_an_error[0m
+[32;1m        PASS[0m [   0.005s] (3/6) [35;1mnostromo::graph_client[0m [34;1mget_paged_capped_stops_at_the_cap_and_says_the_list_was_cut[0m
+[31;1m     SIGABRT[0m [   0.002s] (4/6) [35;1mnostromo::zz_fixture[0m [34;1man_aborting_test[0m
+[31;1m [0m [31;1mstdout[0m [31;1m───[0m
+
+    running 1 test[0m
+
+    (test [31;1maborted[0m with signal [1m6[0m: SIGABRT)
+
+[32;1m        PASS[0m [   0.004s] (5/6) [35;1mnostromo::graph_client[0m [34;1mtest_refresh_on_401[0m
+[32;1m        PASS[0m [   0.008s] (6/6) [35;1mnostromo::graph_client[0m [34;1mdelta_fails_when_the_request_retried_after_a_401_refresh_is_throttled_or_refused[0m
+────────────
+[31;1m     Summary[0m [   0.008s] [1m6[0m tests run: [1m5[0m [32;1mpassed[0m, [1m1[0m [31;1mfailed[0m, [1m20[0m [33;1mskipped[0m
+[31;1m     SIGABRT[0m [   0.002s] (4/6) [35;1mnostromo::zz_fixture[0m [34;1man_aborting_test[0m
+[31;1merror[0m: test run failed

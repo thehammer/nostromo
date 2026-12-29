@@ -24,6 +24,14 @@ protocol DeviceAdminTransport: AnyObject {
     @discardableResult func deviceDecisionsGet(requestId: String) -> Bool
     /// Whether the connected daemon advertised `device_decisions_v1`.
     var supportsDeviceDecisions: Bool { get }
+    /// Apple TV verbs (primary only; a satellite's daemon answers `tv_on_primary` to the request verbs and
+    /// `tv_levels_on_primary` to the profile verbs).
+    func deviceTvRequests(requestId: String)
+    func deviceTvApprove(requestId: String, code: String)
+    func deviceTvDeny(requestId: String, code: String)
+    func deviceTvProfile(requestId: String, device: String)
+    /// `tag` nil: the host's level. `level` nil: restore the host default, or clear the focus override.
+    func deviceTvSetLevel(requestId: String, device: String, host: String, tag: String?, level: String?)
 }
 
 /// Defaults so a transport that predates the Act verbs (a test double) still conforms: it sends nothing.
@@ -38,6 +46,11 @@ extension DeviceAdminTransport {
     func deviceDecisionsSet(requestId: String, enabled: Bool) -> Bool { false }
     func deviceDecisionsGet(requestId: String) -> Bool { false }
     var supportsDeviceDecisions: Bool { false }
+    func deviceTvRequests(requestId: String) {}
+    func deviceTvApprove(requestId: String, code: String) {}
+    func deviceTvDeny(requestId: String, code: String) {}
+    func deviceTvProfile(requestId: String, device: String) {}
+    func deviceTvSetLevel(requestId: String, device: String, host: String, tag: String?, level: String?) {}
 }
 
 extension NostromodClient: DeviceAdminTransport {}
@@ -267,6 +280,40 @@ enum DeviceAdminCopy {
             : "Device messages are off for this focus, but this Mac could not save that. It holds only until the daemon restarts; after that they are on again unless you switch them off again once the disk has room."
     }
 
+    // MARK: Apple TV
+
+    static let tvWrongCode = "That code doesn't match. Check the TV."
+    static let tvGone = "That request is gone. It may have expired or been closed."
+    static let tvSaveFailed = "The code was right but the Apple TV couldn't be saved. Try again."
+    static let tvLevelNotChanged = "Not changed: the TV still shows what it showed before. Try again."
+    static let tvLevelNotSaved = "The change is in effect now but couldn't be saved, so it is undone when the daemon restarts. Try again."
+    static let tvFailed = "Couldn't finish that. Try again."
+    static let tvKeyFallback = "The Server key isn't available on this Mac right now. Run `nostromo tls show` on this server "
+        + "and check the TV shows the same key."
+    static let tvKeyCompared = "I compared the key with the TV"
+    static let tvCodeHint = "Approve and Deny both need the code on the TV's screen."
+    static let tvApproveHint = "Compare the Server key before approving"
+    static let tvNotConnected = "Not connected"
+    static let tvLevelsOnPrimary = "Set Apple TV levels on the primary."
+
+    static func tvRequestTitle(name: String) -> String { "Apple TV \u{201C}\(name)\u{201D}" }
+    static func tvExpires(until expiresAt: Date, now: Date = Date()) -> String {
+        guard expiresAt > now else { return "Expired" }
+        return "expires in \(Int((expiresAt.timeIntervalSince(now) / 60).rounded(.up))) min"
+    }
+    static func tvCheckKey(_ fingerprint: String?) -> String {
+        fingerprint.map { "Check the TV shows \(serverKey($0))" } ?? tvKeyFallback
+    }
+    static func tvLevelLabel(_ level: String) -> String {
+        switch level {
+        case "hidden": return "Hidden"
+        case "counts": return "Counts"
+        case "names": return "Names"
+        case "details": return "Details"
+        default: return level.capitalized
+        }
+    }
+
     static let tryAgain = "Try again"
     static let stopping = "Stopping\u{2026}"
 
@@ -393,6 +440,23 @@ struct DevicePairingInfo: Equatable, CustomStringConvertible, CustomDebugStringC
     var debugDescription: String { description }
 }
 
+/// What one Apple TV request row may do. A decision needs the six digits, an open request and none already
+/// on its way; approving also needs a Server key to compare with, or the person's word that they compared it.
+struct TvRequestControls: Equatable {
+    let expired: Bool
+    /// No key to show on this Mac: the row asks the person to say they compared it.
+    let asksKeyComparison: Bool
+    let canDeny: Bool
+    let canApprove: Bool
+
+    init(expiresAt: Date, now: Date, code: String, canAct: Bool, pending: Bool, fingerprint: String?, compared: Bool) {
+        expired = expiresAt <= now
+        asksKeyComparison = fingerprint == nil
+        canDeny = canAct && !expired && !pending && code.count == 6
+        canApprove = canDeny && (!asksKeyComparison || compared)
+    }
+}
+
 /// Device administration as the Mac app shows it: the device list, and the one pairing session the Pair
 /// window runs. Holds no wire detail; the daemon relays to the primary, and refusals arrive as frames.
 final class DeviceAdminModel: ObservableObject {
@@ -474,6 +538,25 @@ final class DeviceAdminModel: ObservableObject {
     /// How each device's last raise ended, until it is raised again: lapsed or contested.
     @Published private(set) var raiseOutcome: [String: RaiseOutcome] = [:]
 
+    /// Open Apple TV pairing requests on the primary (name and time left; never the code).
+    @Published private(set) var tvRequests: [DeviceTvRequestWire] = []
+    /// Each Apple TV's disclosure profile as the daemon last said, by device id.
+    @Published private(set) var tvProfiles: [String: DeviceTvProfileWire] = [:]
+    /// The line under the TV requests after a refusal; nil otherwise.
+    @Published private(set) var tvNotice: String?
+    /// Why the last level change for an Apple TV did not happen, by device id.
+    @Published private(set) var tvProfileNotices: [String: String] = [:]
+    /// The daemon said Apple TVs are handled on the primary, so this Mac is a satellite.
+    @Published private var tvNotPrimary = false
+    /// Approvals and denials sent and not yet answered: request id to code.
+    @Published private var pendingTvApprovals: [String: String] = [:]
+    /// Codes the daemon accepted whose rows are still on screen until the next list arrives.
+    @Published private var answeredTvCodes = Set<String>()
+    /// Level changes sent and not yet answered: request id to the device whose profile to re-read on a refusal.
+    private var pendingTvLevels: [String: String] = [:]
+    /// The re-reads asked for after a refusal: their answers leave the refusal on screen.
+    private var tvRefusalRereads = Set<String>()
+
     enum RaiseOutcome: Equatable { case lapsed, contested, badProofs }
 
     /// A refusal, or a change the daemon made but could not save, in words next to its control.
@@ -488,6 +571,12 @@ final class DeviceAdminModel: ObservableObject {
     }
 
     enum ActivityLoad: Equatable { case notAsked, loaded, notAvailable, couldNotRead }
+
+    /// What the "What this TV shows" section can say about one TV.
+    enum TvProfileState: Equatable {
+        case notConnected, notPrimary, loading
+        case loaded(DeviceTvProfileWire)
+    }
 
     /// What a request id sent for an acceptance verb, the focus switch or the activity query stands for.
     private enum ActRequest {
@@ -561,7 +650,8 @@ final class DeviceAdminModel: ObservableObject {
     var canRaise: Bool { adminAvailability == .available }
     /// Whether "Allow <device> to act" is offered for `device`: this Mac may raise, and the daemon's frame
     /// carried a `tier` for it (a daemon that predates Act sends none, and a raise there does nothing).
-    func canRaise(_ device: DeviceSummary) -> Bool { canRaise && device.advertisesTier }
+    /// An Apple TV is always View: no Act control is ever offered for one (the daemon refuses anyway).
+    func canRaise(_ device: DeviceSummary) -> Bool { canRaise && device.advertisesTier && device.kind != "appletv" }
     /// Withdrawing Act is allowed from `revoke_only` up, like Revoke.
     var canWithdraw: Bool { canRevoke }
     /// New Code works only while the connection is up and this Mac may pair.
@@ -588,6 +678,7 @@ final class DeviceAdminModel: ObservableObject {
         decisionsNotice = nil
         decisionsReadId = nil
         lastError = nil
+        tvNotPrimary = false
         pendingRevokes.removeAll()
         if !connected {
             level = nil
@@ -611,6 +702,7 @@ final class DeviceAdminModel: ObservableObject {
             // The daemon sends the per-focus gates and who can send here only to a connection that asked.
             // (A connection is up only after its `welcome` set the operator nonce.)
             requestAcceptances()
+            requestTvRequests()
         }
     }
 
@@ -625,6 +717,15 @@ final class DeviceAdminModel: ObservableObject {
         focusNotices = [:]
         acceptNotice = nil
         activityLoad = .notAsked
+        uplinkSecurity = nil
+        tvRequests = []
+        tvProfiles = [:]
+        tvNotice = nil
+        tvProfileNotices = [:]
+        pendingTvApprovals.removeAll()
+        answeredTvCodes.removeAll()
+        pendingTvLevels.removeAll()
+        tvRefusalRereads.removeAll()
         actRequests.removeAll()
         actRequestOrder.removeAll()
     }
@@ -998,6 +1099,15 @@ final class DeviceAdminModel: ObservableObject {
             guard pendingRevokes.removeValue(forKey: w.requestId) != nil else { return }
             revokeStatus[w.deviceId] = w.wasConnected ? DeviceAdminCopy.wasConnected : DeviceAdminCopy.wasNotConnected
         case .deviceAdminError(let w): handleError(w)
+        case .deviceTvRequests(let w):
+            tvRequests = w.requests
+            answeredTvCodes.removeAll()
+        case .deviceTvRequestsChanged: requestTvRequests()
+        case .deviceTvApproveResp(let w): handleTvApprove(w)
+        case .deviceTvProfile(let w):
+            tvProfiles[w.device] = w
+            pendingTvLevels[w.requestId] = nil
+            if tvRefusalRereads.remove(w.requestId) == nil { tvProfileNotices[w.device] = nil }
         case .deviceActAcceptances(let w):
             acceptances = w
             if let id = w.requestId, let request = actRequests.removeValue(forKey: id) {
@@ -1058,6 +1168,25 @@ final class DeviceAdminModel: ObservableObject {
     }
 
     private func handleError(_ w: DeviceAdminErrorWire) {
+        if w.reason == "tv_on_primary" || w.reason == "tv_levels_on_primary" {
+            // A satellite: Apple TVs are approved, and their levels set, on the primary.
+            tvNotPrimary = true
+            tvRequests = []
+            tvNotice = nil
+            pendingTvApprovals[w.requestId] = nil
+            pendingTvLevels[w.requestId] = nil
+            return
+        }
+        if pendingTvApprovals.removeValue(forKey: w.requestId) != nil {
+            tvNotice = DeviceAdminCopy.tvFailed
+            return
+        }
+        if let deviceId = pendingTvLevels.removeValue(forKey: w.requestId) {
+            tvProfileNotices[deviceId] = w.reason == "not_saved"
+                ? DeviceAdminCopy.tvLevelNotSaved : DeviceAdminCopy.tvLevelNotChanged
+            if let reread = requestTvProfile(deviceId: deviceId) { tvRefusalRereads.insert(reread) }
+            return
+        }
         switch w.reason {
         case "act_contested": voidReason = .contested; return
         case "act_bad_proofs": voidReason = .badProofs; return
@@ -1153,6 +1282,104 @@ final class DeviceAdminModel: ObservableObject {
             }
         }
         voidReason = nil
+    }
+
+    // MARK: Apple TV
+
+    /// The server key to compare with the TV's screen: only the key this Mac has pinned. A key that a pairing
+    /// code once carried may be out of date, so it is never offered here. Nil when there is no pin.
+    var serverFingerprint: String? {
+        guard let state = uplinkSecurity, state.uplinkSecurity == .pinned else { return nil }
+        return state.serverFingerprint
+    }
+
+    func requestTvRequests() {
+        guard connected, devicesSupported else { return }
+        transport?.deviceTvRequests(requestId: makeId())
+    }
+
+    /// Returns the request id, nil when nothing was sent.
+    @discardableResult
+    func requestTvProfile(deviceId: String) -> String? {
+        guard connected, devicesSupported else { return nil }
+        let id = makeId()
+        transport?.deviceTvProfile(requestId: id, device: deviceId)
+        return id
+    }
+
+    func tvProfileState(deviceId: String) -> TvProfileState {
+        if tvNotPrimary { return .notPrimary }
+        if let profile = tvProfiles[deviceId] { return .loaded(profile) }
+        switch adminAvailability {
+        case .serverUnreachable, .daemonNotRunning: return .notConnected
+        case .available, .revokeOnly, .readOnly, .off: return .loading
+        }
+    }
+
+    /// Whether an approval or denial of `code` is on its way, or was accepted and its row has not gone yet.
+    /// A second press then would only be refused, under a successful answer.
+    func isTvDecisionPending(code: String) -> Bool {
+        answeredTvCodes.contains(code) || pendingTvApprovals.values.contains(code)
+    }
+
+    /// Approve the Apple TV whose screen shows `code`. Nothing is sent unless a person pressed the button
+    /// and the code is six digits.
+    func approveTv(code: String, gesture: HumanGestureVerdict) {
+        sendTvDecision(code: code, gesture: gesture) { id, code in transport?.deviceTvApprove(requestId: id, code: code) }
+    }
+
+    func denyTv(code: String, gesture: HumanGestureVerdict) {
+        sendTvDecision(code: code, gesture: gesture) { id, code in transport?.deviceTvDeny(requestId: id, code: code) }
+    }
+
+    /// Set what an Apple TV shows for a host (`tag` nil) or one focus. `level` nil restores the host default
+    /// or clears the focus override.
+    func setTvLevel(deviceId: String, host: String, tag: String?, level: String?, gesture: HumanGestureVerdict) {
+        guard case .human = gesture else {
+            refuseGesture()
+            return
+        }
+        guard canPair else { return }
+        gestureNotice = nil
+        let id = makeId()
+        pendingTvLevels[id] = deviceId
+        transport?.deviceTvSetLevel(requestId: id, device: deviceId, host: host, tag: tag, level: level)
+    }
+
+    private func sendTvDecision(code: String, gesture: HumanGestureVerdict, send: (String, String) -> Void) {
+        guard case .human = gesture else {
+            refuseGesture()
+            return
+        }
+        guard canPair else { return }
+        gestureNotice = nil
+        guard code.count == 6, code.allSatisfy({ $0.isASCII && $0.isNumber }) else {
+            tvNotice = DeviceAdminCopy.tvWrongCode
+            return
+        }
+        guard !isTvDecisionPending(code: code) else { return }
+        let id = makeId()
+        pendingTvApprovals[id] = code
+        send(id, code)
+    }
+
+    private func handleTvApprove(_ w: DeviceTvApproveRespWire) {
+        guard let code = pendingTvApprovals.removeValue(forKey: w.requestId) else { return }
+        if w.ok {
+            answeredTvCodes.insert(code)
+            tvNotice = nil
+            requestTvRequests()
+            requestList()
+            return
+        }
+        switch w.error {
+        case "wrong_code"?: tvNotice = DeviceAdminCopy.tvWrongCode
+        case "not_found"?, "expired"?:
+            tvNotice = DeviceAdminCopy.tvGone
+            requestTvRequests()
+        case "save_failed"?: tvNotice = DeviceAdminCopy.tvSaveFailed
+        default: tvNotice = DeviceAdminCopy.tvFailed
+        }
     }
 
     // MARK: Private

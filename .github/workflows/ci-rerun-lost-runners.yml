@@ -3,7 +3,11 @@ name: CI rerun lost macOS runners
 # Re-runs the failed jobs of a `CI` run ONCE when every failure is a lost or timed-out hosted macOS
 # runner and nothing failed a test (the script in the step below decides; docs/ci.md,
 # "Automatic re-run of a lost macOS runner"). Never for a Linux failure, a test failure, a second
-# attempt, a fork, a superseded push or the advisory launch smoke.
+# attempt, a fork, a superseded push or the advisory launch smoke. Superseded covers `main` too: a push
+# run that a newer push replaced while it was pending, or that has a newer push run behind it, is never
+# re-run (the re-run would take that newer run's place in the queue; the script checks for one). The
+# scheduled full run (a `workflow_dispatch` on `main` by the workflow token) is re-run the same way,
+# unless a newer one exists; the script refuses a person's dispatch.
 #
 # Security: a `workflow_run` workflow runs from the default branch with a token that can write to
 # Actions, even when the `CI` run came from a pull request. So this workflow never checks out or runs
@@ -30,7 +34,8 @@ jobs:
     if: >-
       github.event.workflow_run.run_attempt == 1 &&
       (github.event.workflow_run.conclusion == 'failure' || github.event.workflow_run.conclusion == 'cancelled') &&
-      (github.event.workflow_run.event == 'pull_request' || github.event.workflow_run.event == 'push')
+      (github.event.workflow_run.event == 'pull_request' || github.event.workflow_run.event == 'push' ||
+      github.event.workflow_run.event == 'workflow_dispatch')
     # Pinned, not ubuntu-latest: a moving image broke the PTY tests on 2026-11-16; bump on purpose, after the tests tolerate it.
     runs-on: ubuntu-24.04
     timeout-minutes: 5

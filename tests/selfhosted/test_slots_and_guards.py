@@ -24,7 +24,12 @@ class SlotLimitTests(fk.HarnessCase):
             self.sup.tick()
             peak = max(peak, len(self.fc.run_vms()), len(self.fc.live_processes()))
             if finish_every and n % finish_every == 0 and self.fc.live_processes():
-                self.fc.live_processes()[0].exit(0)
+                proc = self.fc.live_processes()[0]
+                # The job ran: an ephemeral runner removes itself, so this is not a failed start.
+                name = proc.vm[len(sv.RUN_PREFIX):]
+                for rid in [r for r, v in self.fg.runners.items() if v["name"] == name]:
+                    del self.fg.runners[rid]
+                proc.exit(0)
             self.clock.advance(15)
         return peak
 

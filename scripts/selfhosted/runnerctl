@@ -191,8 +191,8 @@ def cmd_doctor(ctx, _args):
         line(False, "config", str(exc))
         _say(ctx, "%d check(s) failed" % failures)
         return 1
-    line(True, "config %s (%s, %d slot(s) of %d vCPU / %d MB)" % (
-        ctx.paths.config, config.host_id, config.slots, config.vm_cpu, config.vm_memory_mb))
+    line(True, "config %s (%s, %d slot(s) of %d vCPU / %d MB, START_DELAY_S=%d)" % (
+        ctx.paths.config, config.host_id, config.slots, config.vm_cpu, config.vm_memory_mb, config.start_delay_s))
     if config.net == "softnet":
         line(bool(ctx.commands.which("softnet")), "softnet", "brew install cirruslabs/cli/softnet; make it setuid")
     else:
@@ -471,10 +471,27 @@ def cmd_stop(ctx, args):
     return 0
 
 
+def _recent_running(ctx):
+    """The running count the supervisor recorded in the last QUEUE_FRESH_S, or None."""
+    try:
+        with open(ctx.paths.state, "r", encoding="utf-8") as f:
+            state = json.load(f)
+        running, updated = state["running"], int(state["updated"])
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+    if type(running) is not int or ctx.clock() - updated > sv.QUEUE_FRESH_S:
+        return None
+    return running
+
+
 def cmd_pause(ctx, _args):
     config = _config(ctx)
     sv.write_private(ctx.paths.pause_flag, "paused\n")
-    _write_heartbeat(ctx, config, "%d 0" % int(ctx.clock()))
+    value = "%d 0" % int(ctx.clock())
+    running = _recent_running(ctx)
+    if running is not None:  # without it a busy host looks dead until the supervisor's next heartbeat
+        value += " %d" % running
+    _write_heartbeat(ctx, config, value)
     _say(ctx, "paused: no new VMs; running jobs finish")
     return 0
 
@@ -490,6 +507,13 @@ def cmd_status(ctx, _args):
     config = _config(ctx)
     _say(ctx, "host %s, repo %s, image %s, %d slot(s)" % (config.host_id, config.repo, config.image, config.slots))
     _say(ctx, "stopped: %s, paused: %s" % (os.path.exists(ctx.paths.stop_flag), os.path.exists(ctx.paths.pause_flag)))
+    try:
+        with open(ctx.paths.pause_flag, "r", encoding="utf-8") as f:
+            why = f.read().strip()
+        if why.startswith(sv.AUTO_PAUSE_PREFIX):
+            _say(ctx, why)
+    except OSError:
+        pass
     blocker = sv.start_blocker(config, ctx.paths, ctx.host())
     _say(ctx, "new VMs: %s" % ("blocked (%s)" % blocker if blocker else "allowed"))
     try:

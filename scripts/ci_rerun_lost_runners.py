@@ -7,11 +7,14 @@ Called by .github/workflows/ci-rerun-lost-runners.yml when a `CI` run completes.
 and its jobs through the API and calls `POST /actions/runs/{id}/rerun-failed-jobs` at most once,
 only when `decide()` says every failure is infrastructure on a macOS runner:
 
-* the run is attempt 1 of a `pull_request` or `push` run that concluded `failure` or `cancelled`,
-  from this repository (never a fork) and, for a pull request, not superseded by a newer push;
+* the run is attempt 1 of a `pull_request` or `push` run, or of the scheduled full run (a dispatch
+  on `main` by the workflow token; never a person's), that concluded `failure` or `cancelled`, from
+  this repository (never a fork) and not superseded by a newer push to the same pull request or to
+  `main`, or by any newer scheduled full run. A re-run of an older `main` push run would also wait in
+  the workflow's push group and replace (cancel) the newer push run that is pending there;
 * every job that did not pass is either the advisory launch smoke (ignored), a Linux aggregate
-  (`Build & Lint`, `Swift tests (Mac app)`, `Python tooling tests`: their verdict follows their
-  parts), or a macOS job with infrastructure evidence: it timed out, it was cancelled with a
+  (`Build & Lint`, `Rust tests`, `Swift tests (Mac app)`, `Python tooling tests`: their verdict
+  follows their parts), or a macOS job with infrastructure evidence: it timed out, it was cancelled with a
   not-acquired, timeout, shutdown or lost-runner annotation, no step failed, or a step failed with
   such an annotation;
 * no Linux job failed, no macOS job failed a test or a build, nothing was cancelled by a person or
@@ -34,10 +37,15 @@ import urllib.request
 
 API = "https://api.github.com"
 ADVISORY_JOBS = frozenset({"Launch smoke (advisory)"})
-AGGREGATE_JOBS = frozenset({"Build & Lint", "Swift tests (Mac app)", "Python tooling tests"})
+AGGREGATE_JOBS = frozenset({"Build & Lint", "Rust tests", "Swift tests (Mac app)", "Python tooling tests"})
 PASSING = frozenset({"success", "skipped", "neutral"})
 RERUN_EVENTS = frozenset({"pull_request", "push"})
 RERUN_CONCLUSIONS = frozenset({"failure", "cancelled"})
+# The scheduled full run, as scripts/ci_main_runs.py knows it (kept here too: the rerun workflow checks
+# out only this file). In a dispatched run every job name ends with this suffix.
+CI_PATH = ".github/workflows/ci.yml"
+DISPATCHER = "github-actions[bot]"
+DISPATCH_SUFFIX = " (dispatch)"
 # Substrings of GitHub's own annotations.
 SUPERSEDED = "higher priority waiting request"
 HUMAN_CANCEL = "was canceled by"
@@ -65,6 +73,23 @@ def is_self_hosted(job):
 
 def is_macos(job):
     return is_self_hosted(job) or any(str(label).startswith("macos-") for label in job.get("labels") or ())
+
+
+def is_scheduled_full_run(run):
+    repo = (run.get("repository") or {}).get("full_name")
+    return (
+        run.get("event") == "workflow_dispatch"
+        and run.get("head_branch") == "main"
+        and run.get("path") == CI_PATH
+        and bool(repo)
+        and (run.get("head_repository") or {}).get("full_name") == repo
+        and (run.get("triggering_actor") or {}).get("login") == DISPATCHER
+    )
+
+
+def plain_name(name):
+    """The job name without the dispatch suffix, as the sets above spell it."""
+    return name[: -len(DISPATCH_SUFFIX)] if name.endswith(DISPATCH_SUFFIX) else name
 
 
 def _messages(annotations, job):
@@ -110,11 +135,13 @@ def classify_job(job, annotations):
 
 
 def superseded(run, recent_runs):
-    """A pull request run with a newer run of the same workflow for a different head."""
+    """A run with a newer run of the same workflow that takes its place (`recent_runs` are of its event and
+    branch): a different head, or, for the scheduled full run, any newer one of those."""
+    full = is_scheduled_full_run(run)
     return any(
         r.get("id", 0) > run.get("id", 0)
         and r.get("workflow_id") == run.get("workflow_id")
-        and r.get("head_sha") != run.get("head_sha")
+        and (is_scheduled_full_run(r) if full else r.get("head_sha") != run.get("head_sha"))
         for r in recent_runs
     )
 
@@ -123,19 +150,22 @@ def decide(run, jobs, annotations, recent_runs=()):
     """(rerun, reasons). Pure: every input is API JSON already fetched."""
     if run.get("run_attempt") != 1:
         return False, ["run attempt is %r; only attempt 1 is ever re-run" % run.get("run_attempt")]
-    if run.get("event") not in RERUN_EVENTS:
-        return False, ["event %r is not pull_request or push" % run.get("event")]
+    if run.get("event") not in RERUN_EVENTS and not is_scheduled_full_run(run):
+        return False, ["event %r is not pull_request, push or the scheduled full run" % run.get("event")]
     if run.get("conclusion") not in RERUN_CONCLUSIONS:
         return False, ["run concluded %r" % run.get("conclusion")]
     repo = (run.get("repository") or {}).get("full_name")
     head_repo = (run.get("head_repository") or {}).get("full_name")
     if not repo or head_repo != repo:
         return False, ["head repository %r is not %r (a fork is never re-run)" % (head_repo, repo)]
-    if run.get("event") == "pull_request" and superseded(run, recent_runs):
-        return False, ["a newer push to the pull request has its own run"]
+    if superseded(run, recent_runs):
+        if is_scheduled_full_run(run):
+            return False, ["a newer scheduled full run takes this one's place"]
+        where = "the pull request" if run.get("event") == "pull_request" else "the branch"
+        return False, ["a newer push to %s has its own run" % where]
     infra, vetoes, notes = [], [], []
     for job in jobs:
-        kind, reason = classify_job(job, annotations)
+        kind, reason = classify_job(dict(job, name=plain_name(job.get("name") or "?")), annotations)
         {"infra": infra, "veto": vetoes, "ignore": notes}.get(kind, []).append(reason)
     if vetoes:
         return False, vetoes + notes
@@ -189,9 +219,9 @@ def main(argv=None, api=None):
         if is_macos(job) and job.get("conclusion") not in PASSING
     }
     recent = []
-    if run.get("event") == "pull_request" and run.get("head_branch"):
+    if (run.get("event") in RERUN_EVENTS or is_scheduled_full_run(run)) and run.get("head_branch"):
         query = urllib.parse.urlencode(
-            {"event": "pull_request", "branch": run["head_branch"], "per_page": 20}
+            {"event": run["event"], "branch": run["head_branch"], "per_page": 20}
         )
         recent = api(
             "GET", "%s/actions/workflows/%d/runs?%s" % (base, int(run["workflow_id"]), query)

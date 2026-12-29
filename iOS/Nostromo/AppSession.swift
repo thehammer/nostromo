@@ -213,6 +213,7 @@ final class AppSession: ObservableObject, PairingSideEffects {
         store?.wipeAll()                   // 2. memory, then the cache file; the Act key and session too
         chatCache.wipe()                   //    and the transcripts, with or without a store
         actDrafts.wipe()                   //    and the unsent messages
+        watchLink?.clearSnapshot()         //    and the snapshot held for the watch
         store = nil
         push = nil
         PushCoordinator.shared.reset()
@@ -280,6 +281,7 @@ final class AppSession: ObservableObject, PairingSideEffects {
         store?.wipeAll()
         chatCache.wipe()
         actDrafts.wipe()
+        watchLink?.clearSnapshot()
         store = nil
         push = nil
         PushCoordinator.shared.reset()
@@ -293,6 +295,7 @@ final class AppSession: ObservableObject, PairingSideEffects {
 
     func setTransport(_ transport: ConnectionSettings.Transport) {
         guard transport != ConnectionSettings.transport else { return }
+        watchLink?.clearSnapshot()
         client?.stop()
         store?.stop()
         store = nil
@@ -432,7 +435,7 @@ final class AppSession: ObservableObject, PairingSideEffects {
 
     func stopCurrentClient() { client?.stop() }
     func restartCurrentClient() { client?.start() }
-    func wipeContent() { store?.wipeAll(); chatCache.wipe() }
+    func wipeContent() { store?.wipeAll(); chatCache.wipe(); watchLink?.clearSnapshot() }
 
     func unpairFromOldServer(address: String, port: UInt16, credential: DeviceCredential) async {
         _ = await DeviceUnpairer.unpair(host: address, port: port, credential: credential)
@@ -466,6 +469,7 @@ final class AppSession: ObservableObject, PairingSideEffects {
     }
 
     func didPair(_ credential: DeviceCredential, address: String, port: UInt16) {
+        watchLink?.clearSnapshot()
         client?.stop()
         store?.stop()
         ConnectionSettings.saveAddress(host: address, webSocketPort: port)

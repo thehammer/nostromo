@@ -79,6 +79,8 @@ public enum ServerMsg {
     case slackConversation(SlackConversationFrame)
     /// The answer to a Slack verb.
     case slackResult(SlackResult)
+    /// The answer to a Fred archive or undo request.
+    case fredArchiveResult(FredArchiveResult)
 
     /// Structural layout update for a focus (create_pane / reset_panes / set_pane_layout).
     case focusLayout(tag: String, tree: PaneTree, focusedPane: String?)
@@ -1407,6 +1409,9 @@ extension ServerMsg {
 
         case "slack_result":
             if let m = try? dec.decode(SlackResult.self, from: data) { return .slackResult(m) }
+
+        case "fred_archive_result":
+            if let m = try? dec.decode(FredArchiveResult.self, from: data) { return .fredArchiveResult(m) }
 
         case "withheld":
             if let m = try? dec.decode(WithheldWrapper.self, from: data) {

@@ -54,7 +54,7 @@ trust = _load("redd_selfhosted_trust", TRUST_PATH)
 cmr = _load("redd_ci_mac_runner", RUNNER_PATH)
 
 NOW = 1_800_000_000
-GATES_ALL = {"mac": True, "kit": True, "ios": True, "pymac": True, "rsmac": True}
+GATES_ALL = {"mac": True, "kit": True, "ios": True, "pymac": True, "rsmac": True, "bundle": True}
 GATES_NONE = {k: False for k in GATES_ALL}
 HB = "SELF_HOSTED_MACOS_HB_"
 
@@ -260,7 +260,7 @@ class PoolCapacityTests(unittest.TestCase):
             " ",
             "%d" % stamp,
             "%d  2" % stamp,
-            "%d 2 3" % stamp,
+            "%d 2 3 4 5" % stamp,
             "%d two" % stamp,
             "-%d 2" % stamp,
             "%d -1" % stamp,
@@ -343,8 +343,10 @@ class PlannedJobsTests(unittest.TestCase):
         self.assertEqual(trust.planned_jobs({"mac"}, gates(mac=True)), 3)
 
     def test_the_rest_group_is_bundle_check_kit_ios_tvos_and_rust_macos(self):
-        # mac-bundle-check rides the `mac` gate, ios and tvos both ride `ios`.
-        self.assertEqual(trust.planned_jobs({"rest"}, gates(mac=True)), 1)
+        # mac-bundle-check rides the `bundle` gate, ios and tvos both ride `ios`.
+        self.assertEqual(trust.planned_jobs({"rest"}, gates(bundle=True)), 1)
+        # A Mac shard change alone no longer plans the bundle job.
+        self.assertEqual(trust.planned_jobs({"rest"}, gates(mac=True)), 0)
         self.assertEqual(trust.planned_jobs({"rest"}, gates(kit=True)), 1)
         self.assertEqual(trust.planned_jobs({"rest"}, gates(ios=True)), 2)
         self.assertEqual(trust.planned_jobs({"rest"}, gates(rsmac=True)), 1)
@@ -356,8 +358,8 @@ class PlannedJobsTests(unittest.TestCase):
                 self.assertEqual(trust.planned_jobs({group}, GATES_NONE), 0)
         self.assertEqual(trust.planned_jobs({"pymac", "mac", "rest"}, GATES_NONE), 0)
         # A gate of another group does not leak in.
-        self.assertEqual(trust.planned_jobs({"pymac"}, gates(mac=True, kit=True, ios=True, rsmac=True)), 0)
-        self.assertEqual(trust.planned_jobs({"mac"}, gates(pymac=True, kit=True, ios=True, rsmac=True)), 0)
+        self.assertEqual(trust.planned_jobs({"pymac"}, gates(mac=True, kit=True, ios=True, rsmac=True, bundle=True)), 0)
+        self.assertEqual(trust.planned_jobs({"mac"}, gates(pymac=True, kit=True, ios=True, rsmac=True, bundle=True)), 0)
         self.assertEqual(trust.planned_jobs({"rest"}, gates(pymac=True)), 0)
 
     def test_groups_add_up(self):
@@ -370,6 +372,7 @@ class PlannedJobsTests(unittest.TestCase):
     def test_a_missing_gate_counts_as_false(self):
         self.assertEqual(trust.planned_jobs({"pymac", "mac", "rest"}, {}), 0)
         self.assertEqual(trust.planned_jobs({"mac"}, {"mac": True}), 3)
+        self.assertEqual(trust.planned_jobs({"rest"}, {"mac": True, "kit": True}), 1)  # no `bundle` key
 
 
 class SaturationTests(unittest.TestCase):
@@ -684,6 +687,7 @@ def env(tier="all", event=None, vars_json=BIG_POOL, **over):
         "IOS": "true",
         "PYMAC": "true",
         "RSMAC": "true",
+        "BUNDLE": "true",
         "GH_TOKEN": "ghs_SECRETSECRETSECRET",
         "GITHUB_RUN_ID": "100",
         "GITHUB_API_URL": "https://api.example.test",
@@ -761,7 +765,7 @@ class MainOutputContractTests(unittest.TestCase):
         # Tier shards, one host with 2 slots (limit 4): the pymac and mac gates plan 1 + 3 = 4.
         fake = FakeGitHub(runs=[])
         base = env("shards", vars_json=pool("MACA"))
-        code, out, _ = call_main(dict(base, KIT="false", IOS="false", RSMAC="false"), fake)
+        code, out, _ = call_main(dict(base, KIT="false", IOS="false", RSMAC="false", BUNDLE="false"), fake)
         self.assertEqual(outputs(out), {"sh_pymac": "true", "sh_mac": "true", "sh_rest": "false"})
         code, out, _ = call_main(dict(base, MAC="false"), fake)  # plans 1 only
         self.assertEqual(outputs(out)["sh_pymac"], "true")
@@ -774,10 +778,38 @@ class MainOutputContractTests(unittest.TestCase):
             with self.subTest(value=value):
                 _, out, _ = call_main(
                     dict(env("pilot", vars_json=pool("MACA")), PYMAC=value, MAC="false", KIT="false", IOS="false",
-                         RSMAC="false"),
+                         RSMAC="false", BUNDLE="false"),
                     fake,
                 )
                 self.assertEqual(out, ALL_HOSTED)
+
+
+class BundleGateRoutingTests(unittest.TestCase):
+    """The bundle job is counted from `BUNDLE`, its own gate, not from `MAC`. The pool decision is
+    all-or-nothing, so the count shows at the saturation limit: tier all, one 2-slot host (limit 4)."""
+
+    def outputs_for(self, busy, **over):
+        e = env("all", vars_json=pool("MACA"), MAC="false", KIT="false", IOS="false", PYMAC="false",
+                RSMAC="false", BUNDLE="false")
+        e.update(over)
+        for key in [k for k, value in e.items() if value is None]:
+            del e[key]
+        fake = FakeGitHub(runs=[run(7)], jobs={7: [job("queued")] * busy})
+        code, out, _ = call_main(e, fake)
+        self.assertEqual(code, 0)
+        return out
+
+    def test_the_bundle_gate_alone_plans_exactly_one_job(self):
+        self.assertEqual(self.outputs_for(3, BUNDLE="true"), ALL_POOL)
+        self.assertEqual(self.outputs_for(4, BUNDLE="true"), ALL_HOSTED)
+
+    def test_the_mac_gate_plans_the_three_shards_and_no_bundle_job(self):
+        self.assertEqual(self.outputs_for(1, MAC="true"), ALL_POOL)
+        self.assertEqual(self.outputs_for(1, MAC="true", BUNDLE="true"), ALL_HOSTED)
+
+    def test_a_missing_bundle_input_counts_as_false_like_every_other_gate(self):
+        self.assertEqual(self.outputs_for(0, BUNDLE=None), ALL_HOSTED)
+        self.assertEqual(self.outputs_for(1, BUNDLE=None, MAC="true"), ALL_POOL)
 
 
 class MainRoutingTableTests(unittest.TestCase):
@@ -845,7 +877,8 @@ class MainRoutingTableTests(unittest.TestCase):
 
     def test_the_boundary_through_the_api(self):
         # Tier pilot, one gate, one 2-slot host: limit 4. Other runs hold 3 or 4 pool jobs.
-        e = dict(env("pilot", vars_json=pool("MACA")), MAC="false", KIT="false", IOS="false", RSMAC="false")
+        e = dict(env("pilot", vars_json=pool("MACA")), MAC="false", KIT="false", IOS="false", RSMAC="false",
+                 BUNDLE="false")
         for busy, want in ((3, ALL_HOSTED.replace("sh_pymac=false", "sh_pymac=true")), (4, ALL_HOSTED)):
             with self.subTest(busy=busy):
                 fake = FakeGitHub(runs=[run(7), run(100)], jobs={7: [job("queued")] * busy, 100: [job("queued")] * 9})
@@ -1076,6 +1109,341 @@ class LocalApiTests(unittest.TestCase):
                         PR_AUTHOR="mallory")
         self.assertEqual((done.returncode, done.stdout), (0, ALL_HOSTED), done.stderr)
         self.assertEqual(server.paths, [])
+
+
+# ---------------------------------------------------------------------------
+# Four-field heartbeats: `"<epoch> <slots> <running> <queued>"`
+#
+# A host that reports its own pool jobs lets the router skip the API. `running` is that host's own
+# count (summed over hosts); `queued` is what the host sees waiting on the label, the same queue for
+# every host (so the largest one, never the sum).
+# ---------------------------------------------------------------------------
+
+def beat4(host, running=0, queued=0, slots=2, age=10, now=NOW):
+    return {HB + host: "%d %d %d %d" % (now - age, slots, running, queued)}
+
+
+def merged(*parts):
+    out = {"SELF_HOSTED_MACOS": "all"}
+    for part in parts:
+        out.update(part)
+    return out
+
+
+def variables(*parts):
+    """toJSON(vars) holding the given heartbeats."""
+    return json.dumps(merged(*parts))
+
+
+# Capacity 10 (limit 20), every host four-field and idle.
+BIG_POOL4 = variables(*[beat4(h) for h in ("MACA", "MACB", "MACC", "MACD", "MACE")])
+
+
+def busy_of(*parts):
+    return trust.heartbeat_busy(variables(*parts), NOW)
+
+
+class FourFieldCapacityTests(unittest.TestCase):
+    def cap(self, *parts):
+        return trust.pool_capacity(variables(*parts), NOW)
+
+    def test_a_fresh_four_field_heartbeat_counts_its_slots(self):
+        self.assertEqual(self.cap(beat4("MACA", slots=1)), 1)
+        self.assertEqual(self.cap(beat4("MACA", running=2, queued=7, slots=2)), 2)
+
+    def test_the_counts_do_not_change_the_capacity_even_at_their_widest(self):
+        self.assertEqual(self.cap(beat4("MACA", running=999, queued=99999)), 2)
+
+    def test_two_field_and_four_field_hosts_add_up(self):
+        self.assertEqual(self.cap(beat4("MACA"), beat4("MACB", slots=1)), 3)
+        self.assertEqual(self.cap(beat4("MACA"), beat("MACB", 1)), 3)
+
+    def test_the_same_freshness_rule_applies(self):
+        for age, want in ((600, 2), (601, 0), (86400, 0), (-3600, 0)):
+            with self.subTest(age=age):
+                self.assertEqual(self.cap(beat4("MACA", age=age)), want)
+
+    def test_the_same_slot_rule_applies(self):
+        for slots in (0, 3, 999):
+            with self.subTest(slots=slots):
+                self.assertEqual(self.cap(beat4("MACA", slots=slots)), 0)
+
+    def test_a_stopped_host_still_says_0_0(self):
+        self.assertEqual(self.cap({HB + "MACA": "0 0"}), 0)
+        self.assertEqual(self.cap({HB + "MACA": "0 0"}, beat4("MACB")), 2)
+
+    def test_malformed_heartbeats_add_nothing(self):
+        stamp = NOW - 5
+        malformed = [
+            "%d 2 1 0 9" % stamp,  # five fields, a trailing count
+            "%d 2 1 0 0" % stamp,  # five fields
+            "%d 2 one 0" % stamp,  # a non-number
+            "%d 2 1 none" % stamp,
+            "%d 2 -1 0" % stamp,
+            "%d 2 1 1.5" % stamp,
+            "%d 2 1 100000" % stamp,  # 6-digit queued
+            "%d 2 1000 0" % stamp,  # 4-digit running
+            "%d 2 1 0 " % stamp,  # trailing space
+            "%d 2 " % stamp,
+            "%d 2  1 0" % stamp,  # double space
+            "%d 2 1  0" % stamp,
+            " %d 2 1 0" % stamp,
+            "%d\t2\t1\t0" % stamp,
+        ]
+        for value in malformed:
+            with self.subTest(value=value):
+                self.assertEqual(self.cap({HB + "MACA": value}), 0)
+                self.assertEqual(self.cap({HB + "MACA": value}, beat4("MACB")), 2)
+
+    def test_heartbeats_keeps_its_four_part_shape(self):
+        parts = merged(beat4("MACA", running=1, queued=3, slots=1), beat4("MACB", age=700), {HB + "MACC": "junk"})
+        self.assertEqual(
+            trust.heartbeats(json.dumps(parts), NOW),
+            [("MACA", 1, 10, True), ("MACB", 0, 700, False), ("MACC", 0, None, False)],
+        )
+
+
+class HeartbeatBusyTests(unittest.TestCase):
+    def test_one_host_is_its_running_plus_its_queued(self):
+        self.assertEqual(busy_of(beat4("MACA", running=1, queued=3)), 4)
+
+    def test_running_is_summed_and_queued_is_the_largest_seen(self):
+        self.assertEqual(busy_of(beat4("MACA", running=2, queued=5), beat4("MACB", running=1, queued=3)), 8)
+        self.assertEqual(busy_of(beat4("MACA", running=1, queued=3), beat4("MACB", running=2, queued=5)), 8)
+
+    def test_an_idle_pool_is_zero_busy_not_unknown(self):
+        got = busy_of(beat4("MACA"), beat4("MACB"))
+        self.assertIsNotNone(got)
+        self.assertEqual(got, 0)
+
+    def test_no_fresh_host_is_unknown(self):
+        for label, vars_json in (
+            ("no heartbeat", "{}"),
+            ("garbage", "not json"),
+            ("stale", variables(beat4("MACA", age=601))),
+            ("zero slots", variables(beat4("MACA", slots=0))),
+            ("too many slots", variables(beat4("MACA", slots=3))),
+            ("stopped", variables({HB + "MACA": "0 0"})),
+            ("malformed", variables({HB + "MACA": "%d 2 1 0 0" % (NOW - 5)})),
+        ):
+            with self.subTest(label):
+                self.assertIsNone(trust.heartbeat_busy(vars_json, NOW))
+
+    def test_any_fresh_two_field_host_makes_it_unknown(self):
+        self.assertIsNone(busy_of(beat("MACA", 2)))
+        self.assertIsNone(busy_of(beat4("MACA", running=1), beat("MACB", 2)))
+        self.assertIsNone(busy_of(beat("MACA", 1), beat4("MACB", running=1)))
+
+    def test_counts_older_than_180_seconds_are_unknown(self):
+        """A host that died just after saying "idle" must not switch the saturation limit off."""
+        self.assertEqual(busy_of(beat4("MACA", running=1, queued=2, age=180)), 3)
+        self.assertIsNone(busy_of(beat4("MACA", running=1, queued=2, age=181)))
+        self.assertIsNone(busy_of(beat4("MACA"), beat4("MACB", age=600)))
+
+    def test_hosts_that_give_no_capacity_are_ignored(self):
+        live = beat4("MACA", running=1, queued=2)
+        ignored = {
+            "stale two-field": beat("MACB", 2, age=700),
+            "stale four-field": beat4("MACB", running=50, queued=50, age=700),
+            "zero-slot two-field": beat("MACB", 0),
+            "zero-slot four-field": beat4("MACB", running=50, queued=50, slots=0),
+            "stopped": {HB + "MACB": "0 0"},
+            "too many slots": beat4("MACB", running=50, queued=50, slots=3),
+            "malformed": {HB + "MACB": "%d 2 50 0 0" % (NOW - 5)},
+            "bad host id": beat4("macb", running=50, queued=50),
+        }
+        for label, other in ignored.items():
+            with self.subTest(label):
+                self.assertEqual(busy_of(live, other), 3)
+
+
+class PoolWorkingTests(unittest.TestCase):
+    """Is some host running a job right now, free slots or not? (Read by the watchdog.)"""
+
+    def working(self, *parts):
+        return trust.pool_working(variables(*parts), NOW)
+
+    def test_a_recent_host_with_a_running_job_is_working_even_with_no_slots(self):
+        self.assertIs(self.working(beat4("MACA", running=1, slots=0)), True)
+        self.assertIs(self.working(beat4("MACA", slots=0), beat4("MACB", running=2, slots=0, age=600)), True)
+
+    def test_everything_else_is_not_working(self):
+        rows = {
+            "nothing": {},
+            "no running job": beat4("MACA", running=0, queued=9, slots=0),
+            "stale": beat4("MACA", running=2, slots=0, age=601),
+            "from the future": beat4("MACA", running=2, slots=0, age=-3600),
+            "no counts": beat("MACA", 0),
+            "stopped": {HB + "MACA": "0 0"},
+            "too many slots": beat4("MACA", running=2, slots=3),
+            "bad host id": beat4("maca", running=2),
+            "malformed": {HB + "MACA": "%d 0 1 0 0" % (NOW - 5)},
+        }
+        for name, part in rows.items():
+            with self.subTest(name):
+                self.assertIs(self.working(part), False)
+
+
+# ---------------------------------------------------------------------------
+# Three-field heartbeats: `"<epoch> <slots> <running>"`, the queue is unknown
+# ---------------------------------------------------------------------------
+
+def beat3(host, running=0, slots=2, age=10, now=NOW):
+    return {HB + host: "%d %d %d" % (now - age, slots, running)}
+
+
+class ThreeFieldHeartbeatTests(unittest.TestCase):
+    def test_a_fresh_three_field_heartbeat_counts_its_slots(self):
+        self.assertEqual(trust.pool_capacity(variables(beat3("MACA", slots=1)), NOW), 1)
+        self.assertEqual(trust.pool_capacity(variables(beat3("MACA", running=2), beat4("MACB", slots=1)), NOW), 3)
+
+    def test_an_unknown_queue_is_never_counted_as_empty(self):
+        self.assertEqual(trust.pool_capacity(variables(beat3("MACA")), NOW), 2, "the host is fresh")
+        self.assertIsNone(busy_of(beat3("MACA")))
+        self.assertIsNone(busy_of(beat3("MACA", running=1)))
+        self.assertIsNone(busy_of(beat3("MACA", running=1), beat4("MACB", running=1, queued=3)))
+        self.assertIsNone(busy_of(beat4("MACA", queued=3), beat3("MACB")))
+
+    def test_a_recent_three_field_host_with_a_running_job_is_working(self):
+        for slots in (0, 2):
+            with self.subTest(slots=slots):
+                self.assertIs(trust.pool_working(variables(beat3("MACA", running=1, slots=slots)), NOW), True)
+
+    def test_a_three_field_host_that_is_idle_or_stale_is_not_working(self):
+        self.assertIs(trust.pool_working(variables(beat3("MACA", running=0, slots=0)), NOW), False)
+        self.assertIs(trust.pool_working(variables(beat3("MACA", running=1, slots=0, age=601)), NOW), False)
+
+    def test_routing_with_a_three_field_host_asks_the_api(self):
+        fake = FakeGitHub(runs=[run(7)], jobs={7: [job("queued")]})
+        code, out, err = call_main(only_pymac(vars_json=variables(beat3("MACA", running=1))), fake)
+        self.assertEqual((code, out), (0, PYMAC_POOL), err)
+        self.assertEqual(len(fake.calls), 2)
+        self.assertEqual(busy_lines(err), [FROM_API], err)
+
+
+class NoCalls:
+    """A transport that records (and refuses) every call. `decide` turns a transport error into
+    "hosted", so the tests assert on `calls` as well as on the outputs."""
+
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, method, url, headers, timeout):
+        self.calls.append((method, url))
+        raise AssertionError("the API must not be called: %s %s" % (method, url))
+
+
+def busy_lines(err):
+    return [line for line in err.splitlines() if line.startswith("busy pool jobs:")]
+
+
+FROM_API = "busy pool jobs: from the API (a heartbeat has no recent counts)"
+
+
+def only_pymac(tier="pilot", **over):
+    """The step's environment for a run that plans exactly one job (python-tooling-macos)."""
+    return env(tier, MAC="false", KIT="false", IOS="false", RSMAC="false", BUNDLE="false", **over)
+
+
+PYMAC_POOL = "sh_pymac=true\nsh_mac=false\nsh_rest=false\n"
+
+
+class MainHeartbeatBusyTests(unittest.TestCase):
+    def test_four_field_heartbeats_decide_without_any_api_call(self):
+        transport = NoCalls()
+        code, out, err = call_main(env(vars_json=BIG_POOL4), transport)
+        self.assertEqual(transport.calls, [])
+        self.assertEqual((code, out), (0, ALL_POOL), err)
+
+    def test_the_log_says_the_count_came_from_the_heartbeats(self):
+        vars_json = variables(
+            beat4("MACA", running=1, queued=1), beat4("MACB", running=1, queued=0), beat4("MACC", running=9, age=700)
+        )
+        _, _, err = call_main(only_pymac(vars_json=vars_json), NoCalls())
+        self.assertEqual(busy_lines(err), ["busy pool jobs: 3 (from 2 heartbeats)"], err)
+
+    def test_one_heartbeat_is_singular(self):
+        _, _, err = call_main(only_pymac(vars_json=variables(beat4("MACA", queued=3))), NoCalls())
+        self.assertEqual(busy_lines(err), ["busy pool jobs: 3 (from 1 heartbeat)"], err)
+
+    def test_exactly_twice_the_capacity_is_self_hosted_and_one_over_is_hosted(self):
+        # Two 2-slot hosts: limit 8. This run plans 1. Queued is the same queue seen twice.
+        for running_b, want in ((0, PYMAC_POOL), (1, ALL_HOSTED)):
+            with self.subTest(busy=7 + running_b):
+                vars_json = variables(
+                    beat4("MACA", running=2, queued=5), beat4("MACB", running=running_b, queued=5)
+                )
+                transport = NoCalls()
+                code, out, err = call_main(only_pymac(vars_json=vars_json), transport)
+                self.assertEqual(transport.calls, [])
+                self.assertEqual((code, out), (0, want), err)
+                self.assertEqual(busy_lines(err), ["busy pool jobs: %d (from 2 heartbeats)" % (7 + running_b)])
+
+    def test_one_two_field_host_means_the_api_is_asked_as_before(self):
+        # The four-field host's own numbers would say "saturated"; the API says idle, and the API wins.
+        vars_json = variables(beat4("MACA", running=50, queued=50), beat("MACB", 2))
+        fake = FakeGitHub(runs=[run(7)], jobs={7: [job("queued")]})
+        code, out, err = call_main(only_pymac(vars_json=vars_json), fake)
+        self.assertEqual((code, out), (0, PYMAC_POOL), err)
+        self.assertEqual(len(fake.calls), 2)
+        self.assertEqual(busy_lines(err), [FROM_API], err)
+
+    def test_one_two_field_host_means_a_saturated_api_answer_is_hosted(self):
+        vars_json = variables(beat4("MACA"), beat("MACB", 2))  # limit 8, heartbeats alone say idle
+        fake = FakeGitHub(runs=[run(7)], jobs={7: [job("queued")] * 8})
+        code, out, err = call_main(only_pymac(vars_json=vars_json), fake)
+        self.assertEqual((code, out), (0, ALL_HOSTED), err)
+        self.assertTrue(fake.calls)
+
+    def test_a_stale_two_field_host_does_not_bring_the_api_back(self):
+        vars_json = variables(beat4("MACA"), beat("MACB", 2, age=700))
+        transport = NoCalls()
+        code, out, err = call_main(only_pymac(vars_json=vars_json), transport)
+        self.assertEqual(transport.calls, [])
+        self.assertEqual((code, out), (0, PYMAC_POOL), err)
+
+    def test_old_counts_bring_the_api_back(self):
+        fake = FakeGitHub(runs=[run(7)], jobs={7: [job("queued")] * 4})
+        code, out, err = call_main(only_pymac(vars_json=variables(beat4("MACA", age=570))), fake)
+        self.assertEqual((code, out), (0, ALL_HOSTED), err)
+        self.assertEqual(busy_lines(err), [FROM_API], err)
+
+    def test_many_active_runs_do_not_matter_when_the_heartbeats_answer(self):
+        four = [beat4(h) for h in ("MACA", "MACB", "MACC", "MACD", "MACE")]
+        two = [beat(h) for h in ("MACA", "MACB", "MACC", "MACD", "MACE")]
+        for label, parts, want in (("four-field", four, ALL_POOL), ("two-field", two, ALL_HOSTED)):
+            with self.subTest(label):
+                fake = FakeGitHub(runs=[run(i) for i in range(1, 21)], jobs={})
+                code, out, err = call_main(env(vars_json=variables(*parts)), fake)
+                self.assertEqual((code, out), (0, want), err)
+                if label == "four-field":
+                    self.assertEqual(fake.calls, [])
+                else:
+                    self.assertTrue(fake.calls)
+                    self.assertEqual(busy_lines(err), [FROM_API], err)
+
+    def test_an_untrusted_trigger_is_still_hosted(self):
+        for name, event in MainRoutingTableTests.UNTRUSTED:
+            with self.subTest(name):
+                transport = NoCalls()
+                code, out, _ = call_main(env("all", event, vars_json=BIG_POOL4), transport)
+                self.assertEqual((code, out), (0, ALL_HOSTED))
+                self.assertEqual(transport.calls, [])
+
+    def test_tier_off_is_still_hosted(self):
+        transport = NoCalls()
+        code, out, _ = call_main(env("off", vars_json=BIG_POOL4), transport)
+        self.assertEqual((code, out), (0, ALL_HOSTED))
+        self.assertEqual(transport.calls, [])
+
+    def test_the_real_command_line_routes_to_an_idle_four_field_pool_without_a_reachable_api(self):
+        stamp = int(time.time()) - 5
+        done = run_cli({
+            "TIER": "pilot", "EVENT_NAME": "push", "REF": "refs/heads/main", "REPO": "o/r", "ACTOR": "alice",
+            "VARS_JSON": json.dumps({HB + "MACA": "%d 2 0 0" % stamp}), "PYMAC": "true", "GH_TOKEN": "t",
+            "GITHUB_RUN_ID": "1", "GITHUB_API_URL": "http://127.0.0.1:1",  # nothing listens here
+        })
+        self.assertEqual((done.returncode, done.stdout), (0, PYMAC_POOL), done.stderr)
 
 
 # ---------------------------------------------------------------------------

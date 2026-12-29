@@ -19,12 +19,14 @@ None of them may gate, comment, write or run attacker-controlled text:
     command is unchanged; `ci.yml` never mentions the recorder, the selector or the coverage variable;
   * the recorder is a nightly-only build: the nightly passes the coverage flag AND the recorder
     condition, only the `NostromoTests` target maps that condition into its Swift compilation
-    conditions (no other target, no `ci.yml`), and the three LLVM profile-runtime symbols are named
+    conditions (no other target, no `ci.yml`), and the five LLVM profile-runtime symbols are named
     only in `CoverageRecorderProfileRuntime.swift`, wholly inside `#if NOSTROMO_COVERAGE_RECORDER`
     (they are undefined in a build without instrumentation, so an unconditional reference would break
     every PR build's link);
   * the nightly's recorder check counts real per-class profiles only (not `_tail.profraw`), and the
-    advisory diffs with `--no-renames` and tells `advise` when the map lookup itself failed.
+    advisory diffs with `--no-renames` and tells `advise` when the map lookup itself failed;
+  * the nightly's recorder check fails the shard when the test log holds the profile runtime's
+    `Profile data not written to file` note (a write that returned 0 and wrote nothing).
 
 The workflows are scanned as text (no YAML parser in this repo). Every check is a function returning
 a list of violation labels: the real files must produce none, and each check has "bites" tests that
@@ -305,6 +307,45 @@ def profile_count_violations(steps):
     return [] if EXCLUDES_TAIL.search(finds[0]) else ["profile count includes _tail.profraw"]
 
 
+RECORDER_CHECK_STEP = "Check the coverage recorder ran"
+UNWRITTEN_SIGNATURE = "Profile data not written to file"
+UNWRITTEN_IF = re.compile(
+    r"^(\s*)if grep (?:-[qsFaE]+ )*([\"'])" + UNWRITTEN_SIGNATURE + r"\2 macOS/build/mac-test-full\.log; then\s*$"
+)
+
+
+def unwritten_profile_violations(steps):
+    """The check step fails the shard, with an `::error::`, when the log holds the runtime's "not written" note."""
+    checks = [b for b in steps if re.search(r"^\s*- name: " + re.escape(RECORDER_CHECK_STEP) + r"\s*$", b, re.M)]
+    if len(checks) != 1:
+        return ["unwritten profile: no check step"]
+    lines = code_lines(checks[0])
+    for index, line in enumerate(lines):
+        match = UNWRITTEN_IF.match(line)
+        if not match:
+            continue
+        indent = len(match.group(1))
+        body = []
+        for following in lines[index + 1:]:
+            if len(following) - len(following.lstrip()) <= indent:
+                break
+            body.append(following)
+        if not body:
+            break
+        # Only the branch's own lines count: an `exit 1` under a further condition may never run.
+        inner = len(body[0]) - len(body[0].lstrip())
+        direct = [b.strip() for b in body if len(b) - len(b.lstrip()) == inner]
+        errors = [i for i, b in enumerate(direct) if re.match(r"""echo ["']::error::""", b)]
+        exits = [i for i, b in enumerate(direct) if b == "exit 1"]
+        out = []
+        if not errors:
+            out.append("unwritten profile: no ::error::")
+        if not exits or (errors and exits[0] < errors[0]):
+            out.append("unwritten profile: no exit 1 after the error")
+        return out
+    return ["unwritten profile: not checked"]
+
+
 def nightly_violations(text, ci_text):
     out = common_violations(text) + main_guard_violations(text)
     if on_triggers(text) != {"schedule", "workflow_dispatch"}:
@@ -327,6 +368,7 @@ def nightly_violations(text, ci_text):
 
     out += recorder_flag_violations(test_steps)
     out += profile_count_violations(step_blocks(text))
+    out += unwritten_profile_violations(step_blocks(text))
 
     xcode = re.findall(r"xcode-select -s (/Applications/Xcode_[^\s]+\.app)", code)
     if len(set(xcode)) != 1 or set(xcode) != {ci_mac_shard_value(ci_text, r"xcode-select -s (/Applications/Xcode_[^\s]+\.app)")}:
@@ -470,8 +512,16 @@ def pbxproj_violations(text):
     return out
 
 
-PROFILE_SYMBOLS = ("__llvm_profile_reset_counters", "__llvm_profile_set_filename", "__llvm_profile_write_file")
-DLSYM_OF_PROFILE_SYMBOL = re.compile(r"\bdlsym\s*\((?:[^()]|\([^()]*\))*?__llvm_profile_(?:reset_counters|set_filename|write_file)", re.S)
+PROFILE_SYMBOLS = (
+    "__llvm_profile_reset_counters",
+    "__llvm_profile_set_filename",
+    "__llvm_profile_write_file",
+    "__llvm_profile_is_continuous_mode_enabled",
+    "__llvm_profile_get_filename",
+)
+DLSYM_OF_PROFILE_SYMBOL = re.compile(
+    r"\bdlsym\s*\((?:[^()]|\([^()]*\))*?(?:%s)" % "|".join(PROFILE_SYMBOLS), re.S
+)
 SKIPPED_DIRS = {"build", ".build", "DerivedData", "Pods", "checkouts"}
 
 
@@ -836,6 +886,78 @@ class NightlyRecorderBiteTests(unittest.TestCase):
                 self.assertTrue(has(self.v(mutated), "recorder condition flag"))
 
 
+class NightlyUnwrittenProfileBiteTests(unittest.TestCase):
+    """Bites against a synthetic check step, so they do not depend on the wording of the real error message."""
+
+    SIGNATURE_IF = 'if grep -q "Profile data not written to file" macOS/build/mac-test-full.log; then'
+    GOOD = (
+        "    steps:\n"
+        "      - name: Check the coverage recorder ran\n"
+        "        run: |\n"
+        "          set -euo pipefail\n"
+        '          if grep -q "Profile data not written to file" macOS/build/mac-test-full.log; then\n'
+        '            echo "::error::the profile runtime did not write"\n'
+        "            exit 1\n"
+        "          fi\n"
+        '          echo "profiles: $count"\n'
+    )
+
+    def v(self, text):
+        return unwritten_profile_violations(step_blocks(text))
+
+    def assert_bites(self, mutated, label):
+        violations = self.v(mutated)
+        self.assertTrue(has(violations, label), violations)
+
+    def test_the_synthetic_step_passes(self):
+        self.assertEqual(self.v(self.GOOD), [])
+
+    def test_the_nightly_policy_includes_this_check(self):
+        renamed = mutate(NIGHTLY, RECORDER_CHECK_STEP, "Something else")
+        self.assertTrue(has(nightly_violations(renamed, CI), "unwritten profile: no check step"))
+
+    def test_a_removed_branch_is_caught(self):
+        gone = mutate_re(self.GOOD, r" +if grep -q \"Profile data.*\n(?:.*\n){2} +fi\n", "")
+        self.assert_bites(gone, "unwritten profile: not checked")
+
+    def test_an_error_message_without_an_exit_is_caught(self):
+        self.assert_bites(mutate(self.GOOD, "            exit 1\n", ""), "unwritten profile: no exit 1")
+        self.assert_bites(mutate(self.GOOD, "exit 1", "exit 0"), "unwritten profile: no exit 1")
+
+    def test_an_exit_without_an_error_annotation_is_caught(self):
+        self.assert_bites(mutate(self.GOOD, "::error::", ""), "unwritten profile: no ::error::")
+
+    def test_an_exit_before_the_message_or_outside_the_branch_is_caught(self):
+        swapped = mutate(
+            self.GOOD,
+            '            echo "::error::the profile runtime did not write"\n            exit 1\n',
+            '            exit 1\n            echo "::error::the profile runtime did not write"\n',
+        )
+        self.assert_bites(swapped, "unwritten profile: no exit 1")
+        outside = mutate(self.GOOD, "            exit 1\n          fi\n", "          fi\n          exit 1\n")
+        self.assert_bites(outside, "unwritten profile: no exit 1")
+
+    def test_an_exit_under_a_further_condition_is_caught(self):
+        nested = mutate(self.GOOD, "            exit 1\n", "            if false; then\n              exit 1\n            fi\n")
+        self.assert_bites(nested, "unwritten profile: no exit 1")
+
+    def test_the_signature_only_in_a_comment_is_caught(self):
+        commented = mutate(self.GOOD, self.SIGNATURE_IF, "if false; then  # " + UNWRITTEN_SIGNATURE)
+        self.assert_bites(commented, "unwritten profile: not checked")
+        whole_line = mutate(self.GOOD, self.SIGNATURE_IF, "# " + self.SIGNATURE_IF + "\n          if false; then")
+        self.assert_bites(whole_line, "unwritten profile: not checked")
+
+    def test_a_negated_or_inverted_or_misdirected_grep_is_caught(self):
+        for name, mutated in [
+            ("negated", mutate(self.GOOD, "if grep", "if ! grep")),
+            ("inverted", mutate(self.GOOD, "grep -q", "grep -qv")),
+            ("another file", mutate(self.GOOD, "macOS/build/mac-test-full.log", "/dev/null")),
+            ("another text", mutate(self.GOOD, UNWRITTEN_SIGNATURE, "Profile data written")),
+        ]:
+            with self.subTest(name):
+                self.assert_bites(mutated, "unwritten profile: not checked")
+
+
 # ---------------------------------------------------------------------------
 # Advisory
 # ---------------------------------------------------------------------------
@@ -1089,8 +1211,15 @@ class ProfileRuntimeBiteTests(unittest.TestCase):
         violations = self.v(**{RECORDER_SWIFT: moved})
         self.assertTrue(has(violations, "profile symbol outside the runtime file: " + RECORDER_SWIFT), violations)
 
-    def test_each_of_the_three_symbols_is_caught_in_any_other_file(self):
-        for name in PROFILE_SYMBOLS:
+    def test_each_of_the_five_symbols_is_caught_in_any_other_file(self):
+        # Named here rather than read from PROFILE_SYMBOLS, so dropping one from the tuple is caught.
+        for name in (
+            "__llvm_profile_reset_counters",
+            "__llvm_profile_set_filename",
+            "__llvm_profile_write_file",
+            "__llvm_profile_is_continuous_mode_enabled",
+            "__llvm_profile_get_filename",
+        ):
             with self.subTest(name):
                 violations = self.v(**{"macOS/Nostromo/Anything.swift": 'let n = "%s"\n' % name})
                 self.assertTrue(has(violations, "profile symbol outside the runtime file"), violations)
@@ -1123,6 +1252,8 @@ class SuiteNeverSkipsTests(unittest.TestCase):
         "test_test_selection_map.py",
         "test_test_selection_outcomes.py",
         "test_test_selection_workflows.py",
+        "test_test_selection_map_health.py",
+        "test_test_class_map_watchdog.py",
     )
 
     def test_none_of_the_selection_test_modules_defines_a_skip_decorator_or_skip_call(self):

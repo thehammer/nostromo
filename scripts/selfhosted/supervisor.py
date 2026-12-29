@@ -5,17 +5,20 @@ security model: docs/self-hosted-runners.md. In short, for each slot (at most tw
 Apple's licence):
 
 1. Start nothing while paused, stopped, under memory pressure, over LOAD_MAX or below
-   MIN_FREE_GB; otherwise, when GitHub shows a queued job on the label (or WARM=1), clone IMAGE
-   (APFS copy-on-write) and size it with `tart set`.
+   MIN_FREE_GB; otherwise, when GitHub has shown more queued jobs on the label than idle pool
+   runners (this host's and the others') for START_DELAY_S (or WARM=1), clone IMAGE (APFS
+   copy-on-write) and size it with `tart set`.
 2. Ask GitHub for a single-use just-in-time runner config and write it to a 0600 file in a 0700
    directory under $TMPDIR. Nothing else that registers a runner ever reaches the VM.
 3. `tart run --no-graphics [--net-softnet] --dir=jit:<dir>:ro <vm>`.
 4. Delete the config file once the runner is online, or after 120 s.
 5. When the VM exits, or after MAX_JOB_MINUTES, or after IDLE_TIMEOUT_MIN with no job: stop and
-   delete the VM, delete the runner registration, remove the directory.
+   delete the VM, delete the runner registration, remove the directory. After MAX_START_FAILURES
+   VMs in a row whose runner never came online, pause the pool until `runnerctl resume`.
 6. Every 60 s, write the heartbeat variable `SELF_HOSTED_MACOS_HB_<HOST_ID>` =
-   `"<epoch> <slots that may start now>"`; the `changes` job routes to the pool only while it is
-   fresh and non-zero.
+   `"<epoch> <slots that may start now> <own VMs running a job> <jobs queued on the label>"`, without
+   the last one when the whole queue was not read in the last 120 s; the `changes` job routes to the pool
+   only while it is fresh and its slots are non-zero, and takes its busy count from the last two.
 
 The personal access token is read from the login Keychain and only ever goes into an HTTP
 Authorization header: never argv, a file, the environment or the log. Every external tool runs
@@ -53,6 +56,13 @@ POLL_EVERY_S = 15
 # Queued-job polling costs 2 + (active runs) API calls. The next poll is delayed so that cost stays
 # under this many calls an hour (GitHub allows 5,000; the heartbeat and runner-status polls use ~600).
 QUEUE_API_BUDGET_PER_HOUR = 3000
+# The heartbeat carries the queue's length only while the last successful poll is at most this old.
+QUEUE_FRESH_S = 120
+# What the heartbeat format holds (trust.py `_HEARTBEAT`); a longer number would invalidate it.
+MAX_QUEUED_REPORTED = 99999
+# Failed starts in a row after which the host pauses itself instead of advertising slots.
+MAX_START_FAILURES = 3
+AUTO_PAUSE_PREFIX = "auto:"
 LOG_MAX_BYTES = 10 * 1024 * 1024
 TART_CACHE_MAX_AGE_DAYS = 7
 # Repo-level runner group "Default".
@@ -72,6 +82,7 @@ DEFAULTS = {
     "MAX_JOB_MINUTES": "90",
     "LOAD_MAX": "8",
     "MIN_FREE_GB": "40",
+    "START_DELAY_S": "0",
     "KEYCHAIN_SERVICE": "nostromo-ci-runner",
 }
 
@@ -81,6 +92,8 @@ _IMAGE = re.compile(r"^%s[A-Za-z0-9._-]+$" % re.escape(IMAGE_PREFIX))
 _DISPLAY = re.compile(r"^[0-9]{3,5}x[0-9]{3,5}$")
 _SERVICE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 _IMAGE_DATE = re.compile(r"-([0-9]{8})$")
+# "<HOST_ID>-s<slot>-<8 hex>": the runner name `start_vm` gives every VM of every host in the pool.
+_RUNNER_NAME = re.compile(r"^[A-Z0-9_]{1,32}-s[12]-[0-9a-f]{8}$")
 
 
 # ---------------------------------------------------------------------------
@@ -151,6 +164,7 @@ class Config:
         self.max_job_s = 60 * _int(merged, "MAX_JOB_MINUTES", 5, 1440)
         self.load_max = _int(merged, "LOAD_MAX", 1, 1000)
         self.min_free_gb = _int(merged, "MIN_FREE_GB", 1, 100000)
+        self.start_delay_s = _int(merged, "START_DELAY_S", 0, 600)
         self.keychain_service = merged["KEYCHAIN_SERVICE"]
         if not _SERVICE.match(self.keychain_service):
             raise ConfigError("KEYCHAIN_SERVICE=%r is not a plain name" % self.keychain_service)
@@ -253,9 +267,12 @@ class Log:
         if value and value not in self._secrets:
             self._secrets.append(value)
 
+    def redact(self, text):
+        return redact(text, self._secrets)
+
     def __call__(self, message):
         line = "%s %s\n" % (time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(self.clock())),
-                            redact(str(message), self._secrets))
+                            self.redact(str(message)))
         os.makedirs(os.path.dirname(self.path), mode=0o700, exist_ok=True)
         try:
             if os.path.getsize(self.path) + len(line) > self.max_bytes:
@@ -353,15 +370,16 @@ class GitHub:
 
     def __init__(self, repo, token, transport=urllib_transport, base=API):
         self.repo = repo
-        self._token = token
+        self.token = token
         self.transport = transport
         self.base = base
         self.last_queue_calls = 0
+        self.queue_complete = True
 
     def call(self, method, path, body=None, ok=(200, 201, 204)):
         headers = {
             "Accept": "application/vnd.github+json",
-            "Authorization": "Bearer " + self._token,
+            "Authorization": "Bearer " + self.token,
             "X-GitHub-Api-Version": "2022-11-28",
         }
         data = None
@@ -415,14 +433,18 @@ class GitHub:
             self.call("POST", self._r("/actions/variables"), body={"name": name, "value": value})
 
     def queued_jobs(self, label=LABEL):
-        """Queued jobs on `label` across queued and in-progress runs (latest attempt)."""
+        """Queued jobs on `label` across queued and in-progress runs (latest attempt). `queue_complete`
+        says whether that was every such run: GitHub lists the newest 50 of each kind."""
         count = 0
         seen = set()
         self.last_queue_calls = 0
+        complete = True
         for status in ("queued", "in_progress"):
             self.last_queue_calls += 1
             _s, data = self.call("GET", self._r("/actions/runs?status=%s&per_page=50" % status))
-            for run in (data or {}).get("workflow_runs") or []:
+            runs = (data or {}).get("workflow_runs") or []
+            complete = complete and int((data or {}).get("total_count") or 0) <= len(runs)
+            for run in runs:
                 run_id = int(run["id"])
                 if run_id in seen:
                     continue
@@ -431,6 +453,7 @@ class GitHub:
                 _s, jobs = self.call("GET", self._r("/actions/runs/%d/jobs?filter=latest&per_page=100" % run_id))
                 count += sum(1 for j in (jobs or {}).get("jobs") or []
                              if j.get("status") == "queued" and label in (j.get("labels") or ()))
+        self.queue_complete = complete
         return count
 
 
@@ -607,6 +630,7 @@ class Vm:
         self.process = None
         self.jit_dir = None
         self.jit_file = None
+        self.online_seen = False
         self.busy_seen = False
 
 
@@ -630,7 +654,12 @@ class Supervisor:
         self.last_prune = None
         self.last_capacity = None
         self.next_queue_poll = None
+        self.queued = 0
+        self.last_queue_poll = None  # the last successful one, which read `queued`
+        self.wanted_since = None  # since when queued jobs have been without a runner to take them
+        self.start_failures = 0  # in a row
         self.exit_requested = False
+        log.add_secret(github.token)
 
     # -- capacity and heartbeat -------------------------------------------------------------------
     def capacity(self):
@@ -640,7 +669,17 @@ class Supervisor:
     def heartbeat_value(self):
         if os.path.exists(self.paths.stop_flag):
             return STOPPED_HEARTBEAT
-        return "%d %d" % (int(self.clock()), self.capacity())
+        now = self.clock()
+        # The running count is this host's own, so it is known even when the queue is not.
+        value = "%d %d %d" % (int(now), self.capacity(), self._running())
+        if self.last_queue_poll is None or now - self.last_queue_poll > QUEUE_FRESH_S:
+            return value
+        if not self.github.queue_complete:  # an undercount would hide a saturated pool
+            return value
+        return "%s %d" % (value, min(self.queued, MAX_QUEUED_REPORTED))
+
+    def _running(self):
+        return sum(1 for vm in self.vms.values() if vm.busy_seen)
 
     def heartbeat(self, value=None):
         value = self.heartbeat_value() if value is None else value
@@ -661,11 +700,31 @@ class Supervisor:
             self.prune()
         if stop is None:
             self._start_needed()
-        if self.last_heartbeat is None or self.clock() - self.last_heartbeat >= HEARTBEAT_EVERY_S:
+        if self._due(self.last_heartbeat):
+            if stop is None and self._due(self.last_queue_poll):
+                self._poll_queue()  # no slot was free, so `_start_needed` did not
             self.heartbeat()
         self._write_state()
         if stop is not None and not self.vms:
             self.exit_requested = True
+
+    def _due(self, last):
+        return last is None or self.clock() - last >= HEARTBEAT_EVERY_S
+
+    def _poll_queue(self):
+        """Read the pool-wide queue length into `queued`, unless the hourly budget says to wait.
+        True when it was read now."""
+        if self.next_queue_poll is not None and self.clock() < self.next_queue_poll:
+            return False
+        try:
+            self.queued = self.github.queued_jobs(LABEL)
+        except Exception as exc:  # noqa: BLE001
+            self.log("could not read queued jobs: %s" % exc)
+            return False
+        finally:
+            self.next_queue_poll = self.clock() + self.github.last_queue_calls * 3600.0 / QUEUE_API_BUDGET_PER_HOUR
+        self.last_queue_poll = self.clock()
+        return True
 
     def _stop_mode(self):
         if not os.path.exists(self.paths.stop_flag):
@@ -680,18 +739,46 @@ class Supervisor:
         reason = self._end_reason(vm, now, stop)
         if reason:
             self.teardown(vm, reason)
+            self._count_start(vm, reason)
             return
         age = now - vm.started
         status_read, runner = self._runner_status(vm)
         if runner is not None and runner.get("busy"):
             vm.busy_seen = True
         online = runner is not None and runner.get("status") == "online"
+        if online and not vm.online_seen:  # only the first time: a long job must not hide failures beside it
+            vm.online_seen = True
+            self.start_failures = 0
         if vm.jit_file is not None and (online or age >= JIT_ONLINE_GRACE_S):
             self._remove_jit_file(vm)
         idle_limit = not self.config.warm or stop is not None
         # Only with a status actually read: during a GitHub outage a job may be running unseen.
         if status_read and idle_limit and not vm.busy_seen and age >= self.config.idle_timeout_s:
-            self.teardown(vm, "no job within IDLE_TIMEOUT_MIN")
+            reason = "no job within IDLE_TIMEOUT_MIN"
+            self.teardown(vm, reason)
+            self._count_start(vm, reason)
+
+    def _count_start(self, vm, reason):
+        """After a VM is gone: count it as a failed start unless its runner was ever online (or the
+        host is stopping), and pause the pool after MAX_START_FAILURES in a row. Otherwise a host that
+        cannot start a VM keeps advertising slots, and the jobs routed to it wait for a runner that
+        never comes."""
+        if vm.online_seen or self.exit_requested or self._stop_mode() is not None:
+            return
+        self.start_failures += 1
+        if self.start_failures < MAX_START_FAILURES or os.path.exists(self.paths.pause_flag):
+            return
+        why = " ".join(self.log.redact(reason).split())[:200]
+        text = "%s %d VM starts failed in a row (%s); run runnerctl selftest, then runnerctl resume" % (
+            AUTO_PAUSE_PREFIX, self.start_failures, why)
+        self.log("pausing the pool: %s" % text)
+        try:
+            write_private(self.paths.pause_flag, text + "\n")
+        except OSError as exc:
+            self.log("could not write the pause flag: %s" % exc.strerror)
+            return
+        self.start_failures = 0
+        self.heartbeat()
 
     def _end_reason(self, vm, now, stop):
         """Why this VM must go now (it exited, was stopped or ran too long), else None."""
@@ -715,26 +802,38 @@ class Supervisor:
     def _free_slots(self):
         return [s for s in range(1, self.config.slots + 1) if s not in self.vms]
 
+    def _idle_elsewhere(self):
+        """How many online, idle pool runners are not this supervisor's: each takes one queued job."""
+        own = {vm.runner_name for vm in self.vms.values()}
+        return sum(1 for r in self.github.list_runners()
+                   if r.get("status") == "online" and not r.get("busy")
+                   and _RUNNER_NAME.match(str(r.get("name") or "")) and r.get("name") not in own)
+
+    def _unserved_jobs(self):
+        """How many queued jobs no idle pool runner will take, once there have been some for
+        START_DELAY_S; 0 before that, and whenever GitHub was not or could not be asked."""
+        if not self._poll_queue():
+            return 0
+        wanted = self.queued - sum(1 for vm in self.vms.values() if not vm.busy_seen)
+        if wanted > 0:
+            try:
+                wanted -= self._idle_elsewhere()
+            except Exception as exc:  # noqa: BLE001 - another host may have the job covered
+                self.log("could not list the pool's runners, starting nothing: %s" % exc)
+                return 0
+        if wanted <= 0:
+            self.wanted_since = None
+            return 0
+        if self.wanted_since is None:
+            self.wanted_since = self.clock()
+        return wanted if self.clock() - self.wanted_since >= self.config.start_delay_s else 0
+
     def _start_needed(self):
         free = self._free_slots()
-        if not free:
+        if not free or start_blocker(self.config, self.paths, self.host):
+            self.wanted_since = None
             return
-        blocker = start_blocker(self.config, self.paths, self.host)
-        if blocker:
-            return
-        if self.config.warm:
-            wanted = len(free)
-        else:
-            if self.next_queue_poll is not None and self.clock() < self.next_queue_poll:
-                return
-            try:
-                queued = self.github.queued_jobs(LABEL)
-            except Exception as exc:  # noqa: BLE001
-                self.log("could not read queued jobs: %s" % exc)
-                return
-            self.next_queue_poll = self.clock() + self.github.last_queue_calls * 3600.0 / QUEUE_API_BUDGET_PER_HOUR
-            idle = sum(1 for vm in self.vms.values() if not vm.busy_seen)
-            wanted = max(0, queued - idle)
+        wanted = len(free) if self.config.warm else self._unserved_jobs()
         for slot in free[:wanted]:
             if start_blocker(self.config, self.paths, self.host):
                 return
@@ -754,6 +853,7 @@ class Supervisor:
         except Exception as exc:  # noqa: BLE001 - never leave a half-started VM
             self.log("slot %d: start failed: %s" % (slot, exc))
             self.teardown(vm, "start failed")
+            self._count_start(vm, "start failed: %s" % exc)
             return None
         return vm
 
@@ -818,7 +918,11 @@ class Supervisor:
             self.log("%s: delete failed: %s" % (vm.name, exc))
         if vm.runner_id is not None:
             try:
-                self.github.delete_runner(vm.runner_id)
+                if not self.github.delete_runner(vm.runner_id):
+                    # Already gone: an ephemeral runner removes itself after its job, so it did come
+                    # online, however briefly.
+                    vm.online_seen = True
+                    self.start_failures = 0
             except Exception as exc:  # noqa: BLE001
                 self.log("%s: could not delete runner registration: %s" % (vm.name, exc))
         if vm.jit_dir is not None:
@@ -850,6 +954,7 @@ class Supervisor:
             "pid": os.getpid(),
             "updated": int(self.clock()),
             "vms": sorted(vm.name for vm in self.vms.values()),
+            "running": self._running(),
             "heartbeat": self.last_heartbeat and int(self.last_heartbeat),
         }
         try:

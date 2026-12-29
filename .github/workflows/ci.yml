@@ -26,6 +26,19 @@ on:
 permissions:
   contents: read
 
+# Pushes to `main` run one at a time: they share one group, and GitHub keeps one running and one
+# pending run per group. A newer push replaces the PENDING push run (which concludes `cancelled`),
+# never the running one, so at most two `main` push runs exist and the newest commit is always
+# verified next. The replaced run's changes are not lost: a push is classified from the last green
+# run on `main`, not from the previous push (`Classify changed paths` below). `true` here would let
+# every merge kill the running run, and on a busy day no push run would ever finish.
+# Every other event gets a group of its own (`github.run_id`), so this block never touches a pull
+# request or a dispatch; those are handled by the per-job groups below. The per-job groups need no
+# change for pushes: only one push run is ever active, so they never contend.
+concurrency:
+  group: ${{ github.event_name == 'push' && format('ci-{0}-{1}', github.event_name, github.ref) || format('ci-{0}-{1}', github.event_name, github.run_id) }}
+  cancel-in-progress: false
+
 env:
   CARGO_TERM_COLOR: always
   # The runner's disk is the limit: `cargo build --all-targets` + clippy + test over ~90 test
@@ -35,21 +48,32 @@ env:
   CARGO_INCREMENTAL: "0"
 
 jobs:
-  # Decides which job groups below can be skipped, with six outputs:
+  # Decides which job groups below can be skipped, with eight outputs.
+  # A pull request takes NO macOS runner unless it is labelled `run-macos`: every output that can put a
+  # job on one (all but `code`) is forced to `false`, and `main` runs that work after the merge (docs/ci.md,
+  # "macOS checks run after merge"). The jobs still start and report success under their real names.
+  # The outputs:
   #   mac:  the Mac app shards (and the `Swift tests (Mac app)` aggregate);
   #   kit:  `Swift tests (NostromoKit)`;
   #   ios:  `iOS simulator build`;
   #   code: the Rust jobs (fmt, clippy, tests) and `Python tooling tests (Linux)`;
   #   pymac: `Python tooling tests (macOS-only set)`, the only Python job on a macOS runner;
   #   rsmac: `Rust macOS (platform code)`, the only Rust job on a macOS runner (false unless a file
-  #          with a target_os/target_vendor cfg, a Cargo/toolchain file or the job's wiring changed).
-  # A group is skipped only on a pull request whose every changed path is
-  # provably irrelevant to it (see scripts/ci_changes.py: default-run, short
-  # allow-lists, per-group app-area rules). Push and dispatch events always run
-  # everything, so the post-merge run on `main` is the safety net for a wrong
-  # skip. The job always succeeds, so it never blocks a merge by itself; if the
-  # classification fails for any reason all six outputs are `true` and
-  # everything runs.
+  #          with a target_os/target_vendor cfg, a Cargo/toolchain file or the job's wiring changed);
+  #   bundle: `Distributed app bundle` (false unless a packaging, project or Cargo file changed);
+  #   archive: the TestFlight archive step of `iOS simulator build` (it needs `ios` as well).
+  # A group is skipped only when every changed path is provably irrelevant to it (see
+  # scripts/ci_changes.py: default-run, short allow-lists, per-group app-area rules). What counts as
+  # changed:
+  #   * pull request with `run-macos`: what the PR changes (without the label only `code` depends on it);
+  #   * push to `main`: everything since the last green run on `main` (scripts/ci_push_base.py), so a
+  #     push run that was replaced or failed leaves no hole, and a red `main` keeps re-testing what
+  #     broke. A force push, no green run in reach, or any error runs everything;
+  #   * dispatches, including the scheduled full run: always everything, no classification.
+  # The scheduled full run (ci-scheduled-full.yml: every 4 hours when `main` moved, and nightly) is the
+  # safety net for a wrong skip. The job always succeeds, so it never blocks a merge by itself; if the
+  # classification fails for any reason all eight outputs are `true` and everything runs (on a pull
+  # request without `run-macos`, everything but the macOS work).
   changes:
     name: ${{ github.event_name == 'workflow_dispatch' && 'Detect changed paths (dispatch)' || 'Detect changed paths' }}
     # Pinned, not ubuntu-latest: a moving image broke the PTY tests on 2026-11-16; bump on purpose, after the tests tolerate it.
@@ -68,6 +92,8 @@ jobs:
       code: ${{ steps.classify.outputs.code }}
       pymac: ${{ steps.classify.outputs.pymac }}
       rsmac: ${{ steps.classify.outputs.rsmac }}
+      bundle: ${{ steps.classify.outputs.bundle }}
+      archive: ${{ steps.classify.outputs.archive }}
       # Self-hosted macOS pool (docs/self-hosted-runners.md): `true` sends that group's macOS jobs to
       # the `nostromo-macos-vm` label instead of `macos-26`. Anything else (unset included) is hosted.
       sh_pymac: ${{ steps.pool.outputs.sh_pymac }}
@@ -86,6 +112,14 @@ jobs:
         id: classify
         env:
           EVENT_NAME: ${{ github.event_name }}
+          # For scripts/ci_push_base.py (pushes only).
+          REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.sha }}
+          BEFORE: ${{ github.event.before }}
+          FORCED: ${{ github.event.forced }}
+          # Read from the event payload, so a label applies to runs that start after it is added.
+          RUN_MACOS: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'run-macos') }}
         run: |
           # pipefail: a `git diff` that dies after printing some paths must not hand the classifier
           # a partial list (it would say `false`); the failed pipeline leaves every output `true`.
@@ -96,18 +130,42 @@ jobs:
           code=true
           pymac=true
           rsmac=true
+          bundle=true
+          archive=true
+          # What to compare HEAD with; empty means "run everything".
+          base=""
           if [ "$EVENT_NAME" = pull_request ] && git rev-parse --verify --quiet 'HEAD^2' >/dev/null; then
+            base='HEAD^1'
+          elif [ "$EVENT_NAME" = push ]; then
+            # Only one exact `base=<sha>` line from a clean exit counts, and only if it is an ancestor.
+            base_out=$(python3 -I scripts/ci_push_base.py) || base_out=""
+            if [[ "$base_out" =~ ^base=[0-9a-f]{40}$ ]] && git merge-base --is-ancestor "${base_out#base=}" HEAD; then
+              base=${base_out#base=}
+              echo "Push classified over $base..HEAD: $(git rev-list --count "$base..HEAD") commit(s) since the last green run on main"
+            else
+              echo "Push not classified (no usable green run on main, see above): everything runs"
+            fi
+          fi
+          if [ -n "$base" ]; then
             # --no-renames lists both sides of a rename; -z keeps odd filenames unquoted.
             # Each output is taken only from an exact `<name>=false` line, so any other
             # result (an error, a missing line, unexpected text) leaves it `true`.
-            if out=$(git diff -z --no-renames --name-only 'HEAD^1' HEAD | python3 scripts/ci_changes.py); then
+            if out=$(git diff -z --no-renames --name-only "$base" HEAD | python3 scripts/ci_changes.py); then
               printf '%s\n' "$out" | grep -qx 'mac=false' && mac=false
               printf '%s\n' "$out" | grep -qx 'kit=false' && kit=false
               printf '%s\n' "$out" | grep -qx 'ios=false' && ios=false
               printf '%s\n' "$out" | grep -qx 'code=false' && code=false
               printf '%s\n' "$out" | grep -qx 'pymac=false' && pymac=false
               printf '%s\n' "$out" | grep -qx 'rsmac=false' && rsmac=false
+              printf '%s\n' "$out" | grep -qx 'bundle=false' && bundle=false
+              printf '%s\n' "$out" | grep -qx 'archive=false' && archive=false
             fi
+          fi
+          # Pull requests take no macOS runner unless labelled `run-macos`; `main` runs this work after merge.
+          deferred=false
+          if [ "$EVENT_NAME" = pull_request ] && [ "$RUN_MACOS" != true ]; then
+            case "$mac$kit$ios$pymac$rsmac$bundle" in *true*) deferred=true ;; esac
+            mac=false; kit=false; ios=false; pymac=false; rsmac=false; bundle=false; archive=false
           fi
           # shellcheck disable=SC2129 # one line per output keeps each name greppable
           echo "mac=$mac" >> "$GITHUB_OUTPUT"
@@ -116,13 +174,32 @@ jobs:
           echo "code=$code" >> "$GITHUB_OUTPUT"
           echo "pymac=$pymac" >> "$GITHUB_OUTPUT"
           echo "rsmac=$rsmac" >> "$GITHUB_OUTPUT"
+          echo "bundle=$bundle" >> "$GITHUB_OUTPUT"
+          echo "archive=$archive" >> "$GITHUB_OUTPUT"
+          echo "deferred=$deferred" >> "$GITHUB_OUTPUT"
           echo "Mac shards needed: $mac"
           echo "NostromoKit tests needed: $kit"
           echo "iOS build needed: $ios"
           echo "Rust and Python jobs needed: $code"
           echo "Python macOS-only set needed: $pymac"
           echo "Rust macOS job needed: $rsmac"
-          git diff --no-renames --name-only 'HEAD^1' HEAD 2>/dev/null | head -50 || true
+          echo "Distributed app bundle needed: $bundle"
+          echo "iOS archive check needed: $archive"
+          git diff --no-renames --name-only "${base:-HEAD^1}" HEAD 2>/dev/null | head -50 || true
+
+      # `make ci-remote` reads this step's name and conclusion to tell a deferred run from a green one.
+      - name: macOS checks deferred to main
+        if: steps.classify.outputs.deferred == 'true'
+        run: |
+          {
+            echo "## macOS checks deferred to main"
+            echo
+            echo "The macOS checks did no work on this pull request. They run on main after merge."
+            echo "A green Swift check here does not mean Swift was compiled."
+            echo
+            echo "To run them on this pull request: add the run-macos label, then push (or close and reopen it)."
+            echo "To run them now without a push: use the ci-remote target with ONLY=swift DISPATCH=1 (docs/ci.md)."
+          } >> "$GITHUB_STEP_SUMMARY"
 
       # Routes this run's macOS jobs to the self-hosted pool or to hosted `macos-26`, once per run,
       # all or nothing (scripts/ci_mac_runner.py, rules in scripts/selfhosted/trust.py). Hosted unless
@@ -150,6 +227,7 @@ jobs:
           IOS: ${{ steps.classify.outputs.ios }}
           PYMAC: ${{ steps.classify.outputs.pymac }}
           RSMAC: ${{ steps.classify.outputs.rsmac }}
+          BUNDLE: ${{ steps.classify.outputs.bundle }}
         run: |
           # shellcheck disable=SC2129 # one line per output keeps each name greppable
           echo "sh_pymac=false" >> "$GITHUB_OUTPUT"
@@ -162,10 +240,12 @@ jobs:
           if printf '%s\n' "$out" | grep -qx 'sh_rest=true'; then echo "sh_rest=true" >> "$GITHUB_OUTPUT"; fi
 
   # ---------------------------------------------------------------------------
-  # Rust. Four independent jobs run in parallel (the fourth, `rust-macos`, only
+  # Rust. Four independent parts run in parallel (the fourth, `rust-macos`, only
   # uses a macOS runner when a platform file changed) and `Build & Lint` (the
   # required status check) is the aggregate of them: it succeeds only if all
-  # four did.
+  # four did. The tests part is itself split: `rust-test-shard` is four parallel
+  # jobs that each build everything and run a quarter of the tests, and
+  # `rust-test` is their aggregate, which keeps the required name `Rust tests`.
   #
   # No cargo cache, on purpose. The old job cached `target` plus the registry
   # under a key with a restore-keys fallback: the cache was ~7.6 GB, restoring
@@ -177,11 +257,12 @@ jobs:
   #
   # `cargo build --all-targets` is gone: `clippy --all-targets` type-checks
   # every target (lib, bins, tests; the repo has no examples or benches) and
-  # `cargo nextest run` compiles and links the lib, the bins and every test binary on
-  # a full run (pushes to `main`, dispatches, most pull requests); one that only changes
-  # test files may build and run fewer (`Select Rust tests` in `rust-test`).
+  # `cargo nextest run` compiles and links the lib, the bins and every test binary in
+  # each shard on a full run (pushes to `main`, dispatches, most pull requests); a pull
+  # request that only changes test files may build and run fewer (`Select Rust tests` in
+  # `rust-test-shard`).
   #
-  # Docs-only gate. The three parts and `Python tooling tests (Linux)` are gated by the
+  # Docs-only gate. The Linux parts and `Python tooling tests (Linux)` are gated by the
   # `code` output of the `changes` job exactly the way the Swift jobs are gated by
   # `swift` (see "Shared decisions" below): step-level `if:`, no job-level `if:`,
   # `runs-on` switched to Linux when every step is skipped, check names unchanged.
@@ -247,13 +328,23 @@ jobs:
             dist/systemd/nostromd.service > "$prefix/nostromd.service"
           systemd-analyze verify "$prefix/nostromd.service"
 
-  rust-test:
+  # The Rust tests run as four parallel shards (scripts/ci_rust_shards.py; docs/ci.md, "How the Rust
+  # tests are sharded"). Each builds for itself on its own runner, on purpose: handing one build to the
+  # others costs more wall time than it saves. nextest's `slice:N/4` deals the tests of every binary out
+  # one by one, so the slices together are exactly the full list. A small selection runs whole in shard 1
+  # and the other three stop after a few seconds. `rust-test` below is the aggregate.
+  # `fail-fast: false` so one run shows every failing shard.
+  rust-test-shard:
     needs: changes
     if: github.event_name != 'workflow_dispatch' || contains(fromJSON('["all","rust"]'), inputs.only)
-    name: ${{ github.event_name == 'workflow_dispatch' && 'Rust tests (dispatch)' || 'Rust tests' }}
+    name: ${{ github.event_name == 'workflow_dispatch' && format('Rust tests shard {0}/4 (dispatch)', matrix.shard) || format('Rust tests shard {0}/4', matrix.shard) }}
     # Pinned, not ubuntu-latest: a moving image broke the PTY tests on 2026-11-16; bump on purpose, after the tests tolerate it.
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
 
     steps:
       # Depth 2 fetches both parents of a pull request's merge commit: `HEAD^1..HEAD`
@@ -261,21 +352,6 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 2
-
-      - name: Install Rust toolchain
-        if: needs.changes.outputs.code == 'true'
-        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master 2026-11-15 (no release tags)
-        with:
-          toolchain: 1.100.0
-
-      # cargo-nextest, pinned: the action by commit SHA (tag v2.90.8) and the tool by exact
-      # version, so a new release changes nothing until someone bumps both here.
-      # `tests/ci_policy/test_nextest_pin.py` holds the pin.
-      - name: Install cargo-nextest
-        if: needs.changes.outputs.code == 'true'
-        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
-        with:
-          tool: cargo-nextest@0.9.152
 
       # A pull request that only changes test files under `tests/` builds and runs the test binaries
       # it can affect, as cargo target flags (scripts/ci_rust_test_filter.py holds the rules; docs/ci.md,
@@ -299,20 +375,47 @@ jobs:
           echo "args=$args" >> "$GITHUB_OUTPUT"
           if [ -n "$args" ]; then echo "Selected: $args"; else echo "Full suite"; fi
 
-      # A hung test must fail this step with its name, not leave a silent job
-      # until the 45-minute limit cancels it (a cancelled job also hides which
-      # test hung). The step limit is under the job limit and over a green run
-      # (libtest measured 2026-11-23: 14.5 to 17 minutes green, 20 minutes on the
-      # slow runs; nextest runs the tests in parallel across binaries and is
-      # expected to be several minutes faster, the cold build staying 4 to 6);
+      # What this shard does with the selection: a slice of it, all of it, or nothing. If the script
+      # fails or prints anything unexpected this step fails, no test runs and `Rust tests` fails.
+      - name: Plan this shard
+        if: needs.changes.outputs.code == 'true'
+        id: plan
+        env:
+          SHARD: ${{ matrix.shard }}
+          ARGS: ${{ steps.select.outputs.args }}
+        run: |
+          out=$(python3 -I scripts/ci_rust_shards.py plan --shard "$SHARD" --shards 4 --args="$ARGS")
+          re=$'^mode=(partitioned|single|idle)\npartition=(slice:[1-4]/4)?\nrun=(true|false)\ndoc=(true|false)$'
+          if ! [[ "$out" =~ $re ]]; then echo "::error::unexpected plan: $out"; exit 1; fi
+          printf '%s\n' "$out" | tee -a "$GITHUB_OUTPUT"
+
+      - name: Install Rust toolchain
+        if: needs.changes.outputs.code == 'true' && steps.plan.outputs.run == 'true'
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master 2026-11-15 (no release tags)
+        with:
+          toolchain: 1.100.0
+
+      # cargo-nextest, pinned: the action by commit SHA (tag v2.90.8) and the tool by exact
+      # version, so a new release changes nothing until someone bumps both here.
+      # `tests/ci_policy/test_nextest_pin.py` holds the pin.
+      - name: Install cargo-nextest
+        if: needs.changes.outputs.code == 'true' && steps.plan.outputs.run == 'true'
+        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        with:
+          tool: cargo-nextest@0.9.152
+
+      # A hung test must fail this step with its name, not leave a silent job until the job
+      # limit cancels it (a cancelled job also hides which test hung). The step limit is under
+      # the job limit and over a green shard (the cold build plus a quarter of the tests: docs/ci.md).
       # `--no-fail-fast` reports every failing test, not only the first.
       # No retries (`.config/nextest.toml`): a retry would hide a flake.
-      # `Build & Lint` still needs this job to succeed: a step timeout fails the job.
+      # `--partition slice:N/4` is the only partition allowed (tests/ci_policy/test_nextest_pin.py),
+      # because `Rust tests` checks that the four slices were cut from the same list.
       - name: Test
-        if: needs.changes.outputs.code == 'true'
+        if: needs.changes.outputs.code == 'true' && steps.plan.outputs.run == 'true'
         id: test
         shell: bash
-        timeout-minutes: 35
+        timeout-minutes: 25
         env:
           # The tracker fuzz oracle runs 100 interleavings per PR (default 400;
           # `.github/workflows/deep-fuzz.yml` runs 5000 on a schedule). The
@@ -321,37 +424,103 @@ jobs:
           TRACKER_FUZZ_COUNT: "100"
           # Empty means every binary. Unquoted below on purpose: the words are separate flags.
           RUST_TEST_ARGS: ${{ steps.select.outputs.args }}
-        run: cargo nextest run --no-fail-fast $RUST_TEST_ARGS 2>&1 | tee "$RUNNER_TEMP/nextest.log"
+          # Empty means the whole selection.
+          RUST_TEST_PARTITION: ${{ steps.plan.outputs.partition }}
+        run: cargo nextest run --no-fail-fast $RUST_TEST_ARGS ${RUST_TEST_PARTITION:+--partition "$RUST_TEST_PARTITION"} 2>&1 | tee "$RUNNER_TEMP/nextest.log"
 
-      # nextest does not run doc tests.
+      # nextest does not run doc tests. One shard is enough.
       - name: Doc tests
-        if: needs.changes.outputs.code == 'true'
+        if: needs.changes.outputs.code == 'true' && steps.plan.outputs.doc == 'true'
         run: cargo test --doc
 
       # nextest prints `SLOW [> 60.000s] <binary> <test>` for a slow test and a
       # `PASS`/`FAIL`/... line with the same `<binary> <test>` when it ends: what
-      # is left over is what was running when the step ended.
+      # is left over is what was running when the step ended. The log is coloured
+      # (CARGO_TERM_COLOR=always), so the escape codes go first or nothing matches.
       - name: Name the tests still running
-        if: ${{ needs.changes.outputs.code == 'true' && always() && steps.test.outcome != 'success' }}
+        if: ${{ needs.changes.outputs.code == 'true' && always() && steps.test.outcome != 'success' && steps.test.outcome != 'skipped' }}
         shell: bash
         run: |
-          log="$RUNNER_TEMP/nextest.log"
-          [ -f "$log" ] || exit 0
+          [ -f "$RUNNER_TEMP/nextest.log" ] || exit 0
+          log="$RUNNER_TEMP/plain.log"
+          esc=$(printf '\033')
+          LC_ALL=C sed "s/${esc}\[[0-9;]*[A-Za-z]//g" "$RUNNER_TEMP/nextest.log" > "$log"
           # SLOW lines carry a placeholder counter `(───────)`, finished lines a real one
           # `(103/103)`: drop the counter from both before comparing.
-          strip() { sed -E 's/^ *[A-Z]+ +\[[^]]*\] +(\([^)]*\) +)?//'; }
-          grep -a -E '^ *SLOW \[' "$log" | strip | sort -u > "$RUNNER_TEMP/slow.txt"
-          grep -a -E '^ *[A-Z]+ +\[' "$log" | grep -a -v -E '^ *SLOW \[' | strip | sort -u > "$RUNNER_TEMP/finished.txt"
+          # A status can be several words (`FAIL + LEAK`). `|| true`: a grep that finds nothing is
+          # not an error here, but pipefail would end the step before it named anything.
+          strip() { sed -E 's|^ *[A-Z][A-Z0-9 +-]* +\[[^]]*\] +(\([^)]*\) +)?||'; }
+          { grep -a -E '^ *SLOW \[' "$log" || true; } | strip | sort -u > "$RUNNER_TEMP/slow.txt"
+          { grep -a -E '^ *[A-Z][A-Z0-9 +-]* +\[' "$log" | grep -a -v -E '^ *(SLOW|TERMINATING) \[' || true; } | strip | sort -u > "$RUNNER_TEMP/finished.txt"
           comm -23 "$RUNNER_TEMP/slow.txt" "$RUNNER_TEMP/finished.txt" \
             | while IFS= read -r name; do echo "::error::still running when the step ended: $name"; done
+
+      # What this shard ran and what failed, for the aggregate. It judges nothing, so it runs (and
+      # uploads) after a failed `Test` too; a shard that never gets here has no report, which fails.
+      - name: Write shard report
+        if: ${{ needs.changes.outputs.code == 'true' && always() }}
+        env:
+          SHARD: ${{ matrix.shard }}
+          MODE: ${{ steps.plan.outputs.mode }}
+          ARGS: ${{ steps.select.outputs.args }}
+          PARTITION: ${{ steps.plan.outputs.partition }}
+          TEST_OUTCOME: ${{ steps.test.outcome }}
+        run: |
+          python3 -I scripts/ci_rust_shards.py report --shard "$SHARD" --mode="$MODE" --args="$ARGS" --partition="$PARTITION" \
+            --log "$RUNNER_TEMP/nextest.log" --test-outcome="$TEST_OUTCOME" --out "$RUNNER_TEMP/rust-shard-$SHARD.json"
+
+      - name: Upload shard report
+        if: ${{ needs.changes.outputs.code == 'true' && always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: rust-shard-report-${{ matrix.shard }}
+          path: ${{ runner.temp }}/rust-shard-${{ matrix.shard }}.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14
+
+  # The `Rust tests` check, an aggregate of the shards (same pattern as `Swift tests (Mac app)`).
+  # `always()` makes it run (and fail) when a shard failed, was cancelled or was SKIPPED; a skipped
+  # required check counts as passing, so the verdict is computed by scripts/ci_rust_shards.py
+  # (unit-tested), never by a bare `needs` conclusion. Its log names every failed or hung test.
+  # Do not weaken it.
+  rust-test:
+    needs: [changes, rust-test-shard]
+    if: always() && (github.event_name != 'workflow_dispatch' || contains(fromJSON('["all","rust"]'), inputs.only))
+    name: ${{ github.event_name == 'workflow_dispatch' && 'Rust tests (dispatch)' || 'Rust tests' }}
+    # Pinned, not ubuntu-latest: a moving image broke the PTY tests on 2026-11-16; bump on purpose, after the tests tolerate it.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Download shard reports
+        if: needs.changes.outputs.code == 'true'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: rust-shard-report-*
+          path: rust-shard-reports
+          merge-multiple: true
+
+      - name: Every Rust test shard must have run and passed
+        env:
+          CODE: ${{ needs.changes.outputs.code }}
+          SHARDS: ${{ needs.rust-test-shard.result }}
+        run: python3 -I scripts/ci_rust_shards.py aggregate --code="$CODE" --shards-result="$SHARDS" --reports rust-shard-reports
 
   # The daemon's platform-specific Rust on macOS, the hosts it really runs on. The Linux jobs above
   # cannot compile or run a `target_os = "macos"` branch. This job type-checks EVERY target for macOS
   # (clippy) and runs only the tests of the files that hold a platform cfg (scripts/ci_rust_macos.py,
   # which reads the same file list as the gate). The runner follows `rsmac`
-  # (scripts/ci_changes.py): a pull request that changes none of those files, Cargo/toolchain files or
+  # (scripts/ci_changes.py): a change that touches none of those files, Cargo/toolchain files or
   # this wiring runs the job on Linux with every step skipped (a `success`, no macOS runner), like
-  # `python-tooling-macos`. Pushes to `main` and dispatches always run it. It feeds `Build & Lint`.
+  # `python-tooling-macos`. That holds for pull requests and for pushes to `main` (everything since the
+  # last green run); dispatches, including the scheduled full run, always run it. It feeds `Build & Lint`.
+  # Clippy stays `--all-targets`, although it is a third of the job. Checking only the platform files'
+  # targets is not sound: an ordinary test can call an item that has one version per OS, and a change to
+  # the macOS version then breaks that test on macOS only, where no other job compiles it (docs/ci.md,
+  # "Measured and not shipped").
   # No cargo cache, for the same reason as the Linux jobs (docs/ci.md, "Where the time goes"); the
   # measured macOS times are recorded there.
   rust-macos:
@@ -460,9 +629,9 @@ jobs:
   # passing test, which is the exact bug class this suite exists to catch. Both parts run
   # scripts/ci_python_skips.py on their own log, and the allowlist of three skips stays strict.
   # tests/ci_policy/test_python_platforms.py fails when a test that names a macOS tool is not
-  # registered or explained. Pushes to `main` and dispatches set every output `true`, so the
-  # macOS-only set runs on every `main` push and the bulk runs on Linux; the macOS job does not
-  # re-run the bulk.
+  # registered or explained. A push to `main` runs the macOS-only set when something since the last
+  # green run can affect it; dispatches, including the scheduled full run, set every output `true` and
+  # always run it. The bulk runs on Linux; the macOS job does not re-run it.
   # ---------------------------------------------------------------------------
   python-tooling-linux:
     needs: changes
@@ -589,17 +758,26 @@ jobs:
   #     raw, unevaluated `name:` expression (measured: PR #370), so a required
   #     `Swift tests (Mac app)` would stay "Expected" and block the PR. With
   #     step-level gating the job still starts, reports success under its real
-  #     name in seconds and does none of the work. The gate skips only on a pull
-  #     request whose EVERY changed path is on the short allow-list in
-  #     scripts/ci_changes.py; anything unknown, an empty diff or a classifier
-  #     failure runs the jobs. Pushes to `main` and dispatches always run them.
+  #     name in seconds and does none of the work. A pull request without the
+  #     `run-macos` label skips every macOS step whatever changed (see the `changes`
+  #     job). Otherwise the gate skips only when EVERY
+  #     changed path is on the short allow-list in scripts/ci_changes.py; anything
+  #     unknown, an empty diff or a classifier failure runs the jobs. That holds
+  #     for a labelled pull request and for a push to `main`, which is compared with the
+  #     last green run on `main`. Dispatches, including the scheduled full run,
+  #     always run them.
   #   * Three Swift gates, one per job group (scripts/ci_changes.py): the shards and their
   #     aggregate use `mac`, NostromoKit uses `kit`, iOS uses `ios`. A Mac-only change runs
-  #     the shards and leaves Kit and iOS on Linux; an iOS-only change runs only iOS.
+  #     the shards and leaves Kit and iOS on Linux; an iOS-only change runs only iOS
+  #     (on `main`, or on a pull request labelled `run-macos`).
+  #   * Two narrower gates for Release packaging work that a source change cannot break in a way the
+  #     other jobs miss often enough to pay for: `bundle` for `Distributed app bundle` (not `mac`: a view
+  #     change does not need a 34-minute Rust release build) and `archive`, together with `ios`, for the
+  #     one step `Archive for TestFlight (unsigned) and check it`. The scheduled full run always does both.
   #   * Runner choice: `runs-on` of the shard, NostromoKit and iOS jobs is
   #     `needs.changes.outputs.<own output> == 'true' && 'macos-26' || 'ubuntu-24.04'`
   #     (`needs` is available in a job's `runs-on`). When the gate skips every
-  #     step the job runs on Linux, so a docs-only PR does not wait for macOS
+  #     step the job runs on Linux, so a docs-only or deferred PR does not wait for macOS
   #     runners to run zero steps. Measured 2026-11-23, during a GitHub macOS
   #     capacity shortage: docs-only PRs #521 and #522 queued 40-49 min on
   #     these jobs ("not acquired by Runner of type hosted") and then failed.
@@ -626,15 +804,18 @@ jobs:
   #   * `macos-26` + an explicitly selected Xcode, same pins as
   #     macos-launch-smoke.yml, so a runner-image rollover shows up as a diff
   #     here rather than as an unexplained red.
-  #   * Concurrency is per job, event and ref, cancelling superseded *pull
-  #     request* runs only. Runs on `main` are never cancelled, so every merge
-  #     commit gets a verdict. The event name is in the group because GitHub
-  #     keeps at most one *pending* run per group and drops the older pending
-  #     one even with cancel-in-progress false: without it, a dispatch on
-  #     `main` would share a group with `main` pushes and could displace a
-  #     pending push run. A dispatch on a feature branch (`refs/heads/x`) never
-  #     shares a group with that branch's PR runs (`refs/pull/N/merge`). Two
-  #     dispatches on one branch queue; a third replaces the pending second.
+  #   * Concurrency, two levels. The workflow-level block at the top of this file
+  #     runs pushes to `main` one at a time and lets a newer push replace the
+  #     pending one, so not every merge commit gets its own verdict: the next push
+  #     run covers everything since the last green run. The per-job groups are per
+  #     job, event and ref and cancel superseded *pull request* runs only. The
+  #     event name is in the group because GitHub keeps at most one *pending* run
+  #     per group and drops the older pending one even with cancel-in-progress
+  #     false: without it, a dispatch on `main` (the scheduled full run) would
+  #     share a group with `main` pushes and could displace a push run's job. A
+  #     dispatch on a feature branch (`refs/heads/x`) never shares a group with
+  #     that branch's PR runs (`refs/pull/N/merge`). Two dispatches on one branch
+  #     queue; a third replaces the pending second.
   #   * `workflow_dispatch` (see `only` above): every job's `if:` maps the
   #     selector to jobs, and push / PR events always run every job. Each job's
   #     `name:` is unchanged for push and PR but gets a ` (dispatch)` suffix on
@@ -813,12 +994,19 @@ jobs:
   # plist under Contents/Library/LaunchAgents, every signature valid (ad hoc here; the release job signs with
   # the real identity). Its own job: a release build of the daemon plus a Release app build does not fit in
   # a test shard's time box. Not part of the `swift-tests-mac` aggregate.
+  # Gated on `bundle`, not `mac`: only a packaging, project, Cargo or wiring change runs it on a pull request
+  # or a push (scripts/ci_changes.py). A Release build that only a source change breaks is found by the
+  # scheduled full run, which starts at most 4 hours later. Not a required check.
   mac-bundle-check:
     needs: [changes, rust-fmt]
     if: ${{ !cancelled() && needs.changes.result == 'success' && (github.event_name != 'workflow_dispatch' || contains(fromJSON('["all","swift","mac"]'), inputs.only)) }}
     name: ${{ github.event_name == 'workflow_dispatch' && 'Distributed app bundle (dispatch)' || 'Distributed app bundle' }}
-    runs-on: ${{ needs.changes.outputs.mac == 'true' && needs.rust-fmt.result != 'failure' && (needs.changes.outputs.sh_rest == 'true' && 'nostromo-macos-vm' || 'macos-26') || 'ubuntu-24.04' }}
+    runs-on: ${{ needs.changes.outputs.bundle == 'true' && needs.rust-fmt.result != 'failure' && (needs.changes.outputs.sh_rest == 'true' && 'nostromo-macos-vm' || 'macos-26') || 'ubuntu-24.04' }}
     timeout-minutes: 60
+    concurrency:
+      group: mac-bundle-check-${{ github.event_name }}-${{ github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
     steps:
       - name: Stop when Rust format failed
         if: needs.rust-fmt.result == 'failure'
@@ -831,17 +1019,17 @@ jobs:
           persist-credentials: false
 
       - name: Select Xcode
-        if: needs.changes.outputs.mac == 'true'
+        if: needs.changes.outputs.bundle == 'true'
         run: sudo xcode-select -s /Applications/Xcode_26.4.1.app
 
       - name: Install Rust toolchain
-        if: needs.changes.outputs.mac == 'true'
+        if: needs.changes.outputs.bundle == 'true'
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master 2026-11-15 (no release tags)
         with:
           toolchain: 1.100.0
 
       - name: Build the app with the daemon bundled and verify it
-        if: needs.changes.outputs.mac == 'true'
+        if: needs.changes.outputs.bundle == 'true'
         run: make mac-bundle-check
 
   # The `Swift tests (Mac app)` check, an aggregate of the shards (same pattern as
@@ -1013,9 +1201,11 @@ jobs:
       # TestFlight readiness (docs/testflight.md): a Release archive with no signing and no upload
       # (nothing here calls Apple). Asserts what the archive must carry for an upload to be accepted:
       # both privacy manifests, matching app and extension versions, the encryption declaration, and
-      # the committed entitlements file. Rides on this job because macOS runners are scarce.
+      # the committed entitlements file. Rides on this job because macOS runners are scarce. It is 6 of the
+      # job's 18 minutes, so it runs only when a packaging file changed too (`archive`), and on every
+      # dispatch, including the scheduled full run.
       - name: Archive for TestFlight (unsigned) and check it
-        if: needs.changes.outputs.ios == 'true'
+        if: needs.changes.outputs.ios == 'true' && needs.changes.outputs.archive == 'true'
         run: |
           set -o pipefail
           cd iOS

@@ -350,10 +350,21 @@ final class FredSurfaceView: NSView {
         didSet { updateArchiveNotice() }
     }
     private var archiveSubscriptions = Set<AnyCancellable>()
+    /// Read by the default `archivePermit`. Replaced by tests.
+    var voiceOverEnabled: () -> Bool = { NSWorkspace.shared.isVoiceOverEnabled }
     /// Whether a person asked for this archive. Replaced by tests.
-    var archivePermit: (NSEvent?, NSView, FredArchiveOrigin) -> HumanGestureVerdict = { event, control, origin in
-        HumanGesture.permit(event, control: control, menuSelection: origin == .menu,
-                            contextMenuPick: origin == .menu, rowSwipe: origin == .swipe)
+    lazy var archivePermit: (NSEvent?, NSView, FredArchiveOrigin) -> HumanGestureVerdict = { [unowned self] event, control, origin in
+        // A VoiceOver action has no event of its own, and AppKit may still hold an old one that would be
+        // refused as stale. A synthetic one is passed on so app-control input is refused.
+        let ignoresEvent = origin == .accessibility && !SyntheticInputGate.isSynthetic(event)
+        return HumanGesture.permit(ignoresEvent ? nil : event, control: control, menuSelection: origin == .menu,
+                                   contextMenuPick: origin == .menu, rowSwipe: origin == .swipe,
+                                   voiceOverEnabled: voiceOverEnabled)
+    }
+    /// Says an archive announcement to VoiceOver. Replaced by tests. The text holds the subject: never log it.
+    lazy var announce: (String) -> Void = { [unowned self] text in
+        NSAccessibility.post(element: self, notification: .announcementRequested,
+                             userInfo: [.announcement: text, .priority: NSAccessibilityPriorityLevel.high.rawValue])
     }
     private let noticeView = FredArchiveNoticeView()
     private let noticeHost = FredArchiveNoticeHost()
@@ -422,6 +433,15 @@ final class FredSurfaceView: NSView {
         slackTab.onRetry = { [weak self] in self?.pressRetry(.slack) }
         slackTab.onSeedResult = { [weak self] failure in self?.showSeedResult(failure) }
         buildHierarchy()
+        inboxRows.offersArchive = { [weak self] item in
+            guard let self, item.canArchive else { return false }
+            let availability = archiveAvailability(for: item)
+            return availability == .available || availability == .needsConsent
+        }
+        inboxRows.onArchive = { [weak self] messageId, control in
+            self?.requestArchive(messageId: messageId, origin: .accessibility,
+                                 event: NSApp.currentEvent, control: control)
+        }
         noticeView.onAction = { [weak self] in self?.performNoticeAction() }
         observeArchive()
         render()
@@ -595,6 +615,12 @@ final class FredSurfaceView: NSView {
 
     private func observeArchive() {
         guard let archive else { return }
+        // The store has one callback for all windows: pass each announcement on to the surfaces before this one.
+        let others = archive.onAnnouncement
+        archive.onAnnouncement = { [weak self] text, windowId in
+            others?(text, windowId)
+            if let self, windowId == archiveWindowId { announce(text) }
+        }
         // `objectWillChange` fires before the change, so read the store on the next turn.
         archive.objectWillChange
             .receive(on: DispatchQueue.main)
@@ -674,10 +700,12 @@ final class FredSurfaceView: NSView {
         undoToastView.isHidden = toast == nil || isArchiveNoticeShown
     }
 
-    /// Undo this window's archive, for a person's gesture only.
-    func requestUndo(_ event: NSEvent?) {
-        guard undoToast != nil, case .human = undoPermit(event, undoToastView.button) else { return }
+    /// Undo this window's archive, for a person's gesture only. True when the undo was asked for.
+    @discardableResult
+    func requestUndo(_ event: NSEvent?) -> Bool {
+        guard undoToast != nil, case .human = undoPermit(event, undoToastView.button) else { return false }
         archive?.undo()
+        return true
     }
 
     /// Put the notice under its row, or at the bottom of the left pane area, and size that row to match.
@@ -755,6 +783,30 @@ final class FredSurfaceView: NSView {
             _ = archive.commit(FredArchiveMessage(id: item.id, subject: item.subject, webLink: item.webLink),
                                origin: origin, windowId: archiveWindowId)
         }
+    }
+
+    /// Fills the Inbox row menu for the right-clicked row. An empty menu is not shown.
+    private func fillInboxMenu(_ menu: NSMenu) {
+        menu.removeAllItems()
+        let row = inboxPane.table.menuRow
+        guard inboxRows.items.indices.contains(row) else { return }
+        let message = inboxRows.items[row]
+        let availability = archiveAvailability(for: message)
+        guard availability != .notOffered else { return }
+        let item = NSMenuItem(title: "Archive", action: #selector(archiveFromMenu(_:)), keyEquivalent: "a")
+        item.keyEquivalentModifierMask = [.control, .command]   // shown only: a context menu has no shortcuts
+        item.target = self
+        item.representedObject = message.id   // the table can reload while the menu is up
+        if availability == .disconnected {
+            item.isEnabled = false
+            item.toolTip = "Not connected to nostromd"
+        }
+        menu.addItem(item)
+    }
+
+    @objc private func archiveFromMenu(_ sender: NSMenuItem) {
+        guard let messageId = sender.representedObject as? String else { return }
+        requestArchive(messageId: messageId, origin: .menu, event: NSApp.currentEvent, control: inboxPane.table)
     }
 
     /// The message ⌃⌘A means, from where the keyboard focus is, with the view holding that focus.
@@ -855,13 +907,19 @@ final class FredSurfaceView: NSView {
         }
     }
 
-    /// ⌘⇧M in the Slack tab marks the conversation (or thread) on screen read; ⌃⌘A archives the message
-    /// in focus. Both act for a person's key press only.
+    /// ⌘⇧M in the Slack tab marks the conversation (or thread) on screen read; ⌘Z undoes the archive while
+    /// its toast is on screen; ⌃⌘A archives the message in focus. All act for a person's key press only.
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask).subtracting([.capsLock, .numericPad, .function])
         if event.type == .keyDown, flags == [.command, .shift], event.charactersIgnoringModifiers?.lowercased() == "m",
            selectedTab == .slack, !slackTab.isHiddenOrHasHiddenAncestor, window?.isKeyWindow == true,
            event.window === window, slackTab.handleMarkReadKey(event) {
+            return true
+        }
+        // Otherwise ⌘Z stays the Edit menu's Undo.
+        if event.type == .keyDown, flags == .command, event.charactersIgnoringModifiers?.lowercased() == "z",
+           !undoToastView.isHiddenOrHasHiddenAncestor, window?.isKeyWindow == true,
+           event.window === window, requestUndo(event) {
             return true
         }
         // A held key must not archive message after message.
@@ -996,6 +1054,10 @@ final class FredSurfaceView: NSView {
 
         inboxPane.table.dataSource = inboxRows
         inboxPane.table.delegate = inboxRows
+        let inboxMenu = NSMenu()
+        inboxMenu.autoenablesItems = false   // or AppKit re-enables Archive while disconnected
+        inboxMenu.delegate = self
+        inboxPane.table.menu = inboxMenu
         todayPane.table.dataSource = todayRows
         todayPane.table.delegate = todayRows
         for pane in [inboxPane, todayPane, calendarPane, needsYouPane] {
@@ -1061,7 +1123,9 @@ final class FredSurfaceView: NSView {
         // Inbox
         let mailStatus = newLayout ? model.status(of: .mail) : nil
         let items = FredPresentation.inboxItems(mailbox)
+        let previousIds = inboxRows.items.map(\.id)
         inboxRows.set(items, now: now)
+        let removal = archivedRemoval(from: previousIds)
         inboxPane.render(
             header: FredPresentation.inboxHeader(mailbox, mailStatus: mailStatus),
             trailing: nil,
@@ -1073,7 +1137,8 @@ final class FredSurfaceView: NSView {
             hasRows: !items.isEmpty,
             showsEmptyMessage: mailbox.map { FredPresentation.showsData($0) && items.isEmpty } ?? false,
             status: paneStatus(mailStatus),
-            now: now, zone: timeZone)
+            now: now, zone: timeZone,
+            updateRows: removal.map { removal in { [inboxRows] table in inboxRows.apply(removal, to: table) } })
 
         // Today
         let calendarStatus = newLayout ? model.status(of: .calendar) : nil
@@ -1111,9 +1176,39 @@ final class FredSurfaceView: NSView {
                 now: now, zone: timeZone)
         }
         restoreSelection()
+        if let removal { advanceSelection(past: removal, from: previousIds) }
         updateArchiveNotice()
         updateDetailArchiveAvailability()
         updateArchiveConsent()
+    }
+
+    /// The rows (indexes into `previousIds`) to take out of the Inbox table without reloading it: nil when the
+    /// list changed in any other way, empty when it didn't change at all. Always nil without an archive store.
+    private func archivedRemoval(from previousIds: [String]) -> IndexSet? {
+        guard let archive, model.mailbox.map(FredPresentation.showsData) == true else { return nil }
+        let ids = inboxRows.items.map(\.id)
+        let remaining = Set(ids)
+        let removed = IndexSet(previousIds.indices.filter { !remaining.contains(previousIds[$0]) })
+        guard removed.allSatisfy({ archive.wasArchived(previousIds[$0]) }),
+              previousIds.filter(remaining.contains) == ids else { return nil }
+        return removed
+    }
+
+    /// Move on from an archived row: select the row now in its place (the one above if it was last) and show
+    /// its detail. The window that archived it always moves; another only if it had that message selected.
+    private func advanceSelection(past removed: IndexSet, from previousIds: [String]) {
+        let selected = removed.first { "mail:\(previousIds[$0])" == selectedItemId }
+        let archivedHere = removed.first { archive?.archivingWindow(of: previousIds[$0]) == archiveWindowId }
+        guard let gone = selected ?? archivedHere else { return }
+        guard !inboxRows.items.isEmpty else {
+            detailView?.removeFromSuperview()
+            detailView = nil
+            selectedItemId = nil
+            needsLayout = true
+            return
+        }
+        let row = gone - removed.count(in: 0..<gone)
+        selectInboxRow(min(row, inboxRows.items.count - 1))
     }
 
     private func renderNeedsYou(now: Date) {
@@ -1149,11 +1244,23 @@ final class FredSurfaceView: NSView {
     }
 }
 
+// MARK: - Inbox row menu
+
+extension FredSurfaceView: NSMenuDelegate {
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        fillInboxMenu(menu)
+    }
+}
+
 // MARK: - Selectable table
 
 /// Reports selection changes and treats Return as "open this row's detail".
 final class FredTable: NSTableView {
     var onSelectionChange: ((FredTable) -> Void)?
+    /// Stands in for `clickedRow`, which is read-only, in tests.
+    var clickedRowOverride: Int?
+    /// The row a context menu is for, or -1.
+    var menuRow: Int { clickedRowOverride ?? clickedRow }
 
     override func keyDown(with event: NSEvent) {
         if event.keyCode == 36 || event.keyCode == 76, selectedRow >= 0 {
@@ -1317,7 +1424,8 @@ private final class FredPane: NSView {
     // swiftlint:disable:next function_parameter_count
     func render(header: String, trailing: String?, state: SourceState?, updatedAt: Date?, reason: String?, retryAt: Date?,
                 prompt: DeviceFlowPrompt?, hasRows: Bool, showsEmptyMessage: Bool, usesBanner: Bool = true,
-                status: FredPaneStatus? = nil, now: Date, zone: TimeZone) {
+                status: FredPaneStatus? = nil, now: Date, zone: TimeZone,
+                updateRows: ((NSTableView) -> Void)? = nil) {
         headerLabel.stringValue = header
         trailingLabel.stringValue = trailing ?? ""
         trailingLabel.isHidden = !showsCountdown
@@ -1345,7 +1453,7 @@ private final class FredPane: NSView {
 
         emptyLabel.isHidden = !showsEmptyMessage
         scroll.isHidden = !hasRows
-        table.reloadData()
+        if let updateRows { updateRows(table) } else { table.reloadData() }
         needsLayout = true
     }
 }
@@ -1923,6 +2031,9 @@ private final class FredInboxRows: NSObject, NSTableViewDataSource, NSTableViewD
     private var now = Date()
     /// The one row made taller to leave room for the archive notice under it.
     var notice: (messageId: String, height: CGFloat)?
+    /// Whether a row offers the VoiceOver Archive action, and what that action does.
+    var offersArchive: (MailboxItem) -> Bool = { _ in false }
+    var onArchive: (String, NSView) -> Void = { _, _ in }
 
     func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
         guard let notice, items.indices.contains(row), items[row].id == notice.messageId else { return Self.rowHeight }
@@ -1936,6 +2047,24 @@ private final class FredInboxRows: NSObject, NSTableViewDataSource, NSTableViewD
 
     func numberOfRows(in tableView: NSTableView) -> Int { items.count }
 
+    private static let removalDuration: TimeInterval = 0.2
+
+    /// Bring `table` up to date after `set` without reloading it: slide out the `removed` rows (indexes into the
+    /// previous items) and refresh the rest in place, so a removal still animating isn't cut short.
+    func apply(_ removed: IndexSet, to table: NSTableView) {
+        if !removed.isEmpty {
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = Self.removalDuration
+                table.removeRows(at: removed, withAnimation: [.slideLeft, .effectFade])
+            }
+        }
+        table.enumerateAvailableRowViews { rowView, row in
+            guard self.items.indices.contains(row),
+                  let cell = rowView.view(atColumn: 0) as? FredInboxCell else { return }
+            cell.configure(self.items[row], now: self.now)
+        }
+    }
+
     func tableViewSelectionDidChange(_ notification: Notification) {
         if let table = notification.object as? FredTable { table.onSelectionChange?(table) }
     }
@@ -1944,6 +2073,8 @@ private final class FredInboxRows: NSObject, NSTableViewDataSource, NSTableViewD
         guard items.indices.contains(row) else { return nil }
         let cell = (tableView.makeView(withIdentifier: FredInboxCell.reuseID, owner: nil) as? FredInboxCell)
             ?? FredInboxCell()
+        cell.offersArchive = offersArchive
+        cell.onArchive = onArchive
         cell.configure(items[row], now: now)
         return cell
     }
@@ -1958,6 +2089,10 @@ private final class FredInboxCell: NSTableCellView {
     private let time = NSTextField(labelWithString: "")
     private let vip = NSTextField(labelWithString: "VIP")
     private let invite = NSTextField(labelWithString: "Invite")
+    /// The message the cell shows now; cells are reused.
+    private var item: MailboxItem?
+    var offersArchive: (MailboxItem) -> Bool = { _ in false }
+    var onArchive: (String, NSView) -> Void = { _, _ in }
 
     init() {
         super.init(frame: .zero)
@@ -2021,7 +2156,17 @@ private final class FredInboxCell: NSTableCellView {
 
     required init?(coder: NSCoder) { fatalError("FredInboxCell is built in code") }
 
+    override func accessibilityCustomActions() -> [NSAccessibilityCustomAction]? {
+        guard let item, offersArchive(item) else { return nil }
+        return [NSAccessibilityCustomAction(name: "Archive") { [weak self] in
+            guard let self, let current = self.item else { return false }
+            onArchive(current.id, self)
+            return true
+        }]
+    }
+
     func configure(_ item: MailboxItem, now: Date) {
+        self.item = item
         dot.isHidden = item.isRead
         sender.stringValue = FredPresentation.senderName(item.from)
         sender.font = item.isRead ? .systemFont(ofSize: 12) : .systemFont(ofSize: 12, weight: .semibold)

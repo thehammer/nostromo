@@ -42,6 +42,12 @@ without success also settles the group, since every gated job then skips.
 skipped selected job as failed on a `pull_request` run and as fine on a
 `workflow_dispatch` run (falling back to `workflow_dispatch` if it is missing).
 
+A `pull_request` run without the `run-macos` label does no macOS work (the checks run on `main`
+after merge), yet its jobs report success. When `Detect changed paths` ran the step
+`macOS checks deferred to main`, `ONLY=swift|mac|kit|ios|tv` exits 3 instead of 0 and prints the
+`DISPATCH=1` command that runs them now (never dispatched automatically); `all`, `rust` and
+`python` keep their verdict and say the macOS parts were deferred. A real failure still exits 1.
+
 Prints one `FAILED <job>: <test or error>` line per failure, so a background
 job can iterate against the PR checks instead of running xcodebuild locally.
 See docs/ci.md.
@@ -51,8 +57,8 @@ failed, was cancelled or timed out; 2 could not start (gh missing or
 unauthenticated, branch not pushed, branch predates the dispatch trigger,
 PR conflicts with main, bad arguments); 3 gave up waiting, could not find
 the run, the PR run was cancelled or is missing, the run did not include the
-selected jobs, or the run was cancelled because the branch moved on
-(superseded; nothing failed). A run of the current head is never cancelled
+selected jobs or deferred the selected macOS jobs to `main`, or the run was
+cancelled because the branch moved on (superseded; nothing failed). A run of the current head is never cancelled
 by this script; on a timeout or Ctrl-C it prints how to reattach.
 
 Standard library only; Python 3.9+.
@@ -76,6 +82,10 @@ BAD_RUN_CONCLUSIONS = ("failure", "cancelled", "timed_out", "startup_failure")
 SELECT_SLACK = datetime.timedelta(seconds=10)
 OPEN_STATUSES = ("queued", "in_progress", "waiting", "pending", "requested")
 CHANGES_JOB = "Detect changed paths"
+# The `changes` step that runs only when a pull request's macOS work was deferred (ci.yml).
+DEFERRED_STEP = "macOS checks deferred to main"
+# The `ONLY=` groups made of macOS jobs: a deferred run verifies nothing in them.
+MACOS_ONLY_CHOICES = ("swift", "mac", "kit", "ios", "tv")
 _DISPATCH_SUFFIX = " (dispatch)"
 _GROUP_JOBS = {
     "rust": ("Rust format", "Rust clippy", "Rust tests", "Rust macOS (platform code)", "Build & Lint"),
@@ -85,9 +95,14 @@ _GROUP_JOBS = {
     "ios": ("iOS simulator build",),
     "tv": ("tvOS simulator build",),
 }
-_MAC_SHARD = re.compile(r"^Mac tests shard \d+/\d+$")
-# Keep equal to scripts/ci_mac_aggregate.py:SHARD_COUNT (a test asserts it).
+# Keep equal to SHARD_COUNT in scripts/ci_mac_aggregate.py and scripts/ci_rust_shards.py (tests assert it).
 MAC_SHARD_COUNT = 3
+RUST_SHARD_COUNT = 4
+# Group -> (name prefix of its matrix jobs, how many, the check they feed).
+_SHARDS = {
+    "mac": ("Mac tests shard", MAC_SHARD_COUNT, "Swift tests (Mac app)"),
+    "rust": ("Rust tests shard", RUST_SHARD_COUNT, "Rust tests"),
+}
 
 # `gh run view --log-failed` renders ESC as the two characters `^[`; real ESC
 # bytes are handled too.
@@ -100,12 +115,16 @@ _SWIFT_TESTING = re.compile(
     r'^\s*✘ Test (?:"([^"]+)"|(\S+)) (?:failed|recorded an issue)'
 )
 _CARGO_TEST = re.compile(r"^test (\S+) \.\.\. FAILED")
+# A final status of cargo-nextest, printed as `FAIL [   0.002s] (4/6) <binary> <test>`.
+_NEXTEST = re.compile(
+    r"^ *(?:FAIL(?: \+ LEAK)?|TIMEOUT|LEAK-FAIL|XFAIL|ABORT|(?:ABORT )?SIG[A-Z0-9 ]+?) +\[[^\]]*\] +(?:\([^)]*\) +)?(\S+ \S+)\s*$"
+)
 _RUSTC_ERROR = re.compile(r"^error(?:\[\w+\])?: (.+)$")
 _RUSTC_ARROW = re.compile(r"^\s*--> (\S+?):(\d+):\d+")
 _SWIFT_COMPILE = re.compile(r"^(\S.*?\.swift):(\d+):\d+: error: (.*)$")
 _UNITTEST = re.compile(r"^(?:FAIL|ERROR): (\w+) \(([\w.]+)\)")
 _ARROW_LOOKAHEAD = 3
-_MAC_SHARD_JOB = re.compile(r"^Mac tests shard (\d+)/\d+( \(dispatch\))?$")
+_SHARD_JOB = re.compile(r"^(.+ shard) (\d+)/\d+( \(dispatch\))?$")
 
 
 # ---------------------------------------------------------------------------
@@ -125,11 +144,12 @@ def parse_failed_log(text):
 
 def display_job_name(job):
     """`Mac tests shard 2/3 (dispatch)` -> `Swift tests (Mac app) (dispatch) / shard 2`, so a
-    shard failure reads as a failure of the Mac check it belongs to."""
-    m = _MAC_SHARD_JOB.match(job)
-    if not m:
-        return job
-    return "Swift tests (Mac app)%s / shard %s" % (m.group(2) or "", m.group(1))
+    shard failure reads as a failure of the check it belongs to."""
+    m = _SHARD_JOB.match(job)
+    for prefix, _, check in _SHARDS.values():
+        if m and m.group(1) == prefix:
+            return "%s%s / shard %s" % (check, m.group(3) or "", m.group(2))
+    return job
 
 
 def select_run(runs, head_sha, not_before):
@@ -174,7 +194,7 @@ def job_in_group(job_name, only):
     for group in groups:
         if name in _GROUP_JOBS.get(group, ()):
             return True
-        if group == "mac" and _MAC_SHARD.match(name):
+        if group in _SHARDS and re.match(re.escape(_SHARDS[group][0]) + r" \d+/\d+$", name):
             return True
     return False
 
@@ -184,8 +204,9 @@ def expected_group_jobs(only):
     names = [CHANGES_JOB]
     groups = ("mac", "kit", "ios", "tv") if only == "swift" else (only,)
     for group in groups:
-        if group == "mac":
-            names += ["Mac tests shard %d/%d" % (i, MAC_SHARD_COUNT) for i in range(1, MAC_SHARD_COUNT + 1)]
+        if group in _SHARDS:
+            prefix, count, _ = _SHARDS[group]
+            names += ["%s %d/%d" % (prefix, i, count) for i in range(1, count + 1)]
         names += _GROUP_JOBS.get(group, ())
     return names
 
@@ -204,6 +225,19 @@ def group_settled(run_json, only):
     return all(
         name in jobs and jobs[name].get("status") == "completed"
         for name in expected_group_jobs(only)
+    )
+
+
+def macos_deferred(run_json, event):
+    """Did this pull_request run leave its macOS work to `main`? True only when `Detect changed paths`
+    ran the marker step (a skipped step means it did not defer)."""
+    return event == "pull_request" and any(
+        _strip_dispatch(job["name"]) == CHANGES_JOB
+        and any(
+            step.get("name") == DEFERRED_STEP and step.get("conclusion") == "success"
+            for step in job.get("steps") or ()
+        )
+        for job in run_json.get("jobs", [])
     )
 
 
@@ -280,6 +314,8 @@ def _failures_in(lines):
         elif m := _SWIFT_TESTING.match(line):
             add(m.group(1) or m.group(2))
         elif m := _CARGO_TEST.match(line):
+            add(m.group(1))
+        elif m := _NEXTEST.match(line):
             add(m.group(1))
         elif m := _UNITTEST.match(line):
             name, where = m.groups()
@@ -613,6 +649,13 @@ def main(argv=None):
              "make ci-remote DISPATCH=1 ONLY=%s" % (run_id, args.only, args.only), sys.stderr)
     elif code != 0:
         _report_failures(run_id, selected)
+    if macos_deferred(final, event):
+        if args.only not in MACOS_ONLY_CHOICES:
+            _say("The macOS parts of this run were deferred to main (no run-macos label on the PR).")
+        elif code == 0:
+            _say("The macOS jobs of run %s were deferred to main: nothing was verified for ONLY=%s. "
+                 "Run them now with: make ci-remote ONLY=%s DISPATCH=1" % (run_id, args.only, args.only))
+            return 3
     return code
 
 

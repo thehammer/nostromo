@@ -9,14 +9,15 @@ requests cannot reach with elevated rights. The runtime rules live in scripts/se
 The shape of `ci.yml` these tests pin:
 
 * seven jobs may take the pool: `rust-macos` (sh_rest, gate rsmac), `python-tooling-macos` (sh_pymac,
-  gate pymac), `swift-tests-mac-shard` (sh_mac, gate mac), `mac-bundle-check` (sh_rest, gate mac),
+  gate pymac), `swift-tests-mac-shard` (sh_mac, gate mac), `mac-bundle-check` (sh_rest, gate bundle),
   `swift-tests-kit` (sh_rest, gate kit), `ios-simulator-build` and `tvos-simulator-build` (sh_rest,
   gate ios). Each `runs-on` is exactly
   `${{ needs.changes.outputs.<gate> == 'true' && needs.rust-fmt.result != 'failure' &&
   (needs.changes.outputs.<sh> == 'true' && 'nostromo-macos-vm' || 'macos-26') || 'ubuntu-24.04' }}`;
 * the `changes` job has a `Choose macOS runner pool` step (`id: pool`, after `classify`) that sets
   `sh_pymac`, `sh_mac`, `sh_rest` and can never fail the job; with the variable unset every job runs on
-  exactly the runner it ran on before.
+  exactly the runner it ran on before. Its `env:` hands the script `BUNDLE` (the classifier's `bundle`
+  output), so the bundle job is counted on its own gate.
 
 Each rule is a check over the workflow files (`{file name: text}`) that returns a list of violations.
 Every check is proven three ways: the real files pass it; a synthetic good workflow passes it and
@@ -48,7 +49,7 @@ POOL_JOBS = {
     "rust-macos": ("sh_rest", "rsmac"),
     "python-tooling-macos": ("sh_pymac", "pymac"),
     "swift-tests-mac-shard": ("sh_mac", "mac"),
-    "mac-bundle-check": ("sh_rest", "mac"),
+    "mac-bundle-check": ("sh_rest", "bundle"),
     "swift-tests-kit": ("sh_rest", "kit"),
     "ios-simulator-build": ("sh_rest", "ios"),
     "tvos-simulator-build": ("sh_rest", "ios"),
@@ -257,7 +258,8 @@ def check_the_pool_step_cannot_fail_the_job_and_trusts_nothing(files):
         out.append("the pool step has `continue-on-error`; the step must be unable to fail by its shape instead")
     env = _step_env(pool)
     for key, want in (("TIER", "${{ vars.SELF_HOSTED_MACOS }}"), ("VARS_JSON", "${{ toJSON(vars) }}"),
-                      ("GH_TOKEN", "${{ github.token }}")):
+                      ("GH_TOKEN", "${{ github.token }}"),
+                      ("BUNDLE", "${{ steps.classify.outputs.bundle }}")):
         if env.get(key) != want:
             out.append("pool step env %s is %r, expected %r" % (key, env.get(key), want))
     run = _step_run(pool)
@@ -474,6 +476,8 @@ CHANGES_JOB = """\
       code: ${{ steps.classify.outputs.code }}
       pymac: ${{ steps.classify.outputs.pymac }}
       rsmac: ${{ steps.classify.outputs.rsmac }}
+      bundle: ${{ steps.classify.outputs.bundle }}
+      archive: ${{ steps.classify.outputs.archive }}
       sh_pymac: ${{ steps.pool.outputs.sh_pymac }}
       sh_mac: ${{ steps.pool.outputs.sh_mac }}
       sh_rest: ${{ steps.pool.outputs.sh_rest }}
@@ -505,6 +509,7 @@ CHANGES_JOB = """\
           VARS_JSON: ${{ toJSON(vars) }}
           GH_TOKEN: ${{ github.token }}
           MAC: ${{ steps.classify.outputs.mac }}
+          BUNDLE: ${{ steps.classify.outputs.bundle }}
         run: |
           # shellcheck disable=SC2129
           echo "sh_pymac=false" >> "$GITHUB_OUTPUT"
@@ -709,6 +714,10 @@ BITES = {
         ("a grep for a pattern", job_edit("changes", GREP_MAC, "grep -qxE 'sh_mac=.*'")),
         ("a write with no guard", job_edit("changes", POOL_STEP_RUN_CALL, POOL_STEP_RUN_CALL + '\n          echo "sh_mac=true" >> "$GITHUB_OUTPUT"')),
         ("the call missing", job_edit("changes", "scripts/ci_mac_runner.py decide", "scripts/other.py decide")),
+        ("the BUNDLE input dropped",
+         job_edit("changes", "          BUNDLE: ${{ steps.classify.outputs.bundle }}\n", "")),
+        ("the BUNDLE input read from the mac gate",
+         job_edit("changes", "BUNDLE: ${{ steps.classify.outputs.bundle }}", "BUNDLE: ${{ steps.classify.outputs.mac }}")),
         ("the classify step missing",
          job_edit("changes", "      - name: Classify changed paths\n        id: classify\n", "      - name: Classify changed paths\n        id: classify2\n")),
         ("the step renamed", job_edit("changes", "name: Choose macOS runner pool", "name: Choose runner")),

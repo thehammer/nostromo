@@ -34,6 +34,10 @@ private final class FakeWatchRelay: WatchRelaying {
         probes += 1
         return probeResult
     }
+
+    // Pairing never queues anything.
+    func queue(_ request: WatchRelayRequest) {}
+    func cancelQueued() {}
 }
 
 private final class MemoryWatchStore: WatchCredentialStoring {
@@ -102,6 +106,14 @@ final class WatchPairingModelTests: XCTestCase {
         XCTAssertEqual(body["code"] as? String, "483920")
         XCTAssertEqual(body["name"] as? String, "Apple Watch")
         XCTAssertNoThrow(try WatchRelay.validate(request), "the phone would relay it")
+    }
+
+    func testThePairRequestBodyIsByteIdenticalEveryTime() {
+        let first = WatchPairingModel.pairRequest(code: "483920").body
+        XCTAssertFalse(first.isEmpty)
+        for _ in 0..<200 {
+            XCTAssertEqual(WatchPairingModel.pairRequest(code: "483920").body, first)
+        }
     }
 
     // MARK: - A good answer

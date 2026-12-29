@@ -9,14 +9,15 @@ Every input comes from the environment (the step passes them through `env:`):
     EVENT_NAME REF REPO HEAD_REPO ACTOR PR_AUTHOR   the trigger (scripts/selfhosted/trust.py)
     TIER                                            vars.SELF_HOSTED_MACOS: off|pilot|shards|all
     VARS_JSON                                       toJSON(vars): the pool's heartbeat variables
-    MAC KIT IOS PYMAC RSMAC                         the path gates from the `classify` step
+    MAC KIT IOS PYMAC RSMAC BUNDLE                  the path gates from the `classify` step
     GH_TOKEN                                        the run's own token (actions: read)
     GITHUB_RUN_ID GITHUB_API_URL                    set by the runner
 
 Writes exactly three lines to stdout, `sh_pymac=`, `sh_mac=`, `sh_rest=`, each `true` or `false`,
 and one human line per group to stderr. The rules live in scripts/selfhosted/trust.py; this file
-only reads the environment and counts the pool's busy jobs through the API, with a 15 s deadline
-and at most 16 calls. Any error means hosted. Standard library only; Python 3.9+.
+only reads the environment and counts the pool's busy jobs. The counts come from the heartbeats, with
+no API call, when every fresh one has recent ones; otherwise from the API, with a 15 s deadline and at
+most 16 calls. Any error means hosted. Standard library only; Python 3.9+.
 """
 
 import importlib.util
@@ -141,7 +142,7 @@ def decide_from_env(env, transport=urllib_transport, clock=time.monotonic, now=N
         "actor": env.get("ACTOR", ""),
         "pr_author": env.get("PR_AUTHOR", ""),
     }
-    gates = {k: _gate(env, k.upper()) for k in ("mac", "kit", "ios", "pymac", "rsmac")}
+    gates = {k: _gate(env, k.upper()) for k in ("mac", "kit", "ios", "pymac", "rsmac", "bundle")}
     vars_json = env.get("VARS_JSON", "")
     hosts = trust.heartbeats(vars_json, now)
     err.write("heartbeat variables seen: %d (%s)\n" % (
@@ -149,6 +150,12 @@ def decide_from_env(env, transport=urllib_transport, clock=time.monotonic, now=N
                               for h, s, _a, f in hosts) or "none"))
 
     def busy():
+        count = trust.heartbeat_busy(vars_json, now)
+        if count is not None:
+            fresh = sum(1 for _h, _s, _a, f in hosts if f)
+            err.write("busy pool jobs: %d (from %d heartbeat%s)\n" % (count, fresh, "" if fresh == 1 else "s"))
+            return count
+        err.write("busy pool jobs: from the API (a heartbeat has no recent counts)\n")
         api = Api(env.get("GITHUB_API_URL") or "https://api.github.com", env.get("GH_TOKEN", ""),
                   transport=transport, clock=clock)
         return count_busy(api, event["repo"], trust.LABEL, env.get("GITHUB_RUN_ID"))

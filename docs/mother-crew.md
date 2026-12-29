@@ -33,6 +33,9 @@ mother gates run
 Run it from the job worktree with HEAD pushed. Sandbox gates also need a clean tree and a pushed HEAD (built-in blocking pre-checks); a missing CLI or a timeout reports `unavailable`, never `passed`.
 
 `swift-ci` needs a **pushed** branch because `make ci-remote` dispatches the GitHub workflow on the remote ref.
+On a branch with a PR it attaches to the PR's run, which does no macOS work unless the PR is labelled
+`run-macos`: `swift-ci` then reports "deferred" (exit 3; `docs/ci.md`, "macOS checks run after merge"). Gates are
+in `observe` mode, so this holds no job.
 
 ## Host prerequisites for `where: any` gates
 

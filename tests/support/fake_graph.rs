@@ -109,6 +109,8 @@ struct State {
     moves: u64,
     /// How late every unscripted move and scripted refusal answers.
     latency: Duration,
+    /// The sender name and body preview a moved message is answered with.
+    sender: Option<(String, String)>,
 }
 
 impl State {
@@ -121,13 +123,19 @@ impl State {
 
     /// Move `id` to `to` under a new id, as Graph does.
     fn apply_move(&mut self, id: &str, to: Folder) -> ResponseTemplate {
+        let sender = self.sender.clone();
         let Some(m) = self.messages.iter_mut().find(|m| m.mail.id == id) else {
             return error(404, "ErrorItemNotFound");
         };
         self.moves += 1;
         m.mail.id = format!("AAMkfake-moved-{}=", self.moves);
         m.folder = to;
-        ResponseTemplate::new(201).set_body_json(resource(m))
+        let mut body = resource(m);
+        if let Some((name, preview)) = sender {
+            body["from"]["emailAddress"]["name"] = name.into();
+            body["bodyPreview"] = preview.into();
+        }
+        ResponseTemplate::new(201).set_body_json(body)
     }
 }
 
@@ -272,6 +280,12 @@ impl FakeGraph {
     /// The id Graph knows the message seeded as `seed_id` by now.
     pub fn current_id(&self, seed_id: &str) -> String {
         self.state.lock().unwrap().seeded(seed_id).mail.id.clone()
+    }
+
+    /// Answer moves from now on with this sender name (in place of the
+    /// address) and this `bodyPreview`, as real Graph carries both.
+    pub fn set_move_sender(&self, name: &str, preview: &str) {
+        self.state.lock().unwrap().sender = Some((name.into(), preview.into()));
     }
 
     /// Make unscripted moves and refusals answer this late from now on.

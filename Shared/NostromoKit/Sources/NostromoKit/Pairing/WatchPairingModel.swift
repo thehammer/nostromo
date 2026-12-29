@@ -23,6 +23,10 @@ public protocol WatchRelaying: AnyObject {
     func send(_ request: WatchRelayRequest) async -> Result<WatchRelayResponse, WatchRelayFailure>
     /// The primary's key as the phone read it, 16 hex digits in four groups (`4F2A 91C3 7B10 E5D2`).
     func probeServerKey() async -> Result<String, WatchRelayFailure>
+    /// Leaves a request for the phone to send when it next wakes (`transferUserInfo`). No reply comes.
+    func queue(_ request: WatchRelayRequest)
+    /// Withdraws every queued request not yet delivered.
+    func cancelQueued()
 }
 
 /// What the watch keeps of its pairing.
@@ -122,6 +126,8 @@ public enum WatchPairingCopy {
     public static let wrongCode = "That code is not right"
     public static let tooManyTries = "Too many tries: get a new code"
     public static let cantReachNostromo = "Can't reach Nostromo"
+    public static let secureConnectionNeeded = "Secure connection needed"
+    public static let snapshotTooLarge = "Too much to show here yet"
     public static let phoneNotReachable = "iPhone not reachable"
     public static let phoneNotReachableToPair = "iPhone not reachable. Keep it nearby to pair."
     public static let removed = "This Apple Watch was removed from Nostromo"
@@ -172,7 +178,10 @@ public final class WatchPairingModel: ObservableObject {
 
     /// `POST /v1/watch/pair` with `{"code", "name"}`: no token, no kind (the primary forces `watch`).
     public static func pairRequest(code: String) -> WatchRelayRequest {
-        let body = (try? JSONEncoder().encode(PairBody(code: code, name: deviceName))) ?? Data()
+        // Sorted keys: the same code always gives the same bytes (`WatchRelayRequest` equality compares them).
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let body = (try? encoder.encode(PairBody(code: code, name: deviceName))) ?? Data()
         return WatchRelayRequest(method: "POST", path: WatchRelay.pairPath,
                                  headers: ["Content-Type": "application/json", "Accept": "application/json"],
                                  body: body)
