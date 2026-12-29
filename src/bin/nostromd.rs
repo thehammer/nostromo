@@ -932,6 +932,20 @@ async fn main() -> Result<()> {
         }
     }
 
+    // ── Perri from devices ────────────────────────────────────────────────────
+    // Off unless `[devices] perri_from_devices = true`; only the Mac app's
+    // switch (a person's click, with the operator nonce) changes it live.
+    server.device_perri().configure(
+        config.devices.perri_from_devices,
+        nostromo::config::default_config_path().ok(),
+    );
+    if config.devices.perri_from_devices {
+        info!("Perri from devices is ON (config.toml)");
+        if let Some(broker) = session_mgr.lock().unwrap().approvals() {
+            broker.record_device_perri_switched(true, "config");
+        }
+    }
+
     // ── Satellite uplink ──────────────────────────────────────────────────────
     if let Some(setup) = satellite {
         info!(host = %setup.host, egress = ?setup.uplink.egress, "satellite mode: dialing the primary");
@@ -2670,6 +2684,7 @@ fn start_authored_prs(
         clock: authored_prs_clock(),
         state_root: Some(state_root),
         exclude_orgs,
+        ready_notice: config.authored_prs_auto_tell,
     });
     {
         let mut mgr = session_mgr.lock().unwrap();

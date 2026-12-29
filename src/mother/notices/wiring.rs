@@ -55,6 +55,15 @@ impl SessionPort for ManagerPort {
         })
     }
 
+    fn is_queued(&self, tag: &str, key: &str) -> bool {
+        self.0.upgrade().is_some_and(|sessions| {
+            sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .has_queued_injected(tag, key)
+        })
+    }
+
     fn withdraw(&self, tag: &str) {
         if let Some(sessions) = self.0.upgrade() {
             sessions

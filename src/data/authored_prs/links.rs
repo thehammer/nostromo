@@ -6,7 +6,8 @@
 //! session claim `claim {tag, at}` (a focus said it opened the PR with
 //! `nostromo.claim_pr`), `withdrawn {tag, at}` (the user removed a session's
 //! claim; sessions may not claim the PR again) and a told record
-//! `{tag, at, attention_key, source?}`, and an acknowledgement
+//! `{tag, at, attention_key, source?}`, a ready-to-merge record
+//! `ready_told {tag, head, at}` (kept apart from the told record), and an acknowledgement
 //! `acked {at, by, tag?, head?}` (who dealt with the PR's comments and threads
 //! and when: the operator, or a focus by tag; the head is the PR's head SHA at
 //! the time) and **nothing else**: no title, branch, check or comment data
@@ -82,6 +83,14 @@ pub struct AckRecord {
     pub head: Option<String>,
 }
 
+/// A PR's owner was told it is ready to merge at `head` (the full oid).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadyTold {
+    pub tag: String,
+    pub head: String,
+    pub at: DateTime<Utc>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Entry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -97,6 +106,9 @@ pub struct Entry {
     /// The acknowledgement of the PR's comments and threads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acked: Option<AckRecord>,
+    /// The head its owner was told is ready to merge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready_told: Option<ReadyTold>,
 }
 
 impl Entry {
@@ -113,6 +125,7 @@ impl Entry {
             .map(|l| l.at)
             .chain(self.told.as_ref().map(|t| t.at))
             .chain(self.acked.as_ref().map(|a| a.at))
+            .chain(self.ready_told.as_ref().map(|r| r.at))
             .max()
     }
 
@@ -186,6 +199,7 @@ impl AuthoredPrStore {
                 || e.claim.is_some()
                 || e.withdrawn.is_some()
                 || e.acked.is_some()
+                || e.ready_told.is_some()
         });
         if entries.len() > MAX_ENTRIES {
             let mut by_age: Vec<(DateTime<Utc>, String)> = entries
@@ -338,6 +352,18 @@ impl AuthoredPrStore {
             attention_key,
             source,
         );
+        self.persist(&mut g);
+    }
+
+    /// `tag` was told the PR is ready to merge at `head`. It touches nothing
+    /// else: not the told record, not the acknowledgement.
+    pub fn ready_told(&self, key: &str, tag: &str, head: &str, now: DateTime<Utc>) {
+        let mut g = self.lock();
+        g.entry(key.to_owned()).or_default().ready_told = Some(ReadyTold {
+            tag: tag.to_owned(),
+            head: head.to_owned(),
+            at: now,
+        });
         self.persist(&mut g);
     }
 
@@ -522,6 +548,33 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn a_ready_told_record_survives_a_reload_and_later_writes_and_touches_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = AuthoredPrStore::open(dir.path());
+        let head = "a".repeat(40);
+        // An entry that holds nothing else is kept.
+        store.ready_told("o/n#1", "cody", &head, t(5));
+        store.link("o/n#2", "a", t(6));
+        drop(store);
+
+        let again = AuthoredPrStore::open(dir.path());
+        let e = again.get("o/n#1").expect("kept");
+        let record = e.ready_told.expect("ready_told");
+        assert_eq!(
+            (record.tag.as_str(), record.head.as_str(), record.at),
+            ("cody", head.as_str(), t(5))
+        );
+        assert!(e.told.is_none() && e.acked.is_none() && e.link.is_none());
+
+        // Another record on the same PR is left as it was.
+        again.told("o/n#1", "cody", t(7), "k", ToldSource::Auto);
+        again.ready_told("o/n#1", "cody", &"b".repeat(40), t(8));
+        let e = again.get("o/n#1").unwrap();
+        assert_eq!(e.told.unwrap().attention_key, "k");
+        assert_eq!(e.ready_told.unwrap().head, "b".repeat(40));
     }
 
     #[test]

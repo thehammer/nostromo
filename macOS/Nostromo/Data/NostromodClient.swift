@@ -296,7 +296,7 @@ enum ServerMsg {
     // ── model switching (delivered only to a client subscribed to the `model` topic,
     // except for the targeted replies to its own requests) ─────────────────────
     /// The model families the installed CLI offers, cheapest first.
-    case modelCatalog(families: [ModelFamilyWire], stale: Bool, fetchedAt: String?)
+    case modelCatalog(families: [ModelFamilyWire], stale: Bool, fetchedAt: String?, newer: [ModelFamilyWire] = [])
     /// One focus's model: recorded, reported, any switch in progress. Retained per
     /// tag by the daemon and replayed on subscribe.
     case sessionModelState(SessionModelStateWire)
@@ -1671,6 +1671,29 @@ class NostromodClient {
         return advertisedFeatures.contains(NostromodClient.deviceDecisionsFeature)
     }
 
+    /// "Perri from devices" (`device_perri_v1`): same rule as approvals.
+    @discardableResult
+    func devicePerriSet(requestId: String, enabled: Bool) -> Bool {
+        guard supportsDevicePerri else { return false }
+        return sendOperatorNonceVerb("device_perri_set") {
+            ClientDevicePerriSet(requestId: requestId, enabled: enabled, operatorNonce: $0)
+        }
+    }
+
+    @discardableResult
+    func devicePerriGet(requestId: String) -> Bool {
+        guard supportsDevicePerri else { return false }
+        return sendOperatorNonceVerb("device_perri_get") { _ in ClientDevicePerriGet(requestId: requestId) }
+    }
+
+    static let devicePerriFeature = "device_perri_v1"
+
+    /// Whether the current connection's daemon advertised `device_perri_v1`.
+    var supportsDevicePerri: Bool {
+        sendLock.lock(); defer { sendLock.unlock() }
+        return advertisedFeatures.contains(NostromodClient.devicePerriFeature)
+    }
+
     /// The `welcome.features` entry that says the daemon lets an accepted device answer a held request.
     static let deviceApprovalsFeature = "device_approvals_v1"
 
@@ -2939,7 +2962,7 @@ class NostromodClient {
         // ── model switching ──────────────────────────────────────────────────
         case "model_catalog":
             if let m = try? decoder.decode(ModelCatalogFrame.self, from: raw) {
-                return .modelCatalog(families: m.families, stale: m.stale, fetchedAt: m.fetchedAt)
+                return .modelCatalog(families: m.families, stale: m.stale, fetchedAt: m.fetchedAt, newer: m.newer)
             }
 
         case "session_model_state":
@@ -3243,6 +3266,14 @@ class NostromodClient {
                 return .deviceApprovalsState(m)
             }
             log.error("failed to decode device_decisions_state")
+
+        case "device_perri_state":
+            // Rides the approvals case too: the device model splits on the flag.
+            if var m = try? decoder.decode(DeviceApprovalsStateWire.self, from: raw) {
+                m.forPerri = true
+                return .deviceApprovalsState(m)
+            }
+            log.error("failed to decode device_perri_state")
 
         case "authored_prs":
             if let m = try? decoder.decode(AuthoredPrsFrame.self, from: raw) {

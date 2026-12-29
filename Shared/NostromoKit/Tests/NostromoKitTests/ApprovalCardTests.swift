@@ -5,7 +5,10 @@
 //   * every card, gate and result golden the daemon wrote decodes to its own case, extras included;
 //     an older daemon (no `approvals` field) is an unknown gate, never an open one;
 //   * the digest the phone computes from the rendered lines equals the daemon's, byte for byte, for
-//     every digest golden (hidden characters, heredoc, edit, non-ASCII, text omitted, plain, extras);
+//     every digest golden (hidden characters, heredoc, edit, non-ASCII, text omitted, plain, extras,
+//     protected target);
+//   * a `protected_target` card says which protected location it touches, from a closed list of names,
+//     is never allowable, and the name is not part of the digest;
 //   * a card whose text was changed in one character, or whose hidden character was swapped for plain
 //     text, no longer has the digest it claims: it can be denied, never allowed;
 //   * Allow is offered only for a card that is open, not deny-only, whole, checkable, free of hidden
@@ -22,7 +25,8 @@ import CryptoKit
 
 enum ApprovalCardFixtures {
 
-    static let digestNames = ["rlo", "heredoc", "edit", "non-ascii", "text-omitted", "plain-bash", "bash-extras"]
+    static let digestNames = ["rlo", "heredoc", "edit", "non-ascii", "text-omitted", "plain-bash", "bash-extras",
+                              "protected-target"]
 
     /// A file of `tests/fixtures/act/`, found from the calling file's path (five levels up is the repository root).
     static func data(_ file: String, from filePath: String = #filePath) throws -> Data {
@@ -362,6 +366,7 @@ final class ApprovalCardTests: XCTestCase {
             ("hidden_characters", .hiddenCharacters, "Contains hidden characters: Allow it on kobe"),
             ("too_long", .tooLong, "Too long to check here: Allow it on kobe"),
             ("secret", .secret, "Contains something that looks like a secret: Allow it on kobe"),
+            ("protected_target", .protectedTarget(nil), "Touches a protected location: Allow it on kobe"),
             ("a_reason_from_a_newer_daemon", .unknown, "This kind of request stays on kobe"),
         ]
 
@@ -376,6 +381,66 @@ final class ApprovalCardTests: XCTestCase {
             XCTAssertTrue(model.isDenyOnly, wire)
             XCTAssertEqual(model.denyOnlyText, words, wire)
         }
+    }
+
+    // MARK: - A protected location
+
+    /// Every name the daemon can send, the case it decodes to, and the words shown for it.
+    private let protectedNames: [(wire: String, name: ApprovalProtectedName, shown: String)] = [
+        ("claude_json", .claudeJson, ".claude.json"),
+        ("claude_folder", .claudeFolder, ".claude"),
+        ("nostromo_folder", .nostromoFolder, ".nostromo"),
+        ("claude_local_md", .claudeLocalMd, "CLAUDE.local.md"),
+        ("claude_md", .claudeMd, "CLAUDE.md"),
+        ("agents_md", .agentsMd, "AGENTS.md"),
+        ("mcp_json", .mcpJson, ".mcp.json"),
+        ("nostromo_config", .nostromoConfig, "Nostromo's config.toml"),
+    ]
+
+    func testTheProtectedTargetGoldenSaysItTouchesTheClaudeFolderAndCannotBeAllowed() throws {
+        let model = try ApprovalCardFixtures.model(named: "protected-target")
+
+        XCTAssertEqual(model.card.denyOnly, ApprovalDenyOnly.protectedTarget(.claudeFolder))
+        XCTAssertEqual(model.denyOnlyText, "Touches a protected location (.claude): Allow it on kobe")
+        XCTAssertTrue(model.digestMatches)
+        XCTAssertTrue(model.isDenyOnly)
+        XCTAssertFalse(model.allowAvailable(atMs: insideLifetimeMs))
+    }
+
+    func testEveryProtectedNameIsShownInItsOwnWordsAndNeverOffersAllow() throws {
+        for (wire, name, shown) in protectedNames {
+            var card = try ApprovalCardFixtures.card("plain-bash")
+            card["deny_only"] = "protected_target"
+            card["protected_name"] = wire
+            let model = try ApprovalCardFixtures.model(card)
+
+            XCTAssertEqual(model.card.denyOnly, ApprovalDenyOnly.protectedTarget(name), wire)
+            XCTAssertEqual(model.denyOnlyText, "Touches a protected location (\(shown)): Allow it on kobe", wire)
+            XCTAssertTrue(model.digestMatches, "\(wire): the card is whole, the host's word alone keeps Allow off")
+            XCTAssertTrue(model.isDenyOnly, wire)
+            XCTAssertFalse(model.allowAvailable(atMs: insideLifetimeMs), wire)
+        }
+    }
+
+    func testARefusedAnswerOnAProtectedTargetCardGivesTheSameWords() {
+        for (wire, name, shown) in protectedNames {
+            XCTAssertEqual(ActCopy.approvalRefusal(.denyOnly, host: "kobe", device: "iPhone",
+                                                   denyOnly: .protectedTarget(name)),
+                           "Touches a protected location (\(shown)): Allow it on kobe", wire)
+        }
+        XCTAssertEqual(ActCopy.approvalRefusal(.denyOnly, host: "kobe", device: "iPhone",
+                                               denyOnly: .protectedTarget(nil)),
+                       "Touches a protected location: Allow it on kobe")
+    }
+
+    func testTheProtectedNameIsNotPartOfTheDigest() throws {
+        var card = try ApprovalCardFixtures.card("plain-bash")
+        card["deny_only"] = "protected_target"
+        let without = try ApprovalCardFixtures.model(card).localDigest
+
+        card["protected_name"] = "claude_md"
+
+        XCTAssertEqual(try ApprovalCardFixtures.model(card).localDigest, without)
     }
 
     func testAllowIsNotOfferedUnlessTheFocusApprovalsGateIsOpen() throws {

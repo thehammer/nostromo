@@ -216,6 +216,11 @@ pub enum Event {
         enabled: bool,
         by: String,
     },
+    /// The "Perri from devices" switch changed (`by`: `operator_app` or `config`).
+    DevicePerriSwitched {
+        enabled: bool,
+        by: String,
+    },
     // ── environment access (closed facts only: never a query, row, command,
     // credential, account id, host, remote port or path) ─────────────────────
     /// The daemon loaded the environment policy.
@@ -350,6 +355,7 @@ impl Event {
             Event::DeviceApprovalRefused { .. } => "device_approval_refused",
             Event::DeviceApprovalsSwitched { .. } => "device_approvals_switched",
             Event::DeviceDecisionsSwitched { .. } => "device_decisions_switched",
+            Event::DevicePerriSwitched { .. } => "device_perri_switched",
             Event::EnvPolicyLoaded { .. } => "env_policy_loaded",
             Event::EnvPolicyRejected { .. } => "env_policy_rejected",
             Event::EnvPolicyReloadPreviewed { .. } => "env_policy_reload_previewed",

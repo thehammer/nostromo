@@ -489,8 +489,12 @@ async fn dropping_by_the_notice_prefix_takes_back_queued_notices_only() {
     mgr.inject("drop", "<<S1>>", format!("{SELECTION_KEY_PREFIX}1"))
         .unwrap();
 
+    assert!(mgr.has_queued_injected("drop", &notice_key("drop", 2)));
+    assert!(!mgr.has_queued_injected("drop", &notice_key("drop", 3)));
+
     mgr.drop_injected_prefix("drop", MOTHER_NOTICE_KEY_PREFIX);
 
+    assert!(!mgr.has_queued_injected("drop", &notice_key("drop", 2)));
     assert_eq!(
         queued(&mgr, "drop"),
         vec![
@@ -1727,6 +1731,10 @@ impl SessionPort for TracingPort {
             markers_in(merged)
         ));
         result
+    }
+
+    fn is_queued(&self, tag: &str, key: &str) -> bool {
+        self.inner.is_queued(tag, key)
     }
 
     fn withdraw(&self, tag: &str) {

@@ -88,6 +88,7 @@ fn base_row(repo: &str, number: u64, title: &str, group: Group) -> AuthoredPr {
         conflicts_checked_at: None,
         attention_key: String::new(),
         base_name: String::new(),
+        ready: None,
     }
 }
 

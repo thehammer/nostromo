@@ -96,6 +96,7 @@ fn pr() -> AuthoredPr {
         conflicts_checked_at: None,
         attention_key: String::new(),
         base_name: String::new(),
+        ready: None,
     }
 }
 
@@ -185,6 +186,7 @@ async fn harness(actions_wired: bool) -> Harness {
     let engine = AuthoredPrsSource::spawn(Deps {
         state_root: None,
         exclude_orgs: Default::default(),
+        ready_notice: false,
         api_base: github.uri(),
         github: None,
         token_resolver: None,

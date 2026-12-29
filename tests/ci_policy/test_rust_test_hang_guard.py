@@ -2,8 +2,9 @@
 
 Before this guard a test that never returned left the job silent until its
 30-minute limit cancelled it, and a cancelled job names nothing. The `Test`
-step now has its own limit, under the job's, and a follow-up step prints the
-tests still running. `Build & Lint` must keep needing the job.
+step of each `rust-test-shard` job has its own limit, under the job's, and a
+follow-up step prints the tests still running. `Build & Lint` must keep needing
+the aggregate, `rust-test`.
 """
 
 import os
@@ -17,7 +18,10 @@ CI_YML = os.path.join(
 )
 
 
-FIXTURE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures", "nextest_slow.txt")
+FIXTURES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures")
+FIXTURE = os.path.join(FIXTURES, "nextest_slow.txt")
+# Killed while a test hung; coloured, as the real log is (CARGO_TERM_COLOR=always).
+HUNG_FIXTURE = os.path.join(FIXTURES, "nextest_partitioned_cut_off.txt")
 
 
 def _run_script(step):
@@ -32,7 +36,7 @@ def _names_reported(script, log_text):
         with open(os.path.join(tmp, "nextest.log"), "w") as f:
             f.write(log_text)
         out = subprocess.run(
-            ["bash", "-c", script], env={**os.environ, "RUNNER_TEMP": tmp},
+            ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script], env={**os.environ, "RUNNER_TEMP": tmp},
             capture_output=True, text=True, check=True,
         ).stdout
     prefix = "::error::still running when the step ended: "
@@ -90,7 +94,7 @@ class RustTestHangGuardTests(unittest.TestCase):
     def setUp(self):
         with open(CI_YML) as f:
             self.text = f.read()
-        self.job = _job(self.text, "rust-test")
+        self.job = _job(self.text, "rust-test-shard")
 
     def check_step_limit(self, job):
         step = _step(job, "Test")
@@ -98,7 +102,7 @@ class RustTestHangGuardTests(unittest.TestCase):
         self.assertIsNotNone(m, "the Test step has no timeout-minutes of its own")
         job_limit = int(re.search(r"^    timeout-minutes: (\d+)$", job, re.M).group(1))
         self.assertLess(int(m.group(1)), job_limit)
-        # Over a green run (about 14 minutes with the build), or the guard fails good runs.
+        # Over a green shard (the cold build plus a quarter of the tests), or the guard fails good runs.
         self.assertGreaterEqual(int(m.group(1)), 18)
 
     def test_the_test_step_has_a_limit_under_the_job_limit(self):
@@ -117,6 +121,8 @@ class RustTestHangGuardTests(unittest.TestCase):
     def test_doc_tests_keep_their_own_step_because_nextest_skips_them(self):
         step = _step(self.job, "Doc tests")
         self.assertRegex(step, r"(?m)^        run: cargo test --doc$")
+        # Once is enough: the plan sets `doc` for shard 1 only (test_ci_rust_shards.py).
+        self.assertIn("steps.plan.outputs.doc == 'true'", _step_key(step, "if"))
 
     def test_a_follow_up_step_names_the_tests_still_running(self):
         step = _step(self.job, "Name the tests still running")
@@ -131,7 +137,7 @@ class RustTestHangGuardTests(unittest.TestCase):
         mutated = step.replace("always() && ", "")
         self.assertNotEqual(mutated, step)
         self.assertTrue(check_hang_naming_step_runs_after_a_failed_test_step(mutated))
-        self.assertTrue(check_hang_naming_step_runs_after_a_failed_test_step(step.replace("always() && steps.test.outcome != 'success'", "success()")))
+        self.assertTrue(check_hang_naming_step_runs_after_a_failed_test_step(step.replace("always() && steps.test.outcome != 'success' && steps.test.outcome != 'skipped'", "success()")))
         self.assertTrue(check_hang_naming_step_runs_after_a_failed_test_step(step.replace("steps.test.outcome", "steps.doc.outcome")))
         self.assertTrue(check_hang_naming_step_runs_after_a_failed_test_step(step.replace("        if: ", "        # if: ", 1)))
 
@@ -169,6 +175,42 @@ class RustTestHangGuardTests(unittest.TestCase):
         line = self._pass_line(log, "the_result_frame_of_a_one_mebibyte_read_stays_under_the_f")
         failed = log.replace(line, line.replace("PASS", "FAIL", 1))
         self.assertEqual(_names_reported(self._script(), failed), [])
+
+    def test_a_status_of_several_words_counts_as_finished(self):
+        log = self._fixture()
+        line = self._pass_line(log, "the_result_frame_of_a_one_mebibyte_read_stays_under_the_f")
+        for status in ("FAIL + LEAK", "LEAK-FAIL", "SIGABRT", "ABORT SIG 42"):
+            with self.subTest(status):
+                failed = log.replace(line, line.replace("PASS", status, 1))
+                self.assertEqual(_names_reported(self._script(), failed), [])
+
+    def test_a_test_being_terminated_is_still_running(self):
+        log = self._fixture()
+        line = self._pass_line(log, "the_result_frame_of_a_one_mebibyte_read_stays_under_the_f")
+        names = _names_reported(self._script(), log.replace(line, line.replace("PASS", "TERMINATING", 1)))
+        self.assertEqual(len(names), 1)
+
+    def test_the_step_succeeds_quietly_when_no_test_was_slow(self):
+        log = "".join(l for l in self._fixture().splitlines(True) if "SLOW" not in l)
+        self.assertEqual(_names_reported(self._script(), log), [])
+        self.assertEqual(_names_reported(self._script(), "error: could not compile `nostromo`\n"), [])
+
+    def test_the_step_names_a_hung_test_when_no_test_finished(self):
+        slow = next(l for l in self._fixture().splitlines(True) if l.lstrip().startswith("SLOW"))
+        self.assertEqual(len(_names_reported(self._script(), slow)), 1)
+
+    def test_the_step_names_the_hung_test_in_a_coloured_log(self):
+        with open(HUNG_FIXTURE, encoding="utf-8") as f:
+            log = f.read()
+        self.assertIn("\x1b[", log)
+        self.assertEqual(_names_reported(self._script(), log), ["nostromo::zz_hang a_hanging_test"])
+
+    def test_the_step_bites_without_stripping_the_colours(self):
+        script = self._script()
+        mutated = script.replace("${esc}", "nothing")
+        self.assertNotEqual(mutated, script)
+        with open(HUNG_FIXTURE, encoding="utf-8") as f:
+            self.assertEqual(_names_reported(mutated, f.read()), [])
 
     def test_the_step_bites_without_stripping_the_counter(self):
         script = self._script()

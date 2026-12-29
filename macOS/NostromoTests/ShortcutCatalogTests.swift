@@ -47,6 +47,15 @@ final class ShortcutCatalogTests: XCTestCase {
         }
     }
 
+    func testCommandZForFredsArchiveUndoIsListedOnceAndDeclaresThatItShadowsUndo() {
+        let found = ShortcutCatalog.entries.filter {
+            $0.keys.key == "z" && $0.keys.modifiers == NSEvent.ModifierFlags.command.rawValue
+        }
+        XCTAssertEqual(found.count, 1, "expected exactly one command-Z entry")
+        XCTAssertEqual(found.first?.sources.contains("FredSurfaceView.swift"), true)
+        XCTAssertEqual(found.first?.shadows, "Undo")
+    }
+
     // MARK: The checker itself
 
     private func fixtureMenu() -> NSMenu {
@@ -96,6 +105,54 @@ final class ShortcutCatalogTests: XCTestCase {
             F.entry("In the box", "r", .command, "Rewind", shadows: "Open"),
         ])
         XCTAssertEqual(found.count, 1)
+    }
+
+    // MARK: Archiving a Fred message
+
+    private var controlCommandA: KeyShortcut { T.shortcut("a", [.control, .command]) }
+
+    /// Every item of a menu and its submenus, hidden ones included.
+    private func allItems(_ menu: NSMenu) -> [NSMenuItem] {
+        menu.items.flatMap { [$0] + ($0.submenu.map { allItems($0) } ?? []) }
+    }
+
+    func testControlCommandAIsTheArchiveShortcutAndNothingElseInTheCatalogue() {
+        let users = ShortcutCatalog.entries.filter { $0.keys == controlCommandA }
+        XCTAssertEqual(users.count, 1, "entries on \(controlCommandA.displayString): \(users.map(\.detail))")
+        XCTAssertEqual(users.first?.context, "In the Fred Inbox or an open email")
+        XCTAssertEqual(users.first?.detail, "Archive the message")
+        XCTAssertEqual(users.first?.sources.contains("FredSurfaceView.swift"), true)
+    }
+
+    func testNoMainMenuItemUsesControlCommandA() {
+        let keyed = allItems(MainMenu.make(target: nil)).filter { !$0.keyEquivalent.isEmpty }
+        XCTAssertFalse(keyed.isEmpty)
+        let clashes = keyed.filter { item in
+            // An uppercase key equivalent implies Shift, so compare the canonical form.
+            let (key, mods) = KeyShortcut.canonicalForm(key: item.keyEquivalent, modifiers: item.keyEquivalentModifierMask)
+            return KeyShortcut(key: key, modifiers: mods.rawValue) == controlCommandA
+        }
+        XCTAssertEqual(clashes.map(\.title), [])
+    }
+
+    func testNoShortcutThatArchivesUsesADeleteKey() {
+        // "Close it without archiving" does not match "archive", which is right: it archives nothing.
+        let archiving = ShortcutCatalog.entries.filter { $0.detail.localizedCaseInsensitiveContains("archive") }
+        XCTAssertFalse(archiving.isEmpty, "no archiving shortcut is catalogued")
+        let deleteKeys = ["\u{7f}", "\u{8}", String(UnicodeScalar(NSDeleteFunctionKey)!)]
+        for entry in archiving {
+            XCTAssertFalse(deleteKeys.contains(entry.keys.key),
+                           "\(entry.context): \(entry.detail) [\(entry.keys.displayString)]")
+        }
+    }
+
+    func testEscapeClosesARevealedArchiveActionWithoutArchiving() {
+        let found = ShortcutCatalog.entries.filter {
+            $0.context == "On a revealed Archive action" && $0.detail == "Close it without archiving"
+        }
+        XCTAssertEqual(found.count, 1)
+        XCTAssertEqual(found.first?.keys, T.shortcut("\u{1b}", []))
+        XCTAssertEqual(found.first?.sources.contains("FredSurfaceView.swift"), true)
     }
 
     // MARK: Command-H belongs to Help

@@ -14,9 +14,10 @@ never per job (a job skipped by a job-level `if:` posts its check under the raw
   * the Swift jobs, each on its own output: the Mac shards and their aggregate on
     `needs.changes.outputs.mac`, NostromoKit on `kit`, iOS on `ios`
     (`check_swift_jobs_wait_for_the_path_classifier`);
-  * `rust-fmt`, `rust-clippy`, `rust-test` and `python-tooling-linux`, on
+  * `rust-fmt`, `rust-clippy`, the `rust-test-shard` matrix and `python-tooling-linux`, on
     `needs.changes.outputs.code`
-    (`check_code_jobs_wait_for_the_path_classifier`);
+    (`check_code_jobs_wait_for_the_path_classifier`); `rust-test` (`Rust tests`) is the aggregate of the
+    shards and reads `code` but always evaluates (`check_rust_aggregate_judges_every_shard`);
   * `python-tooling-macos`, on `needs.changes.outputs.pymac`
     (`check_pymac_job_waits_for_the_path_classifier`).
 
@@ -63,7 +64,8 @@ ONLY_OPTIONS = ["all", "rust", "python", "swift", "mac", "kit", "ios", "tv"]
 JOBS = {
     "rust-fmt": ("Rust format", {"all", "rust"}, None),
     "rust-clippy": ("Rust clippy", {"all", "rust"}, None),
-    "rust-test": ("Rust tests", {"all", "rust"}, None),
+    # The aggregate of the four Rust test shards; see check_rust_aggregate_judges_every_shard.
+    "rust-test": ("Rust tests", {"all", "rust"}, "always"),
     # The only Rust part on a macOS runner when `rsmac` is true; feeds `Build & Lint`.
     "rust-macos": ("Rust macOS (platform code)", {"all", "rust"}, "classifier-ok"),
     "build": ("Build & Lint", {"all", "rust"}, "always"),
@@ -91,6 +93,16 @@ SHARD_NAME_RE = re.compile(
     r"^\$\{\{ github\.event_name == 'workflow_dispatch' && format\('Mac tests shard \{0\}/3 \(dispatch\)', matrix\.shard\) "
     r"\|\| format\('Mac tests shard \{0\}/3', matrix\.shard\) \}\}$"
 )
+# The matrix job that runs the Rust tests, checked by check_rust_shard_job.
+RUST_SHARD_JOB = "rust-test-shard"
+RUST_SHARD_ENTRY = (RUST_SHARD_JOB, (None, {"all", "rust"}, None))
+RUST_SHARD_NAME_RE = re.compile(
+    r"^\$\{\{ github\.event_name == 'workflow_dispatch' && format\('Rust tests shard \{0\}/4 \(dispatch\)', matrix\.shard\) "
+    r"\|\| format\('Rust tests shard \{0\}/4', matrix\.shard\) \}\}$"
+)
+RUST_AGGREGATE = "rust-test"
+# Both matrix jobs, whose names are format() expressions.
+SHARD_ENTRIES = [SHARD_ENTRY, RUST_SHARD_ENTRY]
 PY_LINUX = "python-tooling-linux"
 PY_MACOS = "python-tooling-macos"
 PY_AGGREGATE = "python-tooling"
@@ -110,6 +122,7 @@ NEEDS = {
     PY_MACOS: ["changes", FMT_JOB],
     RUST_MACOS: ["changes", FMT_JOB],
     PY_AGGREGATE: [PY_LINUX, PY_MACOS],
+    RUST_AGGREGATE: ["changes", RUST_SHARD_JOB],
     "swift-tests-mac": ["changes", SHARD_JOB],
     SHARD_JOB: ["changes", FMT_JOB],
     "swift-tests-kit": ["changes", FMT_JOB],
@@ -205,11 +218,26 @@ RSMAC_GATE_ALWAYS = (
 RSMAC_RUNS_ON = macos_runs_on("rsmac")
 PYMAC_RUNS_ON = macos_runs_on("pymac")
 # After a failed `Test` step the step that names the hung tests must still run (when code
-# is true), so it carries `always()`: this exact expression is the only other allowed gate.
+# is true), so it carries `always()`; not when `Test` was skipped, which leaves no log.
 CODE_ALWAYS_GATE = (
-    "${{ needs.changes.outputs.code == 'true' && always() && steps.test.outcome != 'success' }}"
+    "${{ needs.changes.outputs.code == 'true' && always() && steps.test.outcome != 'success' "
+    "&& steps.test.outcome != 'skipped' }}"
 )
-CODE_ALWAYS_STEP = ("rust-test", "Name the tests still running")
+# An idle Rust shard installs and builds nothing; doc tests go with shard 1.
+RUST_RUN_GATE = CODE_GATE + " && steps.plan.outputs.run == 'true'"
+RUST_DOC_GATE = CODE_GATE + " && steps.plan.outputs.doc == 'true'"
+# A failed shard must still report, or the aggregate could not name the failing test.
+RUST_REPORT_GATE = "${{ needs.changes.outputs.code == 'true' && always() }}"
+# The steps of the code jobs whose `if:` is not CODE_GATE: each has exactly the one gate named here.
+CODE_STEP_GATES = {
+    (RUST_SHARD_JOB, "Install Rust toolchain"): RUST_RUN_GATE,
+    (RUST_SHARD_JOB, "Install cargo-nextest"): RUST_RUN_GATE,
+    (RUST_SHARD_JOB, "Test"): RUST_RUN_GATE,
+    (RUST_SHARD_JOB, "Doc tests"): RUST_DOC_GATE,
+    (RUST_SHARD_JOB, "Name the tests still running"): CODE_ALWAYS_GATE,
+    (RUST_SHARD_JOB, "Write shard report"): RUST_REPORT_GATE,
+    (RUST_SHARD_JOB, "Upload shard report"): RUST_REPORT_GATE,
+}
 # The old macOS switch on `code`. No job may use it any more: it is the "moved to a macOS runner on
 # the wrong output" mutation the bites tests apply (tests/ci_policy/test_swift_runner_choice.py owns
 # the real Python runner rules).
@@ -223,12 +251,15 @@ RUST_PARTS = RUST_LINUX_PARTS + (RUST_MACOS,)
 BUILD_NEEDS = "needs: [%s]" % ", ".join(RUST_PARTS)
 # Jobs whose every step (but checkout) is gated per step on the path classifier.
 SWIFT_JOBS = (SHARD_JOB, "swift-tests-kit", "ios-simulator-build", "tvos-simulator-build")
-CODE_JOBS = ("rust-fmt", "rust-clippy", "rust-test", PY_LINUX)
-# Jobs that must stay on ubuntu-24.04 whatever the classifier says.
-UBUNTU_CODE_JOBS = RUST_LINUX_PARTS + (PY_LINUX,)
+CODE_JOBS = ("rust-fmt", "rust-clippy", RUST_SHARD_JOB, PY_LINUX)
+# Jobs that must stay on ubuntu-24.04 whatever the classifier says (`rust-test` too: see its own check).
+UBUNTU_CODE_JOBS = CODE_JOBS
 CODE_NEEDS = ["changes"]
 # The aggregate reads the classifier too, but evaluates its verdict unconditionally.
 MAC_AGGREGATE = "swift-tests-mac"
+RUST_VERDICT = (
+    'python3 -I scripts/ci_rust_shards.py aggregate --code="$CODE" --shards-result="$SHARDS" --reports rust-shard-reports'
+)
 # Extra step conditions allowed on the shard job only (after the swift gate).
 SHARD_STEP_SUFFIXES = (" && github.event_name != 'pull_request'", " && matrix.shard == 1")
 
@@ -397,7 +428,7 @@ def check_job_names_carry_dispatch_suffix(text):
 def check_job_if_selects_by_only_input(text):
     blocks = _job_blocks(text)
     violations = []
-    for key, (_, selectors, wrapper) in list(JOBS.items()) + [SHARD_ENTRY]:
+    for key, (_, selectors, wrapper) in list(JOBS.items()) + SHARD_ENTRIES:
         if key not in blocks:
             violations.append("job `%s` is missing" % key)
             continue
@@ -574,9 +605,9 @@ def check_swift_jobs_wait_for_the_path_classifier(text):
 
 
 def _stray_classifier_readers(blocks):
-    """Only the Swift jobs (and the Mac aggregate that reads the verdict) and the four code jobs
+    """Only the Swift jobs, the four code jobs and the two shard aggregates that read the verdict
     may read the classifier. `build` (`Build & Lint`) and every other job must not."""
-    allowed = set(SWIFT_JOBS) | set(CODE_JOBS) | {CHANGES_JOB[0], MAC_AGGREGATE, PY_MACOS, RUST_MACOS, BUNDLE_CHECK}
+    allowed = set(SWIFT_JOBS) | set(CODE_JOBS) | {CHANGES_JOB[0], MAC_AGGREGATE, RUST_AGGREGATE, PY_MACOS, RUST_MACOS, BUNDLE_CHECK}
     return [
         "job `%s` is gated on the path classifier; only the Swift jobs, %s, `%s`, `%s` and `%s` may be"
         % (key, ", ".join("`%s`" % j for j in CODE_JOBS), PY_MACOS, RUST_MACOS, BUNDLE_CHECK)
@@ -599,9 +630,10 @@ def _is_stop_step(step):
 
 
 def check_code_jobs_wait_for_the_path_classifier(text):
-    """`rust-fmt`, `rust-clippy`, `rust-test` and `python-tooling-linux` depend on `changes` and gate
+    """`rust-fmt`, `rust-clippy`, `rust-test-shard` and `python-tooling-linux` depend on `changes` and gate
     every step (but checkout) on its `code` output, never the whole job (a job-level skip posts the
-    check under an unevaluated name), and never on a Swift group's output or `pymac`. They stay on
+    check under an unevaluated name), and never on a Swift group's output or `pymac`. The shard steps in
+    CODE_STEP_GATES add a condition, exactly as listed. They stay on
     ubuntu-24.04; `build`, `python-tooling` and every other job stay ungated."""
     blocks = _job_blocks(text)
     violations = []
@@ -632,13 +664,10 @@ def check_code_jobs_wait_for_the_path_classifier(text):
                 continue
             m = re.search(r"(?m)^        if:[ \t]*(.*?)[ \t]*$", step)
             cond = m.group(1) if m else ""
-            allowed = [CODE_GATE]
-            if (key, _step_name(step)) == CODE_ALWAYS_STEP:
-                allowed.append(CODE_ALWAYS_GATE)
-            if cond not in allowed:
+            want = CODE_STEP_GATES.get((key, _step_name(step)), CODE_GATE)
+            if cond != want:
                 violations.append(
-                    "job `%s` step %r `if:` is %r; it must be exactly `%s`"
-                    % (key, first.strip(), cond, " ` or `".join(allowed))
+                    "job `%s` step %r `if:` is %r; it must be exactly `%s`" % (key, first.strip(), cond, want)
                 )
             else:
                 gated += 1
@@ -771,6 +800,55 @@ def check_mac_aggregate_judges_every_shard(text):
         violations.append("job `%s`: the verdict step must be unconditional" % MAC_AGGREGATE)
     if re.search(r"(?m)^\s+continue-on-error:", block):
         violations.append("job `%s` has continue-on-error" % MAC_AGGREGATE)
+    return violations
+
+
+def check_rust_shard_job(text):
+    """The Rust matrix job: four shards, never fail-fast, named so that no shard can pass for the required
+    `Rust tests` check, and nothing in it can hide a failure."""
+    block = _job_blocks(text).get(RUST_SHARD_JOB)
+    if block is None:
+        return ["job `%s` is missing" % RUST_SHARD_JOB]
+    violations = []
+    name = _unquote(_job_level(block, "name") or "")
+    if not RUST_SHARD_NAME_RE.match(name):
+        violations.append("job `%s` name is %r, not the shard format() expression with a (dispatch) variant"
+                          % (RUST_SHARD_JOB, name))
+    if not re.search(r"(?m)^      matrix:\s*\n\s+shard:\s*\[1, 2, 3, 4\]\s*$", block):
+        violations.append("job `%s` matrix is not exactly `shard: [1, 2, 3, 4]`" % RUST_SHARD_JOB)
+    if not re.search(r"(?m)^      fail-fast:\s*false\s*$", block):
+        violations.append("job `%s` must set `fail-fast: false` so one run shows every failing shard" % RUST_SHARD_JOB)
+    if re.search(r"(?m)^\s+continue-on-error:", block):
+        violations.append("job `%s` has continue-on-error" % RUST_SHARD_JOB)
+    return violations
+
+
+def check_rust_aggregate_judges_every_shard(text):
+    """`Rust tests` must be an ubuntu job that depends on the shard job, always runs, and takes its verdict
+    from scripts/ci_rust_shards.py with the shard result and the `code` output."""
+    block = _job_blocks(text).get(RUST_AGGREGATE)
+    if block is None:
+        return ["job `%s` (the `Rust tests` check) is missing" % RUST_AGGREGATE]
+    violations = []
+    if sorted(_needs_of(block) or []) != sorted(NEEDS[RUST_AGGREGATE]):
+        violations.append("job `%s` needs %r, expected %r" % (RUST_AGGREGATE, _needs_of(block), NEEDS[RUST_AGGREGATE]))
+    if _job_level(block, "runs-on") != "ubuntu-24.04":
+        violations.append("job `%s` must run on ubuntu-24.04" % RUST_AGGREGATE)
+    for binding in ("CODE: ${{ needs.changes.outputs.code }}", "SHARDS: ${{ needs.%s.result }}" % RUST_SHARD_JOB):
+        if not re.search(r"(?m)^          %s$" % re.escape(binding), block):
+            violations.append("job `%s` must set `%s`" % (RUST_AGGREGATE, binding))
+    steps = _steps_of(block)
+    run = re.search(r"(?m)^        run:[ \t]*(.*?)[ \t]*$", steps[-1]) if steps else None
+    if run is None or run.group(1) != RUST_VERDICT:
+        violations.append("job `%s`: the last step must be exactly `%s`" % (RUST_AGGREGATE, RUST_VERDICT))
+    elif re.search(r"(?m)^        if:", steps[-1]):
+        violations.append("job `%s`: the verdict step must be unconditional" % RUST_AGGREGATE)
+    for step in steps[:-1]:
+        cond = re.search(r"(?m)^        if:[ \t]*(.*?)[ \t]*$", step)
+        if "actions/checkout" not in step.splitlines()[0] and (cond.group(1) if cond else "") != CODE_GATE:
+            violations.append("job `%s` step %r must be gated on exactly `%s`" % (RUST_AGGREGATE, _step_name(step), CODE_GATE))
+    if re.search(r"(?m)^\s+continue-on-error:", block):
+        violations.append("job `%s` has continue-on-error" % RUST_AGGREGATE)
     return violations
 
 
@@ -1114,11 +1192,16 @@ def good_workflow(
             "        if: %s" % BUNDLE_GATE,
             "        run: make mac-bundle-check",
             ""]
-    for key, (original, selectors, wrapper) in list(JOBS.items()) + [SHARD_ENTRY]:
+    for key, (original, selectors, wrapper) in list(JOBS.items()) + SHARD_ENTRIES:
         if key == SHARD_JOB:
             default_name = (
                 "${{ github.event_name == 'workflow_dispatch' && format('Mac tests shard {0}/3 (dispatch)', "
                 "matrix.shard) || format('Mac tests shard {0}/3', matrix.shard) }}"
+            )
+        elif key == RUST_SHARD_JOB:
+            default_name = (
+                "${{ github.event_name == 'workflow_dispatch' && format('Rust tests shard {0}/4 (dispatch)', "
+                "matrix.shard) || format('Rust tests shard {0}/4', matrix.shard) }}"
             )
         else:
             default_name = (
@@ -1155,6 +1238,8 @@ def good_workflow(
         out.append("    runs-on: %s" % runs_on)
         if key == SHARD_JOB:
             out += ["    strategy:", "      fail-fast: false", "      matrix:", "        shard: [1, 2, 3]"]
+        if key == RUST_SHARD_JOB:
+            out += ["    strategy:", "      fail-fast: false", "      matrix:", "        shard: [1, 2, 3, 4]"]
         if key != PY_AGGREGATE:  # the aggregate has no concurrency group
             out.append("    concurrency:")
             out.append("      group: %s-%s" % (key if key != SHARD_JOB else SHARD_JOB + "-${{ matrix.shard }}", group_suffix))
@@ -1175,6 +1260,19 @@ def good_workflow(
                 "          MAC: ${{ needs.changes.outputs.mac }}",
                 "          SHARDS: ${{ needs.%s.result }}" % SHARD_JOB,
                 '        run: python3 scripts/ci_mac_aggregate.py --mac "$MAC" --shards-result "$SHARDS" --reports shard-reports',
+                "",
+            ]
+            continue
+        if key == RUST_AGGREGATE:
+            out += [
+                "      - name: Download shard reports",
+                "        if: %s" % CODE_GATE,
+                "        run: true",
+                "      - name: Every Rust test shard must have run and passed",
+                "        env:",
+                "          CODE: ${{ needs.changes.outputs.code }}",
+                "          SHARDS: ${{ needs.%s.result }}" % RUST_SHARD_JOB,
+                "        run: %s" % RUST_VERDICT,
                 "",
             ]
             continue
@@ -1224,16 +1322,9 @@ def good_workflow(
                 "        run: |",
                 '          [ "$LINUX" = success ] && [ "$MACOS" = success ]',
             ]
-        if key == "rust-test":
-            out += [
-                "      - name: Test",
-                "        if: %s" % CODE_GATE,
-                "        id: test",
-                "        run: true",
-                "      - name: %s" % CODE_ALWAYS_STEP[1],
-                "        if: %s" % CODE_ALWAYS_GATE,
-                "        run: true",
-            ]
+        if key == RUST_SHARD_JOB:
+            for (_, step), gate in CODE_STEP_GATES.items():
+                out += ["      - name: %s" % step, "        if: %s" % gate, "        run: true"]
         out += ["      - name: Build & Lint inside a step"]
         if key in CODE_JOBS:
             out.append("        if: %s" % CODE_GATE)
@@ -1262,6 +1353,11 @@ def _in_job(text, key, old, new, count=1):
     mutated = block.replace(old, new, count)
     assert mutated != block, "mutation of job %r was a no-op: %r not found" % (key, old)
     return text.replace(block, mutated, 1)
+
+
+def _mutable_real_ci_yml():
+    """The real workflow without comments and blank lines, the form `_in_job` can mutate."""
+    return "\n".join(l for l in _strip_comments(_real_ci_yml()).splitlines() if l.strip())
 
 
 def _raw_job(text, key):
@@ -1302,6 +1398,8 @@ class SyntheticBaselineTests(unittest.TestCase):
             check_build_and_lint_fails_when_a_part_did_not_succeed,
             check_mac_shard_job,
             check_mac_aggregate_judges_every_shard,
+            check_rust_shard_job,
+            check_rust_aggregate_judges_every_shard,
             check_ios_runs_after_kit_without_being_skipped_by_it,
             check_macos_jobs_wait_for_rust_fmt_and_stop_first,
             check_macos_runs_on_stays_on_linux_when_rust_fmt_failed,
@@ -1311,7 +1409,7 @@ class SyntheticBaselineTests(unittest.TestCase):
             self.assertEqual(check(text), [], check.__name__)
 
     def test_job_block_splitter_finds_every_job(self):
-        self.assertEqual(sorted(_job_blocks(good_workflow())), sorted(list(JOBS) + [SHARD_JOB, CHANGES_JOB[0], BUNDLE_CHECK]))
+        self.assertEqual(sorted(_job_blocks(good_workflow())), sorted(list(JOBS) + [SHARD_JOB, RUST_SHARD_JOB, CHANGES_JOB[0], BUNDLE_CHECK]))
 
 
 # ---------------------------------------------------------------------------
@@ -1849,7 +1947,7 @@ class CodeJobsPathGateTests(unittest.TestCase):
         return check_code_jobs_wait_for_the_path_classifier(text)
 
     def test_the_four_code_jobs_are_the_gated_ones(self):
-        self.assertEqual(sorted(CODE_JOBS), ["python-tooling-linux", "rust-clippy", "rust-fmt", "rust-test"])
+        self.assertEqual(sorted(CODE_JOBS), ["python-tooling-linux", "rust-clippy", "rust-fmt", "rust-test-shard"])
 
     def test_bites_when_a_step_gate_is_removed_from_each_code_job(self):
         for key in CODE_JOBS:
@@ -1885,8 +1983,8 @@ class CodeJobsPathGateTests(unittest.TestCase):
                 text = _in_job(good_workflow(), key, "\n    if: ", "\n    if: %s && " % CODE_GATE)
                 self.assertTrue(self._check(text))
 
-    def test_bites_when_a_job_level_if_on_the_classifier_is_added_to_rust_test(self):
-        text = _in_job(good_workflow(), "rust-test",
+    def test_bites_when_a_job_level_if_on_the_classifier_is_added_to_the_rust_shards(self):
+        text = _in_job(good_workflow(), RUST_SHARD_JOB,
                        "    if: github.event_name != 'workflow_dispatch'",
                        "    if: needs.changes.outputs.code == 'true' && github.event_name != 'workflow_dispatch'")
         self.assertTrue(self._check(text))
@@ -1894,7 +1992,7 @@ class CodeJobsPathGateTests(unittest.TestCase):
     def test_bites_when_the_classifier_is_and_ed_into_the_dispatch_selector(self):
         selector = ("%s && (github.event_name != 'workflow_dispatch' || "
                     "contains(fromJSON('[\"all\",\"rust\"]'), inputs.only))" % CODE_GATE)
-        text = good_workflow(ifs={"rust-test": selector})
+        text = good_workflow(ifs={RUST_SHARD_JOB: selector})
         self.assertTrue(self._check(text))
         self.assertTrue(check_job_if_selects_by_only_input(text))
 
@@ -1964,10 +2062,11 @@ class CodeJobsPathGateTests(unittest.TestCase):
         self.assertTrue(self._check(text))
 
     def test_bites_when_a_rust_part_moves_off_ubuntu(self):
-        for key in RUST_LINUX_PARTS:
+        for key, check in (("rust-fmt", self._check), ("rust-clippy", self._check), (RUST_SHARD_JOB, self._check),
+                           (RUST_AGGREGATE, check_rust_aggregate_judges_every_shard)):
             with self.subTest(job=key):
                 text = _in_job(good_workflow(), key, "runs-on: ubuntu-24.04", "runs-on: " + CODE_RUNS_ON)
-                self.assertTrue(self._check(text))
+                self.assertTrue(check(text))
 
     def test_bites_when_build_is_gated_on_the_classifier(self):
         text = _in_job(good_workflow(), "build", BUILD_NEEDS,
@@ -1988,28 +2087,38 @@ class CodeJobsPathGateTests(unittest.TestCase):
         self.assertTrue(check_swift_jobs_wait_for_the_path_classifier(text))
 
     def test_bites_when_the_always_step_forgets_the_code_gate(self):
-        text = _in_job(good_workflow(), "rust-test", CODE_ALWAYS_GATE,
+        text = _in_job(good_workflow(), RUST_SHARD_JOB, CODE_ALWAYS_GATE,
                        "${{ always() && steps.test.outcome != 'success' }}")
         self.assertTrue(self._check(text))
 
     def test_bites_when_the_always_step_is_gated_on_swift(self):
-        text = _in_job(good_workflow(), "rust-test", CODE_ALWAYS_GATE,
+        text = _in_job(good_workflow(), RUST_SHARD_JOB, CODE_ALWAYS_GATE,
                        CODE_ALWAYS_GATE.replace("code", "kit"))
         self.assertTrue(self._check(text))
 
     def test_bites_when_the_always_step_loses_its_always(self):
         # Without `always()` the step is skipped exactly when it is needed: after the Test step failed.
-        text = _in_job(good_workflow(), "rust-test", CODE_ALWAYS_GATE,
+        text = _in_job(good_workflow(), RUST_SHARD_JOB, CODE_ALWAYS_GATE,
                        "${{ needs.changes.outputs.code == 'true' && steps.test.outcome != 'success' }}")
         self.assertTrue(self._check(text))
 
-    def test_the_always_gate_is_only_allowed_on_the_named_rust_test_step(self):
+    def test_the_always_gate_is_only_allowed_on_the_named_rust_shard_step(self):
         text = _in_job(good_workflow(), "rust-fmt", "        if: %s\n" % CODE_GATE,
                        "        if: %s\n" % CODE_ALWAYS_GATE)
         self.assertTrue(self._check(text))
-        text = _in_job(good_workflow(), "rust-test", "      - name: Test\n        if: %s\n" % CODE_GATE,
+        text = _in_job(good_workflow(), RUST_SHARD_JOB, "      - name: Test\n        if: %s\n" % RUST_RUN_GATE,
                        "      - name: Test\n        if: %s\n" % CODE_ALWAYS_GATE)
         self.assertTrue(self._check(text))
+
+    def test_bites_when_any_listed_shard_step_has_another_gate(self):
+        # CODE_GATE alone would make an idle shard build; a report without `always()` is missing after a failure.
+        for workflow in (good_workflow(), _mutable_real_ci_yml()):
+            for (job, step), gate in CODE_STEP_GATES.items():
+                for bad in {CODE_GATE, RUST_RUN_GATE, RUST_DOC_GATE, CODE_ALWAYS_GATE, RUST_REPORT_GATE, "always()"} - {gate}:
+                    with self.subTest(step=step, bad=bad):
+                        text = _in_job(workflow, job, "      - name: %s\n        if: %s\n" % (step, gate),
+                                       "      - name: %s\n        if: %s\n" % (step, bad))
+                        self.assertTrue(self._check(text))
 
     def test_the_always_step_is_accepted_in_its_exact_form(self):
         text = good_workflow()
@@ -2274,6 +2383,67 @@ class MacAggregateTests(unittest.TestCase):
 
     def test_real_ci_yml_aggregate(self):
         self.assertEqual(self._check(_real_ci_yml()), [])
+
+
+class RustShardJobTests(unittest.TestCase):
+    MUTATIONS = (
+        ("three shards", "shard: [1, 2, 3, 4]", "shard: [1, 2, 3]"),
+        ("a fifth shard", "shard: [1, 2, 3, 4]", "shard: [1, 2, 3, 4, 5]"),
+        ("fail-fast", "fail-fast: false", "fail-fast: true"),
+        ("no dispatch suffix", " (dispatch)", ""),
+        ("a wrong count in the name", "{0}/4'", "{0}/3'"),
+        ("the required check's name", "'Rust tests shard {0}/4'", "'Rust tests'"),
+        ("continue-on-error", "    steps:\n", "    continue-on-error: true\n    steps:\n"),
+    )
+
+    def test_bites(self):
+        for workflow in (good_workflow(), _mutable_real_ci_yml()):
+            for label, old, new in self.MUTATIONS:
+                with self.subTest(label=label):
+                    self.assertTrue(check_rust_shard_job(_in_job(workflow, RUST_SHARD_JOB, old, new)))
+
+    def test_bites_when_the_job_is_missing(self):
+        self.assertTrue(check_rust_shard_job(good_workflow().replace("  rust-test-shard:\n", "  other:\n")))
+
+    def test_real_ci_yml_rust_shard_job_is_well_formed(self):
+        self.assertEqual(check_rust_shard_job(_real_ci_yml()), [])
+
+
+class RustAggregateTests(unittest.TestCase):
+    MUTATIONS = (
+        ("not waiting for the shards", "needs: [changes, rust-test-shard]", "needs: [changes]"),
+        ("the shard result hard-coded", "SHARDS: ${{ needs.rust-test-shard.result }}", "SHARDS: success"),
+        ("the classifier hard-coded", "CODE: ${{ needs.changes.outputs.code }}", "CODE: 'false'"),
+        ("a macOS runner", "runs-on: ubuntu-24.04", "runs-on: macos-26"),
+        ("a swallowed verdict", "--reports rust-shard-reports", "--reports rust-shard-reports || true"),
+        ("no script", "run: python3 -I scripts/ci_rust_shards.py aggregate", "run: echo"),
+        ("a gated verdict", "      - name: Every Rust test shard must have run and passed\n",
+         "      - name: Every Rust test shard must have run and passed\n        if: %s\n" % CODE_GATE),
+        ("an ungated download", "        if: %s\n" % CODE_GATE, ""),
+        ("continue-on-error", "    steps:\n", "    continue-on-error: true\n    steps:\n"),
+    )
+
+    def test_bites(self):
+        for workflow in (good_workflow(), _mutable_real_ci_yml()):
+            for label, old, new in self.MUTATIONS:
+                with self.subTest(label=label):
+                    text = _in_job(workflow, RUST_AGGREGATE, old, new)
+                    self.assertTrue(check_rust_aggregate_judges_every_shard(text))
+
+    def test_bites_when_a_step_follows_the_verdict(self):
+        text = _in_job(good_workflow(), RUST_AGGREGATE, RUST_VERDICT, RUST_VERDICT + "\n      - run: true")
+        self.assertTrue(check_rust_aggregate_judges_every_shard(text))
+
+    def test_bites_when_the_aggregate_can_be_skipped(self):
+        for workflow in (good_workflow(), _mutable_real_ci_yml()):
+            text = _in_job(workflow, RUST_AGGREGATE, "if: always() && ", "if: ")
+            self.assertTrue(check_job_if_selects_by_only_input(text))
+
+    def test_bites_when_the_job_is_missing(self):
+        self.assertTrue(check_rust_aggregate_judges_every_shard(good_workflow().replace("  rust-test:\n", "  other:\n")))
+
+    def test_real_ci_yml_rust_aggregate_judges_every_shard(self):
+        self.assertEqual(check_rust_aggregate_judges_every_shard(_real_ci_yml()), [])
 
 
 class IosAfterKitTests(unittest.TestCase):

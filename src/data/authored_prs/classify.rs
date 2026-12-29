@@ -146,6 +146,66 @@ pub struct RawRepository {
 pub struct RawBaseRef {
     #[serde(default)]
     pub target: Option<RawOid>,
+    /// Only a marker: see `readiness`. Asked for with `authored_prs_auto_tell` on.
+    #[serde(default, rename = "refUpdateRule")]
+    pub ref_update_rule: Option<RawRefUpdateRule>,
+    #[serde(default, rename = "branchProtectionRule")]
+    pub branch_protection_rule: Option<RawProtectionRule>,
+    #[serde(default)]
+    pub rules: Option<Nodes<RawBranchRule>>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct RawRefUpdateRule {
+    #[serde(default, rename = "requiredStatusCheckContexts")]
+    pub required_status_check_contexts: Option<Vec<Option<String>>>,
+}
+
+/// Classic branch protection of the base branch.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct RawProtectionRule {
+    #[serde(default, rename = "requiresStatusChecks")]
+    pub requires_status_checks: bool,
+    #[serde(default, rename = "requiredStatusCheckContexts")]
+    pub required_status_check_contexts: Option<Vec<Option<String>>>,
+    #[serde(default, rename = "requiresApprovingReviews")]
+    pub requires_approving_reviews: bool,
+    /// The other settings that can block a merge. `None`: not answered, which
+    /// is never read as "off".
+    #[serde(default, rename = "requiresConversationResolution")]
+    pub requires_conversation_resolution: Option<bool>,
+    #[serde(default, rename = "requiresCommitSignatures")]
+    pub requires_commit_signatures: Option<bool>,
+    #[serde(default, rename = "requiresDeployments")]
+    pub requires_deployments: Option<bool>,
+    #[serde(default, rename = "lockBranch")]
+    pub lock_branch: Option<bool>,
+    #[serde(default, rename = "restrictsPushes")]
+    pub restricts_pushes: Option<bool>,
+}
+
+/// One ruleset rule that applies to the base branch.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct RawBranchRule {
+    #[serde(default, rename = "type")]
+    pub kind: String,
+    #[serde(default)]
+    pub parameters: Option<RawRuleParameters>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct RawRuleParameters {
+    #[serde(default, rename = "requiredStatusChecks")]
+    pub required_status_checks: Option<Vec<RawRequiredCheck>>,
+    /// Of a `PULL_REQUEST` rule. `None`: not answered.
+    #[serde(default, rename = "requiredReviewThreadResolution")]
+    pub required_review_thread_resolution: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct RawRequiredCheck {
+    #[serde(default)]
+    pub context: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -203,6 +263,10 @@ pub struct RawPr {
     /// Only the merge's own read asks for it; empty otherwise.
     #[serde(default, rename = "mergeStateStatus")]
     pub merge_state_status: String,
+    /// `REVIEW_REQUIRED`, `CHANGES_REQUESTED` or `APPROVED`; `None` when no
+    /// review is required, or it was not asked for or answered.
+    #[serde(default, rename = "reviewDecision")]
+    pub review_decision: Option<String>,
     /// `baseRef { target { oid } }`: the base branch's tip. Only the engine's
     /// conflict check asks for it; absent otherwise.
     #[serde(default, rename = "baseRef")]
@@ -227,6 +291,10 @@ pub struct RawPr {
     pub base_branch_queue: Option<Option<RawMergeQueue>>,
     #[serde(default, rename = "mergeQueueEntry")]
     pub merge_queue_entry: Option<RawQueueEntry>,
+    /// GraphQL reported an error on a field that says which checks are
+    /// required (set by the daemon, never part of GitHub's JSON).
+    #[serde(skip)]
+    pub required_unreadable: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

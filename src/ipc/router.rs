@@ -38,7 +38,10 @@ use super::peer::{
 use super::protocol::{AttachRefusal, ClientMsg, HostInfo, HostUnavailableReason, ServerMsg};
 use super::uplink_wire::UplinkFrame;
 
+mod perri_routing;
 mod visual_routing;
+
+pub use perri_routing::{review_withheld as perri_review_withheld, PerriReadAsk};
 pub use visual_routing::{ShowAsk, ShowRoute};
 
 /// Outstanding routed requests one requesting connection may hold. Smaller than
@@ -88,6 +91,9 @@ pub enum Verb {
     /// A paired device's Show of an offered picture (agent visuals): one
     /// request, one answer, bound to the device and the picture.
     VisualShow,
+    /// An accepted Act device's read of one Perri decision's review text: one
+    /// request, one answer, to that connection alone.
+    PerriReviewRead,
 }
 
 fn verb_of(msg: &ClientMsg) -> Option<Verb> {
@@ -211,7 +217,9 @@ pub fn server_msg_host(msg: &ServerMsg) -> Option<Option<&str>> {
         | ServerMsg::VisualUnavailable { host, .. }
         | ServerMsg::DecisionResolved { host, .. }
         | ServerMsg::ApprovalPending { host, .. }
-        | ServerMsg::TrackerSummary { host, .. } => host.as_deref(),
+        | ServerMsg::TrackerSummary { host, .. }
+        | ServerMsg::PerriDeviceState { host, .. }
+        | ServerMsg::PerriReviewText { host, .. } => host.as_deref(),
         ServerMsg::MotherStatusline(status) => status.host.as_deref(),
         ServerMsg::Activity(event) => event.host.as_deref(),
         _ => return None,
@@ -412,6 +420,11 @@ pub fn server_msg_tag(msg: &ServerMsg) -> MsgTag<'_> {
         | ServerMsg::PerriDecisionAnswerResult { .. }
         | ServerMsg::PerriRunStartResult { .. }
         | ServerMsg::PerriRunState { .. }
+        | ServerMsg::DevicePerriState { .. }
+        // Perri's device projection and a drafted review's text name no focus:
+        // the satellite withholds both when its `perri` tag is sensitive.
+        | ServerMsg::PerriDeviceState { .. }
+        | ServerMsg::PerriReviewText { .. }
         | ServerMsg::DeviceSharingResult { .. }
         | ServerMsg::DeviceSharingState { .. }
         | ServerMsg::Hosts { .. }
@@ -483,6 +496,7 @@ fn never_from_satellite(msg: &ServerMsg) -> bool {
             | ServerClass::Admin
             | ServerClass::SatelliteControl
             | ServerClass::ActCard(_)
+            | ServerClass::ActText
     ) {
         return true;
     }
@@ -812,7 +826,7 @@ pub fn reply_allowed(verb: Verb, msg: &ServerMsg) -> bool {
         Verb::SessionDetach => false,
         // Answered only through `accept_visual_reply`, which re-checks the
         // picture: never by this generic path.
-        Verb::VisualShow => false,
+        Verb::VisualShow | Verb::PerriReviewRead => false,
     }
 }
 
@@ -842,6 +856,10 @@ pub enum ReplyDrop {
     /// binding or content failed a check. The code names the check, never the
     /// content.
     Visual(&'static str),
+    /// A Perri review text the primary does not deliver: its binding failed,
+    /// or the requester no longer holds Act, is not accepted by the host, or
+    /// the host is not personal. The code names the check, never the content.
+    PerriText(&'static str),
 }
 
 // ── flood control ─────────────────────────────────────────────────────────────
@@ -974,6 +992,8 @@ struct Outstanding {
     replay_end: Option<oneshot::Sender<()>>,
     /// A Show: the picture and the tap this entry is bound to.
     visual: Option<VisualBinding>,
+    /// A Perri review read: the decision this entry is bound to.
+    perri_decision: Option<String>,
 }
 
 /// What a routed Show may be answered with: nothing else is delivered.
@@ -995,6 +1015,8 @@ struct Inner {
     visual_bytes: HashMap<String, VecDeque<(Instant, u64)>>,
     /// The `show_id`s seen lately, oldest first: a repeat is refused.
     recent_shows: VecDeque<(String, Instant)>,
+    /// Perri review reads per device (the status-read rate).
+    perri_reads: HashMap<String, Bucket>,
 }
 
 /// What the router did with a read that names a host.
@@ -1452,6 +1474,7 @@ impl Router {
                         device_id: device_id.map(String::from),
                         replay_end,
                         visual: None,
+                        perri_decision: None,
                     },
                 );
                 id
@@ -3815,6 +3838,7 @@ mod tests {
             by: None,
             choice: None,
             revision: None,
+            run_id: None,
         }
     }
 

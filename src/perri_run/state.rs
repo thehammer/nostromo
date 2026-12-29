@@ -98,6 +98,14 @@ impl StartedBy {
             name: host.to_owned(),
         }
     }
+
+    /// A paired device, by the name this Mac knows it by.
+    pub fn device(name: &str) -> Self {
+        Self {
+            kind: StarterKind::Device,
+            name: name.to_owned(),
+        }
+    }
 }
 
 /// THE RUN WIRE (jobs 3 and 4 quote it).

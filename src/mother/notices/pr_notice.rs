@@ -32,6 +32,12 @@
 //!
 //! An element with both a summary and updates carries `reason` and `update`.
 //!
+//! A PR that is ready to merge (`authored_prs::readiness`) is one more entry of
+//! its item: `update="ready to merge: …"`, ahead of the other updates, only the
+//! newest, and not at all once a push follows it. Beside anything that asks the
+//! focus to act it is never drawn: the engine takes it back first
+//! (`state::ready`), and this module leaves it out if it is still there.
+//!
 //! Two rules keep the text honest. A `reason` is drawn only where the item is,
 //! or replaces, the unwritten summary (its states include
 //! [`PR_ATTENTION_KIND`]), so an update after the summary's message was
@@ -40,6 +46,7 @@
 
 use jonesy_core::{Entry, EventItem, Facts, Status};
 
+use super::detect::PULL_READY;
 use super::element::{escape, MAX_ELEMENTS, REASON_MAX_CHARS};
 use super::pr_claims::{E_CHECK, E_CI_STATE, E_HEAD8, E_NEW_HEAD, E_REVIEWER, E_REVIEW_STATE};
 use crate::data::authored_prs::notice::{defang, quoted};
@@ -109,6 +116,46 @@ pub fn carry_reason(newer: &mut EventItem, older: &EventItem) {
     }
 }
 
+/// The entry fact holding a ready notice's text.
+const E_READY: &str = "ready";
+
+/// The PR lane's entry saying the PR is ready to merge, for `reason`.
+pub(super) fn ready_entry(reason: &str, now: i64) -> Entry {
+    let mut facts = Facts::new();
+    facts.insert(E_READY.to_owned(), reason.into());
+    Entry {
+        kind: PULL_READY.to_owned(),
+        time_ms: now,
+        facts,
+        content: None,
+    }
+}
+
+/// Does this relay entry give the owner something to do: a review other than an
+/// approval, or a failed check? Pushes, approvals and passed checks only ride
+/// along.
+pub(super) fn asks_for_action(entry: &Entry) -> bool {
+    match entry.kind.as_str() {
+        jonesy_github::REVIEW_SUBMITTED => fact_of(entry, E_REVIEW_STATE) != Some("approved"),
+        jonesy_github::CI_COMPLETED => fact_of(entry, E_CI_STATE) == Some("failure"),
+        _ => false,
+    }
+}
+
+/// `ready to merge: …` from the newest ready entry, unless a push follows it
+/// (the head it was about is gone).
+fn ready_line(entries: &[Entry]) -> Option<String> {
+    let at = entries.iter().rposition(|e| e.kind == PULL_READY)?;
+    if entries[at + 1..]
+        .iter()
+        .any(|e| e.kind == jonesy_github::PULL_SYNCHRONIZED)
+    {
+        return None;
+    }
+    let reason = one_line(fact_of(&entries[at], E_READY)?, REASON_MAX_CHARS);
+    Some(format!("ready to merge: {reason}"))
+}
+
 enum Part {
     /// A review's text, and how many reviews said it.
     Text(String, usize),
@@ -127,8 +174,9 @@ fn fact_of<'a>(entry: &'a Entry, key: &str) -> Option<&'a str> {
 }
 
 /// One line saying what `entries` report, in their order; `None` when they
-/// say nothing drawable. Facts only.
-fn update_line(entries: &[Entry]) -> Option<String> {
+/// say nothing drawable. Facts only. With `attention` the PR's element asks for
+/// something, and does not also say it is ready to merge.
+fn update_line(entries: &[Entry], attention: bool) -> Option<String> {
     // Heads of check results flagged as being for a new commit: a later
     // result for the same head, not flagged itself, names it too.
     let new_heads: Vec<&str> = entries
@@ -224,7 +272,7 @@ fn update_line(entries: &[Entry]) -> Option<String> {
         Some(h) => format!(" (new commit {h})"),
         None => String::new(),
     };
-    let lines: Vec<String> = parts
+    let mut lines: Vec<String> = parts
         .into_iter()
         .map(|part| match part {
             Part::Text(t, 1) => t,
@@ -243,6 +291,10 @@ fn update_line(entries: &[Entry]) -> Option<String> {
             Part::Commits(n, None) => format!("{n} new commits"),
         })
         .collect();
+    // The ready text goes first.
+    if let Some(ready) = ready_line(entries).filter(|_| !attention) {
+        lines.insert(0, ready);
+    }
     (!lines.is_empty()).then(|| one_line(&lines.join("; "), UPDATE_MAX_CHARS))
 }
 
@@ -270,7 +322,8 @@ fn render_element(item: &EventItem) -> Option<String> {
         .any(|s| s == PR_ATTENTION_KIND)
         .then(|| text(REASON, REASON_MAX_CHARS))
         .flatten();
-    let update = update_line(&item.entries);
+    let attention = reason.is_some() || item.entries.iter().any(asks_for_action);
+    let update = update_line(&item.entries, attention);
     if reason.is_none() && update.is_none() {
         return None;
     }

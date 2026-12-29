@@ -35,6 +35,7 @@ public enum MotherNoticeText {
         case "pr_opened":      return "PR opened"
         case "pr_merged":      return "PR merged"
         case "pr_closed":      return "PR closed"
+        case "pr_ready":       return "PR ready to merge"
         case "retry_started":  return "retry started"
         default:
             return MotherOriginDisplay.clean(raw.replacingOccurrences(of: "_", with: " "), cap: 20)

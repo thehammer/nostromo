@@ -932,6 +932,21 @@ impl UplinkSession {
                     }
                     return Inbound::Done;
                 }
+                // A Perri review text: delivered to the one connection that asked,
+                // re-checked against the device's standing now, never retained.
+                if matches!(msg, ServerMsg::PerriReviewText { .. }) {
+                    let host = self.record.name.clone();
+                    if let Err(why) =
+                        router.accept_perri_review_reply(&self.record, &id, msg, now, &|device| {
+                            ActHub::act_key(hub, device).is_some()
+                                && ActHub::host_accepts(hub, &host, device)
+                        })
+                    {
+                        router.drops.reply.fetch_add(1, Ordering::Relaxed);
+                        router.note_drop(&name, "perri_review_reply", &format!("{why:?}"));
+                    }
+                    return Inbound::Done;
+                }
                 if let Err(why) = router.accept_routed_reply_for(
                     &self.record,
                     &id,
@@ -1408,7 +1423,8 @@ async fn run_paired(
     // may have been kept; with no uplink for the host now, drop it too.
     if let Some(sat) = &satellite {
         if !hub.router().is_connected(&sat.name) {
-            purge_host_retained(&shared.retained, &sat.name);
+            let keep = super::server::keeps_perri_device(hub.registry(), &sat.name);
+            purge_host_retained(&shared.retained, &sat.name, keep);
         }
     }
     Ok(())

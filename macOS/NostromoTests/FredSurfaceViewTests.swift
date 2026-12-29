@@ -98,6 +98,28 @@ final class FredSurfaceViewTests: XCTestCase {
 
     private let fakeScheduler = FakeScheduler()
 
+    /// Stands in for the local key-down monitor: keeps each handler and whether its token was cancelled.
+    private final class FakeKeyMonitor {
+        final class Install {
+            let handler: (NSEvent) -> NSEvent?
+            var cancelled = false
+            init(_ handler: @escaping (NSEvent) -> NSEvent?) { self.handler = handler }
+        }
+
+        private(set) var installs: [Install] = []
+        var active: [Install] { installs.filter { !$0.cancelled } }
+
+        var monitor: FredKeyMonitor {
+            FredKeyMonitor(install: { [unowned self] handler in
+                let install = Install(handler)
+                self.installs.append(install)
+                return AnyCancellable { install.cancelled = true }
+            })
+        }
+    }
+
+    private let fakeKeys = FakeKeyMonitor()
+
     override func setUp() {
         super.setUp()
         pasteboard = NSPasteboard(name: NSPasteboard.Name("fred-test-\(UUID().uuidString)"))
@@ -128,6 +150,7 @@ final class FredSurfaceViewTests: XCTestCase {
             pasteboard: pasteboard,
             timeZone: timeZone,
             scheduler: fakeScheduler.scheduler,
+            keyMonitor: fakeKeys.monitor,
             detail: detail,
             onRetry: onRetry,
             archive: archive,
@@ -5114,6 +5137,793 @@ extension FredSurfaceViewTests {
                                            FredArchiveWording.network])
         XCTAssertEqual(secondSpoken.texts, [FredArchiveWording.archivedAnnouncement(subject: "two")])
         withExtendedLifetime(firstWindow) {}
+    }
+}
+
+// MARK: - Inbox trailing swipe
+//
+// A trailing swipe on an Inbox row reveals "Archive". Tests ask the table's delegate for the row actions as AppKit
+// would, run the action's handler, and say an action is revealed with `rowActionsVisibleOverride`.
+
+@MainActor
+extension FredSurfaceViewTests {
+
+    private func inbox() throws -> FredTable { try requireView(inboxTable) }
+
+    private func swipeActions(_ row: Int, edge: NSTableView.RowActionEdge = .trailing,
+                              file: StaticString = #filePath, line: UInt = #line) throws -> [NSTableViewRowAction] {
+        let table = try inbox()
+        let delegate = try XCTUnwrap(table.delegate, file: file, line: line)
+        return delegate.tableView?(table, rowActionsForRow: row, edge: edge) ?? []
+    }
+
+    private func swipeArchive(_ row: Int, file: StaticString = #filePath, line: UInt = #line) throws -> NSTableViewRowAction {
+        let actions = try swipeActions(row, file: file, line: line)
+        XCTAssertEqual(actions.map(\.title), ["Archive"], file: file, line: line)
+        return try XCTUnwrap(actions.first, file: file, line: line)
+    }
+
+    /// Run the action's handler as AppKit would when it is clicked (there is no public getter).
+    private func choose(_ action: NSTableViewRowAction, row: Int) throws {
+        typealias Handler = @convention(block) (NSTableViewRowAction, Int) -> Void
+        let block = try XCTUnwrap(action.value(forKey: "handler")) as AnyObject
+        unsafeBitCast(block, to: Handler.self)(action, row)
+    }
+
+    private func reveal() throws { try inbox().rowActionsVisibleOverride = true }
+
+    private func newerList() throws -> MailboxSnapshot {
+        try mailbox(items: [Mail(from: "Carol", subject: "newest", ago: 10, id: "m-new"),
+                            Mail(from: "Alice", subject: "first", ago: 60, id: "m-0"),
+                            Mail(from: "Bob", subject: "second", ago: 120, id: "m-1")])
+    }
+
+    private func twoEvents() throws -> CalendarSnapshot {
+        try calendar(events: [engSync, ev("Design review", "14:00", "15:00")])
+    }
+
+    private var holdChecks: [FakeScheduler.Job] { fakeScheduler.activeAfter.filter { $0.interval == 0.25 } }
+
+    private func srgb(_ color: NSColor, file: StaticString = #filePath,
+                      line: UInt = #line) throws -> (r: Double, g: Double, b: Double) {
+        let c = try XCTUnwrap(color.usingColorSpace(.sRGB), file: file, line: line)
+        return (Double(c.redComponent), Double(c.greenComponent), Double(c.blueComponent))
+    }
+
+    private func contrastWithWhite(_ c: (r: Double, g: Double, b: Double)) -> Double {
+        func linear(_ v: Double) -> Double { v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4) }
+        return 1.05 / (0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b) + 0.05)
+    }
+
+    // MARK: What is offered
+
+    func testATrailingSwipeOffersArchiveAndALeadingSwipeOffersNothing() throws {
+        for state in [FredArchiveStoreAvailability.ready, .needsConsent] {
+            _ = try archiveRig(ArchiveLog(), availability: state)
+            _ = try swipeArchive(1)
+            XCTAssertEqual(try swipeActions(1, edge: .leading).count, 0, "\(state)")
+        }
+    }
+
+    func testNoSwipeActionWhileDisconnectedForGmailOrWithoutAStore() throws {
+        _ = try archiveRig(ArchiveLog(), isConnected: false)
+        XCTAssertEqual(try swipeActions(0).count, 0, "app disconnected")
+        _ = try archiveRig(ArchiveLog(), availability: .disconnected)
+        XCTAssertEqual(try swipeActions(0).count, 0, "store disconnected")
+        _ = try archiveRig(ArchiveLog(), link: .custom("https://mail.google.com/mail/u/0/#inbox/1"))
+        XCTAssertEqual(try swipeActions(0).count, 0, "Gmail")
+        makeView(mailbox: try numberedInbox(1))
+        XCTAssertEqual(try swipeActions(0).count, 0, "no store")
+    }
+
+    func testTheArchiveFillIsAFixedDarkGreenReadableUnderWhiteAndUnlikeTheSelection() throws {
+        _ = try archiveRig(ArchiveLog())
+        let fill: NSColor = try swipeArchive(0).backgroundColor
+        var selection: [(r: Double, g: Double, b: Double)] = []
+        var fills: [(r: Double, g: Double, b: Double)] = []
+        for name in [NSAppearance.Name.aqua, .darkAqua] {
+            try XCTUnwrap(NSAppearance(named: name)).performAsCurrentDrawingAppearance {
+                if let f = try? srgb(fill), let s = try? srgb(.selectedContentBackgroundColor) {
+                    fills.append(f); selection.append(s)
+                }
+            }
+        }
+        XCTAssertEqual(fills.count, 2)
+        for (f, s) in zip(fills, selection) {
+            XCTAssertGreaterThanOrEqual(contrastWithWhite(f), 4.5)
+            XCTAssertTrue(f.g > f.r && f.g > f.b, "green: \(f)")
+            let distance = (pow(f.r - s.r, 2) + pow(f.g - s.g, 2) + pow(f.b - s.b, 2)).squareRoot()
+            XCTAssertGreaterThan(distance, 0.25, "distinct from the selection fill")
+        }
+        XCTAssertTrue(fills.first.map { a in fills.allSatisfy { $0 == a } } ?? false, "same in light and dark")
+    }
+
+    func testTheFillWithoutPermissionIsANeutralGreyReadableUnderWhite() throws {
+        _ = try archiveRig(ArchiveLog(), availability: .needsConsent)
+        let c = try srgb(try swipeArchive(0).backgroundColor)
+        XCTAssertGreaterThanOrEqual(contrastWithWhite(c), 4.5)
+        XCTAssertLessThan(max(c.r, c.g, c.b) - min(c.r, c.g, c.b), 0.05, "neutral: \(c)")
+    }
+
+    // MARK: Choosing it
+
+    func testChoosingTheSwipeActionArchivesThatMessageClosesTheRowAndKeepsItListed() throws {
+        let log = ArchiveLog()
+        _ = try archiveRig(log)
+        let action = try swipeArchive(1)
+        try reveal()
+        XCTAssertEqual(log.ids, [], "revealing archives nothing")
+
+        try choose(action, row: 1)
+
+        XCTAssertEqual(log.ids, ["m-1"])
+        XCTAssertEqual(log.origins, [.swipe])
+        XCTAssertFalse(try inbox().showsRowActions)
+        settle()
+        XCTAssertEqual(try rowCount(inboxTable), 2, "the row is not removed locally")
+    }
+
+    func testTheSwipeActionArchivesItsOwnMessageEvenIfTheListChangesFirst() throws {
+        let log = ArchiveLog()
+        _ = try archiveRig(log)
+        let action = try swipeArchive(1)
+
+        sut.model = FredSurfaceModel(mailbox: try newerList(), calendar: sut.model.calendar)
+        settle()
+        try choose(action, row: 1)
+
+        XCTAssertEqual(log.ids, ["m-1"])
+    }
+
+    func testTheSwipeIsJudgedAsASwipeOfTheAppsCurrentEventOnTheInboxTable() throws {
+        let log = ArchiveLog()
+        let w = try archiveRig(log)
+        var judged: [(event: NSEvent?, control: NSView, origin: FredArchiveOrigin)] = []
+        sut.archivePermit = { event, control, origin in
+            judged.append((event, control, origin))
+            return .refused(reason: .appControl)
+        }
+        let action = try swipeArchive(0)
+        let app = NSApplication.shared
+        app.postEvent(GestureFixtures.mouse(.leftMouseUp, in: w), atStart: true)
+        XCTAssertNotNil(app.nextEvent(matching: .leftMouseUp, until: Date().addingTimeInterval(1),
+                                      inMode: .default, dequeue: true))
+        let current = try XCTUnwrap(app.currentEvent)
+
+        try choose(action, row: 0)
+
+        XCTAssertEqual(judged.count, 1)
+        XCTAssertTrue(judged.first?.event === current)
+        let table = try inbox()
+        XCTAssertTrue(judged.first?.control === table)
+        XCTAssertEqual(judged.first?.origin, .swipe)
+        XCTAssertEqual(log.ids, [], "a refused gesture archives nothing")
+    }
+
+    func testChoosingTheSwipeActionWithoutPermissionAsksForItAndSendsNothing() throws {
+        let log = ArchiveLog()
+        _ = try archiveRig(log, availability: .needsConsent)
+        let action = try swipeArchive(0)
+        try reveal()
+
+        try choose(action, row: 0)
+
+        XCTAssertEqual(log.consents, 1)
+        XCTAssertEqual(log.ids, [])
+        XCTAssertFalse(try inbox().showsRowActions)
+    }
+
+    // MARK: Holding the Inbox while an action is revealed
+
+    func testTheInboxHoldsStillWhileAnActionIsRevealedAndOtherPanesStillRender() throws {
+        _ = try archiveRig(ArchiveLog())
+        let times = try column(inboxTable, "fred.row.time")
+        let label = try rowLabel(inboxTable, 0)
+        let header = try text("fred.inbox.header")
+        try reveal()
+
+        now = now.addingTimeInterval(3600)
+        fakeScheduler.tickAll()
+        sut.model = FredSurfaceModel(mailbox: try newerList(), calendar: try twoEvents())
+        settle()
+
+        let table = try inbox()
+        XCTAssertEqual(table.numberOfRows, 2)
+        XCTAssertEqual(table.dataSource?.numberOfRows?(in: table), 2, "data and rows never disagree")
+        XCTAssertEqual(try column(inboxTable, "fred.row.time"), times)
+        XCTAssertEqual(try rowLabel(inboxTable, 0), label)
+        XCTAssertEqual(try text("fred.inbox.header"), header)
+        XCTAssertEqual(try rowCount(todayTable), 2, "Today still renders")
+    }
+
+    func testAHeldInboxIsRecheckedOneTimerAtATimeAndCatchesUpOnceTheActionCloses() throws {
+        _ = try archiveRig(ArchiveLog())
+        try reveal()
+        sut.model = FredSurfaceModel(mailbox: try newerList(), calendar: sut.model.calendar)
+        sut.refreshClock()
+        fakeScheduler.tickAll()
+        XCTAssertEqual(holdChecks.count, 1)
+
+        holdChecks.forEach(fakeScheduler.fire)
+        XCTAssertEqual(holdChecks.count, 1, "still revealed, so checked again")
+        XCTAssertEqual(try rowCount(inboxTable), 2)
+
+        try inbox().closeRowActions()
+        holdChecks.forEach(fakeScheduler.fire)
+        settle()
+
+        XCTAssertEqual(try rowCount(inboxTable), 3)
+        XCTAssertEqual(holdChecks.count, 0)
+    }
+
+    func testDisconnectingWhileHeldClosesTheActionAndRendersAtOnce() throws {
+        _ = try archiveRig(ArchiveLog())
+        try reveal()
+
+        sut.model = FredSurfaceModel(mailbox: try newerList(), calendar: sut.model.calendar, isConnected: false)
+        settle()
+
+        XCTAssertFalse(try inbox().showsRowActions)
+        XCTAssertEqual(try rowCount(inboxTable), 3)
+    }
+
+    func testARowArchivedWhileAnActionIsRevealedLeavesAndSelectionMovesOnOnlyOnceItCloses() throws {
+        let log = RequestLog(); let store = archiveStore(log)
+        let fake = DetailFake()
+        _ = try detailSurface(4, fake, store)
+        sut.selectInboxRow(1)
+        let old = try XCTUnwrap(sut.detailView)
+        try reveal()
+
+        _ = commit("m-1", store, log)
+        settle()
+        publish(try inbox(4, without: [1]))
+
+        XCTAssertEqual(try subjects(), ["subject 0", "subject 1", "subject 2", "subject 3"])
+        XCTAssertEqual(sut.selectedInboxRow, 1)
+        XCTAssertTrue(sut.detailView === old)
+        XCTAssertEqual(fake.requested, ["mail:m-1"])
+
+        try inbox().closeRowActions()
+        holdChecks.forEach(fakeScheduler.fire)
+        settle()
+
+        XCTAssertEqual(try subjects(), ["subject 0", "subject 2", "subject 3"])
+        XCTAssertEqual(sut.selectedInboxRow, 1)
+        XCTAssertFalse(sut.detailView === old)
+        XCTAssertEqual(fake.requested, ["mail:m-1", "mail:m-2"])
+    }
+
+    // MARK: Esc
+
+    private func keyDown(_ keyCode: UInt16, in w: NSWindow) -> NSEvent {
+        NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                         windowNumber: w.windowNumber, context: nil, characters: "\u{1b}",
+                         charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: keyCode)!
+    }
+
+    func testEscClosesARevealedActionIsConsumedAndArchivesNothing() throws {
+        let log = ArchiveLog()
+        let w = try archiveRig(log)
+        try reveal()
+        let monitor = try XCTUnwrap(fakeKeys.active.last)
+
+        XCTAssertNil(monitor.handler(keyDown(53, in: w)))
+
+        XCTAssertFalse(try inbox().showsRowActions)
+        XCTAssertEqual(log.ids, [])
+        XCTAssertEqual(log.consents, 0)
+    }
+
+    func testOtherKeysOtherWindowsAndEscWithNothingRevealedPassThrough() throws {
+        let w = try archiveRig(ArchiveLog())
+        let other = ArchiveKeyWindow(contentRect: NSRect(x: 0, y: 0, width: 100, height: 100),
+                                     styleMask: .borderless, backing: .buffered, defer: false)
+        other.isReleasedWhenClosed = false
+        other.setFrameOrigin(NSPoint(x: -30000, y: -30000))
+        other.orderFrontRegardless()
+        addTeardownBlock { @MainActor in other.close() }
+        let monitor = try XCTUnwrap(fakeKeys.active.last)
+
+        let idle = keyDown(53, in: w)
+        XCTAssertTrue(monitor.handler(idle) === idle, "nothing revealed")
+
+        try reveal()
+        for (name, event) in [("Return", keyDown(36, in: w)), ("another window", keyDown(53, in: other))] {
+            XCTAssertTrue(monitor.handler(event) === event, name)
+            XCTAssertTrue(try inbox().showsRowActions, name)
+        }
+    }
+
+    func testTheKeyMonitorLivesOnlyWhileTheSurfaceIsInAWindow() throws {
+        makeView(mailbox: try numberedInbox(1))
+        XCTAssertEqual(fakeKeys.active.count, 1)
+
+        window?.contentView = nil
+        XCTAssertEqual(fakeKeys.active.count, 0)
+
+        window?.contentView = sut
+        XCTAssertEqual(fakeKeys.active.count, 1)
+    }
+}
+
+
+// MARK: - Archive consent sheet
+//
+// Asking for permission to archive is a sheet on Fred's window. The surface is driven through its model and
+// `presentArchiveConsent()`; a person's press is stood in for with a real event behind `PersonPressButton`.
+
+@MainActor
+extension FredSurfaceViewTests {
+
+    private final class ConsentLog { var grants = 0; var turnOffs = 0 }
+
+    /// A surface in a window parked offscreen but ordered in, so a sheet can hang on it.
+    @discardableResult
+    private func consentSurface(_ capability: FredArchiveCapability = .off, isConnected: Bool = true,
+                                mailbox: MailboxSnapshot? = nil, prompt: DeviceFlowPrompt? = nil,
+                                log: ConsentLog? = nil) -> FredSurfaceView {
+        let clock = self.clock
+        let actions = log.map { log in
+            FredArchiveConsentActions(grant: { log.grants += 1 }, turnOff: { log.turnOffs += 1 })
+        }
+        let view = FredSurfaceView(
+            model: FredSurfaceModel(mailbox: mailbox, isConnected: isConnected,
+                                    archiveCapability: capability, archivePrompt: prompt),
+            clock: { clock.now },
+            pasteboard: pasteboard,
+            timeZone: TimeZone(identifier: "America/Chicago")!,
+            scheduler: fakeScheduler.scheduler,
+            archiveConsent: actions,
+            archiveGate: PersonGate(voiceOverEnabled: { false }, allowsSynthetic: { false }))
+        _ = NSApplication.shared
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 420),
+                         styleMask: [.titled], backing: .buffered, defer: false)
+        w.isReleasedWhenClosed = false
+        w.animationBehavior = .none
+        w.contentView = view
+        w.setFrameOrigin(NSPoint(x: -30000, y: -30000))
+        w.orderFrontRegardless()
+        view.layoutSubtreeIfNeeded()
+        window = w
+        sut = view
+        addTeardownBlock {
+            MainActor.assumeIsolated {
+                if let sheet = w.attachedSheet { w.endSheet(sheet) }
+                w.orderOut(nil)
+            }
+        }
+        consentPump()
+        return view
+    }
+
+    private func consentPump() {
+        RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+    }
+
+    private func openConsent(file: StaticString = #filePath, line: UInt = #line) throws -> FredArchiveConsentController {
+        sut.presentArchiveConsent()
+        consentPump()
+        return try XCTUnwrap(sut.archiveConsentController, "the sheet should be open", file: file, line: line)
+    }
+
+    private func consentUpdate(_ capability: FredArchiveCapability, prompt: DeviceFlowPrompt? = nil) {
+        var model = sut.model
+        model.archiveCapability = capability
+        model.archivePrompt = prompt
+        sut.model = model
+        consentPump()
+    }
+
+    private func devicePrompt() throws -> DeviceFlowPrompt {
+        try decode(DeviceFlowPrompt.self, promptJSON(Prompt(expires: Self.at("09:33"), kind: "device_code")))
+    }
+
+    private func personPresses(_ button: PersonPressButton, in c: FredArchiveConsentController) {
+        let event = GestureFixtures.mouse(.leftMouseUp, in: c.window)
+        button.whileHandling(event) { button.performClick(nil) }
+        consentPump()
+    }
+
+    private func press(_ button: NSButton) {
+        button.performClick(nil)
+        consentPump()
+    }
+
+    private func sheetView<V: NSView>(_ suffix: String, in c: FredArchiveConsentController,
+                                      file: StaticString = #filePath, line: UInt = #line) throws -> V {
+        let content = try XCTUnwrap(c.window.contentView, file: file, line: line)
+        return try requireView("fred.archive.sheet.\(suffix)", in: content, file: file, line: line)
+    }
+
+    private func sheetShows(_ suffix: String, in c: FredArchiveConsentController) -> Bool {
+        guard let content = c.window.contentView,
+              let v = find("fred.archive.sheet.\(suffix)", in: content) else { return false }
+        return visible(v)
+    }
+
+    private func assertButtons(_ expected: Set<String>, in c: FredArchiveConsentController,
+                               file: StaticString = #filePath, line: UInt = #line) {
+        let all: [(String, NSButton)] = [("grant", c.grantButton), ("not-now", c.notNowButton),
+                                         ("cancel", c.cancelButton), ("close", c.closeButton)]
+        XCTAssertEqual(Set(all.filter { visible($0.1) }.map(\.0)), expected, "buttons showing", file: file, line: line)
+    }
+
+    private func assertMessage(_ words: String, in c: FredArchiveConsentController,
+                               file: StaticString = #filePath, line: UInt = #line) throws {
+        let message: NSTextField = try sheetView("message", in: c, file: file, line: line)
+        XCTAssertTrue(visible(message), "the message should be showing", file: file, line: line)
+        XCTAssertEqual(message.stringValue, words, file: file, line: line)
+    }
+
+    private func assertSheetGone(_ sheet: NSWindow, file: StaticString = #filePath, line: UInt = #line) {
+        consentPump()
+        XCTAssertNil(sut.archiveConsentController, file: file, line: line)
+        XCTAssertNil(sheet.sheetParent, "the sheet is off its window", file: file, line: line)
+    }
+
+    // MARK: Availability and presenting
+
+    func testArchiveAvailabilityFollowsTheCapabilityAndTheConnection() {
+        consentSurface(.unsupported)
+        let expected: [(FredArchiveCapability, NostromoKit.FredArchiveAvailability)] = [
+            (.unsupported, .unsupported), (.off, .needsPermission), (.signingIn, .needsPermission),
+            (.on, .available), (.failed, .needsPermission), (.adminApprovalRequired, .needsPermission),
+        ]
+        for (capability, availability) in expected {
+            consentUpdate(capability)
+            XCTAssertEqual(sut.fredArchiveAvailability, availability, "\(capability)")
+        }
+        sut.model.isConnected = false
+        XCTAssertEqual(sut.fredArchiveAvailability, .disconnected)
+    }
+
+    func testPresentingWhenPermissionIsNeededOpensASheetThatSaysWhatChanges() throws {
+        consentSurface(log: ConsentLog())
+        let c = try openConsent()
+
+        XCTAssertTrue(c.window.sheetParent === window)
+        let text: NSTextField = try sheetView("text", in: c)
+        XCTAssertEqual(text.stringValue, FredArchiveWording.whatChanges)
+        XCTAssertTrue(visible(text))
+        let help: NSTextField = try sheetView("revoke-help", in: c)
+        XCTAssertEqual(help.stringValue, FredArchiveWording.revokeHelp)
+        XCTAssertTrue(visible(help))
+        assertButtons(["grant", "not-now"], in: c)
+        XCTAssertTrue(c.grantButton.isEnabled)
+        XCTAssertEqual(c.grantButton.attributedTitle.string, FredArchiveWording.grantPermission)
+        XCTAssertEqual(c.notNowButton.attributedTitle.string, FredArchiveWording.notNow)
+        XCTAssertTrue(try sheetView("grant", in: c) as NSButton === c.grantButton)
+        XCTAssertTrue(try sheetView("not-now", in: c) as NSButton === c.notNowButton)
+        XCTAssertTrue(try sheetView("cancel", in: c) as NSButton === c.cancelButton)
+        XCTAssertTrue(try sheetView("close", in: c) as NSButton === c.closeButton)
+        XCTAssertFalse(sheetShows("message", in: c))
+        XCTAssertFalse(sheetShows("disconnected", in: c))
+        XCTAssertFalse(sheetShows("spinner", in: c))
+        XCTAssertFalse(sheetShows("signin", in: c))
+    }
+
+    func testPresentingDoesNothingUnlessPermissionIsNeeded() {
+        let cases: [(FredArchiveCapability, Bool)] = [(.on, true), (.unsupported, true), (.off, false)]
+        for (capability, isConnected) in cases {
+            consentSurface(capability, isConnected: isConnected, log: ConsentLog())
+            sut.presentArchiveConsent()
+            consentPump()
+            XCTAssertNil(sut.archiveConsentController, "\(capability), connected: \(isConnected)")
+            XCTAssertNil(window?.attachedSheet, "\(capability), connected: \(isConnected)")
+        }
+    }
+
+    func testPresentingDoesNothingWithoutActions() {
+        consentSurface(log: nil)
+        sut.presentArchiveConsent()
+        consentPump()
+        XCTAssertNil(sut.archiveConsentController)
+        XCTAssertNil(window?.attachedSheet)
+    }
+
+    func testPresentingDoesNothingWithoutAWindow() {
+        consentSurface(log: ConsentLog())
+        window?.contentView = NSView()
+        sut.presentArchiveConsent()
+        XCTAssertNil(sut.archiveConsentController)
+    }
+
+    func testPresentingAgainKeepsTheOpenSheet() throws {
+        consentSurface(log: ConsentLog())
+        let first = try openConsent()
+        let second = try openConsent()
+        XCTAssertTrue(first === second)
+    }
+
+    // MARK: Granting
+
+    func testAPersonsGrantAsksOnceAndWaitsForTheSignInCodeWhichCanBeCopied() throws {
+        let log = ConsentLog()
+        consentSurface(log: log)
+        let c = try openConsent()
+
+        personPresses(c.grantButton, in: c)
+        personPresses(c.grantButton, in: c)
+
+        XCTAssertEqual(log.grants, 1)
+        XCTAssertEqual(log.turnOffs, 0)
+        assertButtons(["cancel"], in: c)
+        XCTAssertTrue(sheetShows("spinner", in: c))
+        XCTAssertFalse(sheetShows("signin", in: c))
+
+        consentUpdate(.signingIn, prompt: try devicePrompt())
+
+        XCTAssertTrue(sheetShows("signin", in: c))
+        XCTAssertFalse(sheetShows("spinner", in: c))
+        for part in ["code", "copy", "url", "intro", "expiry"] {
+            XCTAssertTrue(sheetShows("signin.\(part)", in: c), part)
+        }
+        let code: NSTextField = try sheetView("signin.code", in: c)
+        XCTAssertEqual(code.stringValue, "ABCD-EFGH")
+        press(try sheetView("signin.copy", in: c))
+        XCTAssertEqual(pasteboard.string(forType: .string), "ABCD-EFGH")
+    }
+
+    func testOnlyAPersonCanGrant() throws {
+        let log = ConsentLog()
+        consentSurface(log: log)
+        let c = try openConsent()
+
+        press(c.grantButton)
+        let marked = try GestureFixtures.marked(GestureFixtures.mouse(.leftMouseUp, in: c.window))
+        c.grantButton.whileHandling(marked) { c.grantButton.performClick(nil) }
+
+        XCTAssertEqual(log.grants, 0)
+        assertButtons(["grant", "not-now"], in: c)
+        XCTAssertFalse(sheetShows("spinner", in: c))
+    }
+
+    func testPresentingDuringASignInShowsTheCodeWithoutAskingAgain() throws {
+        let log = ConsentLog()
+        consentSurface(.signingIn, prompt: try devicePrompt(), log: log)
+        let c = try openConsent()
+
+        assertButtons(["cancel"], in: c)
+        XCTAssertTrue(sheetShows("signin.code", in: c))
+        XCTAssertEqual(log.grants, 0)
+    }
+
+    // MARK: How the wait ends
+
+    /// Opens the sheet, grants as a person, and lets the daemon report the sign-in.
+    private func grantAndSignIn(_ log: ConsentLog) throws -> FredArchiveConsentController {
+        consentSurface(log: log)
+        let c = try openConsent()
+        personPresses(c.grantButton, in: c)
+        consentUpdate(.signingIn, prompt: try devicePrompt())
+        return c
+    }
+
+    func testAFailedOrDeclinedSignInSaysArchiveStaysOff() throws {
+        for outcome in [FredArchiveCapability.failed, .off] {
+            let c = try grantAndSignIn(ConsentLog())
+            consentUpdate(outcome)
+
+            try assertMessage(FredArchiveWording.staysOff, in: c)
+            assertButtons(["close"], in: c)
+            XCTAssertFalse(sheetShows("signin", in: c), "\(outcome)")
+            XCTAssertFalse(sheetShows("spinner", in: c), "\(outcome)")
+        }
+    }
+
+    func testASignInThatNeedsAnAdminSaysSo() throws {
+        let c = try grantAndSignIn(ConsentLog())
+        consentUpdate(.adminApprovalRequired)
+
+        try assertMessage(FredArchiveWording.needsAdmin, in: c)
+        assertButtons(["close"], in: c)
+        XCTAssertFalse(sheetShows("signin", in: c))
+    }
+
+    func testTheSheetClosesByItselfOncePermissionIsGrantedAndArchivesNothing() throws {
+        let log = ConsentLog()
+        let c = try grantAndSignIn(log)
+        let sheet = c.window
+
+        consentUpdate(.on)
+
+        assertSheetGone(sheet)
+        XCTAssertEqual(log.grants, 1)
+        XCTAssertEqual(log.turnOffs, 0)
+    }
+
+    // MARK: Declining
+
+    func testNotNowSaysArchiveStaysOffAndAsksForNothing() throws {
+        let log = ConsentLog()
+        consentSurface(log: log)
+        let c = try openConsent()
+
+        press(c.notNowButton)
+
+        try assertMessage(FredArchiveWording.staysOff, in: c)
+        assertButtons(["close"], in: c)
+        XCTAssertEqual(log.grants, 0)
+        XCTAssertEqual(log.turnOffs, 0)
+    }
+
+    func testCancelWhileWaitingTurnsArchiveOffAndSaysSo() throws {
+        let log = ConsentLog()
+        let c = try grantAndSignIn(log)
+
+        press(c.cancelButton)
+
+        XCTAssertEqual(log.turnOffs, 1)
+        try assertMessage(FredArchiveWording.staysOff, in: c)
+        assertButtons(["close"], in: c)
+        XCTAssertFalse(sheetShows("signin", in: c))
+    }
+
+    func testCloseEndsTheSheetAndItCanBeOpenedAgain() throws {
+        consentSurface(log: ConsentLog())
+        let first = try openConsent()
+        press(first.notNowButton)
+        let sheet = first.window
+
+        press(first.closeButton)
+        assertSheetGone(sheet)
+
+        let second = try openConsent()
+        XCTAssertFalse(first === second)
+        assertButtons(["grant", "not-now"], in: second)
+    }
+
+    func testEscapeBelongsToWhicheverWayOutIsShowing() throws {
+        consentSurface(log: ConsentLog())
+        let c = try openConsent()
+        XCTAssertEqual(c.notNowButton.keyEquivalent, "\u{1b}")
+
+        personPresses(c.grantButton, in: c)
+        XCTAssertEqual(c.cancelButton.keyEquivalent, "\u{1b}")
+
+        press(c.cancelButton)
+        XCTAssertEqual(c.closeButton.keyEquivalent, "\u{1b}")
+    }
+
+    func testLosingTheDaemonDisablesGrantAndSaysWhy() throws {
+        let log = ConsentLog()
+        consentSurface(log: log)
+        let c = try openConsent()
+
+        sut.model.isConnected = false
+        consentPump()
+
+        XCTAssertFalse(c.grantButton.isEnabled)
+        let label: NSTextField = try sheetView("disconnected", in: c)
+        XCTAssertTrue(visible(label))
+        XCTAssertEqual(label.stringValue, NostromoKit.FredArchiveAvailability.disconnected.tooltip)
+        personPresses(c.grantButton, in: c)
+        XCTAssertEqual(log.grants, 0)
+
+        sut.model.isConnected = true
+        consentPump()
+        XCTAssertTrue(c.grantButton.isEnabled)
+        XCTAssertFalse(sheetShows("disconnected", in: c))
+    }
+
+    func testTakingTheSurfaceOffItsWindowEndsTheSheet() throws {
+        consentSurface(log: ConsentLog())
+        let sheet = try openConsent().window
+
+        window?.contentView = NSView()
+
+        assertSheetGone(sheet)
+    }
+
+    func testDecliningLeavesTheInboxAndTodayPanesAsTheyWere() throws {
+        let inbox = try mailbox(items: [Mail(from: "Ann <a@x.com>", subject: "hello")])
+        consentSurface(mailbox: inbox, prompt: try devicePrompt(), log: ConsentLog())
+        let before = allText()
+        XCTAssertFalse(before.contains("ABCD-EFGH"), "the archive sign-in never shows in the panes")
+
+        let declined = try openConsent()
+        press(declined.notNowButton)
+        press(declined.closeButton)
+        XCTAssertEqual(allText(), before)
+
+        let cancelled = try openConsent()
+        personPresses(cancelled.grantButton, in: cancelled)
+        consentUpdate(.signingIn, prompt: try devicePrompt())
+        XCTAssertEqual(allText(), before, "waiting shows only in the sheet")
+        press(cancelled.cancelButton)
+        press(cancelled.closeButton)
+        XCTAssertEqual(allText(), before)
+    }
+
+    // MARK: Legibility
+
+    /// Every label and button title in the sheet reads at 4.5:1 or better against the fill behind it, with
+    /// colours that do not change with the appearance.
+    private func assertLegible(_ c: FredArchiveConsentController, _ state: String,
+                               file: StaticString = #filePath, line: UInt = #line) throws {
+        let content = try XCTUnwrap(c.window.contentView, file: file, line: line)
+        XCTAssertNotNil(content.layer?.backgroundColor, "the sheet has its own fill", file: file, line: line)
+
+        func fill(behind view: NSView) -> NSColor? {
+            var next: NSView? = view
+            while let v = next {
+                if let cg = v.layer?.backgroundColor, cg.alpha > 0.99 { return NSColor(cgColor: cg) }
+                next = v.superview
+            }
+            return nil
+        }
+        func resolved(_ color: NSColor, _ name: NSAppearance.Name) -> NSColor? {
+            var out: NSColor?
+            NSAppearance(named: name)?.performAsCurrentDrawingAppearance { out = color.usingColorSpace(.sRGB) }
+            return out
+        }
+        var checked = 0
+        func check(_ color: NSColor?, on view: NSView, _ what: String) {
+            guard let color, let background = fill(behind: view) else {
+                XCTFail("\(state): no colour or no fill for \(what)", file: file, line: line)
+                return
+            }
+            XCTAssertEqual(resolved(color, .aqua), resolved(color, .darkAqua),
+                           "\(state): \(what) uses a dynamic colour", file: file, line: line)
+            XCTAssertGreaterThanOrEqual(TerminalChromeModel.contrastRatio(color, background), 4.5,
+                                        "\(state): \(what)", file: file, line: line)
+            checked += 1
+        }
+        func walk(_ v: NSView) {
+            if v.isHidden { return }
+            if let label = v as? NSTextField {
+                if !label.stringValue.isEmpty { check(label.textColor, on: label, label.stringValue) }
+                return
+            }
+            if let button = v as? NSButton {
+                let title = button.attributedTitle
+                let buttons: [NSButton] = [c.grantButton, c.notNowButton, c.cancelButton, c.closeButton]
+                let ours = buttons.contains { $0 === button }
+                if ours { XCTAssertFalse(button.isBordered, "\(state): \(button.title)", file: file, line: line) }
+                // A system bezel (the sign-in group's Copy code) draws its own fill; disabled controls are exempt.
+                if button.isEnabled, !button.isBordered, title.length > 0 {
+                    check(title.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor,
+                          on: button, title.string)
+                }
+                return
+            }
+            v.subviews.forEach(walk)
+        }
+        walk(content)
+        XCTAssertGreaterThan(checked, 0, "\(state): nothing was checked", file: file, line: line)
+    }
+
+    private func assertLegibleKeyAndResigned(_ c: FredArchiveConsentController, _ state: String,
+                                             file: StaticString = #filePath, line: UInt = #line) throws {
+        c.window.makeKey()
+        consentPump()
+        try assertLegible(c, "\(state), key", file: file, line: line)
+        c.window.resignKey()
+        consentPump()
+        try assertLegible(c, "\(state), resigned", file: file, line: line)
+    }
+
+    func testEveryStateOfTheSheetIsLegibleWhetherOrNotItsWindowIsKey() throws {
+        consentSurface(log: ConsentLog())
+        var c = try openConsent()
+        try assertLegibleKeyAndResigned(c, "asking")
+        sut.model.isConnected = false
+        consentPump()
+        try assertLegibleKeyAndResigned(c, "disconnected")
+        sut.model.isConnected = true
+        consentPump()
+
+        personPresses(c.grantButton, in: c)
+        try assertLegibleKeyAndResigned(c, "waiting")
+        consentUpdate(.signingIn, prompt: try devicePrompt())
+        try assertLegibleKeyAndResigned(c, "signing in")
+        consentUpdate(.failed)
+        try assertLegibleKeyAndResigned(c, "stays off")
+
+        c = try grantAndSignIn(ConsentLog())
+        consentUpdate(.adminApprovalRequired)
+        try assertLegibleKeyAndResigned(c, "needs admin")
     }
 }
 

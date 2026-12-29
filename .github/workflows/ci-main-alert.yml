@@ -2,10 +2,11 @@ name: CI main alert
 
 # Keeps one GitHub issue open while the PR checks are red on `main`: one for push runs, one for the
 # scheduled full run. A real failure opens it or comments on it; the next green run of that kind closes
-# it. A superseded run, a person's cancel and a lost runner that is about to be re-run never open one (the
-# script in the step below decides; docs/ci.md, "main: push runs, the scheduled full run and the red-main
-# issue"). It can also be dispatched by hand with a run id, as a dry run by default, to try it on a past
-# run.
+# it. A superseded run and a lost runner that is about to be re-run never open one. A cancel is not a
+# failure, but a check that had already failed in a cancelled run still opens it (the script in the step
+# below decides; docs/ci.md, "main: push runs, the scheduled full run and the red-main issue"). It can
+# also be dispatched by hand with a run id, as a dry run by default, to try it on a past run. Runs that
+# never finish are ci-main-unverified.yml's job.
 #
 # Security: a `workflow_run` workflow runs from the default branch with a token that can write issues,
 # even when the `CI` run came from a pull request. So this workflow never checks out or runs code from

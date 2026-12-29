@@ -515,6 +515,19 @@ impl SessionManager {
         self.inject_reporting(tag, fresh, key.to_owned())
     }
 
+    /// Does a part with exactly this key wait in `tag`'s queue, unwritten?
+    pub fn has_queued_injected(&self, tag: &str, key: &str) -> bool {
+        let Some(session) = self.sessions.get(tag) else {
+            return false;
+        };
+        let _state = lock_recover(&session.shared.state);
+        let pending = lock_recover(&session.shared.pending);
+        pending.iter().any(|m| match &m.origin {
+            PendingOrigin::User => false,
+            PendingOrigin::Injected(injected) => injected.parts.iter().any(|p| p.key == key),
+        })
+    }
+
     /// Take back every queued, unwritten part whose key starts with `prefix`
     /// (see [`drop_injected`](Self::drop_injected)).
     pub fn drop_injected_prefix(&mut self, tag: &str, prefix: &str) {

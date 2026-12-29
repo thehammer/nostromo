@@ -120,6 +120,8 @@ pub struct Api {
     /// Reads of GitHub that have started and not yet returned: see
     /// [`Api::in_flight`]. Shared by every clone.
     in_flight: Arc<AtomicUsize>,
+    /// The detail and conflict reads ask for what readiness needs.
+    ask_readiness: bool,
 }
 
 /// One read of GitHub in progress; counted from the moment it starts until its
@@ -253,6 +255,7 @@ impl Api {
             base: base.trim_end_matches('/').to_owned(),
             search_path: SEARCH_PATH.to_owned(),
             in_flight: Arc::new(AtomicUsize::new(0)),
+            ask_readiness: false,
         }
     }
 
@@ -278,6 +281,13 @@ impl Api {
     /// The same client, its discovery search leaving `excluded` owners out.
     pub fn excluding(mut self, excluded: &ExcludedOrgs) -> Self {
         self.search_path = search_path(excluded);
+        self
+    }
+
+    /// The same client, its detail and conflict reads also asking for what
+    /// [`super::readiness`] needs. The merge's own read never changes.
+    pub fn asking_readiness(mut self, ask: bool) -> Self {
+        self.ask_readiness = ask;
         self
     }
 
@@ -476,7 +486,12 @@ impl Api {
     /// One GraphQL detail batch, at most [`MAX_ALIASES`] PRs. Result `i` is
     /// the `i`th target's PR, or `None` when GitHub gave none (no access, gone).
     pub async fn detail(&self, targets: &[Target]) -> Result<DetailBatch, Failure> {
-        self.run_detail(detail_query(targets), targets.len()).await
+        let query = if self.ask_readiness {
+            ready_detail_query(targets)
+        } else {
+            detail_query(targets)
+        };
+        self.run_detail(query, targets.len()).await
     }
 
     /// One PR as the merge needs it, read right now: the detail fields plus
@@ -491,8 +506,12 @@ impl Api {
     /// The engine's conflict check: the detail fields plus `mergeable`,
     /// `mergeStateStatus` and the base tip, for at most [`MAX_ALIASES`] PRs.
     pub async fn mergeability(&self, targets: &[Target]) -> Result<DetailBatch, Failure> {
-        self.run_detail(mergeability_query(targets), targets.len())
-            .await
+        let query = if self.ask_readiness {
+            ready_mergeability_query(targets)
+        } else {
+            mergeability_query(targets)
+        };
+        self.run_detail(query, targets.len()).await
     }
 
     /// POST one GraphQL query and return the parsed reply once it is known to
@@ -580,6 +599,8 @@ impl Api {
                             raw.merge_queue = None;
                             raw.repository.merge_queue = None;
                         }
+                        raw.required_unreadable =
+                            errors.is_some_and(|e| required_field_failed(e, i));
                         raw
                     })
             })
@@ -813,6 +834,24 @@ fn queue_field_failed(errors: &[serde_json::Value], index: usize) -> bool {
     })
 }
 
+/// Did GraphQL report an error on a field of alias `p{index}` that says which
+/// checks the base branch requires?
+fn required_field_failed(errors: &[serde_json::Value], index: usize) -> bool {
+    let alias = format!("p{index}");
+    errors.iter().any(|e| {
+        let Some(path) = e.get("path").and_then(|p| p.as_array()) else {
+            return false;
+        };
+        path.first().and_then(|a| a.as_str()) == Some(alias.as_str())
+            && path.iter().any(|seg| {
+                matches!(
+                    seg.as_str(),
+                    Some("baseRef" | "refUpdateRule" | "branchProtectionRule" | "rules")
+                )
+            })
+    })
+}
+
 /// The structured name of a GraphQL error: GitHub's `type`, or the spec's
 /// `extensions.code`, upper-cased.
 fn error_kinds(e: &serde_json::Value) -> Vec<String> {
@@ -970,6 +1009,21 @@ pub fn mergeability_query(targets: &[Target]) -> String {
     )
 }
 
+/// What [`super::readiness`] reads on top of a detail read: whether GitHub
+/// would merge the PR, and which checks the base branch requires. Names,
+/// states and counts only.
+const READY_FIELDS: &str = " mergeable mergeStateStatus reviewDecision baseRef { target { oid } refUpdateRule { requiredStatusCheckContexts } branchProtectionRule { requiresStatusChecks requiredStatusCheckContexts requiresApprovingReviews requiresConversationResolution requiresCommitSignatures requiresDeployments lockBranch restrictsPushes } rules(first: 50) { totalCount nodes { type parameters { __typename ... on RequiredStatusChecksParameters { requiredStatusChecks { context } } ... on PullRequestParameters { requiredReviewThreadResolution } } } } }";
+
+/// [`detail_query`] plus what [`super::readiness`] needs.
+pub fn ready_detail_query(targets: &[Target]) -> String {
+    query_with("AuthoredPrDetail", targets, READY_FIELDS)
+}
+
+/// [`mergeability_query`] plus what [`super::readiness`] needs.
+pub fn ready_mergeability_query(targets: &[Target]) -> String {
+    query_with("AuthoredPrMergeability", targets, READY_FIELDS)
+}
+
 /// Lambert's read of PR state: one alias per target, the fields that decide
 /// open / merged / closed and nothing else (no body, comments or checks).
 pub fn pr_state_query(targets: &[Target]) -> String {
@@ -1084,6 +1138,43 @@ mod query_tests {
                     .any(|w| w == word),
                 "the query names {word}"
             );
+        }
+    }
+
+    #[test]
+    fn the_ready_queries_keep_their_operations_and_ask_for_what_readiness_reads() {
+        let detail = ready_detail_query(&one());
+        let mergeability = ready_mergeability_query(&one());
+        assert!(detail.starts_with("query AuthoredPrDetail {\n"));
+        assert!(mergeability.starts_with("query AuthoredPrMergeability {\n"));
+        for q in [&detail, &mergeability] {
+            for field in [
+                "mergeable",
+                "mergeStateStatus",
+                "target { oid }",
+                "refUpdateRule { requiredStatusCheckContexts }",
+                "branchProtectionRule {",
+                "requiresStatusChecks",
+                "requiresApprovingReviews",
+                "reviewDecision",
+                "requiresConversationResolution",
+                "requiresCommitSignatures",
+                "requiresDeployments",
+                "lockBranch",
+                "restrictsPushes",
+                "... on PullRequestParameters { requiredReviewThreadResolution }",
+                "rules(first: 50) { totalCount",
+                "... on RequiredStatusChecksParameters { requiredStatusChecks { context } }",
+            ] {
+                assert!(q.contains(field), "the query does not ask for {field}");
+            }
+            for word in ["body", "bodyText", "bodyHTML", "output", "summary", "text"] {
+                assert!(
+                    !q.split(|c: char| !c.is_ascii_alphanumeric())
+                        .any(|w| w == word),
+                    "the query names {word}"
+                );
+            }
         }
     }
 }

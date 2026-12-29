@@ -1681,6 +1681,7 @@ async fn the_primary_forwards_a_decide_to_a_work_host_and_no_other_kind() {
                 by: Some(format!("{PHONE} {secret}")),
                 choice: Some("b".into()),
                 revision: None,
+                run_id: None,
             },
         })
         .await;
@@ -1709,6 +1710,7 @@ async fn a_work_hosts_word_on_anything_but_a_decide_it_was_sent_reaches_nobody()
                     by: Some("anyone".into()),
                     choice: Some("a".into()),
                     revision: None,
+                    run_id: None,
                 },
             })
             .await;

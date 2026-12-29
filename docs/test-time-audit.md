@@ -314,6 +314,8 @@ Risks: (1) nextest runs each test in its own process, so a test that relies on i
 
 ### 4.2 Splitting Rust into two jobs
 
+**Superseded (December 2026):** the tests now run in four shards; see "How the Rust tests are sharded" in `docs/ci.md`.
+
 With nextest occupying all 4 slots, a split would only help through more total cores. `--partition count:1/2` then halves execution (about 345 s to about 175 s each) but the 250 s build repeats in each job (the workflow deliberately has no cargo cache; #517's analysis), so the job would be about 430 s against about 690-725 s for one nextest job: about 260-295 s less, for about 4 extra billed minutes per run. Not worth it while the Mac shards (about 1,350 s) are the critical path. If it is ever wanted, nextest `archive` shares one build.
 
 ### 4.3 Seed counts behind an env var

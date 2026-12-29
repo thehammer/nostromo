@@ -307,6 +307,7 @@ final class MotherNoticeMarkTests: XCTestCase {
 
     func testStateWordsReadNaturallyAndUnknownStatesAreSanitisedAndCapped() {
         XCTAssertEqual(MotherNoticeText.stateWords("pr_opened"), "PR opened")
+        XCTAssertEqual(MotherNoticeText.stateWords("pr_ready"), "PR ready to merge")
         XCTAssertEqual(MotherNoticeText.stateWords("succeeded"), "succeeded")
         let odd = MotherNoticeText.stateWords("weird\u{1B}[31m_state" + String(repeating: "x", count: 100))
         XCTAssertLessThanOrEqual(odd.count, 20)

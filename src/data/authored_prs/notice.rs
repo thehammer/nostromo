@@ -15,6 +15,44 @@ use sha2::{Digest, Sha256};
 use super::snapshot::{valid_login, valid_repo, MAX_BASE_REF, MAX_CHECK_NAME};
 use crate::data::work::untrusted::one_line;
 
+/// How a Mother job ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobEnd {
+    Succeeded,
+    Failed,
+    Cancelled,
+}
+
+/// What a ready-to-merge notice may say.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadyFacts {
+    /// The head commit (only its first 8 digits are said).
+    pub head: String,
+    pub none_required: bool,
+    pub review_blocks: bool,
+    /// How the job that opened the PR ended; `None` for a PR with no job.
+    pub job_ended: Option<JobEnd>,
+}
+
+/// The reason line of a ready-to-merge notice: fixed words and the short head.
+pub fn ready_reason(facts: &ReadyFacts) -> String {
+    let head: String = facts.head.chars().take(8).collect();
+    let mut out = if facts.none_required {
+        format!("no required checks, and none pending or failing (head {head})")
+    } else {
+        format!("required checks passed (head {head})")
+    };
+    if facts.review_blocks {
+        out.push_str("; GitHub still requires a review");
+    }
+    match facts.job_ended {
+        Some(JobEnd::Failed) => out.push_str("; the job failed"),
+        Some(JobEnd::Cancelled) => out.push_str("; the job was cancelled"),
+        Some(JobEnd::Succeeded) | None => {}
+    }
+    out
+}
+
 /// Most check names or logins listed; the rest become `and N more`.
 pub const MAX_LISTED: usize = 10;
 
@@ -712,6 +750,38 @@ mod tests {
         assert_eq!(
             attention_reason(&f).unwrap(),
             "conflicts with its base branch: update the branch and resolve the conflicts"
+        );
+    }
+}
+
+#[cfg(test)]
+mod ready_reason_tests {
+    use super::{ready_reason, JobEnd, ReadyFacts};
+
+    #[test]
+    fn a_ready_notice_says_why_in_fixed_words_and_the_short_head() {
+        let say = |none_required, review_blocks, job_ended| {
+            ready_reason(&ReadyFacts {
+                head: "1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b".to_owned(),
+                none_required,
+                review_blocks,
+                job_ended,
+            })
+        };
+        let passed = "required checks passed (head 1a2b3c4d)";
+        let none = "no required checks, and none pending or failing (head 1a2b3c4d)";
+        let review = "; GitHub still requires a review";
+        assert_eq!(say(false, false, None), passed);
+        assert_eq!(say(true, false, None), none);
+        assert_eq!(say(false, true, None), format!("{passed}{review}"));
+        assert_eq!(say(false, false, Some(JobEnd::Succeeded)), passed);
+        assert_eq!(
+            say(false, false, Some(JobEnd::Failed)),
+            format!("{passed}; the job failed")
+        );
+        assert_eq!(
+            say(true, true, Some(JobEnd::Cancelled)),
+            format!("{none}{review}; the job was cancelled")
         );
     }
 }
