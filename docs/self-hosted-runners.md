@@ -350,7 +350,7 @@ same reason: re-running failed jobs reuses the run's stale routing and could que
   then `runnerctl resume`. A short GitHub outage can cause it too (no runner could be registered): then
   the selftest passes at once.
 - **A run was cancelled and re-run by the watchdog.** The run shows "canceled by github-actions[bot]" and a
-  new attempt. The log and summary of the `CI self-hosted pool watchdog` run at that time has one line
+  new attempt. The log and summary of the `CI self-hosted pool watchdog` run at that time have one line
   per run it looked at, with the reason. If the watchdog's own run is red with `cancelled but not re-run; use
   Re-run all jobs`, the run took more than 4 minutes to end or GitHub refused the re-run, and no later tick
   will find it: open the run and do that by hand.
