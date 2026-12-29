@@ -234,6 +234,8 @@ enum ServerMsg {
     case slackState(SlackState)
     case slackConversation(SlackConversationFrame)
     case slackResult(SlackResult)
+    /// The answer to a Fred archive or undo request (matched by `request_id`).
+    case fredArchiveResult(FredArchiveResult)
     // ── agent-authored pane layout (Phase 1) ───────────────────────────────
     /// Structural layout broadcast — the full pane tree for a focus, sent
     /// whenever the tree changes and replayed on `session_attach` so a
@@ -2815,6 +2817,9 @@ class NostromodClient {
 
         case "slack_result":
             if let m = try? decoder.decode(SlackResult.self, from: raw) { return .slackResult(m) }
+
+        case "fred_archive_result":
+            if let m = try? decoder.decode(FredArchiveResult.self, from: raw) { return .fredArchiveResult(m) }
 
         case "teri_state":
             if let m = try? decoder.decode(TeriStateResp.self, from: raw) {

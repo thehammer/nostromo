@@ -1,6 +1,6 @@
 """The Apple Watch app pairs through the iPhone and stays a thin, network-free, decision-free client.
 
-Source scan only (the watchOS compile is CI's; the behaviour is `Shared/NostromoKit/Tests`). Six properties:
+Source scan only (the watchOS compile is CI's; the behaviour is `Shared/NostromoKit/Tests`). Seven properties:
 
   (a) Nothing under `iOS/NostromoWatch/` opens a connection or speaks an Act verb: no `URLSession` (and so
       no `URLSessionWebSocketTask`), no `NWConnection`, no `http://` or `https://` string literal, no
@@ -23,6 +23,11 @@ Source scan only (the watchOS compile is CI's; the behaviour is `Shared/Nostromo
       `NostromoWatch.xcscheme`.
   (f) `iOS/NostromoWatch/NostromoWatch.entitlements` has `keychain-access-groups` and an
       `com.apple.security.application-groups` entry ending in `.watch`.
+  (g) The relay handler (`iOS/Nostromo/WatchLink.swift` and Kit `Transport/WatchRelay.swift`) stores and logs
+      nothing: neither names `UserDefaults`, `FileManager`, `FileHandle`, `.write(to:`, `createFile`,
+      `print(`, `NSLog`, `os_log` or `Logger(`. `WatchLink.swift` also handles `didReceiveUserInfo` (the
+      watch's queued request), and calls `WatchRelay.contextUpdate(` and `updateApplicationContext` (the
+      latest snapshot body is the one thing the phone holds, as the application context).
 
 Each check is a function over text (or a parsed plist) returning violations (empty == pass), with a
 "bites" test on synthetic input. Each real-tree test first asserts the tree it scans is not empty, so a
@@ -44,6 +49,8 @@ WATCH_DIR = os.path.join(IOS, "NostromoWatch")
 WATCH_PLIST = os.path.join(WATCH_DIR, "Info.plist")
 WATCH_ENTITLEMENTS = os.path.join(WATCH_DIR, "NostromoWatch.entitlements")
 WATCH_LINK = os.path.join(IOS, "Nostromo", "WatchLink.swift")
+WATCH_RELAY = os.path.join(REPO_ROOT, "Shared", "NostromoKit", "Sources", "NostromoKit", "Transport",
+                           "WatchRelay.swift")
 PBXPROJ = os.path.join(IOS, "Nostromo.xcodeproj", "project.pbxproj")
 WATCH_SCHEME = os.path.join(IOS, "Nostromo.xcodeproj", "xcshareddata", "xcschemes", "NostromoWatch.xcscheme")
 
@@ -227,6 +234,32 @@ def watch_link_violations(source):
 
 
 # --------------------------------------------------------------------------
+# (g) The relay handler keeps and logs nothing; the phone's part of the snapshot path
+# --------------------------------------------------------------------------
+
+RELAY_STORAGE_NAMES = re.compile(WATCH_LINK_NAMES.pattern + r"|\bFileHandle\b")
+
+SNAPSHOT_CALLS = (
+    (re.compile(r"\bdidReceiveUserInfo\b"), "never handles didReceiveUserInfo: a queued request is dropped"),
+    (re.compile(r"\bWatchRelay\.contextUpdate\("),
+     "never calls WatchRelay.contextUpdate(: the Kit does not decide what is kept"),
+    (re.compile(r"\bupdateApplicationContext\b"),
+     "never calls updateApplicationContext: the watch gets no latest snapshot"),
+)
+
+
+def relay_storage_violations(rel, source):
+    bare = blank_strings(strip_comments(source))
+    return ["%s:%d: uses %s" % (rel, _line(bare, m.start()), m.group(0))
+            for m in RELAY_STORAGE_NAMES.finditer(bare)]
+
+
+def watch_link_snapshot_violations(source):
+    bare = blank_strings(strip_comments(source))
+    return ["WatchLink.swift " + why for pattern, why in SNAPSHOT_CALLS if not pattern.search(bare)]
+
+
+# --------------------------------------------------------------------------
 # (e) The Xcode project
 # --------------------------------------------------------------------------
 
@@ -378,6 +411,16 @@ class WatchPolicyTests(unittest.TestCase):
         self.assertGreater(len(source.strip()), 0)
         self.assertEqual(watch_link_violations(source), [])
 
+    def test_g_the_relay_handler_stores_and_logs_nothing(self):
+        for path in (WATCH_LINK, WATCH_RELAY):
+            with self.subTest(path=_rel(path)):
+                source = _read(path)
+                self.assertIn("WatchRelay", source, "not the relay handler: the scan would pass blind")
+                self.assertEqual(relay_storage_violations(_rel(path), source), [])
+
+    def test_g_the_phone_takes_queued_requests_and_hands_the_watch_the_latest_snapshot(self):
+        self.assertEqual(watch_link_snapshot_violations(_read(WATCH_LINK)), [])
+
     def test_e_the_project_embeds_a_watchos_application_the_phone_depends_on(self):
         text = _read(PBXPROJ)
         self.assertIn("PBXNativeTarget", text, "the project file is not being read")
@@ -460,6 +503,31 @@ class BitesTests(unittest.TestCase):
 
     def test_d_a_word_that_only_contains_token_or_print_is_not_a_violation(self):
         self.assertEqual(watch_link_violations(self.GOOD_LINK + 'let a = "tokenizer"\nlet b = blueprint(x)\n'), [])
+
+    def test_g_bites_on_each_kind_of_storage_and_logging_and_ignores_comments_and_text(self):
+        clean = ('enum WatchRelay {}\n// UserDefaults, print(x) and os_log are not allowed\n'
+                 'let why = "never print( or write to UserDefaults"\n')
+        self.assertEqual(relay_storage_violations("R.swift", clean), [])
+        for snippet in ("UserDefaults.standard.set(body, forKey: k)", "let f = FileManager.default",
+                        "let h = try FileHandle(forWritingTo: url)", "try reply.body.write(to: url)",
+                        "fm.createFile(atPath: p, contents: body)", "print(response)", 'NSLog("x")',
+                        'os_log("x")', 'let l = Logger(subsystem: "a", category: "b")'):
+            with self.subTest(snippet=snippet):
+                self.assertTrue(relay_storage_violations("R.swift", clean + snippet + "\n"), snippet)
+
+    SNAPSHOT_LINK = ("final class WatchLink {\n"
+                     "  func session(_ s: WCSession, didReceiveUserInfo userInfo: [String: Any] = [:]) {\n"
+                     "    if let c = WatchRelay.contextUpdate(message: userInfo, reply: r) {\n"
+                     "      try? s.updateApplicationContext(c)\n    }\n  }\n}\n")
+
+    def test_g_bites_when_any_part_of_the_snapshot_path_is_missing_or_only_a_comment(self):
+        self.assertEqual(watch_link_snapshot_violations(self.SNAPSHOT_LINK), [])
+        for name in ("didReceiveUserInfo", "WatchRelay.contextUpdate(", "updateApplicationContext"):
+            with self.subTest(name=name):
+                self.assertIn(name, self.SNAPSHOT_LINK)
+                gone = self.SNAPSHOT_LINK.replace(name, "other(")
+                self.assertEqual(len(watch_link_snapshot_violations(gone)), 1, name)
+                self.assertEqual(len(watch_link_snapshot_violations(gone + "// " + name + "\n")), 1, name)
 
     GOOD_PBX = (
         "// !$*UTF8*$!\n{\n\tobjects = {\n\n"
