@@ -246,9 +246,9 @@ It never re-runs:
   `Detect changed paths`, or a macOS job that ran on Linux), so a real failure stays red and visible;
 - a macOS job that failed a test or build step without such an annotation (the "Due to capacity
   constraints" warning appears on healthy jobs too and is not evidence);
-- a job cancelled by a newer push (`Canceling since a higher priority waiting request`), by a person
-  (`The run was canceled by @...`, which GitHub also puts on jobs that were still queued), or with no
-  lost-runner or timeout annotation at all;
+- a job cancelled by a newer push (`Canceling since a higher priority waiting request`), by a person or
+  the self-hosted pool's watchdog (`The run was canceled by @...`, which GitHub also puts on jobs that were
+  still queued; the watchdog re-runs its runs itself), or with no lost-runner or timeout annotation at all;
 - the advisory `Launch smoke (advisory)` (it is a separate workflow anyway);
 - attempt 2 or later, including a run someone has already re-run by hand;
 - a job that failed on the self-hosted pool (label `nostromo-macos-vm`), whatever its annotations: the
@@ -283,7 +283,9 @@ macOS-only Python set; `shards`: plus the three Mac shards; `all`: every macOS j
 trusted trigger (push to `main`, dispatch, a PR from a branch of this repo not by Dependabot), a fresh pool
 heartbeat and a pool that is not saturated; anything else, an error included, is hosted, so with the
 variable unset every job runs where it did before. Check names do not change. The in-VM job-started hook
-is the security boundary, not the routing. Design, security model, rollout and the operator's setup steps:
+is the security boundary, not the routing. A run left queued on a pool that is off or dead is cancelled and
+re-run from the start by `ci-pool-watchdog.yml` after 20 minutes
+([rollback](self-hosted-runners.md#8-rollout-stages-and-how-success-is-judged)). Design, security model, rollout and the operator's setup steps:
 [docs/self-hosted-runners.md](self-hosted-runners.md). Turn it off with
 `gh variable set SELF_HOSTED_MACOS --body off`.
 

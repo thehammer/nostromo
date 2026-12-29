@@ -11,9 +11,10 @@ Placeholders used below: `<runner-host>` is the Mac that hosts the VMs, `<owner>
 is a VM image name such as `nostromo-ci-xcode-26.4.1-<yyyymmdd>`.
 
 Code: `scripts/ci_mac_runner.py` (routing), `scripts/selfhosted/` (trust rules, host supervisor,
-`runnerctl`, VM image scripts), `scripts/ci_runner_report.py` (the report each rollout stage is judged
-by). Tests: `tests/ci_policy/test_ci_mac_runner.py`, `tests/ci_policy/test_self_hosted_runners.py`,
-`tests/selfhosted/`.
+`runnerctl`, VM image scripts), `scripts/ci_pool_watchdog.py` (re-runs a run stranded on a pool that is
+off or dead), `scripts/ci_runner_report.py` (the report each rollout stage is judged by). Tests:
+`tests/ci_policy/test_ci_mac_runner.py`, `tests/ci_policy/test_ci_pool_watchdog.py`,
+`tests/ci_policy/test_self_hosted_runners.py`, `tests/selfhosted/`.
 
 ## 1. Why
 
@@ -24,6 +25,10 @@ acquired by Runner of type hosted". The numbers are in [docs/ci.md, "macOS runne
 2026-12-16"](ci.md#macos-runner-starvation-measured-2026-12-16): 6,991 macOS runner-minutes over 60 runs,
 47 jobs that never got a runner, shard queue p90 of 18-27 minutes. Two VM slots on one Mac raise the
 concurrent macOS capacity from 5 to 7 and can take the shards (70% of the macOS minutes) when idle.
+
+Five is the plan's limit, not what GitHub delivers. On 2026-12-27 only 1-3 hosted macOS jobs ran at once, and
+queued `macos-26` jobs were cancelled after 3-4 hours with "The job was not acquired by Runner of type hosted
+even after multiple attempts". On such a day the pool is most of the macOS capacity there is.
 
 ## 2. How it works
 
@@ -45,6 +50,9 @@ concurrent macOS capacity from 5 to 7 and can take the shards (70% of the macOS 
    config** (`POST /repos/<owner>/<repo>/actions/runners/generate-jitconfig`, runner name
    `<HOST_ID>-s<slot>-<8 hex>`), writes it to a 0600 file in a 0700 directory, and boots the VM headless:
    `tart run --no-graphics --no-clipboard --net-softnet --dir=jit:<dir>:ro <vm>`.
+   It starts only as many VMs as the queue needs: queued jobs, minus its own VMs that have not run a job
+   yet, minus every idle online runner of the other hosts (runners named `<HOST_ID>-s<slot>-<8 hex>` in the
+   repo's runner list). If that list cannot be read it starts nothing until the next pass.
 3. **Inside the VM.** `admin` logs in automatically, and a LaunchAgent in that session
    (`vm/runner-agent.sh`) starts the runner once with the JIT config, so jobs (including the Mac app's GUI
    tests) run in a real window-server session on the VM's virtual display. Before any step, the runner's
@@ -55,8 +63,11 @@ concurrent macOS capacity from 5 to 7 and can take the shards (70% of the macOS 
    (10), it stops and deletes the VM, deletes the runner registration if it still exists, and removes the
    temp directory.
 5. **Heartbeat.** Every 60 s the supervisor writes the repo variable `SELF_HOSTED_MACOS_HB_<HOST_ID>` =
-   `"<epoch seconds> <slots>"`, where slots is what may start now (0 while paused, stopped or guarded).
-   Routing ignores a heartbeat older than 600 s, so a dead host stops receiving new runs within 10 minutes.
+   `"<epoch seconds> <slots> <running> <queued>"`: the slots that may start now (0 while paused or guarded),
+   this host's VMs that are running a job, and the jobs queued on the label across the whole pool. When its
+   last good look at the queue is more than 120 s old it leaves the last two out (`"<epoch seconds> <slots>"`).
+   A stopped host writes `0 0`. Routing ignores a heartbeat older than 600 s, so a dead host stops receiving
+   new runs within 10 minutes.
 
 On demand, not warm: a VM boots only for a queued job (about 30-90 s per job) and nothing idles in RAM.
 `WARM=1` keeps idle VMs booted.
@@ -135,18 +146,26 @@ The repo variable `SELF_HOSTED_MACOS` picks the tier; unset, empty or any other 
 A run goes self-hosted only if all of these hold, else every job is hosted (all or nothing per run):
 
 - **trusted trigger** (section 3, layer 2);
-- **the pool is alive:** at least one `SELF_HOSTED_MACOS_HB_<HOST_ID>` variable is `"<epoch> <slots>"`, at
-  most 600 s old, with 1-2 slots. Capacity is the sum over fresh hosts, so a second host adds up with no
-  code change;
-- **the pool is not saturated:** busy + planned ≤ 2 × capacity. "Busy" is the number of jobs on the label
+- **the pool is alive:** at least one `SELF_HOSTED_MACOS_HB_<HOST_ID>` variable is
+  `"<epoch> <slots> <running> <queued>"` or `"<epoch> <slots>"`, at most 600 s old, with 1-2 slots. Capacity
+  is the sum over fresh hosts, so a second host adds up with no code change;
+- **the pool is not saturated:** busy + planned ≤ 2 × capacity. "Busy" is the sum of `running` over the fresh
+  hosts plus the largest `queued` among them (every host reports the same pool-wide queue, so it is not
+  added up). That takes no API call, so a day with many active runs does not route hosted by itself. If
+  any fresh heartbeat has only two fields, busy is counted through the API instead: the jobs on the label
   that are queued or in progress across active `CI` runs (read with the run's own token, `actions: read`;
-  at most 16 API calls in 15 s); "planned" is this run's tier jobs whose path gate is `true`. `Distributed app bundle` has its own
+  at most 16 calls in 15 s, and more active runs than that is an error). "Planned" is this run's tier jobs whose path gate is `true`. `Distributed app bundle` has its own
   gate, `bundle`, and is not counted on the shards' `mac`.
 
 Any error (API failure, timeout, bad JSON, the call cap) means hosted, and the step cannot fail the job:
 its outputs are written `false` before the script runs. The step logs one line per group, for example
 `python-tooling-macos: self-hosted (pull request from a branch of <owner>/<repo>; 1 busy + 1 planned <= 2 x 2 slots)`.
-Two runs deciding at the same moment can overshoot by one run's jobs; those jobs wait for a slot.
+A line before them says where busy came from: `busy pool jobs: 3 (from 2 heartbeats)` or `busy pool jobs: from
+the API (a host has a two-field heartbeat)`.
+Two runs deciding at the same moment can overshoot by one run's jobs; those jobs wait for a slot. The
+heartbeat's counts can be up to about 3 minutes old (a queue read at most 120 s old, written every 60 s) while
+the host is alive, which allows the same kind of overshoot.
+A pull request branch from before the four-field heartbeat reads it as invalid and stays hosted.
 
 ## 5. Resource limits and controls
 
@@ -156,11 +175,12 @@ Defaults (all in `~/.config/nostromo-ci-runner/config.env`, written by `runnerct
 |---|---|---|
 | `SLOTS` | 2 | VMs at once. **More than 2 is rejected** (Apple's macOS licence allows two extra copies in VMs per Mac). |
 | `VM_CPU` / `VM_MEMORY_MB` | 4 / 8192 | Per VM. Two VMs use 8 vCPU and 16 GB of a 12-core, 32 GB Mac. Hosted arm64 `macos-26` is 3 vCPU / 7 GB. |
-| `VM_DISPLAY` | 1920x1080 | Set it to what a hosted shard log's "Log toolchain, OS and display state" step reports. |
+| `VM_DISPLAY` | 1920x1080 | Keep the default. Hosted `macos-26` reports no display in the "Log toolchain, OS and display state" step (checked 2026-12-27), so there is nothing to copy; stage 2 judges parity by executed-test counts. |
 | `NET` | softnet | `nat` is an explicit downgrade: the VM can then reach the host's LAN. |
 | `WARM` | 0 | 1 keeps idle VMs booted. |
 | `IDLE_TIMEOUT_MIN` / `MAX_JOB_MINUTES` | 10 / 90 | Idle VM teardown; hard VM lifetime. |
 | `LOAD_MAX` / `MIN_FREE_GB` | 8 / 40 | Start guards (below). |
+| `START_DELAY_S` | 0 | 0-600. Start a VM only once jobs have waited for one this long without a break. **Give every host but one a delay** (about 60), so the host without one takes the job first. Ignored with `WARM=1`. |
 
 No new VM starts while the pause or stop flag exists, memory pressure is not normal
 (`kern.memorystatus_vm_pressure_level`), the 5-minute load average is over `LOAD_MAX`, or free disk is
@@ -168,6 +188,29 @@ below `MIN_FREE_GB`. Running VMs continue. While any guard holds, the heartbeat'
 route hosted within a minute. The LaunchAgent runs at `Nice 5`; the supervisor also tries `renice +5` on
 the Virtualization process (best effort, unverified: launchd spawns it, not `tart`). The reliable levers
 are `VM_CPU`, `SLOTS` and the guards.
+
+**More than one host.** A host does not start a VM for a job that another host's idle runner will take, but
+a VM needs 30-90 s to boot before its runner shows up. Two hosts with `START_DELAY_S=0` can therefore still
+both start one for the same job; the loser idles for `IDLE_TIMEOUT_MIN` and holds its memory. With a delay on
+every host but one, the others act only when the first did not (it is full, paused or down).
+
+**Shared host.** On a Mac that also does other work:
+
+- `runnerctl init ... --slots 1`: one VM (4 vCPU, 8 GB) at a time;
+- `LOAD_MAX` below the core count, so no VM starts while the other work is busy;
+- `START_DELAY_S=60`, so a dedicated host takes the job first;
+- `MIN_FREE_GB` high enough for the other work plus 10-20 GB per job. Prune keeps the previous image (70-90
+  GB) as well as the current one: on a small disk, delete it by hand (`tart delete <previous image>`) once the
+  new one has proven itself.
+
+Set them in `config.env`, then `runnerctl restart`.
+
+**Automatic pause.** After 3 VM starts in a row have failed, the supervisor pauses itself: it writes the pause
+flag with the reason, and its heartbeat drops to 0 slots at once, so new runs route hosted instead of waiting
+for a runner that never comes. A failed start is a clone, registration or boot that raised an error, or a VM that
+went away (exit, idle timeout, `MAX_JOB_MINUTES`) without its runner ever being online. Any runner that
+comes online sets the count back to 0; stopping the host never counts. Only `runnerctl resume` ends the
+pause ([section 9](#9-troubleshooting)).
 
 Controls:
 
@@ -181,9 +224,9 @@ Controls:
   supervisor process (`launchctl kickstart -k`). If the wait runs out it fails and leaves the drain
   running; run it again later. `runnerctl restart --now` kills the VMs first (as `stop --now`).
 - On GitHub: `gh variable set SELF_HOSTED_MACOS --body off --repo <owner>/<repo>` makes every new run hosted.
-- `runnerctl status`: config, flags, guards, live VMs.
-- API budget: the supervisor polls queued jobs every 15 s while a slot is free (2 calls, plus one per active
-  run). When that costs more than 3,000 calls an hour it spaces the polls out, so many active runs cannot
+- `runnerctl status`: config, flags (with the reason of an automatic pause), guards, live VMs.
+- API budget: the supervisor polls queued jobs every 15 s while a slot is free, else once a minute for the
+  heartbeat (2 calls, plus one per active run). When that costs more than 3,000 calls an hour it spaces the polls out, so many active runs cannot
   approach GitHub's 5,000 an hour. A runner-status call that fails never ends a VM's idle timeout early: the
   idle timeout applies only when the status was read.
 
@@ -232,8 +275,8 @@ a third macOS VM, so they refuse while the pool has live VMs or the supervisor i
 for a quick switch back (`runnerctl use-image <previous>`). The runner self-updates, so a stale image still
 works, only slower to start.
 
-**A second host:** repeat Human steps 1-8 on it with a different `--host-id`. Capacity adds up
-automatically.
+**A second host:** repeat Human steps 1-8 on it with a different `--host-id` and a `START_DELAY_S`
+([section 5](#5-resource-limits-and-controls)). Capacity adds up automatically.
 
 **Licences:** check the `LICENSE` of the Tart release you install (it was Fair Source with a free tier of
 100 cores and an exemption for personal devices; newer releases are reported as FSL). One 12-core personal
@@ -250,12 +293,13 @@ code we review); **Orka**, **EC2 Mac**, **Cirrus Runners** (hosted, cost money);
 
 Stages are values of `SELF_HOSTED_MACOS`. Each step forward or back is one `gh variable set`, with no PR.
 The baseline is the 2026-12-16 measurement in docs/ci.md plus a fresh
-`scripts/ci_runner_report.py --repo <owner>/<repo> --since 7`, taken on hosted only, before stage 1.
+`scripts/ci_runner_report.py --repo <owner>/<repo> --since 7`, taken on hosted only, before stage 1. The holds
+are run counts, not days (operator decision, 2026-12-27).
 
 | Stage | Value | Hold for | Promote when (self-hosted vs the same job on hosted in the same window) |
 |---|---|---|---|
-| 1 Pilot | `pilot` | ≥ 3 days and ≥ 20 self-hosted runs of `Python tooling tests (macOS-only set)` | No legitimate run refused by the hook. 0 pool-caused failures. The same tests executed and the same allowed skips as hosted. Queue wait p90 ≤ 3 min (VM boot included). The satellite unaffected (operator's judgement; the supervisor never logged a memory-pressure or disk guard during a job). No windows on the host display. |
-| 2 Shards | `shards` | ≥ 5 working days and ≥ 30 runs | Shard green run time p50 within +20% of hosted. The `Executed N tests` total equals hosted's for the same commit. No `MotherDetailWidthConstraintTests` skip. Flake rate ≤ hosted's. 0 lost runners on the pool. `Swift tests (Mac app)` push-to-verdict p90 below the baseline. Hosted macOS minutes down ~40%+. |
+| 1 Pilot | `pilot` | 20 self-hosted runs of `Python tooling tests (macOS-only set)` | No legitimate run refused by the hook. 0 pool-caused failures. The same tests executed and the same allowed skips as hosted. Queue wait p90 ≤ 3 min (VM boot included). The satellite unaffected (operator's judgement; the supervisor never logged a memory-pressure or disk guard during a job). No windows on the host display. |
+| 2 Shards | `shards` | 30 self-hosted runs of the shards | Shard green run time p50 within +20% of hosted. The `Executed N tests` total equals hosted's for the same commit. No `MotherDetailWidthConstraintTests` skip. Flake rate ≤ hosted's. 0 lost runners on the pool. `Swift tests (Mac app)` push-to-verdict p90 below the baseline. Hosted macOS minutes down ~40%+. |
 | 3 All | `all` | ongoing | Kit, iOS, tvOS, bundle and Rust macOS green rate and run time within the same bounds; overall PR macOS end-to-end p90 below the baseline; "not acquired by Runner" near 0. |
 
 `scripts/ci_runner_report.py` prints the starvation table split by pool (jobs, queue wait p50/p90, green
@@ -270,16 +314,41 @@ commit).
 - the hook refuses a legitimate run;
 - the host's disk guard trips twice in a day.
 
-After rolling back, cancel the affected run and use **Re-run all jobs** (not "Re-run failed jobs"), so
-`changes` routes again. The automatic re-run (docs/ci.md) never re-runs a failed self-hosted job for the
+**Runs already queued on the label are rescued automatically.** `.github/workflows/ci-pool-watchdog.yml` (every 10
+minutes, `scripts/ci_pool_watchdog.py`) looks for `CI` runs with a job queued on the label for 20 minutes or
+more while the pool cannot take it: the tier is off, or no host has a fresh heartbeat with free slots (down,
+stopped, paused or guarded). It cancels such a run, waits until it has ended and requests **Re-run all jobs**,
+so `changes` routes again, now hosted. To save the wait, do the same by hand (never "Re-run failed jobs").
+
+- It never changes `SELF_HOSTED_MACOS`, and it does nothing while the tier is on and the pool has slots: **a
+  slow but alive pool is still a person's call.**
+- Cancelling a run also ends its jobs that are running. A pause or a guard that lasts means 0 slots too.
+- It leaves alone: attempt 3 or later (so it acts on a run at most twice), runs from forks, and a person's
+  dispatch on `main` (re-run by the workflow token it would pass for the scheduled full run).
+- A run that a newer push to the same pull request or to `main` has replaced is cancelled but not re-run: the
+  re-run would cancel the newer run, or take its place in the queue.
+- It inspects with at most 40 API calls and rescues at most 10 runs a tick, oldest first; the rest wait for
+  the next tick. GitHub may start scheduled workflows late.
+
+The automatic re-run (docs/ci.md) never re-runs a failed self-hosted job for the
 same reason: re-running failed jobs reuses the run's stale routing and could queue on a dead host.
 
 ## 9. Troubleshooting
 
 - **A job is stuck "Waiting for a runner" on `nostromo-macos-vm`.** Check the heartbeat variable's age
   (Settings → Secrets and variables → Actions → Variables) and `runnerctl status` on `<runner-host>`. If
-  the host is down or guarded, set the tier `off`, cancel the run and **Re-run all jobs**. GitHub cancels a
-  job that never gets a runner after 24 h.
+  the host is down or guarded, the watchdog cancels and re-runs the run within about 30 minutes
+  ([section 8](#8-rollout-stages-and-how-success-is-judged)); set the tier `off` so no new run follows it. If the
+  pool is alive but slow, nothing happens by itself: set the tier `off`, or cancel the run and **Re-run all
+  jobs**. GitHub cancels a job that never gets a runner after 24 h.
+- **The pool paused itself.** `runnerctl status` shows `auto: 3 VM starts failed in a row (<last reason>); ...`.
+  Read `supervisor.log` and the last `vm-<name>.log`, fix the cause, run `runnerctl selftest` until it passes,
+  then `runnerctl resume`. A short GitHub outage can cause it too (no runner could be registered): then
+  the selftest passes at once.
+- **A run was cancelled and re-run by the watchdog.** The run shows "canceled by github-actions[bot]" and a
+  new attempt. The log and summary of the `CI self-hosted pool watchdog` run at that time has one line
+  per run it looked at, with the reason. A line `cancelled but not re-run; use Re-run all jobs` means the
+  run took more than 4 minutes to end, or GitHub refused the re-run: open the run and do that by hand.
 - **The hook refused a job.** The job's "Set up job" log has one `nostromo-ci: refusing this job: <reason>`
   line, then the runner loses contact (the VM powered off). A legitimate run refused means the image's
   repo or the trust rules disagree with routing: roll back to `off` and compare `trust.py` in the image
@@ -294,13 +363,15 @@ same reason: re-running failed jobs reuses the run's stale routing and could que
 
 The operator does these on `<runner-host>` and on github.com. No Mother job does any of them.
 
-0. **GitHub settings** (once).
+0. **GitHub settings.**
    - Settings → Actions → General → "Approval for running fork pull request workflows from contributors" →
      **Require approval for all external contributors**.
    - "Workflow permissions" → **Read repository contents and packages permissions**; leave "Allow GitHub
      Actions to create and approve pull requests" off.
    - Branch protection: **no change** (the required check names are unchanged).
-   - *Verify:* the page shows the choices. *Rollback:* none needed.
+   - *Verify:* `gh api repos/<owner>/<repo>/actions/permissions/fork-pr-contributor-approval` must print
+     `all_external_contributors`. Check it again before each stage: on 2026-12-27 it was
+     `first_time_contributors`. *Rollback:* none needed.
 1. **Host power and session.**
    - `sudo pmset -a sleep 0 disksleep 0 autorestart 1 womp 1`.
    - System Settings → Users & Groups → automatic login for your user. **FileVault prevents automatic
@@ -326,9 +397,9 @@ The operator does these on `<runner-host>` and on github.com. No Mother job does
    - Skip this for path A.
 5. **Build the image** (about 1-2 h, 70-90 GB).
    - First write the config the build reads (step 7's `init`; `IMAGE` is the name you are about to build):
-     `runnerctl init --repo <owner>/<repo> --host-id MINI1 --image nostromo-ci-xcode-26.4.1-<yyyymmdd>`.
-   - Set the VM display to what a recent hosted shard log's "Log toolchain, OS and display state" step
-     reports: add `VM_DISPLAY=<W>x<H>` to `~/.config/nostromo-ci-runner/config.env`.
+     `runnerctl init --repo <owner>/<repo> --host-id MINI1 --image nostromo-ci-xcode-26.4.1-<yyyymmdd>`. On a
+     host shared with other work add `--slots 1`.
+   - Keep `VM_DISPLAY=1920x1080`: hosted `macos-26` reports no display to copy (section 5).
    - `runnerctl image build --base ghcr.io/cirruslabs/macos-tahoe-base:latest --xcode-xip
      ~/Downloads/Xcode_26.4.1.xip --name nostromo-ci-xcode-26.4.1-<yyyymmdd>`.
    - *Verify:* the command ends with the verify report all OK; `tart list` shows the image.
@@ -346,7 +417,9 @@ The operator does these on `<runner-host>` and on github.com. No Mother job does
      nostromo-ci-runner -a github`.
 7. **Configure.**
    - `runnerctl init --repo <owner>/<repo> --host-id MINI1 --image nostromo-ci-xcode-26.4.1-<yyyymmdd>` (if
-     not done in step 5), then `runnerctl doctor`.
+     not done in step 5; `--slots 1` on a shared host), then `runnerctl doctor`.
+   - On a shared host, and on every host but one, set `START_DELAY_S` and the other limits in
+     `~/.config/nostromo-ci-runner/config.env` ([section 5](#5-resource-limits-and-controls)).
    - Then `runnerctl selftest`: boots a clone with no JIT config, runs verify, checks that no window opened
      on the host, and deletes the clone.
    - *Verify:* all doctor lines OK; selftest OK; `tart list` shows no leftover `nostromo-ci-run-*`.
@@ -367,8 +440,8 @@ The operator does these on `<runner-host>` and on github.com. No Mother job does
 11. **Retire.** `gh variable set SELF_HOSTED_MACOS --body off`, `runnerctl stop --now`, `runnerctl
     uninstall-agent`, `gh variable delete SELF_HOSTED_MACOS_HB_MINI1`, revoke the token, `tart delete` the
     images.
-12. **Second host.** Repeat steps 1-8 on it with a different `--host-id`. Capacity adds up automatically; no
-    code change.
+12. **Second host.** Repeat steps 1-8 on it with a different `--host-id` and `START_DELAY_S=60`. Capacity adds
+    up automatically; no code change.
 
 ## 11. Cost and benefit
 
@@ -413,3 +486,9 @@ fake clock. Check each item during stage 1 (`runnerctl selftest`, the first pilo
 - **Auto-login in the Cirrus base image** (provisioning falls back to writing it) and `diskutil apfs
   resizeContainer` after `tart set --disk-size`.
 - **No host window** during `selftest` (checked with `lsappinfo visibleProcessList`, best effort).
+- **The queue counts in the heartbeat** match what GitHub shows for the label at that time.
+- **`START_DELAY_S`** lets the other host win in practice: its runner must be online before the delay ends, so
+  a boot slower than the delay still gives two VMs (raise the delay then).
+- **The watchdog's re-run starts jobs.** It uses the run's `GITHUB_TOKEN`; the only evidence is that
+  `ci-rerun-lost-runners.yml` re-runs failed jobs with it. Also unverified: how long a cancelled run with
+  `always()` jobs takes to end (the watchdog waits 4 minutes).
