@@ -293,6 +293,45 @@ final class AppAppearanceTests: XCTestCase {
             XCTAssertGreaterThanOrEqual(actionRatio, 4.5, "\(state): action button label")
         }
     }
+
+    private func resolvedInDarkAqua(_ color: NSColor) throws -> NSColor {
+        var resolved: NSColor?
+        try XCTUnwrap(NSAppearance(named: .darkAqua)).performAsCurrentDrawingAppearance {
+            resolved = color.usingColorSpace(.sRGB)
+        }
+        return try XCTUnwrap(resolved)
+    }
+
+    /// Straight-line distance between two colours in sRGB (0 to about 1.73).
+    private func distance(_ a: NSColor, _ b: NSColor) -> Double {
+        let d = [a.redComponent - b.redComponent, a.greenComponent - b.greenComponent,
+                 a.blueComponent - b.blueComponent]
+        return d.reduce(0) { $0 + Double($1 * $1) }.squareRoot()
+    }
+
+    /// AppKit draws a row action's title in white. These are the constants the swipe draws with.
+    func testTheSwipeFillsContrastWithWhite() throws {
+        let white = NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 1)
+        for (name, fill) in [("Archive", FredSwipeFill.archive),
+                             ("needs consent", FredSwipeFill.needsConsent)] {
+            let resolved = try resolvedInDarkAqua(fill)
+            XCTAssertEqual(resolved.alphaComponent, 1, "\(name): the fill is opaque")
+            let ratio = contrastRatio(resolved, white)
+            print("[AC43] \(name) fill against white \(ratio):1")
+            XCTAssertGreaterThanOrEqual(ratio, 4.5, "\(name) fill")
+        }
+    }
+
+    func testTheArchiveSwipeFillDiffersClearlyFromBothSelectionColours() throws {
+        let fill = try resolvedInDarkAqua(FredSwipeFill.archive)
+        for (name, selection) in [("emphasised", NSColor.selectedContentBackgroundColor),
+                                  ("unemphasised", NSColor.unemphasizedSelectedContentBackgroundColor)] {
+            let resolved = try resolvedInDarkAqua(selection)
+            let d = distance(fill, resolved)
+            print("[AC43] Archive fill distance from the \(name) selection \(d)")
+            XCTAssertGreaterThan(d, 0.2, "\(name) selection")
+        }
+    }
 }
 
 /// A window that reports whichever key state a rendering test asks for.
