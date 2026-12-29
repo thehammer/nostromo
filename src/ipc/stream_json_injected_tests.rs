@@ -2844,3 +2844,31 @@ fn an_overflow_line_after_the_advisory_is_not_a_count() {
     let (title, _) = subscription_title_and_body(&text);
     assert_eq!(title, "Subscriptions: 20 events");
 }
+
+#[test]
+fn a_pr_notice_that_only_says_ready_to_merge_is_titled_so() {
+    let element = |number: u64, attrs: &str| {
+        format!(
+            "<nostromo-pr-notice repo=\"Acme/App\" number=\"{number}\" url=\"https://github.com/Acme/App/pull/{number}\"{attrs} />"
+        )
+    };
+    let title = |text: String| match parse_pr_notice_origin(&text) {
+        Some(TurnOrigin::InjectedContext { title, .. }) => title,
+        other => panic!("not a PR notice origin: {other:?}"),
+    };
+    let ready = " update=\"ready to merge: required checks passed (head 1a2b3c4d)\"";
+    assert_eq!(title(element(7, ready)), "PR Acme/App#7 is ready to merge");
+    // With a reason it is about what needs attention.
+    assert_eq!(
+        title(element(7, &format!(" reason=\"failing checks\"{ready}"))),
+        "PR Acme/App#7 needs attention"
+    );
+    assert_eq!(
+        title(element(7, " update=\"new commits\"")),
+        "PR Acme/App#7 updated"
+    );
+    assert_eq!(
+        title(format!("{}\n{}", element(7, ready), element(8, ready))),
+        "2 PRs updated"
+    );
+}

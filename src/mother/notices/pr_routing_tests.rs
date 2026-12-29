@@ -552,6 +552,7 @@ fn linked_row(number: u64, tag: &str) -> AuthoredPr {
         conflicts_checked_at: None,
         attention_key: "k1".to_owned(),
         base_name: String::new(),
+        ready: None,
     }
 }
 
@@ -2109,4 +2110,132 @@ fn with_routing_off_ids_change_nothing_told() {
     r.after(2 * HOUR);
     assert!(r.deliveries_to(F).is_empty(), "{:?}", r.deliveries_to(F));
     assert_eq!(shown(&mut rx), 2);
+}
+
+// ── ready to merge, in the PR lane ──────────────────────────────────────────
+
+const READY: &str = "required checks passed (head aaaa1111)";
+
+/// PR 7, which F opened itself, is ready to merge.
+fn ready_notice(r: &Rig, reason: &str) {
+    assert!(r.engine.pr_ready_notice(F, REPO, 7, URL, reason));
+}
+
+#[test]
+fn a_ready_pr_is_told_in_the_pr_lane_byte_for_byte_with_its_own_title() {
+    let r = Rig::new();
+    let sent = r.now();
+    ready_notice(&r, READY);
+    r.after(30 * SEC);
+    let d = r.last_delivery(F);
+    assert!(d.key.starts_with("pr-notice:"), "{}", d.key);
+    assert_eq!(d.fresh, update(&format!("ready to merge: {READY}")));
+    match parse_pr_notice_origin(&d.fresh) {
+        Some(TurnOrigin::InjectedContext { title, .. }) => {
+            assert_eq!(title, "PR Acme/App#7 is ready to merge")
+        }
+        other => panic!("not a PR notice origin: {other:?}"),
+    }
+    r.notice_turn(F);
+    assert_eq!(
+        r.engine.pr_notice_status(REPO, 7, sent),
+        Some(NoticeStatus::Told)
+    );
+}
+
+#[test]
+fn attention_and_ready_in_one_window_both_reach_the_focus() {
+    for attention_first in [true, false] {
+        let r = Rig::new();
+        let attention = || {
+            assert!(r
+                .engine
+                .pr_notice(F, REPO, 7, URL, "failing checks: \"lint\""))
+        };
+        if attention_first {
+            attention();
+            ready_notice(&r, READY);
+        } else {
+            ready_notice(&r, READY);
+            attention();
+        }
+        r.after(30 * SEC);
+        let sent = r.last_delivery(F).fresh;
+        assert!(
+            sent.contains("reason=\"failing checks: &quot;lint&quot;\""),
+            "attention first {attention_first}: {sent}"
+        );
+        assert!(
+            sent.contains(&format!("update=\"ready to merge: {READY}")),
+            "attention first {attention_first}: {sent}"
+        );
+    }
+}
+
+#[test]
+fn the_newest_ready_entry_leads_the_update_and_a_later_push_drops_it() {
+    let newer = "required checks passed (head bbbb2222)";
+    let r = Rig::with_pr_routing();
+    claim_pr(&r, F, 7, Some(H1));
+    ready_notice(&r, READY);
+    review(&r, 7, "bob", "changes_requested");
+    ready_notice(&r, newer);
+    r.after(30 * SEC);
+    let sent = r.last_delivery(F).fresh;
+    assert!(
+        sent.contains(&format!("update=\"ready to merge: {newer}")),
+        "{sent}"
+    );
+    assert_eq!(sent.matches("ready to merge").count(), 1, "{sent}");
+    assert!(sent.contains("changes requested by bob"), "{sent}");
+
+    // Pushed after it was ready: the notice would be about an old head.
+    for push_after in [true, false] {
+        let r = Rig::with_pr_routing();
+        claim_pr(&r, F, 7, Some(H1));
+        if push_after {
+            ready_notice(&r, READY);
+            push(&r, 7, Some(H2));
+        } else {
+            push(&r, 7, Some(H2));
+            ready_notice(&r, READY);
+        }
+        review(&r, 7, "bob", "changes_requested");
+        r.after(30 * SEC);
+        let sent = r.last_delivery(F).fresh;
+        assert_eq!(
+            sent.contains("ready to merge"),
+            !push_after,
+            "push after {push_after}: {sent}"
+        );
+    }
+}
+
+#[test]
+fn a_push_during_a_ready_only_pr_turn_does_not_count_and_with_attention_it_does() {
+    for with_attention in [false, true] {
+        let r = Rig::with_pr_routing();
+        claim_pr(&r, F, 7, None);
+        claim_pr(&r, F, 8, None);
+        for k in 1..=4 {
+            if with_attention {
+                let why = format!("{k} failing checks");
+                assert!(r.engine.pr_notice(F, REPO, 7, URL, &why));
+            }
+            ready_notice(&r, &format!("required checks passed (head {k}{k}{k}{k})"));
+            r.after(30 * SEC);
+            let expected = if with_attention { k.min(3) } else { k };
+            assert_eq!(
+                pr_deliveries(&r, F).len(),
+                expected,
+                "attention {with_attention}, notice {k}"
+            );
+            if expected == k {
+                r.notice_turn_starts(F);
+                push(&r, 8, None);
+                r.turn_ends(F);
+            }
+            r.advance(MIN);
+        }
+    }
 }

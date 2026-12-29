@@ -465,3 +465,107 @@ fn wakes_are_counted_per_focus() {
     assert_eq!(r.wakes(F), 2);
     assert_eq!(r.wakes(G), 1);
 }
+
+// ── ready to merge: the cap and the loop guard ───────────────────────────────
+
+const PR_URL: &str = "https://github.com/acme/repo/pull/7";
+
+/// The agent pushed to PR 7 (the relay says so).
+fn pushes(r: &Rig) {
+    r.engine
+        .ingest_relay(&crate::data::relay_client::RelayEvent {
+            event_type: "pr.synchronize".to_owned(),
+            repo: Some("acme/repo".to_owned()),
+            number: Some(7),
+            ..Default::default()
+        });
+}
+
+/// F's job `j1` opened PR 7, succeeded, and F has been told so.
+fn rig_with_a_told_pr_job() -> Rig {
+    let r = Rig::with_pr_routing();
+    r.jobs(&[job(F, "j1", "succeeded").with_pr(PR_URL)]);
+    r.engine.claim_prs(&[], &[("acme/repo".to_owned(), 7)]);
+    r.after(30 * SEC);
+    r.notice_turn(F);
+    r
+}
+
+fn ready(r: &Rig, k: usize) {
+    assert!(r
+        .engine
+        .pr_ready("j1", &format!("required checks passed (head {k}{k}{k}{k})")));
+}
+
+#[test]
+fn a_ready_notice_waits_for_the_hourly_cap() {
+    let r = Rig::new();
+    six_notice_turns(&r);
+    assert!(r
+        .engine
+        .pr_ready("c0", "required checks passed (head 1a2b3c4d)"));
+    r.after(30 * SEC);
+    assert_eq!(r.deliveries().len(), 6);
+    assert_eq!(
+        r.status("c0"),
+        (NoticeStatus::Held, Some(NoticeReason::Cap))
+    );
+}
+
+#[test]
+fn a_push_during_a_ready_only_turn_does_not_grow_the_loop_guard_chain() {
+    let r = rig_with_a_told_pr_job();
+    for k in 1..=5 {
+        r.advance(MIN);
+        ready(&r, k);
+        r.after(30 * SEC);
+        assert_eq!(r.deliveries().len(), k + 1, "ready notice {k}");
+        r.notice_turn_starts(F);
+        pushes(&r);
+        r.turn_ends(F);
+    }
+    assert!(!r.focus(F).expect("F").chain_held);
+}
+
+#[test]
+fn a_push_during_a_turn_that_carries_attention_and_ready_still_counts() {
+    let r = rig_with_a_told_pr_job();
+    for k in 1..=3 {
+        r.advance(MIN);
+        assert!(r.engine.pr_attention("j1", &format!("{k} failing checks")));
+        ready(&r, k);
+        r.after(30 * SEC);
+        assert_eq!(r.deliveries().len(), k + 1, "notice {k}");
+        r.notice_turn_starts(F);
+        pushes(&r);
+        r.turn_ends(F);
+    }
+    r.advance(MIN);
+    ready(&r, 4);
+    r.after(30 * SEC);
+    assert_eq!(r.deliveries().len(), 4, "the fourth waits for the user");
+    assert_eq!(
+        r.status("j1"),
+        (NoticeStatus::Held, Some(NoticeReason::LoopGuard))
+    );
+}
+
+#[test]
+fn a_job_queued_during_a_ready_turn_still_counts_for_the_loop_guard() {
+    let r = rig_with_a_told_pr_job();
+    let mut jobs = vec![job(F, "j1", "succeeded").with_pr(PR_URL)];
+    for k in 1..=3 {
+        r.advance(MIN);
+        ready(&r, k);
+        r.after(30 * SEC);
+        r.notice_turn_starts(F);
+        jobs.push(job(F, &format!("n{k}"), "queued"));
+        r.jobs(&jobs);
+        r.turn_ends(F);
+    }
+    r.advance(MIN);
+    ready(&r, 4);
+    r.after(30 * SEC);
+    assert_eq!(r.deliveries().len(), 4);
+    assert!(r.focus(F).expect("F").chain_held);
+}

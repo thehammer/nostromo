@@ -92,6 +92,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
 use jonesy_core::{Observed, ObserverId};
+
+use crate::data::authored_prs::auto_tell::JobPhase;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, watch};
 
@@ -624,6 +626,38 @@ impl NoticeEngine {
         let (routed, effects) = st.pr_attention(job_id, reason, now);
         self.finish(st, effects);
         routed
+    }
+
+    /// `job_id`'s PR is ready to merge, for `reason`: told like
+    /// [`pr_attention`](Self::pr_attention), as `state="pr_ready"`.
+    pub fn pr_ready(&self, job_id: &str, reason: &str) -> bool {
+        let now = self.now();
+        let mut st = self.lock();
+        let (routed, effects) = st.pr_ready(job_id, reason, now);
+        self.finish(st, effects);
+        routed
+    }
+
+    /// `tag` owns the PR `repo#number` at `url`, which it opened itself, and it
+    /// is ready to merge, for `reason`: an `update` of its PR notice.
+    pub fn pr_ready_notice(
+        &self,
+        tag: &str,
+        repo: &str,
+        number: u64,
+        url: &str,
+        reason: &str,
+    ) -> bool {
+        let now = self.now();
+        let mut st = self.lock();
+        let routed = st.pr_ready_notice(tag, repo, number, url, reason, now);
+        self.finish(st, Vec::new());
+        routed
+    }
+
+    /// Where the job is, for a ready notice to wait on.
+    pub fn job_phase(&self, job_id: &str) -> JobPhase {
+        self.lock().job_phase(job_id)
     }
 
     /// `tag` owns the PR `repo#number` at `url`, which it opened itself (no

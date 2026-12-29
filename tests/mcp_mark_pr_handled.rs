@@ -92,6 +92,7 @@ fn pr_of(repo: &str, number: u64, lifecycle: Lifecycle, owner: Owner) -> Authore
         ended_at: None,
         base_ref: None,
         base_name: String::new(),
+        ready: None,
         conflicts: false,
         conflicts_checked_at: None,
         details_unavailable: false,
@@ -255,6 +256,7 @@ impl Harness {
         let engine = AuthoredPrsSource::spawn(Deps {
             state_root: Some(state_root(dir.path())),
             exclude_orgs: exclude.clone(),
+            ready_notice: false,
             api_base: "http://127.0.0.1:9".into(),
             github: None,
             token_resolver: None,

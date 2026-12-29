@@ -45,7 +45,7 @@ use jonesy_core::{
 use jonesy_github::{PullOutcome, Pulls};
 
 use super::calendar_source::{self, CalendarRead, CalendarSource, ReadOutcome, SeriesActivityRead};
-use super::detect::JobEvent;
+use super::detect::{JobEvent, PULL_READY};
 use super::element::{self, job_id_of};
 use super::peer_traffic::{self, PeerLedger, TurnKind};
 use super::pr_claims::{
@@ -66,6 +66,8 @@ use super::{
     gen_of, FocusNoticeState, HeldSummary, NoticeHistoryEntry, NoticeReason, NoticeScope,
     NoticeStatus, SettingsError, HISTORY_MAX,
 };
+use crate::data::authored_prs::auto_tell::JobPhase;
+use crate::data::authored_prs::notice::JobEnd;
 use crate::data::authored_prs::snapshot::valid_login;
 use crate::data::perri_current_pr::BUILTIN_PERRI_TAG;
 use crate::data::perri_queue_targeted::logins_match;
@@ -480,6 +482,8 @@ enum SubscriptionFault {
 }
 
 pub(super) struct State {
+    /// Focuses whose running notice turn only says PRs are ready to merge.
+    ready_only_turns: BTreeSet<String>,
     /// Who hears what, and when: Jonesy's claims and delivery engine.
     hub: Hub,
     /// The job feed as a source, and what it knows of each job.
@@ -746,6 +750,7 @@ impl State {
             }
         }
         Self {
+            ready_only_turns: BTreeSet::new(),
             hub,
             mother,
             prs,
@@ -1074,6 +1079,47 @@ impl State {
         reason: &str,
         now: i64,
     ) -> (bool, Vec<LaneEffect>) {
+        self.pr_change(job_id, reason, JobEvent::PrNeedsAttention, now)
+    }
+
+    /// `job_id`'s PR is ready to merge, for `reason`: `state="pr_ready"`,
+    /// otherwise as [`State::pr_attention`].
+    pub(super) fn pr_ready(
+        &mut self,
+        job_id: &str,
+        reason: &str,
+        now: i64,
+    ) -> (bool, Vec<LaneEffect>) {
+        self.pr_change(job_id, reason, JobEvent::PrReady, now)
+    }
+
+    /// Where the job is, for a ready notice to wait on. A failed or cancelled
+    /// job whose own notice is still held counts as running, so that its
+    /// failure reason is not replaced.
+    pub(super) fn job_phase(&self, job_id: &str) -> JobPhase {
+        let Some(rec) = self.mother.jobs.get(job_id) else {
+            return JobPhase::Unknown;
+        };
+        let end = match rec.state.as_str() {
+            "succeeded" => JobEnd::Succeeded,
+            "failed" => JobEnd::Failed,
+            "cancelled" => JobEnd::Cancelled,
+            _ => return JobPhase::Running,
+        };
+        if end != JobEnd::Succeeded && rec.notice.status == NoticeStatus::Held {
+            return JobPhase::Running;
+        }
+        JobPhase::Ended(end)
+    }
+
+    /// A change of `job_id`'s PR that the authored-PR list worked out.
+    fn pr_change(
+        &mut self,
+        job_id: &str,
+        reason: &str,
+        change: JobEvent,
+        now: i64,
+    ) -> (bool, Vec<LaneEffect>) {
         let Some(rec) = self.mother.jobs.get(job_id) else {
             return (false, Vec::new());
         };
@@ -1092,12 +1138,12 @@ impl State {
         let event = Event {
             id: None,
             source: jonesy_github::SOURCE.to_owned(),
-            kind: JobEvent::PrNeedsAttention.kind().to_owned(),
+            kind: change.kind().to_owned(),
             subject: source::pr_subject(job_id, rec),
             time_ms: now,
             facts: Default::default(),
             content: None,
-            waking: JobEvent::PrNeedsAttention.is_waking(),
+            waking: change.is_waking(),
             stage: None,
             append: false,
         };
@@ -1378,6 +1424,13 @@ impl State {
                 TurnEvent::Peer(_) | TurnEvent::SessionStarted => {}
             }
         }
+        // Decided before the hub sees the start: it takes the items out of
+        // flight.
+        if self.is_ready_only_turn(tag, event) {
+            self.ready_only_turns.insert(tag.to_owned());
+        } else {
+            self.ready_only_turns.remove(tag);
+        }
         let effects = self.hub.on_turn(
             &mut Jobs(&mut self.mother.jobs, &mut self.prs, &mut self.told),
             tag,
@@ -1391,6 +1444,39 @@ impl State {
             self.terminal_forget(tag, now);
         }
         effects
+    }
+
+    /// Is `event` the start of a notice turn that only says PRs are ready to
+    /// merge? Every item of its generation (and any older one still untold, so
+    /// that doubt counts toward the loop guard) has `ready` as its newest state
+    /// and none includes attention.
+    fn is_ready_only_turn(&self, tag: &str, event: &TurnEvent) -> bool {
+        let TurnEvent::Started {
+            author: TurnAuthor::Injected { key, .. },
+        } = event
+        else {
+            return false;
+        };
+        let delivery = match began_by(event) {
+            Some(MAIN_LANE) => Some(self.hub.delivery()),
+            Some(PR_LANE) => self.hub.lane(PR_LANE),
+            _ => None,
+        };
+        let (Some(actor), Some(gen)) = (delivery.and_then(|d| d.actors().get(tag)), gen_of(key))
+        else {
+            return false;
+        };
+        let mut items = actor
+            .bucket
+            .inflight
+            .iter()
+            .filter(|f| f.gen == gen || (!f.told && f.gen < gen))
+            .peekable();
+        items.peek().is_some()
+            && items.all(|f| {
+                f.item.states.last().is_some_and(|s| s == PULL_READY)
+                    && !f.item.states.iter().any(|s| s == PR_ATTENTION_KIND)
+            })
     }
 
     /// `tag`'s session started: what was held because it was not running is
@@ -1686,39 +1772,81 @@ impl State {
         if !is_tag_like(tag) || reason.trim().is_empty() {
             return false;
         }
-        let Some((owner, name)) = jonesy_github::split_repo(repo) else {
+        let Some(subject) = pr_subject_of(repo, number) else {
             return false;
         };
-        let subject = jonesy_github::pull_subject(owner, name, number);
+        let item = EventItem {
+            facts: pr_notice::facts_of(repo, number, url, reason),
+            ..EventItem::new(subject.clone())
+        };
+        if !self.route_own_pr(tag, &subject, item, PR_ATTENTION_KIND, now) {
+            return false;
+        }
+        // Noted as told only when the switch did not throw it away.
+        if self.pr_routing && !self.route_refused(&subject, now) {
+            self.told.entry(subject).or_default().record_summary(facts);
+        }
+        true
+    }
+
+    /// `tag`'s own PR `repo#number` is ready to merge: one waking entry of the
+    /// PR in the PR lane, routed as a relay update is. Nothing goes into the
+    /// told ledger.
+    pub(super) fn pr_ready_notice(
+        &mut self,
+        tag: &str,
+        repo: &str,
+        number: u64,
+        url: &str,
+        reason: &str,
+        now: i64,
+    ) -> bool {
+        if !is_tag_like(tag) || reason.trim().is_empty() {
+            return false;
+        }
+        let Some(subject) = pr_subject_of(repo, number) else {
+            return false;
+        };
+        let mut item = EventItem {
+            facts: pr_notice::update_facts_of(repo, number, url),
+            entries: vec![pr_notice::ready_entry(reason, now)],
+            ..EventItem::new(subject.clone())
+        };
+        self.carry_waiting_reason(tag, &subject, &mut item);
+        self.route_own_pr(tag, &subject, item, PULL_READY, now)
+    }
+
+    /// Record `tag` as the owner of `subject` and route `item` to it in the PR
+    /// lane as a waking `kind`. `false` when there is no PR lane.
+    fn route_own_pr(
+        &mut self,
+        tag: &str,
+        subject: &str,
+        item: EventItem,
+        kind: &str,
+        now: i64,
+    ) -> bool {
         self.prs.insert(
-            subject.clone(),
+            subject.to_owned(),
             PrRecord {
                 tag: tag.to_owned(),
                 status: Status::None,
                 at_ms: now,
             },
         );
-        let item = EventItem {
-            facts: pr_notice::facts_of(repo, number, url, reason),
-            ..EventItem::new(subject.clone())
-        };
         let Some(lane) = self.hub.lane_mut(PR_LANE) else {
             return false;
         };
         lane.route(
             &mut Jobs(&mut self.mother.jobs, &mut self.prs, &mut self.told),
-            &subject,
+            subject,
             tag,
             None,
             item,
-            PR_ATTENTION_KIND.to_owned(),
+            kind.to_owned(),
             true,
             now,
         );
-        // Noted as told only when the switch did not throw it away.
-        if self.pr_routing && !self.route_refused(&subject, now) {
-            self.told.entry(subject).or_default().record_summary(facts);
-        }
         true
     }
 
@@ -1772,6 +1900,8 @@ impl State {
         }
         let caused: Vec<Signal> = actors
             .into_iter()
+            // A turn that was only told a PR is ready caused nothing to guard.
+            .filter(|actor| !self.ready_only_turns.contains(actor))
             .map(|actor| Signal::Caused {
                 actor,
                 at_ms: Some(now),
@@ -2643,6 +2773,32 @@ impl State {
         }
     }
 
+    /// An update replaces the item's facts, so the summary's reason is carried
+    /// as a fact: a message that replaces the unwritten summary keeps it. It is
+    /// drawn only where the item's states include the summary's, never in an
+    /// update-only message.
+    fn carry_waiting_reason(&self, tag: &str, subject: &str, item: &mut EventItem) {
+        let Some(actor) = self
+            .hub
+            .lane(PR_LANE)
+            .and_then(|lane| lane.actors().get(tag))
+        else {
+            return;
+        };
+        let bucket = &actor.bucket;
+        let waiting = bucket.items.iter().find(|p| p.item.subject == subject);
+        // One subject can have an untold entry in more than one generation: the
+        // newest holds the reason last given.
+        let inflight = bucket
+            .inflight
+            .iter()
+            .filter(|f| !f.told && f.item.subject == subject)
+            .max_by_key(|f| f.gen);
+        if let Some(older) = waiting.map(|p| &p.item).or(inflight.map(|f| &f.item)) {
+            pr_notice::carry_reason(item, older);
+        }
+    }
+
     fn route_to_claim(&mut self, subject: &str, event: &Event, now: i64) {
         let text = |key: &str| {
             event
@@ -2695,27 +2851,7 @@ impl State {
             entries: vec![entry.clone()],
             ..EventItem::new(subject)
         };
-        // An update replaces the item's facts, so the summary's reason is
-        // carried as a fact: a message that replaces the unwritten summary
-        // keeps it. It is drawn only where the item's states include the
-        // summary's, never in an update-only message.
-        if let Some(lane) = self.hub.lane(PR_LANE) {
-            if let Some(actor) = lane.actors().get(&held.tag) {
-                let bucket = &actor.bucket;
-                let waiting = bucket.items.iter().find(|p| p.item.subject == subject);
-                // One subject can have an untold entry in more than one
-                // generation: the newest holds the reason last given.
-                let inflight = bucket
-                    .inflight
-                    .iter()
-                    .filter(|f| !f.told && f.item.subject == subject)
-                    .max_by_key(|f| f.gen);
-                let older = waiting.map(|p| &p.item).or(inflight.map(|f| &f.item));
-                if let Some(older) = older {
-                    pr_notice::carry_reason(&mut item, older);
-                }
-            }
-        }
+        self.carry_waiting_reason(&held.tag, subject, &mut item);
         match self.prs.get_mut(subject) {
             Some(record) => record.tag = held.tag.clone(),
             None => {

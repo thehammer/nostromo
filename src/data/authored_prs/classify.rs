@@ -146,6 +146,51 @@ pub struct RawRepository {
 pub struct RawBaseRef {
     #[serde(default)]
     pub target: Option<RawOid>,
+    /// Only a marker: see `readiness`. Asked for with `authored_prs_auto_tell` on.
+    #[serde(default, rename = "refUpdateRule")]
+    pub ref_update_rule: Option<RawRefUpdateRule>,
+    #[serde(default, rename = "branchProtectionRule")]
+    pub branch_protection_rule: Option<RawProtectionRule>,
+    #[serde(default)]
+    pub rules: Option<Nodes<RawBranchRule>>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct RawRefUpdateRule {
+    #[serde(default, rename = "requiredStatusCheckContexts")]
+    pub required_status_check_contexts: Option<Vec<Option<String>>>,
+}
+
+/// Classic branch protection of the base branch.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct RawProtectionRule {
+    #[serde(default, rename = "requiresStatusChecks")]
+    pub requires_status_checks: bool,
+    #[serde(default, rename = "requiredStatusCheckContexts")]
+    pub required_status_check_contexts: Option<Vec<Option<String>>>,
+    #[serde(default, rename = "requiresApprovingReviews")]
+    pub requires_approving_reviews: bool,
+}
+
+/// One ruleset rule that applies to the base branch.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct RawBranchRule {
+    #[serde(default, rename = "type")]
+    pub kind: String,
+    #[serde(default)]
+    pub parameters: Option<RawRuleParameters>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct RawRuleParameters {
+    #[serde(default, rename = "requiredStatusChecks")]
+    pub required_status_checks: Option<Vec<RawRequiredCheck>>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct RawRequiredCheck {
+    #[serde(default)]
+    pub context: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -227,6 +272,10 @@ pub struct RawPr {
     pub base_branch_queue: Option<Option<RawMergeQueue>>,
     #[serde(default, rename = "mergeQueueEntry")]
     pub merge_queue_entry: Option<RawQueueEntry>,
+    /// GraphQL reported an error on a field that says which checks are
+    /// required (set by the daemon, never part of GitHub's JSON).
+    #[serde(skip)]
+    pub required_unreadable: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

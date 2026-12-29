@@ -262,14 +262,15 @@ at most the newest 5), `since_omitted?` (how many earlier states `since` leaves 
 `reason?`. `& < > " '` are escaped in every value. The reason is `failure: <class>` for a failure
 (`gates`, `cost_cap`, `timeout`, `agent_error`, `merge_conflict`, `unspecified`, `other`, mapped from
 Mother's `failure_reason`), the first line of the question for needs-you (redacted like terminal follow
-output, at most 160 characters), and nothing otherwise. Nothing else is read: no plan, log, diff or
+output, at most 160 characters), the fixed sentence for `pr_needs_attention` and `pr_ready` (below), and
+nothing otherwise. Nothing else is read: no plan, log, diff or
 review findings. Code: `src/mother/notices/element.rs`.
 
 ### States
 
 | Change | Kind |
 |---|---|
-| `awaiting` (needs you), `succeeded`, `failed`, `cancelled`, `pr_merged`, `pr_needs_attention` | waking |
+| `awaiting` (needs you), `succeeded`, `failed`, `cancelled`, `pr_merged`, `pr_needs_attention`, `pr_ready` | waking |
 | `pr_opened` | waking for the batch window: with a final state in the same window it is one wake |
 | `queued`, `ready`, `running`, `retry_started` (`failed` back to `queued`/`ready`/`running`), `pr_closed` | quiet: never starts a turn; rides along in the next delivery's `since` |
 
@@ -280,6 +281,11 @@ review findings. Code: `src/mother/notices/element.rs`.
 `docs/authored-prs.md`). Its `reason` is one line built from structured facts only, and it is told again when
 the PR's state changes. A PR the focus opened itself has no job to be about: it is told as a PR notice
 (`<nostromo-pr-notice …/>`, `NoticeEngine::pr_notice`), a separate message with its own hourly cap.
+
+`pr_ready` (the job's PR can be merged) comes from `NoticeEngine::pr_ready`, fed by the same list and flag, once
+per head commit and only after the job has ended. Its `reason` is fixed words and the 8-digit head. A PR the focus
+opened itself is told in a PR notice whose `update` starts with `ready to merge: `. See "Telling the owner a PR is
+ready" in `docs/authored-prs.md`.
 
 ### PR merged
 
@@ -672,7 +678,8 @@ The effective level is the lowest of the global switch, the focus's mode and the
 - **Loop guard**: a job a focus queues during a notice turn (MCP stamp, or a shell job first seen then)
   is notice-born, and so is one the feed shows late if its creation time falls inside the notice turn
   (until the user starts a turn or the next notice turn starts). A notice turn that queued one grows the focus's chain; one that did not
-  ends it, and so does any turn the user starts. At 3, every later delivery for the focus is held (`loop_guard`,
+  ends it, and so does any turn the user starts. A push to a PR made in a notice turn that only says PRs are
+  ready (`pr_ready`, no attention) does not count as such work; a job queued in it still does. At 3, every later delivery for the focus is held (`loop_guard`,
   `chain_held: true`) until the user sends a message there; that message releases one combined delivery.
 - `wakes_by_day` counts notice turns per local day for the last 7 days (SR9).
 - Any `SessionSend` counts as a user turn for the loop guard and the cap hold, whichever local peer sent it:

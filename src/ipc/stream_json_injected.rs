@@ -153,7 +153,7 @@ const MAX_PR_NOTICE_ITEMS: usize = 20;
 /// `<nostromo-pr-notice …/>` element (`repo#number: reason`, `repo#number:
 /// update` or `repo#number: reason; update`), and a title naming the PR, or
 /// how many there are (`needs attention` when a reason was given, `updated`
-/// when only updates were). `None` unless `text` starts with
+/// when only updates were, `is ready to merge` for one PR whose update says so). `None` unless `text` starts with
 /// [`PR_NOTICE_ELEMENT_PREFIX`], or when an element cannot be read.
 ///
 /// Shape only, like the Mother notice: the session manager keeps it on a
@@ -165,6 +165,8 @@ pub fn parse_pr_notice_origin(text: &str) -> Option<TurnOrigin> {
     let mut names = Vec::new();
     let mut lines = Vec::new();
     let mut any_reason = false;
+    // Only meaningful for a single element: it says nothing but "ready".
+    let mut ready = false;
     for line in text.lines() {
         let Some(rest) = line.trim_end().strip_prefix(PR_NOTICE_ELEMENT_PREFIX) else {
             break;
@@ -179,6 +181,8 @@ pub fn parse_pr_notice_origin(text: &str) -> Option<TurnOrigin> {
                 .filter(|v| !v.is_empty())
         };
         let name = format!("{}#{}", attr("repo")?, attr("number")?);
+        ready = attr("reason").is_none()
+            && attr("update").is_some_and(|u| u.starts_with("ready to merge: "));
         if lines.len() < MAX_PR_NOTICE_ITEMS {
             let reason = attr("reason");
             any_reason |= reason.is_some();
@@ -195,6 +199,7 @@ pub fn parse_pr_notice_origin(text: &str) -> Option<TurnOrigin> {
     let title = match (names.as_slice(), any_reason) {
         ([], _) => return None,
         ([one], true) => format!("PR {one} needs attention"),
+        ([one], false) if ready => format!("PR {one} is ready to merge"),
         ([one], false) => format!("PR {one} updated"),
         (many, true) => format!("{} PRs need attention", many.len()),
         (many, false) => format!("{} PRs updated", many.len()),

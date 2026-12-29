@@ -32,6 +32,10 @@
 //!
 //! An element with both a summary and updates carries `reason` and `update`.
 //!
+//! A PR that is ready to merge (`authored_prs::readiness`) is one more entry of
+//! its item: `update="ready to merge: …"`, ahead of the other updates, only the
+//! newest, and not at all once a push follows it.
+//!
 //! Two rules keep the text honest. A `reason` is drawn only where the item is,
 //! or replaces, the unwritten summary (its states include
 //! [`PR_ATTENTION_KIND`]), so an update after the summary's message was
@@ -40,6 +44,7 @@
 
 use jonesy_core::{Entry, EventItem, Facts, Status};
 
+use super::detect::PULL_READY;
 use super::element::{escape, MAX_ELEMENTS, REASON_MAX_CHARS};
 use super::pr_claims::{E_CHECK, E_CI_STATE, E_HEAD8, E_NEW_HEAD, E_REVIEWER, E_REVIEW_STATE};
 use crate::data::authored_prs::notice::{defang, quoted};
@@ -107,6 +112,35 @@ pub fn carry_reason(newer: &mut EventItem, older: &EventItem) {
     if let Some(reason) = reason_of(older) {
         newer.facts.insert(REASON.to_owned(), reason.into());
     }
+}
+
+/// The entry fact holding a ready notice's text.
+const E_READY: &str = "ready";
+
+/// The PR lane's entry saying the PR is ready to merge, for `reason`.
+pub(super) fn ready_entry(reason: &str, now: i64) -> Entry {
+    let mut facts = Facts::new();
+    facts.insert(E_READY.to_owned(), reason.into());
+    Entry {
+        kind: PULL_READY.to_owned(),
+        time_ms: now,
+        facts,
+        content: None,
+    }
+}
+
+/// `ready to merge: …` from the newest ready entry, unless a push follows it
+/// (the head it was about is gone).
+fn ready_line(entries: &[Entry]) -> Option<String> {
+    let at = entries.iter().rposition(|e| e.kind == PULL_READY)?;
+    if entries[at + 1..]
+        .iter()
+        .any(|e| e.kind == jonesy_github::PULL_SYNCHRONIZED)
+    {
+        return None;
+    }
+    let reason = one_line(fact_of(&entries[at], E_READY)?, REASON_MAX_CHARS);
+    Some(format!("ready to merge: {reason}"))
 }
 
 enum Part {
@@ -224,7 +258,7 @@ fn update_line(entries: &[Entry]) -> Option<String> {
         Some(h) => format!(" (new commit {h})"),
         None => String::new(),
     };
-    let lines: Vec<String> = parts
+    let mut lines: Vec<String> = parts
         .into_iter()
         .map(|part| match part {
             Part::Text(t, 1) => t,
@@ -243,6 +277,10 @@ fn update_line(entries: &[Entry]) -> Option<String> {
             Part::Commits(n, None) => format!("{n} new commits"),
         })
         .collect();
+    // The ready text goes first.
+    if let Some(ready) = ready_line(entries) {
+        lines.insert(0, ready);
+    }
     (!lines.is_empty()).then(|| one_line(&lines.join("; "), UPDATE_MAX_CHARS))
 }
 

@@ -25,6 +25,7 @@ use super::memory::FocusMemory;
 use super::merge::MERGEABILITY_WAITS;
 use super::notice::attention_key;
 use super::ownership::{self, Link, OpenFocus, PrKey, WorkingCopy};
+use super::readiness::{readiness, Readiness};
 use super::snapshot::*;
 use super::usage::{Record, UsageLog};
 use super::verdicts::{is_full_sha, short_sha, Verdict, VerdictStore};
@@ -51,6 +52,9 @@ const USAGE_LOG_FIRST: Duration = Duration::from_secs(60);
 const USAGE_LOG_EVERY: Duration = Duration::from_secs(3600);
 const ORG_LOOKUPS_PER_DAY: usize = 5;
 const DAY: Duration = Duration::from_secs(24 * 3600);
+/// An unsettled PR is read again on the pending tick while its newest commit is
+/// younger than this.
+const UNSETTLED_FOR_HOURS: i64 = 6;
 /// Never sleep less than this: a guard against a hot loop.
 const MIN_SLEEP: Duration = Duration::from_millis(10);
 
@@ -88,6 +92,9 @@ struct Pr {
     /// A conflict with the base branch found by a check; cleared as the
     /// module docs say. Display and notice only.
     conflict: Option<Conflict>,
+    /// Whether it was ready to merge at the last successful read (`None` with
+    /// the ready notice off, or once a read failed).
+    readiness: Option<Readiness>,
 }
 
 /// What a conflict check found: for which head, and when.
@@ -170,6 +177,8 @@ pub(super) struct Engine {
     api_base: String,
     /// Owners that never enter the list (`authored_prs_exclude_orgs`).
     exclude: ExcludedOrgs,
+    /// Work out readiness (`authored_prs_auto_tell`).
+    ready_notice: bool,
     clock: Arc<dyn Clock>,
     relay_status: Arc<RelayStatus>,
     relay_configured: bool,
@@ -251,8 +260,10 @@ pub(super) struct Engine {
     next_usage_log: Instant,
 }
 
-fn make_api(c: &GithubClient, base: &str, exclude: &ExcludedOrgs) -> Api {
-    Api::new(c.http.clone(), c.token().to_owned(), base.to_owned()).excluding(exclude)
+fn make_api(c: &GithubClient, base: &str, exclude: &ExcludedOrgs, ready_notice: bool) -> Api {
+    Api::new(c.http.clone(), c.token().to_owned(), base.to_owned())
+        .excluding(exclude)
+        .asking_readiness(ready_notice)
 }
 
 fn key_of(repo: &str, number: u64) -> PrKey {
@@ -278,7 +289,12 @@ impl Engine {
         } = shared;
         let (api, token) = match &deps.github {
             Some(c) => (
-                Some(make_api(c, &deps.api_base, &deps.exclude_orgs)),
+                Some(make_api(
+                    c,
+                    &deps.api_base,
+                    &deps.exclude_orgs,
+                    deps.ready_notice,
+                )),
                 TokenState::Connected,
             ),
             None => (None, TokenState::Missing),
@@ -291,6 +307,7 @@ impl Engine {
             heads,
             api_base: deps.api_base,
             exclude: deps.exclude_orgs,
+            ready_notice: deps.ready_notice,
             clock: deps.clock,
             relay_status: deps.relay_status,
             relay_configured: deps.relay_configured,
@@ -709,7 +726,7 @@ impl Engine {
             .flatten();
         if let Some(c) = found {
             info!("authored-prs: a GitHub token is available now");
-            let api = make_api(&c, &self.api_base, &self.exclude);
+            let api = make_api(&c, &self.api_base, &self.exclude, self.ready_notice);
             *self.api_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(api.clone());
             self.api = Some(api);
             self.token = TokenState::Connected;
@@ -758,6 +775,63 @@ impl Engine {
                 .map(|(k, _)| k.clone())
                 .collect();
             self.dirty.extend(pending);
+            if self.ready_notice {
+                let unsettled = self.ready_rereads();
+                self.dirty.extend(unsettled);
+            }
+        }
+    }
+
+    /// The PRs the ready notice reads again on the pending tick, beyond the
+    /// pending ones: any pending check (a failed one must not hide a required
+    /// one finishing), and an unsettled readiness. Oldest read first, at most
+    /// one request's worth; never one whose head was already announced.
+    fn ready_rereads(&self) -> Vec<PrKey> {
+        let wall = self.clock.now();
+        let young = |d: &Classified| {
+            d.last_push
+                .is_some_and(|at| wall - at < chrono::Duration::hours(UNSETTLED_FOR_HOURS))
+        };
+        let mut wanted: Vec<(Option<DateTime<Utc>>, &PrKey)> = self
+            .prs
+            .iter()
+            .filter(|(k, p)| {
+                let Some(d) = p.detail.as_ref() else {
+                    return false;
+                };
+                let pending = d.checks.pending > 0 && !self.relay_covers(&p.repo);
+                let unsettled = p.readiness == Some(Readiness::Unsettled) && young(d);
+                p.lifecycle == Lifecycle::Open
+                    && !self.dirty.contains(*k)
+                    && (pending || unsettled)
+                    && !self.announced(p)
+            })
+            .map(|(k, p)| (p.read_at, k))
+            .collect();
+        wanted.sort();
+        wanted
+            .into_iter()
+            .take(MAX_ALIASES)
+            .map(|(_, k)| k.clone())
+            .collect()
+    }
+
+    /// Was this PR's owner already told that its current head is ready?
+    fn announced(&self, p: &Pr) -> bool {
+        self.store
+            .get(&key_string(&p.repo, p.number))
+            .and_then(|e| e.ready_told)
+            .is_some_and(|r| Some(&r.head) == p.head_sha.as_ref())
+    }
+
+    /// A read for these PRs failed: what they said about merging is not known.
+    fn forget_readiness(&mut self, keys: &[PrKey], now: Instant) {
+        for k in keys {
+            if let Some(p) = self.prs.get_mut(k) {
+                if p.readiness.take().is_some() {
+                    self.mark_publish(now);
+                }
+            }
         }
     }
 
@@ -1281,6 +1355,7 @@ impl Engine {
                             base_name: None,
                             checked_head: None,
                             conflict: None,
+                            readiness: None,
                         },
                     );
                     self.dirty.insert(key);
@@ -1335,6 +1410,7 @@ impl Engine {
             }
             Err(f) => {
                 self.on_failure(f, source);
+                self.forget_readiness(&keys, Instant::now());
                 // Do not retry a failing relay read in a tight loop.
                 for k in &keys {
                     if source == Source::Relay {
@@ -1495,6 +1571,7 @@ impl Engine {
             }
             Err(f) => {
                 self.on_failure(f, Source::Poll);
+                self.forget_readiness(&keys, Instant::now());
                 // Pending, not used up: tried again after a minute.
                 let retry = Instant::now() + CHECK_RETRY_WAIT;
                 for k in &keys {
@@ -1526,6 +1603,7 @@ impl Engine {
                     self.prs.remove(key);
                 } else if let Some(p) = self.prs.get_mut(key) {
                     p.details_unavailable = true;
+                    p.readiness = None;
                 }
                 continue;
             };
@@ -1596,6 +1674,7 @@ impl Engine {
                 base_name: None,
                 checked_head: None,
                 conflict: None,
+                readiness: None,
             });
             pr.title = raw.title.clone();
             pr.draft = raw.is_draft;
@@ -1608,6 +1687,7 @@ impl Engine {
             pr.head_sha = Some(raw.head_ref_oid.clone()).filter(|s| !s.is_empty());
             pr.base_name = Some(raw.base_ref_name.clone()).filter(|s| !s.is_empty());
             pr.detail = Some(classified);
+            pr.readiness = self.ready_notice.then(|| readiness(&raw, wall));
             pr.read_at = Some(read_at);
             pr.details_unavailable = false;
         }
@@ -1932,6 +2012,10 @@ impl Engine {
                     unresolved,
                     p.conflict.as_ref().map(|c| c.head.as_str()),
                 );
+                let ready_head = entry
+                    .as_ref()
+                    .and_then(|e| e.ready_told.as_ref())
+                    .map(|r| r.head.clone());
                 let told_rec = entry.and_then(|e| e.told);
                 let focus_name = |tag: &str| {
                     infos
@@ -1989,6 +2073,27 @@ impl Engine {
                         .as_ref()
                         .is_none_or(|t| t.attention_key != key_hash);
                 let perri = self.perri_row(&p.repo, p.number, p.head_sha.as_deref());
+                // Ready to merge, and its owner not yet told about this head.
+                let ready = match (p.readiness, p.head_sha.as_deref()) {
+                    (
+                        Some(Readiness::Ready {
+                            none_required,
+                            review_blocks,
+                        }),
+                        Some(head),
+                    ) if p.lifecycle == Lifecycle::Open
+                        && !p.draft
+                        && known_open_owner
+                        && ready_head.as_deref() != Some(head) =>
+                    {
+                        Some(ReadyRow {
+                            head: head.to_owned(),
+                            none_required,
+                            review_blocks,
+                        })
+                    }
+                    _ => None,
+                };
                 AuthoredPr {
                     repo: p.repo.clone(),
                     number: p.number,
@@ -2018,6 +2123,7 @@ impl Engine {
                     conflicts_checked_at: p.conflict.as_ref().map(|c| c.checked_at),
                     attention_key: key_hash,
                     base_name: p.base_name.clone().unwrap_or_default(),
+                    ready,
                 }
             })
             .collect();

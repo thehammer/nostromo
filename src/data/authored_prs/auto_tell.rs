@@ -30,6 +30,10 @@
 //! A PR with several possible owners, or none, is left to the click. So is a
 //! PR nobody has touched for a day ([`FRESH_MS`]): an old pill is not news.
 //!
+//! The same way, a PR that is ready to merge (the row's `ready`, see
+//! `readiness`) is told once per head commit ([`AutoTell::on_ready`]), with a
+//! record of its own.
+//!
 //! Privacy, as the rest of this module: nothing here is logged.
 
 use std::collections::HashMap;
@@ -39,7 +43,7 @@ use std::time::Duration;
 use tokio::sync::watch;
 
 use super::actions::AuthoredPrActions;
-use super::notice::{attention_reason, PrFacts};
+use super::notice::{attention_reason, ready_reason, JobEnd, PrFacts, ReadyFacts};
 use super::snapshot::{
     AuthoredPr, AuthoredPrsSnapshot, Lifecycle, OwnerKind, ReviewState, MAX_LOGINS,
 };
@@ -67,8 +71,52 @@ pub enum Outcome {
     NotTold,
 }
 
+/// Where the Mother job that opened a PR is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobPhase {
+    /// Not finished, or its failure has not been told yet: wait.
+    Running,
+    Ended(JobEnd),
+    /// The engine does not know the job: wait.
+    Unknown,
+}
+
+/// A PR's owner was told it is ready to merge: see [`AutoTell::settle_ready`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadyMark {
+    pub repo: String,
+    pub number: u64,
+    pub tag: String,
+    pub head: String,
+}
+
 /// The notice engine, as this needs it.
 pub trait Teller {
+    /// Where `job_id` is, for a ready notice to wait on.
+    fn job_phase(&self, _job_id: &str) -> JobPhase {
+        JobPhase::Unknown
+    }
+    /// Tell the focus that queued `job_id` that its PR is ready to merge.
+    /// `false` when there is nobody to tell.
+    fn tell_ready(&self, _job_id: &str, _reason: &str) -> bool {
+        false
+    }
+    /// What became of the ready notice handed over at `since_ms` for `job_id`.
+    fn ready_outcome(&self, _job_id: &str, _since_ms: i64) -> Outcome {
+        Outcome::NotTold
+    }
+    /// Tell `tag`, which opened the PR itself, that it is ready to merge. Its
+    /// outcome is [`Teller::pr_outcome`].
+    fn tell_pr_ready(
+        &self,
+        _tag: &str,
+        _repo: &str,
+        _number: u64,
+        _url: &str,
+        _reason: &str,
+    ) -> bool {
+        false
+    }
     /// Tell the focus that queued `job_id` that the job's PR needs attention,
     /// for `reason`. `false` when there is nobody to tell.
     fn tell(&self, job_id: &str, reason: &str) -> bool;
@@ -111,11 +159,52 @@ pub struct ToldMark {
 }
 
 #[derive(Debug, Clone)]
-struct Pending {
+struct Pending<M> {
     /// The job the notice is about; `None` for a PR told directly.
     job_id: Option<String>,
-    mark: ToldMark,
+    mark: M,
     sent_ms: i64,
+}
+
+/// Drop each hand-over that has an outcome, or has waited too long for one,
+/// adding the marks of those told to `told`.
+fn settle_pending<M: Clone>(
+    pending: &mut Vec<Pending<M>>,
+    now: i64,
+    outcome: impl Fn(&Pending<M>) -> Outcome,
+    told: &mut Vec<M>,
+) {
+    pending.retain(|p| match outcome(p) {
+        Outcome::Told => {
+            told.push(p.mark.clone());
+            false
+        }
+        Outcome::NotTold => false,
+        Outcome::Waiting => now - p.sent_ms <= PENDING_MAX_MS,
+    });
+}
+
+/// Who a PR is told to: the owner's tag, and the Mother job it is told
+/// through (`None`: the focus opened it itself). `None` when there is no one
+/// known owner.
+fn owner_of(row: &AuthoredPr) -> Option<(&str, Option<&str>)> {
+    let tag = row.owner.tag.as_deref()?;
+    let job_id = match row.owner.kind {
+        OwnerKind::MotherJob => Some(row.owner.job_id.as_deref()?),
+        OwnerKind::Linked | OwnerKind::OnBranch => None,
+        OwnerKind::Ambiguous | OwnerKind::Closed | OwnerKind::Unknown => return None,
+    };
+    Some((tag, job_id))
+}
+
+/// Too old to be news. GitHub does not move `updated_at` when someone else's
+/// merge makes a PR conflict, so the age runs from the later of that and the
+/// time the conflict was found.
+fn is_stale(row: &AuthoredPr, now: i64) -> bool {
+    let touched = row
+        .conflicts_checked_at
+        .map_or(row.updated_at, |c| c.max(row.updated_at));
+    now - touched.timestamp_millis() > FRESH_MS
 }
 
 fn pr_key(row: &AuthoredPr) -> String {
@@ -149,10 +238,13 @@ pub struct AutoTell {
     /// PR -> the attention key last handed over. One hand-over per state of a
     /// PR, however often the list is published and whatever became of it.
     handed: HashMap<String, String>,
-    pending: Vec<Pending>,
+    pending: Vec<Pending<ToldMark>>,
     /// PRs whose summary the relay's events had already told entirely: marked
     /// told by the next [`AutoTell::settle`] without a notice.
     covered: Vec<ToldMark>,
+    /// PR -> the head last handed over as ready to merge.
+    ready_handed: HashMap<String, String>,
+    ready_pending: Vec<Pending<ReadyMark>>,
 }
 
 /// Remove from `facts` what `left` (the uncovered part of `notice`) no longer
@@ -234,28 +326,24 @@ impl AutoTell {
             if !row.pill {
                 continue;
             }
-            let Some(tag) = row.owner.tag.as_deref() else {
-                continue;
-            };
             // Through a job: told as a change of that job. Opened by the
             // focus itself: told as a PR notice.
-            let job_id = match row.owner.kind {
-                OwnerKind::MotherJob => match row.owner.job_id.as_deref() {
-                    Some(job_id) => Some(job_id),
-                    None => continue,
-                },
-                OwnerKind::Linked | OwnerKind::OnBranch => None,
-                OwnerKind::Ambiguous | OwnerKind::Closed | OwnerKind::Unknown => continue,
+            let Some((tag, job_id)) = owner_of(row) else {
+                continue;
             };
+            // A ready notice for the job is still on its way: a newer item
+            // for the job would replace its reason. Not remembered, so told on
+            // a later list.
+            if job_id.is_some_and(|j| {
+                self.ready_pending
+                    .iter()
+                    .any(|p| p.job_id.as_deref() == Some(j))
+            }) {
+                continue;
+            }
             // Stale: not handed over, and not remembered either, so the same
             // state is told if the PR is touched again.
-            // GitHub does not move `updated_at` when someone else's merge makes
-            // a PR conflict, so the age runs from the later of that and the
-            // time the conflict was found.
-            let touched = row
-                .conflicts_checked_at
-                .map_or(row.updated_at, |c| c.max(row.updated_at));
-            if now - touched.timestamp_millis() > FRESH_MS {
+            if is_stale(row, now) {
                 continue;
             }
             let key = pr_key(row);
@@ -333,20 +421,88 @@ impl AutoTell {
     /// has now been told, for the caller to record.
     pub fn settle(&mut self, teller: &dyn Teller, now: i64) -> Vec<ToldMark> {
         let mut told = std::mem::take(&mut self.covered);
-        self.pending.retain(|p| {
-            let outcome = match &p.job_id {
-                Some(job_id) => teller.outcome(job_id, p.sent_ms),
-                None => teller.pr_outcome(&p.mark.repo, p.mark.number, p.sent_ms),
+        let outcome = |p: &Pending<ToldMark>| match &p.job_id {
+            Some(job_id) => teller.outcome(job_id, p.sent_ms),
+            None => teller.pr_outcome(&p.mark.repo, p.mark.number, p.sent_ms),
+        };
+        settle_pending(&mut self.pending, now, outcome, &mut told);
+        told
+    }
+
+    /// The last list seen: hand the engine each PR that is ready to merge (the
+    /// row's `ready`), has one known owner, and was not handed over at this
+    /// head. A job's PR waits until the job has ended, and while an attention
+    /// hand-over for the job is unsettled (so neither reason replaces the
+    /// other); a waiting one is not marked as handed over.
+    pub fn on_ready(&mut self, prs: &[AuthoredPr], teller: &dyn Teller, now: i64) {
+        self.ready_handed
+            .retain(|key, _| prs.iter().any(|row| pr_key(row) == *key));
+        for row in prs {
+            let Some(ready) = &row.ready else {
+                continue;
             };
-            match outcome {
-                Outcome::Told => {
-                    told.push(p.mark.clone());
-                    false
-                }
-                Outcome::NotTold => false,
-                Outcome::Waiting => now - p.sent_ms <= PENDING_MAX_MS,
+            let Some((tag, job_id)) = owner_of(row) else {
+                continue;
+            };
+            let key = pr_key(row);
+            if is_stale(row, now) || self.ready_handed.get(&key) == Some(&ready.head) {
+                continue;
             }
-        });
+            let job_ended = match job_id {
+                Some(job_id) => {
+                    if self
+                        .pending
+                        .iter()
+                        .any(|p| p.job_id.as_deref() == Some(job_id))
+                    {
+                        continue;
+                    }
+                    match teller.job_phase(job_id) {
+                        JobPhase::Ended(end) => Some(end),
+                        JobPhase::Running | JobPhase::Unknown => continue,
+                    }
+                }
+                None => None,
+            };
+            let reason = ready_reason(&ReadyFacts {
+                head: ready.head.clone(),
+                none_required: ready.none_required,
+                review_blocks: ready.review_blocks,
+                job_ended,
+            });
+            // Once per head, whatever becomes of it (until a restart).
+            self.ready_handed.insert(key, ready.head.clone());
+            let handed = match job_id {
+                Some(job_id) => teller.tell_ready(job_id, &reason),
+                None => teller.tell_pr_ready(tag, &row.repo, row.number, &row.url, &reason),
+            };
+            if handed {
+                self.ready_pending.retain(|p| {
+                    p.mark.number != row.number || !p.mark.repo.eq_ignore_ascii_case(&row.repo)
+                });
+                self.ready_pending.push(Pending {
+                    job_id: job_id.map(str::to_owned),
+                    mark: ReadyMark {
+                        repo: row.repo.clone(),
+                        number: row.number,
+                        tag: tag.to_owned(),
+                        head: ready.head.clone(),
+                    },
+                    sent_ms: now,
+                });
+            }
+        }
+    }
+
+    /// The PRs whose owner has now been told they are ready, for the caller to
+    /// record. One the engine dropped is forgotten and records nothing.
+    pub fn settle_ready(&mut self, teller: &dyn Teller, now: i64) -> Vec<ReadyMark> {
+        let mut told = Vec::new();
+        let outcome = |p: &Pending<ReadyMark>| match &p.job_id {
+            Some(job_id) => teller.ready_outcome(job_id, p.sent_ms),
+            None => teller.pr_outcome(&p.mark.repo, p.mark.number, p.sent_ms),
+        };
+        settle_pending(&mut self.ready_pending, now, outcome, &mut told);
         told
     }
 
@@ -357,25 +513,28 @@ impl AutoTell {
 }
 
 impl Teller for NoticeEngine {
+    fn job_phase(&self, job_id: &str) -> JobPhase {
+        NoticeEngine::job_phase(self, job_id)
+    }
+
+    fn tell_ready(&self, job_id: &str, reason: &str) -> bool {
+        self.pr_ready(job_id, reason)
+    }
+
+    fn ready_outcome(&self, job_id: &str, since_ms: i64) -> Outcome {
+        self.job_outcome(job_id, since_ms, JobEvent::PrReady)
+    }
+
+    fn tell_pr_ready(&self, tag: &str, repo: &str, number: u64, url: &str, reason: &str) -> bool {
+        self.pr_ready_notice(tag, repo, number, url, reason)
+    }
+
     fn tell(&self, job_id: &str, reason: &str) -> bool {
         self.pr_attention(job_id, reason)
     }
 
     fn outcome(&self, job_id: &str, since_ms: i64) -> Outcome {
-        let Some(view) = self.notice_of(job_id) else {
-            return Outcome::NotTold;
-        };
-        // The newest entry since the hand-over that names this change. A
-        // delivery may carry later states too, so the job's last state is not
-        // the place to look.
-        let settled = view.history.iter().rev().find(|entry| {
-            entry.at_ms >= since_ms && entry.states.contains(&JobEvent::PrNeedsAttention)
-        });
-        match settled.map(|entry| entry.status) {
-            Some(NoticeStatus::Told) => Outcome::Told,
-            Some(NoticeStatus::Dropped | NoticeStatus::NotSent) => Outcome::NotTold,
-            _ => Outcome::Waiting,
-        }
+        self.job_outcome(job_id, since_ms, JobEvent::PrNeedsAttention)
     }
 
     fn tell_pr(&self, tag: &str, repo: &str, number: u64, url: &str, reason: &str) -> bool {
@@ -412,6 +571,28 @@ impl Teller for NoticeEngine {
     }
 }
 
+impl NoticeEngine {
+    /// What became of the change `event` of `job_id` handed over at `since_ms`.
+    fn job_outcome(&self, job_id: &str, since_ms: i64, event: JobEvent) -> Outcome {
+        let Some(view) = self.notice_of(job_id) else {
+            return Outcome::NotTold;
+        };
+        // The newest entry since the hand-over that names this change. A
+        // delivery may carry later states too, so the job's last state is not
+        // the place to look.
+        let settled = view
+            .history
+            .iter()
+            .rev()
+            .find(|entry| entry.at_ms >= since_ms && entry.states.contains(&event));
+        match settled.map(|entry| entry.status) {
+            Some(NoticeStatus::Told) => Outcome::Told,
+            Some(NoticeStatus::Dropped | NoticeStatus::NotSent) => Outcome::NotTold,
+            _ => Outcome::Waiting,
+        }
+    }
+}
+
 /// How often outcomes are looked at when nothing else prompts a look.
 const SETTLE_EVERY: Duration = Duration::from_secs(60);
 
@@ -427,13 +608,16 @@ pub fn spawn(
         let mut changes = engine.changes();
         let mut every = tokio::time::interval(SETTLE_EVERY);
         every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // The last list seen: a ready notice waits on things (a job ending)
+        // that do not publish a new one.
+        let mut prs: Vec<AuthoredPr> = Vec::new();
         loop {
             tokio::select! {
                 changed = snapshot.changed() => {
                     if changed.is_err() {
                         return;
                     }
-                    let prs = snapshot
+                    prs = snapshot
                         .borrow_and_update()
                         .as_ref()
                         .map(|s| s.prs.clone())
@@ -451,6 +635,11 @@ pub fn spawn(
             for mark in auto.settle(engine.as_ref(), now_ms()) {
                 actions.record_told_key(&mark.repo, mark.number, &mark.tag, &mark.attention_key);
             }
+            // After `on_snapshot`, so attention is handed over first.
+            auto.on_ready(&prs, engine.as_ref(), now_ms());
+            for mark in auto.settle_ready(engine.as_ref(), now_ms()) {
+                actions.record_ready_told(&mark.repo, mark.number, &mark.tag, &mark.head);
+            }
         }
     })
 }
@@ -463,7 +652,7 @@ fn now_ms() -> i64 {
 mod tests {
     use super::*;
     use crate::data::authored_prs::snapshot::{
-        Checks, ChecksState, Group, Lifecycle, Owner, Review,
+        Checks, ChecksState, Group, Lifecycle, Owner, ReadyRow, Review,
     };
     use crate::mother::notices::pr_claims::{PrClaim, PrNoticeFacts, PrTold};
     use std::cell::RefCell;
@@ -491,9 +680,48 @@ mod tests {
         /// The `(head8, failing checks, change requesters)` of the facts each
         /// PR told directly came with.
         told_facts: RefCell<Vec<(Option<String>, Vec<String>, Vec<String>)>>,
+        /// Where each job is (unknown unless said).
+        phases: RefCell<HashMap<String, JobPhase>>,
+        /// `(job id, reason)` of each job told its PR is ready.
+        ready_jobs: RefCell<Vec<(String, String)>>,
+        /// `(tag, "repo#number", url, reason)` of each PR told ready directly.
+        ready_prs: RefCell<Vec<(String, String, String, String)>>,
+        ready_outcome: RefCell<Option<Outcome>>,
     }
 
     impl Teller for Fake {
+        fn job_phase(&self, job_id: &str) -> JobPhase {
+            self.phases
+                .borrow()
+                .get(job_id)
+                .copied()
+                .unwrap_or(JobPhase::Unknown)
+        }
+        fn tell_ready(&self, job_id: &str, reason: &str) -> bool {
+            self.ready_jobs
+                .borrow_mut()
+                .push((job_id.to_owned(), reason.to_owned()));
+            !self.nobody
+        }
+        fn ready_outcome(&self, _job_id: &str, _since_ms: i64) -> Outcome {
+            self.ready_outcome.borrow().unwrap_or(Outcome::Waiting)
+        }
+        fn tell_pr_ready(
+            &self,
+            tag: &str,
+            repo: &str,
+            number: u64,
+            url: &str,
+            reason: &str,
+        ) -> bool {
+            self.ready_prs.borrow_mut().push((
+                tag.to_owned(),
+                format!("{repo}#{number}"),
+                url.to_owned(),
+                reason.to_owned(),
+            ));
+            !self.nobody
+        }
         fn tell(&self, job_id: &str, reason: &str) -> bool {
             self.told
                 .borrow_mut()
@@ -605,6 +833,7 @@ mod tests {
             conflicts_checked_at: None,
             attention_key: key.to_owned(),
             base_name: String::new(),
+            ready: None,
         }
     }
 
@@ -1172,5 +1401,208 @@ mod tests {
         let sent = fake.told_prs.borrow();
         assert_eq!(sent.len(), 1, "{sent:?}");
         assert_eq!(sent[0].3, "changes requested");
+    }
+
+    // ── ready to merge ──
+
+    const READY_TEXT: &str = "required checks passed (head aaaaaaaa)";
+
+    /// `row` with nothing wrong with it and ready to merge at head `c`.
+    fn ready_at(mut row: AuthoredPr, c: char) -> AuthoredPr {
+        row.pill = false;
+        row.checks = Checks::none();
+        row.ready = Some(ReadyRow {
+            head: c.to_string().repeat(40),
+            none_required: false,
+            review_blocks: false,
+        });
+        row
+    }
+
+    /// PR `number`, opened by `focus-a` itself, ready at head `c`.
+    fn own_ready(number: u64, c: char) -> AuthoredPr {
+        ready_at(own(row(number, KEY_A), OwnerKind::Linked), c)
+    }
+
+    /// PR `number`, opened through job `j1`, ready at head `a`.
+    fn job_ready(number: u64) -> AuthoredPr {
+        ready_at(row(number, KEY_A), 'a')
+    }
+
+    #[test]
+    fn a_ready_pr_is_handed_over_once_per_head() {
+        let fake = Fake::default();
+        let mut auto = AutoTell::new();
+        let snap = [own_ready(7, 'a')];
+        auto.on_ready(&snap, &fake, 0);
+        auto.on_ready(&snap, &fake, 1_000);
+        *fake.ready_outcome.borrow_mut() = Some(Outcome::Told);
+        *fake.pr_outcome.borrow_mut() = Some(Outcome::Told);
+        auto.settle_ready(&fake, 2_000);
+        auto.on_ready(&snap, &fake, 3_000);
+        assert_eq!(
+            *fake.ready_prs.borrow(),
+            [(
+                "focus-a".to_owned(),
+                "acme/app#7".to_owned(),
+                "https://github.com/acme/app/pull/7".to_owned(),
+                READY_TEXT.to_owned()
+            )]
+        );
+
+        auto.on_ready(&[own_ready(7, 'b')], &fake, 4_000);
+        assert_eq!(fake.ready_prs.borrow().len(), 2, "a new head is news");
+        assert!(fake.ready_jobs.borrow().is_empty());
+    }
+
+    #[test]
+    fn only_a_ready_row_with_one_known_owner_is_handed_over() {
+        let fake = Fake::default();
+        let mut auto = AutoTell::new();
+        let mut not_ready = own_ready(1, 'a');
+        not_ready.ready = None;
+        let mut no_tag = own_ready(2, 'a');
+        no_tag.owner.tag = None;
+        let mut closed = own_ready(3, 'a');
+        closed.owner.kind = OwnerKind::Closed;
+        let mut ambiguous = own_ready(4, 'a');
+        ambiguous.owner.kind = OwnerKind::Ambiguous;
+        let mut unknown = own_ready(5, 'a');
+        unknown.owner = Owner::unknown();
+        let mut jobless = job_ready(6);
+        jobless.owner.job_id = None;
+
+        auto.on_ready(
+            &[not_ready, no_tag, closed, ambiguous, unknown, jobless],
+            &fake,
+            0,
+        );
+        assert!(fake.ready_prs.borrow().is_empty());
+        assert!(fake.ready_jobs.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_ready_pr_nobody_has_touched_for_a_day_is_not_announced_until_it_is_touched_again() {
+        let fake = Fake::default();
+        let mut auto = AutoTell::new();
+        // The rows were updated at 1_800_000_000 s.
+        let next_day = (1_800_000_000 + 25 * 3600) * 1000;
+        auto.on_ready(&[own_ready(7, 'a')], &fake, next_day);
+        assert!(fake.ready_prs.borrow().is_empty());
+
+        let mut touched = own_ready(7, 'a');
+        touched.updated_at = chrono::DateTime::from_timestamp(next_day / 1000 - 60, 0).unwrap();
+        auto.on_ready(&[touched], &fake, next_day);
+        assert_eq!(fake.ready_prs.borrow().len(), 1);
+    }
+
+    #[test]
+    fn a_jobs_ready_pr_waits_for_the_job_to_end_and_names_a_failure() {
+        for (end, suffix) in [
+            (JobEnd::Succeeded, ""),
+            (JobEnd::Failed, "; the job failed"),
+            (JobEnd::Cancelled, "; the job was cancelled"),
+        ] {
+            let fake = Fake::default();
+            let mut auto = AutoTell::new();
+            let snap = [job_ready(7)];
+            // The engine has no record of the job yet, then it is running.
+            auto.on_ready(&snap, &fake, 0);
+            fake.phases
+                .borrow_mut()
+                .insert("j1".to_owned(), JobPhase::Running);
+            auto.on_ready(&snap, &fake, 1_000);
+            assert!(fake.ready_jobs.borrow().is_empty());
+
+            fake.phases
+                .borrow_mut()
+                .insert("j1".to_owned(), JobPhase::Ended(end));
+            auto.on_ready(&snap, &fake, 2_000);
+            auto.on_ready(&snap, &fake, 3_000);
+            assert_eq!(
+                *fake.ready_jobs.borrow(),
+                [("j1".to_owned(), format!("{READY_TEXT}{suffix}"))]
+            );
+        }
+    }
+
+    #[test]
+    fn a_jobs_attention_and_ready_notices_wait_for_each_other_so_neither_reason_is_lost() {
+        let ended = || {
+            let fake = Fake::default();
+            fake.phases
+                .borrow_mut()
+                .insert("j1".to_owned(), JobPhase::Ended(JobEnd::Succeeded));
+            fake
+        };
+        // A job's PR with a failing advisory check, ready all the same.
+        let both = || {
+            let mut r = row(7, KEY_A);
+            r.ready = job_ready(7).ready;
+            r
+        };
+
+        // Attention first: ready waits until it is settled.
+        let fake = ended();
+        let mut auto = AutoTell::new();
+        auto.on_snapshot(&[both()], &fake, 0);
+        auto.on_ready(&[both()], &fake, 0);
+        assert_eq!(fake.told.borrow().len(), 1);
+        assert!(fake.ready_jobs.borrow().is_empty(), "attention unsettled");
+        *fake.outcome.borrow_mut() = Some(Outcome::Told);
+        assert_eq!(auto.settle(&fake, 1_000).len(), 1);
+        auto.on_ready(&[both()], &fake, 2_000);
+        assert_eq!(fake.ready_jobs.borrow().len(), 1);
+
+        // Ready first: attention waits, and is not forgotten.
+        let fake = ended();
+        let mut auto = AutoTell::new();
+        auto.on_ready(&[job_ready(7)], &fake, 0);
+        auto.on_snapshot(&[both()], &fake, 1_000);
+        assert!(fake.told.borrow().is_empty(), "ready unsettled");
+        *fake.ready_outcome.borrow_mut() = Some(Outcome::Told);
+        assert_eq!(auto.settle_ready(&fake, 2_000).len(), 1);
+        auto.on_snapshot(&[both()], &fake, 3_000);
+        assert_eq!(fake.told.borrow().len(), 1);
+    }
+
+    #[test]
+    fn a_pr_its_focus_opened_gets_both_notices_at_once() {
+        let fake = Fake::default();
+        let mut auto = AutoTell::new();
+        let mut both = own(row(7, KEY_A), OwnerKind::Linked);
+        both.ready = own_ready(7, 'a').ready;
+        let snap = [both];
+        auto.on_snapshot(&snap, &fake, 0);
+        auto.on_ready(&snap, &fake, 0);
+        assert_eq!(fake.told_prs.borrow().len(), 1);
+        assert_eq!(fake.ready_prs.borrow().len(), 1);
+    }
+
+    #[test]
+    fn ready_is_recorded_only_once_told_and_a_dropped_notice_is_not_retried() {
+        let fake = Fake::default();
+        let mut auto = AutoTell::new();
+        let snap = [own_ready(7, 'a')];
+        auto.on_ready(&snap, &fake, 0);
+        assert!(auto.settle_ready(&fake, 1_000).is_empty(), "still waiting");
+        *fake.pr_outcome.borrow_mut() = Some(Outcome::Told);
+        assert_eq!(
+            auto.settle_ready(&fake, 2_000),
+            [ReadyMark {
+                repo: "acme/app".to_owned(),
+                number: 7,
+                tag: "focus-a".to_owned(),
+                head: "a".repeat(40),
+            }]
+        );
+        assert!(auto.settle_ready(&fake, 3_000).is_empty(), "once");
+
+        *fake.pr_outcome.borrow_mut() = Some(Outcome::NotTold);
+        let dropped = [own_ready(8, 'a')];
+        auto.on_ready(&dropped, &fake, 4_000);
+        assert!(auto.settle_ready(&fake, 5_000).is_empty());
+        auto.on_ready(&dropped, &fake, 6_000);
+        assert_eq!(fake.ready_prs.borrow().len(), 2);
     }
 }
