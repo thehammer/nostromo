@@ -110,7 +110,7 @@ struct Record {
 pub enum StoreError {
     /// A device's first arm: these rules were never turned on at this Mac.
     NotConfiguredAtMac,
-    /// A keep-on, a trip or a lapse of a permission that is not on.
+    /// A keep-on of a permission that is not on.
     NotArmed,
     SaveFailed,
 }
@@ -202,8 +202,8 @@ impl AutoStore {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Write `next`, then make it the record. A write that worked also says
-    /// what a held ending wanted said.
+    /// Write `next`, then make it the record; a failed write leaves the record
+    /// as it was.
     fn commit(&self, inner: &mut Inner, next: Record) -> Result<(), StoreError> {
         let written = if self.fail_writes.load(Ordering::SeqCst) {
             Err(std::io::Error::other("writes disabled"))
@@ -458,7 +458,8 @@ impl AutoStore {
         Some((by, trip, lapse))
     }
 
-    /// Is it on, or was it when `grant_id` was given, in the latest arming?
+    /// Is `grant_id` one of the latest arming's, the current one or an earlier
+    /// one, whether or not that arming has ended?
     pub fn is_ours(&self, grant_id: &str) -> bool {
         let inner = self.lock();
         match (&inner.record.armed, &inner.record.ended) {

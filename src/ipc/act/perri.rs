@@ -9,14 +9,14 @@
 //! (`docs/perri-auto-mode.md`); its body is `"{op}\n{scope_digest}"`. All are
 //! signed with tag `"perri"`.
 //!
-//! The gate both verbs, the review read and the projection's `gate` share is
+//! The gate these verbs, the review read and the projection's `gate` share is
 //! `uplink::device_perri_gate`; its answer is [`PerriGate`].
 
 use crate::approvals::device::is_b64url;
 use crate::data::perri_decisions::{valid_id, Answer};
 use crate::perri_auto::AutoOp;
 
-/// The `tag` both Perri verbs are signed for: they are about no session.
+/// The `tag` the Perri verbs are signed for: they are about no session.
 pub const PERRI_TAG: &str = "perri";
 
 /// The body a `perri_start` signs.

@@ -269,9 +269,7 @@ impl PerriAuto {
         }
         let login = self.login().ok_or(ArmError::Unavailable)?;
         let grant = self.store.arm(by.clone(), &login)?;
-        self.record_permission(AuditEvent::Armed, by.clone(), Some(grant), None);
-        self.activity_by(ActivityKind::AutoModeOn, &by);
-        self.notify();
+        self.announce(AuditEvent::Armed, ActivityKind::AutoModeOn, by, Some(grant));
         Ok(())
     }
 
@@ -293,9 +291,12 @@ impl PerriAuto {
             return Err(ArmError::SaveFailed);
         }
         let grant = self.store.reconfirm()?;
-        self.record_permission(AuditEvent::Reconfirmed, by.clone(), Some(grant), None);
-        self.activity_by(ActivityKind::AutoModeReconfirmed, &by);
-        self.notify();
+        self.announce(
+            AuditEvent::Reconfirmed,
+            ActivityKind::AutoModeReconfirmed,
+            by,
+            Some(grant),
+        );
         Ok(())
     }
 
@@ -313,8 +314,7 @@ impl PerriAuto {
         let grant = self.store.current_grant();
         let ended = self.store.off(by.clone());
         if ended == Ok(Ending::Ended) {
-            self.record_permission(AuditEvent::TurnedOff, by.clone(), grant, None);
-            self.activity_by(ActivityKind::AutoModeOff, &by);
+            self.record_by_hand(AuditEvent::TurnedOff, ActivityKind::AutoModeOff, by, grant);
         }
         if ended != Ok(Ending::AlreadyEnded) {
             self.notify();
@@ -403,6 +403,31 @@ impl PerriAuto {
         }]);
     }
 
+    /// The audit row and the Device activity line for what `by` did to the
+    /// permission.
+    fn record_by_hand(
+        &self,
+        event: AuditEvent,
+        activity: ActivityKind,
+        by: By,
+        grant_id: Option<String>,
+    ) {
+        self.record_permission(event, by.clone(), grant_id, None);
+        self.activity_by(activity, &by);
+    }
+
+    /// [`Self::record_by_hand`], then tell everyone who is watching.
+    fn announce(
+        &self,
+        event: AuditEvent,
+        activity: ActivityKind,
+        by: By,
+        grant_id: Option<String>,
+    ) {
+        self.record_by_hand(event, activity, by, grant_id);
+        self.notify();
+    }
+
     /// A Device activity line for `by`. A device's own verb already has its
     /// lines, written by the act executor with the device's id.
     fn activity_by(&self, kind: ActivityKind, by: &By) {
@@ -433,12 +458,19 @@ impl PerriAuto {
         });
     }
 
-    /// Say on the card and in the audit why `d` is left to a person. `false`
-    /// when someone answered it meanwhile: then there is nothing to say.
+    /// Say on the card and in the audit why `d` is left to a person. `false`,
+    /// and nothing audited, when the card could not take the reason: someone
+    /// answered it meanwhile, or it could not be saved.
     fn skip(&self, engine: &Engine, d: &PerriDecision, why: AutoSkip) -> bool {
         if engine.store().set_auto_skip(&d.id, why).is_err() {
             return false;
         }
+        self.record_skipped(d, why);
+        true
+    }
+
+    /// A `skipped` row for each PR of `d`.
+    fn record_skipped(&self, d: &PerriDecision, why: AutoSkip) {
         let now = self.now();
         let rows: Vec<AuditRow> = d
             .prs
@@ -449,7 +481,6 @@ impl PerriAuto {
             })
             .collect();
         self.record(&rows);
-        true
     }
 
     /// The "authored by you" line, for the PRs of `d` that are `me`'s only.
@@ -491,8 +522,7 @@ impl PerriAuto {
         let grant = self.store.current_grant();
         if let Some((by, trip, lapse)) = self.store.retry_held() {
             if trip.is_none() && lapse.is_none() {
-                self.record_permission(AuditEvent::TurnedOff, by.clone(), grant, None);
-                self.activity_by(ActivityKind::AutoModeOff, &by);
+                self.record_by_hand(AuditEvent::TurnedOff, ActivityKind::AutoModeOff, by, grant);
             } else {
                 self.record_self_end(grant, trip, lapse);
             }
@@ -516,42 +546,49 @@ impl PerriAuto {
             .max(Duration::from_millis(1))
     }
 
+    /// A `posted` or `not_posted` row for each PR of an outcome.
+    fn outcome_rows(&self, engine: &Engine, e: &PostEvent) -> Vec<AuditRow> {
+        let d = engine.store().get(&e.decision_id);
+        let digest = d.as_ref().and_then(intended_digest);
+        let confidence = d.as_ref().map(|d| d.confidence);
+        let now = self.now();
+        e.per_pr
+            .iter()
+            .map(|pr| {
+                let posted = pr.result == PrResult::Posted;
+                let event = if posted {
+                    AuditEvent::Posted
+                } else {
+                    AuditEvent::NotPosted
+                };
+                AuditRow {
+                    grant_id: e.grant_id.clone(),
+                    decision_id: Some(e.decision_id.clone()),
+                    repo: Some(pr.repo.clone()),
+                    number: Some(pr.number),
+                    head: Some(pr.head.clone()),
+                    review_event: Some(pr.event),
+                    review_id: pr.review_id,
+                    text_sha256: pr.digest.clone().or_else(|| digest.clone()),
+                    confidence,
+                    code: (!posted).then(|| pr.result.as_str().to_string()),
+                    ..AuditRow::new(now, event)
+                }
+            })
+            .collect()
+    }
+
     /// One engine outcome.
     fn on_event(&self, engine: &Engine, e: &PostEvent) {
         if e.trigger != PostEventTrigger::Auto {
             return;
         }
         let grant = e.grant_id.clone().unwrap_or_default();
-        let d = engine.store().get(&e.decision_id);
-        let digest = d.as_ref().and_then(intended_digest);
-        let confidence = d.as_ref().map(|d| d.confidence);
-        let now = self.now();
-        let mut rows = Vec::with_capacity(e.per_pr.len());
+        let rows = self.outcome_rows(engine, e);
         let mut trip = None;
         let mut failed = false;
         let mut identity_changed = false;
         for pr in &e.per_pr {
-            let posted = pr.result == PrResult::Posted;
-            rows.push(AuditRow {
-                grant_id: e.grant_id.clone(),
-                decision_id: Some(e.decision_id.clone()),
-                repo: Some(pr.repo.clone()),
-                number: Some(pr.number),
-                head: Some(pr.head.clone()),
-                review_event: Some(pr.event),
-                review_id: pr.review_id,
-                text_sha256: pr.digest.clone().or_else(|| digest.clone()),
-                confidence,
-                code: (!posted).then(|| pr.result.as_str().to_string()),
-                ..AuditRow::new(
-                    now,
-                    if posted {
-                        AuditEvent::Posted
-                    } else {
-                        AuditEvent::NotPosted
-                    },
-                )
-            });
             match pr.result {
                 PrResult::Posted => {
                     self.store.count(&grant, Outcome::Posted);
@@ -720,22 +757,9 @@ impl Runner {
                 && in_scope(&self.auto.store.permission(), &d)
             {
                 // `skip` is never open: there is no card to put a reason on.
-                self.record_left(&d);
+                self.auto.record_skipped(&d, AutoSkip::Recommendation);
             }
         }
-    }
-
-    fn record_left(&self, d: &PerriDecision) {
-        let now = self.auto.now();
-        let rows: Vec<AuditRow> = d
-            .prs
-            .iter()
-            .map(|pr| AuditRow {
-                reason: Some(AutoSkip::Recommendation.as_str().to_string()),
-                ..AuditRow::about(now, AuditEvent::Skipped, d, pr)
-            })
-            .collect();
-        self.auto.record(&rows);
     }
 
     async fn consider_one(&mut self, d: &PerriDecision) {
