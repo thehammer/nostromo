@@ -2307,19 +2307,57 @@ fn a_written_ready_notice_that_was_lost_is_not_sent_again_once_it_was_retracted(
 }
 
 #[test]
-fn a_ready_notice_taken_back_between_the_decision_and_the_hand_over_is_not_handed_over() {
+fn a_ready_notice_a_sign_in_keeps_in_the_queue_is_still_taken_back() {
+    let r = written_ready_notice();
+    // The turn ended for want of a sign-in: nothing was written after all.
+    let key = r.last_delivery(F).key;
+    r.port.queued.lock().unwrap().push(key);
+    assert!(!r.engine.retract_ready(None, REPO, 7));
+    r.after(SEC);
+    assert_eq!(ready_fate(&r), Outcome::Later);
+    assert_eq!(r.port.withdrawn_prs.lock().unwrap().len(), 1);
+    assert_eq!(r.deliveries_to(F).len(), 1);
+}
+
+#[test]
+fn a_ready_notice_taken_back_before_its_hand_over_leaves_an_older_message_queued() {
     let r = Rig::with_store();
+    r.reply(F, Reply::Queued);
+    r.user_turn_starts(F);
+    assert!(r.engine.pr_ready_notice(F, REPO, 8, URL, READY));
+    r.after(30 * SEC);
+    let older = r.last_delivery(F).key;
     ready_notice(&r, READY);
+    retract_at_the_next_write(&r);
+    r.after(30 * SEC);
+    assert_eq!(ready_fate(&r), Outcome::Later);
+    assert_eq!(r.last_delivery(F).key, older, "PR 7's was not handed over");
+    assert!(r.port.withdrawn_prs.lock().unwrap().is_empty());
+    r.turn_ends(F);
+    r.notice_turn(F);
+    assert_eq!(r.engine.pr_ready_outcome(REPO, 8, 0), Outcome::Told);
+}
+
+/// PR 7's ready notice is retracted while the store is next written: after a
+/// tick decided what to hand over, and before it does.
+fn retract_at_the_next_write(r: &Rig) {
     let engine = Arc::downgrade(&r.engine);
     // The retraction writes the store too: only the first write retracts.
     let done = std::sync::atomic::AtomicBool::new(false);
-    r.advance(30 * SEC);
     *r.engine.before_write.lock().unwrap() = Some(Arc::new(move || {
         if !done.swap(true, std::sync::atomic::Ordering::SeqCst) {
             let engine = engine.upgrade().expect("the engine");
             assert!(engine.retract_ready(None, REPO, 7));
         }
     }));
+}
+
+#[test]
+fn a_ready_notice_taken_back_between_the_decision_and_the_hand_over_is_not_handed_over() {
+    let r = Rig::with_store();
+    ready_notice(&r, READY);
+    r.advance(30 * SEC);
+    retract_at_the_next_write(&r);
     r.tick();
     r.after(HOUR);
     assert!(r.deliveries_to(F).is_empty(), "{:?}", r.deliveries_to(F));

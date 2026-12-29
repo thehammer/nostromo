@@ -399,11 +399,12 @@ memory, so a daemon restart forgets a loop in progress (a PR notice still waitin
 With `authored_prs_auto_tell` on, a PR that becomes mergeable is told to its owner once per head commit, through
 the same delivery path, so an agent session need not poll GitHub. It informs only: no auto-merge, no change to the
 Merge button's gate, no GitHub write. There is no setting of its own (`authored_prs_notify_v1` is the click-to-tell
-wire feature, not this switch). Code: `readiness.rs`, `auto_tell.rs`.
+wire feature, not this switch). Code: `readiness.rs`, `auto_tell.rs`, and `mother/notices/state/ready.rs` for a
+notice that waits.
 
 **What is read.** The poll's detail read and the conflict check also ask for `mergeable`, `mergeStateStatus` and,
-of the base branch, its tip, `refUpdateRule`, `branchProtectionRule` and its `rules` (the names of required
-checks; no body or output). With the flag off both queries are unchanged. No extra request per PR: the fields
+of the base branch, its tip, `refUpdateRule`, `branchProtectionRule` (which protections are on) and its `rules` (the
+names of required checks, and whether conversations must be resolved; no body or output), and `reviewDecision`. With the flag off both queries are unchanged. No extra request per PR: the fields
 ride on existing reads, and the polling caps do not change. By GitHub's published formula the one new nested
 connection (`rules`) should add at most about one GraphQL point per 20-PR read. That is an estimate; the hourly
 `authored-prs usage` log line shows the real `graphql_points`.
@@ -424,17 +425,34 @@ connection (`rules`) should add at most about one GraphQL point per 20-PR read. 
 7. `BLOCKED`: not ready when the set is unreadable. A required name that is absent from the rollup or still
    running is unsettled (a required check can be missing from the rollup altogether, so `isRequired` is not the
    signal); any other result but `success`, `skipped` or `neutral` is not ready. Otherwise ready, saying a review
-   is still required, only if a review rule explains the block (`requiresApprovingReviews`, or a `PULL_REQUEST`
-   rule) and every rule is `PULL_REQUEST`, `REQUIRED_STATUS_CHECKS`, `MERGE_QUEUE`, `REQUIRED_LINEAR_HISTORY`,
-   `NON_FAST_FORWARD`, `DELETION` or `CREATION`.
+   is still required, only if a missing review is the one thing left that can block it. All of these must hold:
+   - a review rule is there (`requiresApprovingReviews`, or a `PULL_REQUEST` rule) and `reviewDecision` is
+     `REVIEW_REQUIRED` or `CHANGES_REQUESTED`;
+   - every rule is `PULL_REQUEST`, `REQUIRED_STATUS_CHECKS`, `MERGE_QUEUE`, `REQUIRED_LINEAR_HISTORY`,
+     `NON_FAST_FORWARD`, `DELETION` or `CREATION`;
+   - signed commits, deployments, a locked branch and push restrictions were all read and are all off;
+   - conversations need not be resolved, or every review thread was read and is resolved.
 
-**No-required rule:** ready when no check is pending or failing. With no check reported at all it is unsettled
-until the newest commit is 5 minutes old. Review state and Perri's verdict are never inputs, except that a review
+   Anything else, or anything not returned, is not ready: GitHub does not say why a PR is `BLOCKED`, so a cause that
+   was not established is never named and the PR is not announced.
+
+**No-required rule:** ready when no check is pending or failing and the newest commit is at least 5 minutes old
+(until then unsettled: more checks may still report). Review state and Perri's verdict are never inputs, except that a review
 rule may explain a `BLOCKED`.
 
 **Re-reads.** On the pending tick, besides the pending PRs, the engine reads again a PR with any pending check
 (on a repo the relay does not cover), and an unsettled one (whatever the relay says) while its newest commit is
-under 6 hours old; at most 20 extra PRs a tick, and none whose head was already told.
+under 6 hours old; at most 20 extra PRs a tick, and none whose head was already told. It also reads again a PR that
+is ready but not told yet, so that a waiting notice stays backed by a recent read, and the PR of a Mother job that
+just ended, 2 seconds after its end.
+
+**Only from a fresh read.** A ready notice is handed over, and goes on waiting, only on a read of the PR that
+
+- is at most **6 minutes** old (`READY_READ_MAX_AGE_MS`; the slowest poll is every 5), and
+- was sent after the job ended, and after the last push, failed check, merge or close the relay reported.
+
+A push, a failed check, a failed read or the last app disconnecting makes the PR not ready until the next read. When
+the read is too old, nothing is sent; the next one decides.
 
 **Decisions.**
 
@@ -445,10 +463,20 @@ under 6 hours old; at most 20 extra PRs a tick, and none whose head was already 
   not merge earlier). For `failed` and `cancelled`, also until the job's own notice is no longer held, so its
   failure reason is not replaced. Waiting usually puts `succeeded` and ready in one message
   (`state="pr_ready" since="succeeded"`).
-- **Attention and ready may both be true** (a failing advisory check, a comment): both are told. For a job's PR
-  each waits while the other's hand-over is unsettled, so neither reason replaces the other.
+- **What needs attention always goes first.** Attention never waits for a ready notice. Anything that asks the focus
+  to act (a needs-attention notice, a requested change, a comment review, a failed check), about any of its PRs,
+  takes back the ready notices waiting for that focus, and none is accepted until it is told. Both may be true (a
+  failing advisory check): then they are two messages, attention first. One message never says both about a PR.
+- **A waiting ready notice is taken back** when it stops being true: the next read finds a failed check, a conflict,
+  a new head, a draft or a closed PR; the relay reports a push, a failed check, a merge or a close; or its read gets
+  too old. What else its item said (the job's `succeeded`, an approval) stays. If the PR is ready again, also at the
+  same head, it is handed over again, since it was never told.
+- **A cap of its own.** A turn that only says PRs are ready does not count toward the focus's hourly cap; at most 6
+  such turns an hour start, counted apart and in memory. Past that, ready notices wait.
+- **A restart** forgets the ready notices that were waiting; the rest of their items is kept. The next read decides.
 - **Freshness** as for attention: a PR not updated for 24 hours is not announced.
-- A notice the engine dropped writes no record and is not retried for that head until a restart.
+- A notice dropped because notices are off for the focus, or because it closed, writes no record and is not retried
+  for that head until a restart; then it is.
 
 **The text** is fixed words and the 8-digit head; no title, check name or check output:
 
@@ -468,15 +496,23 @@ In the PR lane, only the newest ready entry is drawn, first in `update`, and not
 
 **Loop guard.** A push made in a notice turn that only says PRs are ready (no attention, requested change,
 comment review, failed check or failed job among its items) does not
-count as work the notice caused. So such a turn with no counted work ends a chain: an advisory check that keeps
-failing while the required ones pass is then bounded by the hourly cap, not the guard.
+count as work the notice caused. Such a turn leaves the chain as it is, unless the agent queues a job in it: then it
+counts like any other, toward the hourly cap too.
 
 **Limits.**
 
 - The engine reads GitHub only while a Nostromo app is connected. With none, no ready notice is sent.
 - A repo the relay does not cover is read about every 60 s while the PR list is visible and every 5 min while it
   is not, within the hourly caps. Expect that much delay.
-- Readiness is as of the last read. The receiver should still check the PR when it merges.
+- Readiness is as of the last read, up to 6 minutes old. The receiver should still check the PR when it merges.
+- An unsettled PR (GitHub still working out `mergeable`, a required check that never reported) is read again on its
+  own only while its newest commit is under 6 hours old. After that it takes a change of the PR or a relay event.
+- A message already written to the session cannot be taken back, so a change in the seconds before its turn starts is
+  not reflected in it.
+- A job queued in a turn that only says PRs are ready is not counted by the loop guard while the lane holds
+  something for the focus's next turn (a Quiet notice). The cap of 6 such turns an hour still applies.
+- Taking a ready notice back out of a queued message sends the rest of that message again, under the lane's limits:
+  at the hourly cap, a job's `succeeded` can then wait for the cap.
 - On the first start after the upgrade, each PR that is already ready and was updated in the last 24 hours is
   told once.
 - `mother-notices.json` may then hold `pr_ready`. An older daemon cannot parse it: it keeps a `.bak` and starts

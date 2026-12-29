@@ -24,7 +24,7 @@
 use std::collections::BTreeMap;
 
 use jonesy_core::{
-    Author, EventItem, HoldReason, Host, LaneEffect, Level, Reason, Record, Status, Turn,
+    Author, Effect, EventItem, HoldReason, Host, LaneEffect, Level, Reason, Record, Status, Turn,
 };
 use jonesy_core::{Event, MAIN_LANE};
 
@@ -76,6 +76,15 @@ impl ReadyNote {
         self.fate = fate;
         self.fate_ms = now;
     }
+}
+
+/// An unwanted ready notice in a message taken for written.
+pub(in super::super) struct UnwantedReady {
+    pub(in super::super) subject: String,
+    pub(in super::super) tag: String,
+    pub(in super::super) lane: &'static str,
+    /// The generation of the message.
+    pub(in super::super) gen: u64,
 }
 
 /// A turn that only says PRs are ready, not counted by its lane.
@@ -337,15 +346,33 @@ impl State {
         let Some(tag) = self.ready.get(subject).map(|note| note.tag.clone()) else {
             return Vec::new();
         };
-        let lane = lane_of(subject);
-        let written = self.is_written(&tag, lane, subject);
-        if let Some(note) = self.ready.get_mut(subject) {
-            if written {
+        if self.written_gen(&tag, lane_of(subject), subject).is_some() {
+            if let Some(note) = self.ready.get_mut(subject) {
                 note.unwanted = true;
-                return Vec::new();
             }
-            note.set(Outcome::Later, now);
+            return Vec::new();
         }
+        self.take_back_unwritten(subject, now)
+    }
+
+    /// [`Self::take_back_one`], when no message about it is written.
+    pub(in super::super) fn take_back_unwritten(
+        &mut self,
+        subject: &str,
+        now: i64,
+    ) -> Vec<LaneEffect> {
+        let Some(note) = self
+            .ready
+            .get_mut(subject)
+            .filter(|note| note.fate == Outcome::Waiting)
+        else {
+            return Vec::new();
+        };
+        note.set(Outcome::Later, now);
+        let tag = note.tag.clone();
+        let lane = lane_of(subject);
+        let in_queue = self.flying_gen(&tag, lane, subject, true).is_some();
+        let decided_only = self.flying_gen(&tag, lane, subject, false).is_some() && !in_queue;
         let Some(rest) = self.waiting_item(&tag, lane, subject).map(without_ready) else {
             return Vec::new();
         };
@@ -361,7 +388,12 @@ impl State {
             jobs: &mut jobs,
             subject,
         };
-        let effects = self.hub.retract(&mut unrecorded, &tag, subject, now);
+        let mut effects = self.hub.retract(&mut unrecorded, &tag, subject, now);
+        if decided_only {
+            // Its message is not in the session's queue yet and will not be
+            // (`begin_delivery`); an older one there stays.
+            effects.retain(|e| !matches!(e.effect, Effect::Withdraw { .. }));
+        }
         jobs.record(
             subject,
             Record {
@@ -380,23 +412,45 @@ impl State {
         effects
     }
 
-    /// Is a message about `subject` written to `tag`'s session, its turn still
-    /// to start? An idle session writes what it is handed at once, and what
-    /// waited for a turn as that turn ends.
-    fn is_written(&self, tag: &str, lane: &str, subject: &str) -> bool {
-        let handed = self.handed.get(&(tag.to_owned(), lane.to_owned()));
-        let (Some(handed), true) = (handed, self.idle.contains(tag)) else {
-            return false;
-        };
-        self.hub
-            .lane(lane)
-            .and_then(|lane| lane.actors().get(tag))
-            .is_some_and(|actor| {
-                actor
-                    .bucket
-                    .untold_inflight()
-                    .any(|f| f.item.subject == subject && f.gen <= *handed)
+    /// The newest generation of an untold message about `subject`; with
+    /// `handed`, of one that was handed to the session.
+    fn flying_gen(&self, tag: &str, lane: &str, subject: &str, handed: bool) -> Option<u64> {
+        let newest = self.handed.get(&(tag.to_owned(), lane.to_owned()));
+        let bucket = &self.hub.lane(lane)?.actors().get(tag)?.bucket;
+        bucket
+            .untold_inflight()
+            .filter(|f| f.item.subject == subject)
+            .map(|f| f.gen)
+            .filter(|gen| !handed || newest.is_some_and(|newest| gen <= newest))
+            .max()
+    }
+
+    /// The message about `subject` taken to be written to `tag`'s session, its
+    /// turn still to start: an idle session writes what it is handed at once,
+    /// and what waited for a turn as that turn ends. When it does not (a
+    /// sign-in is pending), the next tick finds out ([`Self::unwanted_ready`]).
+    fn written_gen(&self, tag: &str, lane: &str, subject: &str) -> Option<u64> {
+        if !self.idle.contains(tag) {
+            return None;
+        }
+        self.flying_gen(tag, lane, subject, true)
+    }
+
+    /// The ready notices that should be taken back but were taken for written.
+    pub(in super::super) fn unwanted_ready(&self) -> Vec<UnwantedReady> {
+        self.ready
+            .iter()
+            .filter(|(_, note)| note.unwanted && note.fate == Outcome::Waiting)
+            .filter_map(|(subject, note)| {
+                let lane = lane_of(subject);
+                Some(UnwantedReady {
+                    subject: subject.clone(),
+                    tag: note.tag.clone(),
+                    lane,
+                    gen: self.written_gen(&note.tag, lane, subject)?,
+                })
             })
+            .collect()
     }
 
     /// Generation `gen` of `tag`'s `lane` is about to be handed to the session.

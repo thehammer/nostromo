@@ -40,6 +40,7 @@ mod ready;
 
 use std::collections::{BTreeMap, BTreeSet};
 
+pub(super) use self::ready::UnwantedReady;
 use self::ready::{FreeTurn, ReadyNote};
 use jonesy_core::{
     Audit, Author, Claim, DropWhy, Event, EventItem, Host, Hub, Level, Observed, ObserverId,

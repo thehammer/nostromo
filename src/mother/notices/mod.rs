@@ -101,7 +101,7 @@ use self::batch::HoldReason;
 use self::detect::JobEvent;
 use self::limits::{DayCount, DAY_MS};
 use self::pr_claims::{PrClaim, PrNoticeFacts, PrTold};
-use self::state::{Effect, LaneEffect, State};
+use self::state::{Effect, LaneEffect, State, UnwantedReady};
 use self::store::Store;
 use super::audit::{MotherAudit, MotherAuditEvent};
 use super::origin::NotifyLevel;
@@ -265,6 +265,11 @@ pub trait SessionPort: Send + Sync {
     /// Whether `tag` has a session that can take a message now. A session
     /// that started while a delivery was failing is found out by this.
     fn is_live(&self, _tag: &str) -> bool {
+        false
+    }
+    /// Whether the message handed over under `key` still waits in `tag`'s
+    /// queue, unwritten.
+    fn is_queued(&self, _tag: &str, _key: &str) -> bool {
         false
     }
     /// Take back a queued, unwritten notice for `tag`.
@@ -827,8 +832,32 @@ impl NoticeEngine {
         let now = self.now();
         let mut st = self.lock();
         let (effects, shown) = st.tick(now);
+        let unwanted = st.unwanted_ready();
         self.finish(st, effects);
         self.show(shown);
+        self.take_back_queued(unwanted);
+    }
+
+    /// Take back the ready notices taken for written whose message the session
+    /// still has in its queue (it writes nothing while a sign-in is pending).
+    /// Only the session knows, and its lock comes before the engine's.
+    fn take_back_queued(&self, unwanted: Vec<UnwantedReady>) {
+        let Some(port) = self.port().filter(|_| !unwanted.is_empty()) else {
+            return;
+        };
+        for ready in unwanted {
+            let key = if ready.lane == pr_notice::PR_LANE {
+                pr_notice_key(&ready.tag, ready.gen)
+            } else {
+                notice_key(&ready.tag, ready.gen)
+            };
+            if port.is_queued(&ready.tag, &key) {
+                let now = self.now();
+                let mut st = self.lock();
+                let effects = st.take_back_unwritten(&ready.subject, now);
+                self.finish(st, effects);
+            }
+        }
     }
 
     /// Apply the app's `MotherNoticeSettingsSet`.

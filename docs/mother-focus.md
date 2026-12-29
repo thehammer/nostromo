@@ -283,7 +283,10 @@ the PR's state changes. A PR the focus opened itself has no job to be about: it 
 (`<nostromo-pr-notice …/>`, `NoticeEngine::pr_notice`), a separate message with its own hourly cap.
 
 `pr_ready` (the job's PR can be merged) comes from `NoticeEngine::pr_ready`, fed by the same list and flag, once
-per head commit and only after the job has ended. Its `reason` is fixed words and the 8-digit head. A PR the focus
+per head commit and only after the job has ended, from a read of the PR at most 6 minutes old
+(`READY_READ_MAX_AGE_MS`) and newer than the job's end and the last push. What needs attention outranks it: the two
+are never in one message about a PR, and a ready notice that waits is taken back when something asks the focus to
+act, or when the PR stops being ready. It is not kept through a restart. Its `reason` is fixed words and the 8-digit head. A PR the focus
 opened itself is told in a PR notice whose `update` starts with `ready to merge: `. See "Telling the owner a PR is
 ready" in `docs/authored-prs.md`.
 
@@ -675,11 +678,15 @@ The effective level is the lowest of the global switch, the focus's mode and the
   engine wrote starts (a wake or a delivery queued behind another turn, plan index Q3). Past it, the
   delivery is held (`cap`) and goes when the hour rolls (waking an idle session) or behind the user's
   next message in that focus. Held items are never dropped for the cap; the 24 h rule still applies.
+  A turn that only says PRs are ready is not counted here (nor in `wakes_by_day`): those have a cap of 6 an hour of
+  their own, kept in memory, so they never use up what a notice that needs attention may need. Once the agent queues
+  a job in such a turn, it counts like any other.
 - **Loop guard**: a job a focus queues during a notice turn (MCP stamp, or a shell job first seen then)
   is notice-born, and so is one the feed shows late if its creation time falls inside the notice turn
   (until the user starts a turn or the next notice turn starts). A notice turn that queued one grows the focus's chain; one that did not
   ends it, and so does any turn the user starts. A push to a PR made in a notice turn that only says PRs are
-  ready (`pr_ready`, no attention) does not count as such work; a job queued in it still does. At 3, every later delivery for the focus is held (`loop_guard`,
+  ready (`pr_ready`, no attention) does not count as such work; a job queued in it still does. With none queued, such
+  a turn leaves the chain as it is. At 3, every later delivery for the focus is held (`loop_guard`,
   `chain_held: true`) until the user sends a message there; that message releases one combined delivery.
 - `wakes_by_day` counts notice turns per local day for the last 7 days (SR9).
 - Any `SessionSend` counts as a user turn for the loop guard and the cap hold, whichever local peer sent it:
