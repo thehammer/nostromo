@@ -34,7 +34,9 @@
 //!
 //! A PR that is ready to merge (`authored_prs::readiness`) is one more entry of
 //! its item: `update="ready to merge: …"`, ahead of the other updates, only the
-//! newest, and not at all once a push follows it.
+//! newest, and not at all once a push follows it. Beside anything that asks the
+//! focus to act it is never drawn: the engine takes it back first
+//! (`state::ready`), and this module leaves it out if it is still there.
 //!
 //! Two rules keep the text honest. A `reason` is drawn only where the item is,
 //! or replaces, the unwritten summary (its states include
@@ -172,8 +174,9 @@ fn fact_of<'a>(entry: &'a Entry, key: &str) -> Option<&'a str> {
 }
 
 /// One line saying what `entries` report, in their order; `None` when they
-/// say nothing drawable. Facts only.
-fn update_line(entries: &[Entry]) -> Option<String> {
+/// say nothing drawable. Facts only. With `attention` the PR's element asks for
+/// something, and does not also say it is ready to merge.
+fn update_line(entries: &[Entry], attention: bool) -> Option<String> {
     // Heads of check results flagged as being for a new commit: a later
     // result for the same head, not flagged itself, names it too.
     let new_heads: Vec<&str> = entries
@@ -289,7 +292,7 @@ fn update_line(entries: &[Entry]) -> Option<String> {
         })
         .collect();
     // The ready text goes first.
-    if let Some(ready) = ready_line(entries) {
+    if let Some(ready) = ready_line(entries).filter(|_| !attention) {
         lines.insert(0, ready);
     }
     (!lines.is_empty()).then(|| one_line(&lines.join("; "), UPDATE_MAX_CHARS))
@@ -319,7 +322,8 @@ fn render_element(item: &EventItem) -> Option<String> {
         .any(|s| s == PR_ATTENTION_KIND)
         .then(|| text(REASON, REASON_MAX_CHARS))
         .flatten();
-    let update = update_line(&item.entries);
+    let attention = reason.is_some() || item.entries.iter().any(asks_for_action);
+    let update = update_line(&item.entries, attention);
     if reason.is_none() && update.is_none() {
         return None;
     }

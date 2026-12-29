@@ -376,6 +376,8 @@ pub struct ReadyRow {
     pub head: String,
     pub none_required: bool,
     pub review_blocks: bool,
+    /// When the read this was judged from was sent.
+    pub read_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]

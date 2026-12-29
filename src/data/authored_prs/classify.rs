@@ -170,6 +170,18 @@ pub struct RawProtectionRule {
     pub required_status_check_contexts: Option<Vec<Option<String>>>,
     #[serde(default, rename = "requiresApprovingReviews")]
     pub requires_approving_reviews: bool,
+    /// The other settings that can block a merge. `None`: not answered, which
+    /// is never read as "off".
+    #[serde(default, rename = "requiresConversationResolution")]
+    pub requires_conversation_resolution: Option<bool>,
+    #[serde(default, rename = "requiresCommitSignatures")]
+    pub requires_commit_signatures: Option<bool>,
+    #[serde(default, rename = "requiresDeployments")]
+    pub requires_deployments: Option<bool>,
+    #[serde(default, rename = "lockBranch")]
+    pub lock_branch: Option<bool>,
+    #[serde(default, rename = "restrictsPushes")]
+    pub restricts_pushes: Option<bool>,
 }
 
 /// One ruleset rule that applies to the base branch.
@@ -185,6 +197,9 @@ pub struct RawBranchRule {
 pub struct RawRuleParameters {
     #[serde(default, rename = "requiredStatusChecks")]
     pub required_status_checks: Option<Vec<RawRequiredCheck>>,
+    /// Of a `PULL_REQUEST` rule. `None`: not answered.
+    #[serde(default, rename = "requiredReviewThreadResolution")]
+    pub required_review_thread_resolution: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -248,6 +263,10 @@ pub struct RawPr {
     /// Only the merge's own read asks for it; empty otherwise.
     #[serde(default, rename = "mergeStateStatus")]
     pub merge_state_status: String,
+    /// `REVIEW_REQUIRED`, `CHANGES_REQUESTED` or `APPROVED`; `None` when no
+    /// review is required, or it was not asked for or answered.
+    #[serde(default, rename = "reviewDecision")]
+    pub review_decision: Option<String>,
     /// `baseRef { target { oid } }`: the base branch's tip. Only the engine's
     /// conflict check asks for it; absent otherwise.
     #[serde(default, rename = "baseRef")]

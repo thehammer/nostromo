@@ -419,13 +419,15 @@ async fn prn7_each_head_is_told_once_across_snapshots_regressions_and_a_restart(
 async fn prn8_prn14_a_ready_notice_changes_no_attention_state_and_the_full_head_stays_in_the_daemon(
 ) {
     let mut rig = boot(vec![green(1, 'a')]).await;
+    let ready = ready_row(&rig, 1).expect("ready");
     assert_eq!(
-        ready_row(&rig, 1),
-        Some(ReadyRow {
+        ready,
+        ReadyRow {
             head: sha('a'),
             none_required: false,
-            review_blocks: false
-        })
+            review_blocks: false,
+            read_at: ready.read_at,
+        }
     );
     let before = rig.row(REPO, 1).unwrap();
 
@@ -527,15 +529,12 @@ impl SessionPort for Port {
 }
 
 #[tokio::test]
-async fn prn10_a_finishing_job_and_its_ready_pr_are_one_message_with_no_new_snapshot() {
-    let mut ready = green(1, 'a');
-    // Auto-tell's loop measures freshness by the real clock.
-    ready.updated_at = chrono::Utc::now();
+async fn prn10_a_finishing_job_and_its_ready_pr_are_one_message_after_a_fresh_read() {
     let fake = Fake::new();
-    fake.put(ready);
+    fake.put(green(1, 'a'));
     let mut rig = Rig::start(fake, opts()).await;
 
-    let clock = ManualClock::new(chrono::Utc::now().timestamp_millis());
+    let clock = ManualClock::new(rig.clock.now().timestamp_millis());
     let engine = NoticeEngine::new(NoticeConfig {
         store_path: None,
         audit: nostromo::mother::audit::MotherAudit::disabled(),
@@ -562,7 +561,7 @@ async fn prn10_a_finishing_job_and_its_ready_pr_are_one_message_with_no_new_snap
     // A newly opened focus is picked up by the 30 s ownership pass.
     rig.run(secs(35), secs(1)).await;
     assert!(ready_row(&rig, 1).is_some(), "ready while the job runs");
-    clock.advance(60_000);
+    clock.set(rig.clock.now().timestamp_millis());
     engine.tick();
     // The job's own `pr_opened` wake, and nothing about readiness yet.
     let before = port.0.lock().unwrap().len();
@@ -576,12 +575,19 @@ async fn prn10_a_finishing_job_and_its_ready_pr_are_one_message_with_no_new_snap
         "the job is not finished"
     );
 
-    // The job finishes. No new list is published for it.
-    engine.on_jobs(&[mother_job("j1", 1, "succeeded")]);
-    rig.settle().await;
-    clock.advance(30_000);
-    engine.tick();
-    rig.settle().await;
+    // The job finishes. Its PR is read again before anything says it is ready,
+    // inside the window its own notice waits for.
+    let ended = vec![mother_job("j1", 1, "succeeded")];
+    let mark = rig.fake.log_len();
+    engine.on_jobs(&ended);
+    rig.jobs_tx.send(ended).unwrap();
+    for _ in 0..7 {
+        rig.run(secs(5), secs(1)).await;
+        clock.set(rig.clock.now().timestamp_millis());
+        engine.tick();
+        rig.settle().await;
+    }
+    assert!(reads_of(&rig, mark, 1) >= 1, "read again");
 
     let sent = port.0.lock().unwrap().clone();
     assert_eq!(sent.len(), before + 1, "{sent:?}");

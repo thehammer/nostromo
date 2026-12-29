@@ -1012,7 +1012,7 @@ pub fn mergeability_query(targets: &[Target]) -> String {
 /// What [`super::readiness`] reads on top of a detail read: whether GitHub
 /// would merge the PR, and which checks the base branch requires. Names,
 /// states and counts only.
-const READY_FIELDS: &str = " mergeable mergeStateStatus baseRef { target { oid } refUpdateRule { requiredStatusCheckContexts } branchProtectionRule { requiresStatusChecks requiredStatusCheckContexts requiresApprovingReviews } rules(first: 50) { totalCount nodes { type parameters { __typename ... on RequiredStatusChecksParameters { requiredStatusChecks { context } } } } } }";
+const READY_FIELDS: &str = " mergeable mergeStateStatus reviewDecision baseRef { target { oid } refUpdateRule { requiredStatusCheckContexts } branchProtectionRule { requiresStatusChecks requiredStatusCheckContexts requiresApprovingReviews requiresConversationResolution requiresCommitSignatures requiresDeployments lockBranch restrictsPushes } rules(first: 50) { totalCount nodes { type parameters { __typename ... on RequiredStatusChecksParameters { requiredStatusChecks { context } } ... on PullRequestParameters { requiredReviewThreadResolution } } } } }";
 
 /// [`detail_query`] plus what [`super::readiness`] needs.
 pub fn ready_detail_query(targets: &[Target]) -> String {
@@ -1156,6 +1156,13 @@ mod query_tests {
                 "branchProtectionRule {",
                 "requiresStatusChecks",
                 "requiresApprovingReviews",
+                "reviewDecision",
+                "requiresConversationResolution",
+                "requiresCommitSignatures",
+                "requiresDeployments",
+                "lockBranch",
+                "restrictsPushes",
+                "... on PullRequestParameters { requiredReviewThreadResolution }",
                 "rules(first: 50) { totalCount",
                 "... on RequiredStatusChecksParameters { requiredStatusChecks { context } }",
             ] {

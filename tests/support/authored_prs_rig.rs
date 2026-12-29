@@ -169,6 +169,14 @@ pub struct FakePr {
     pub rules: Vec<Value>,
     /// GitHub could not resolve `baseRef.rules` (`null` beside an error).
     pub rules_error: bool,
+    /// `reviewDecision`, when a test sets it. Unset, it is `REVIEW_REQUIRED`
+    /// where protection or a ruleset asks for a review, else `null`.
+    pub review_decision: Option<Option<String>>,
+    /// The boolean fields of the classic protection rule that are on
+    /// (`requiresConversationResolution`, `lockBranch`, ...).
+    pub protection_flags: Vec<&'static str>,
+    /// The `PULL_REQUEST` ruleset rule requires resolved review threads.
+    pub rules_thread_resolution: bool,
 }
 
 impl FakePr {
@@ -216,6 +224,9 @@ impl FakePr {
             protection: None,
             rules: Vec::new(),
             rules_error: false,
+            review_decision: None,
+            protection_flags: Vec::new(),
+            rules_thread_resolution: false,
         }
     }
 
@@ -329,6 +340,24 @@ impl FakePr {
     /// A ruleset rule of type `kind` (`PULL_REQUEST`, `REQUIRED_SIGNATURES`, ...).
     pub fn ruleset_rule(mut self, kind: &str) -> Self {
         self.rules.push(json!({"type": kind, "parameters": null}));
+        self
+    }
+    /// The classic protection rule has `field` on (one of
+    /// `requiresConversationResolution`, `requiresCommitSignatures`,
+    /// `requiresDeployments`, `lockBranch`, `restrictsPushes`).
+    pub fn protection_has(mut self, field: &'static str) -> Self {
+        self.protection.get_or_insert_default();
+        self.protection_flags.push(field);
+        self
+    }
+    /// The `PULL_REQUEST` ruleset rule requires every review thread resolved.
+    pub fn ruleset_requires_resolved_threads(mut self) -> Self {
+        self.rules_thread_resolution = true;
+        self
+    }
+    /// What GitHub answers as `reviewDecision` (`None`: `null`).
+    pub fn review_decision(mut self, decision: Option<&str>) -> Self {
+        self.review_decision = Some(decision.map(str::to_owned));
         self
     }
     pub fn rules_field_error(mut self) -> Self {
@@ -664,6 +693,20 @@ fn pr_graphql(pr: &FakePr, query: &str) -> Value {
     if asks_cross_repo {
         out["isCrossRepository"] = json!(pr.cross_repo);
     }
+    if query.contains("reviewDecision") {
+        out["reviewDecision"] = match &pr.review_decision {
+            Some(set) => json!(set),
+            None => {
+                let classic = pr.protection.as_ref().is_some_and(|(_, review)| *review);
+                let ruleset = pr.rules.iter().any(|r| r["type"] == "PULL_REQUEST");
+                if classic || ruleset {
+                    json!("REVIEW_REQUIRED")
+                } else {
+                    Value::Null
+                }
+            }
+        };
+    }
     if query.contains("isInMergeQueue") {
         out["id"] = json!(pr.node_id);
         out["isInMergeQueue"] = json!(pr.in_queue.is_some());
@@ -703,12 +746,36 @@ fn pr_graphql(pr: &FakePr, query: &str) -> Value {
                 }),
                 None => Value::Null,
             };
+            if pr.protection.is_some() {
+                for field in [
+                    "requiresConversationResolution",
+                    "requiresCommitSignatures",
+                    "requiresDeployments",
+                    "lockBranch",
+                    "restrictsPushes",
+                ] {
+                    if query.contains(field) {
+                        out["baseRef"]["branchProtectionRule"][field] =
+                            json!(pr.protection_flags.contains(&field));
+                    }
+                }
+            }
         }
         if query.contains("rules(") {
             out["baseRef"]["rules"] = if pr.rules_error {
                 Value::Null
             } else {
-                json!({"totalCount": pr.rules.len(), "nodes": pr.rules})
+                let mut nodes = pr.rules.clone();
+                if query.contains("PullRequestParameters") {
+                    for node in nodes.iter_mut().filter(|n| n["type"] == "PULL_REQUEST") {
+                        node["parameters"] = json!({"__typename": "PullRequestParameters"});
+                        if query.contains("requiredReviewThreadResolution") {
+                            node["parameters"]["requiredReviewThreadResolution"] =
+                                json!(pr.rules_thread_resolution);
+                        }
+                    }
+                }
+                json!({"totalCount": nodes.len(), "nodes": nodes})
             };
         }
     }

@@ -1,7 +1,7 @@
 //! The engine loop: demand, relay signals and timers in; requests (inside the
 //! budget) and snapshots out.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,6 +10,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
+use super::auto_tell::FRESH_MS;
 use super::budget::{
     check_cap, error_backoff, Bucket, Demand, Posture, RateState, CHECK_COALESCE, LINGER,
     MAX_RETRY_AFTER, MERGE_SETTLE, MIN_SEARCH_GAP, RELAY_COALESCE, TOKEN_EARLY_RETRY, TOKEN_RETRY,
@@ -36,6 +37,7 @@ use super::{
 use crate::data::github_client::GithubClient;
 use crate::data::relay_client::{QueueSignal, RelayEvent, RelayStatus};
 use crate::data::work::untrusted::one_line;
+use crate::mother::notices::pr_state::PrRef;
 use crate::mother::MotherJob;
 
 /// How often the relay's connected flag is looked at (it has no signal for "down").
@@ -55,6 +57,9 @@ const DAY: Duration = Duration::from_secs(24 * 3600);
 /// An unsettled PR is read again on the pending tick while its newest commit is
 /// younger than this.
 const UNSETTLED_FOR_HOURS: i64 = 6;
+/// The PR of a job that just ended is read again this long later: its last
+/// push came first, and GitHub needs a moment to show it.
+const JOB_END_SETTLE: Duration = Duration::from_secs(2);
 /// Never sleep less than this: a guard against a hot loop.
 const MIN_SLEEP: Duration = Duration::from_millis(10);
 
@@ -218,6 +223,10 @@ pub(super) struct Engine {
     dirty: BTreeSet<PrKey>,
     departed: BTreeSet<PrKey>,
     relay_reads: BTreeMap<PrKey, RelayRead>,
+    /// PRs of jobs that just ended, and when to read each (the ready notice).
+    job_reads: BTreeMap<PrKey, Instant>,
+    /// The ended jobs already seen as ended.
+    ended_jobs: HashSet<String>,
     /// Conflict checks for merge-ready PRs, sent on the poll bucket.
     checks: BTreeMap<PrKey, MergeCheck>,
     last_search: Option<Instant>,
@@ -341,6 +350,8 @@ impl Engine {
             dirty: BTreeSet::new(),
             departed: BTreeSet::new(),
             relay_reads: BTreeMap::new(),
+            job_reads: BTreeMap::new(),
+            ended_jobs: HashSet::new(),
             checks: BTreeMap::new(),
             last_search: None,
             last_pending: None,
@@ -401,7 +412,7 @@ impl Engine {
                     if changed.is_err() {
                         jobs_open = false;
                     }
-                    self.mark_publish(Instant::now());
+                    self.on_jobs_changed(Instant::now());
                 }
                 _ = tokio::time::sleep_until(wake) => {}
             }
@@ -446,6 +457,30 @@ impl Engine {
             }
         }
         self.mark_publish(now);
+    }
+
+    /// A new job list: owners may change, and the PR of a job that just ended is
+    /// read again, because what is held may be from before the job's last push.
+    fn on_jobs_changed(&mut self, now: Instant) {
+        self.mark_publish(now);
+        if !self.ready_notice {
+            return;
+        }
+        let jobs = self.jobs_rx.borrow_and_update().clone();
+        self.ended_jobs
+            .retain(|id| jobs.iter().any(|j| j.id == *id && job_ended(j)));
+        for job in jobs.iter().filter(|j| job_ended(j)) {
+            if !self.ended_jobs.insert(job.id.clone()) {
+                continue;
+            }
+            let Some(pr) = job.pr_url.as_deref().and_then(PrRef::parse) else {
+                continue;
+            };
+            let key = key_of(&format!("{}/{}", pr.owner, pr.name), pr.number);
+            if self.prs.contains_key(&key) {
+                self.job_reads.insert(key, now + JOB_END_SETTLE);
+            }
+        }
     }
 
     /// The user told a focus about this PR: read it again and publish the told
@@ -551,6 +586,10 @@ impl Engine {
                     }
                 };
                 if wanted {
+                    if ty == "pr.synchronize" {
+                        // What is held is about the head before this push.
+                        self.forget_readiness(std::slice::from_ref(&key), now);
+                    }
                     self.want_read(key, repo, now);
                 }
             }
@@ -627,6 +666,9 @@ impl Engine {
             self.last_pending = Some(now);
         }
         if !posture.active() {
+            // Nothing is read from now on, so nothing vouches for what is held.
+            let held: Vec<PrKey> = self.prs.keys().cloned().collect();
+            self.forget_readiness(&held, now);
             self.want_search = false;
             // Reads the relay asked for become dirty marks for the next reconcile.
             for (k, _) in std::mem::take(&mut self.relay_reads) {
@@ -760,6 +802,18 @@ impl Engine {
         {
             self.want_search = true;
         }
+        let ended: Vec<PrKey> = self
+            .job_reads
+            .iter()
+            .filter(|(_, at)| **at <= now)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in ended {
+            self.job_reads.remove(&key);
+            if self.prs.contains_key(&key) {
+                self.dirty.insert(key);
+            }
+        }
         if due(self.last_pending, cad.pending_ci) {
             self.last_pending = Some(now);
             let pending: Vec<PrKey> = self
@@ -784,14 +838,24 @@ impl Engine {
 
     /// The PRs the ready notice reads again on the pending tick, beyond the
     /// pending ones: any pending check (a failed one must not hide a required
-    /// one finishing), and an unsettled readiness. Oldest read first, at most
-    /// one request's worth; never one whose head was already announced.
+    /// one finishing), an unsettled readiness, and a PR whose owner is still to
+    /// be told it is ready (the notice needs a recent read: see
+    /// `auto_tell::READY_READ_MAX_AGE_MS`). Oldest read first, at most one
+    /// request's worth; never one whose head was already announced.
     fn ready_rereads(&self) -> Vec<PrKey> {
         let wall = self.clock.now();
         let young = |d: &Classified| {
             d.last_push
                 .is_some_and(|at| wall - at < chrono::Duration::hours(UNSETTLED_FOR_HOURS))
         };
+        let untold: HashSet<PrKey> = self
+            .last_published
+            .iter()
+            .flat_map(|s| &s.prs)
+            .filter(|row| row.ready.is_some())
+            .filter(|row| wall - row.updated_at <= chrono::Duration::milliseconds(FRESH_MS))
+            .map(|row| key_of(&row.repo, row.number))
+            .collect();
         let mut wanted: Vec<(Option<DateTime<Utc>>, &PrKey)> = self
             .prs
             .iter()
@@ -803,7 +867,7 @@ impl Engine {
                 let unsettled = p.readiness == Some(Readiness::Unsettled) && young(d);
                 p.lifecycle == Lifecycle::Open
                     && !self.dirty.contains(*k)
-                    && (pending || unsettled)
+                    && (pending || unsettled || untold.contains(*k))
                     && !self.announced(p)
             })
             .map(|(k, p)| (p.read_at, k))
@@ -824,7 +888,8 @@ impl Engine {
             .is_some_and(|r| Some(&r.head) == p.head_sha.as_ref())
     }
 
-    /// A read for these PRs failed: what they said about merging is not known.
+    /// What was read about merging these PRs no longer holds or is not known
+    /// (a read failed, a push followed it, or nothing is being read).
     fn forget_readiness(&mut self, keys: &[PrKey], now: Instant) {
         for k in keys {
             if let Some(p) = self.prs.get_mut(k) {
@@ -1324,6 +1389,8 @@ impl Engine {
                     pr.in_search = true;
                     if pr.updated_at != updated_at {
                         self.dirty.insert(key.clone());
+                        // Something happened since the read, a push perhaps.
+                        pr.readiness = None;
                     }
                     pr.title = title;
                     pr.updated_at = updated_at;
@@ -1758,6 +1825,9 @@ impl Engine {
                 if let Some(t) = self.last_pending {
                     consider(t + cad.pending_ci);
                 }
+                for at in self.job_reads.values() {
+                    consider(*at);
+                }
                 if self.stage == Stage::None && !self.want_search {
                     consider(
                         self.last_search
@@ -2074,13 +2144,14 @@ impl Engine {
                         .is_none_or(|t| t.attention_key != key_hash);
                 let perri = self.perri_row(&p.repo, p.number, p.head_sha.as_deref());
                 // Ready to merge, and its owner not yet told about this head.
-                let ready = match (p.readiness, p.head_sha.as_deref()) {
+                let ready = match (p.readiness, p.head_sha.as_deref(), p.read_at) {
                     (
                         Some(Readiness::Ready {
                             none_required,
                             review_blocks,
                         }),
                         Some(head),
+                        Some(read_at),
                     ) if p.lifecycle == Lifecycle::Open
                         && !p.draft
                         && known_open_owner
@@ -2090,6 +2161,7 @@ impl Engine {
                             head: head.to_owned(),
                             none_required,
                             review_blocks,
+                            read_at,
                         })
                     }
                     _ => None,
@@ -2220,6 +2292,11 @@ impl Engine {
         self.last_published = Some(snap.clone());
         let _ = self.out.send(Some(snap));
     }
+}
+
+/// Has this job stopped for good? (A retry makes it run again.)
+fn job_ended(job: &MotherJob) -> bool {
+    matches!(job.state.as_str(), "succeeded" | "failed" | "cancelled")
 }
 
 fn open_focuses_of(infos: &[FocusInfo]) -> Vec<OpenFocus> {

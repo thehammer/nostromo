@@ -10,7 +10,7 @@
 use super::*;
 use crate::mother::notices::NoticeScope;
 
-use crate::data::authored_prs::auto_tell::AutoTell;
+use crate::data::authored_prs::auto_tell::{AutoTell, Outcome, READY_READ_MAX_AGE_MS};
 use crate::data::authored_prs::snapshot::{
     AuthoredPr, Checks, ChecksState, Group, Lifecycle, Owner, OwnerKind, Review, ReviewState,
 };
@@ -2143,8 +2143,13 @@ fn a_ready_pr_is_told_in_the_pr_lane_byte_for_byte_with_its_own_title() {
     );
 }
 
+/// What became of the ready notice handed over for PR 7.
+fn ready_fate(r: &Rig) -> Outcome {
+    r.engine.pr_ready_outcome(REPO, 7, 0)
+}
+
 #[test]
-fn attention_and_ready_in_one_window_both_reach_the_focus() {
+fn attention_in_the_same_window_takes_the_ready_notice_s_place() {
     for attention_first in [true, false] {
         let r = Rig::new();
         let attention = || {
@@ -2159,6 +2164,7 @@ fn attention_and_ready_in_one_window_both_reach_the_focus() {
             ready_notice(&r, READY);
             attention();
         }
+        assert_eq!(ready_fate(&r), Outcome::Later);
         r.after(30 * SEC);
         let sent = r.last_delivery(F).fresh;
         assert!(
@@ -2166,48 +2172,90 @@ fn attention_and_ready_in_one_window_both_reach_the_focus() {
             "attention first {attention_first}: {sent}"
         );
         assert!(
-            sent.contains(&format!("update=\"ready to merge: {READY}")),
+            !sent.contains("ready to merge"),
             "attention first {attention_first}: {sent}"
         );
+
+        // Still ready once that is told: a message of its own.
+        r.notice_turn(F);
+        ready_notice(&r, READY);
+        r.after(30 * SEC);
+        r.notice_turn(F);
+        let sent = r.last_delivery(F).fresh;
+        assert_eq!(sent, update(&format!("ready to merge: {READY}")));
+        assert_eq!(ready_fate(&r), Outcome::Told);
     }
 }
 
 #[test]
-fn the_newest_ready_entry_leads_the_update_and_a_later_push_drops_it() {
-    let newer = "required checks passed (head bbbb2222)";
+fn a_ready_notice_never_moves_the_window_of_what_asks_for_action() {
+    let alone = Rig::with_pr_routing();
+    claim_pr(&alone, F, 7, Some(H1));
+    alone.advance(20 * SEC);
+    review(&alone, 7, "bob", "changes_requested");
+    alone.after(30 * SEC);
+    assert_eq!(pr_deliveries(&alone, F).len(), 1);
+
     let r = Rig::with_pr_routing();
     claim_pr(&r, F, 7, Some(H1));
     ready_notice(&r, READY);
+    r.advance(20 * SEC);
     review(&r, 7, "bob", "changes_requested");
-    ready_notice(&r, newer);
+    // One more try in the middle of its window.
+    r.advance(20 * SEC);
+    ready_notice(&r, READY);
+    r.after(10 * SEC);
+    let sent = pr_deliveries(&r, F);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(sent[0].fresh.contains("changes requested by bob"));
+    assert!(!sent[0].fresh.contains("ready to merge"));
+}
+
+#[test]
+fn a_push_takes_back_the_ready_notice_and_keeps_what_else_waited() {
+    let approved = |r: &Rig| review(r, 7, "bob", "approved");
+    let r = Rig::with_pr_routing();
+    claim_pr(&r, F, 7, Some(H1));
+    approved(&r);
+    ready_notice(&r, READY);
+    push(&r, 7, Some(H2));
+    assert_eq!(ready_fate(&r), Outcome::Later);
+    // An approval and a push wake nobody; what asks for action brings them.
+    review(&r, 7, "ann", "changes_requested");
     r.after(30 * SEC);
     let sent = r.last_delivery(F).fresh;
-    assert!(
-        sent.contains(&format!("update=\"ready to merge: {newer}")),
-        "{sent}"
-    );
-    assert_eq!(sent.matches("ready to merge").count(), 1, "{sent}");
-    assert!(sent.contains("changes requested by bob"), "{sent}");
+    assert!(!sent.contains("ready to merge"), "{sent}");
+    assert!(sent.contains("approved by bob"), "{sent}");
+    assert!(sent.contains("changes requested by ann"), "{sent}");
 
-    // Pushed after it was ready: the notice would be about an old head.
-    for push_after in [true, false] {
-        let r = Rig::with_pr_routing();
-        claim_pr(&r, F, 7, Some(H1));
-        if push_after {
-            ready_notice(&r, READY);
-            push(&r, 7, Some(H2));
-        } else {
-            push(&r, 7, Some(H2));
-            ready_notice(&r, READY);
+    // Ready at the new head: news again, with the newest text only.
+    r.notice_turn(F);
+    ready_notice(&r, READY);
+    ready_notice(&r, "required checks passed (head bbbb2222)");
+    r.after(30 * SEC);
+    let sent = r.last_delivery(F).fresh;
+    assert_eq!(sent.matches("ready to merge").count(), 1, "{sent}");
+    assert!(sent.contains("(head bbbb2222)"), "{sent}");
+}
+
+#[test]
+fn a_ready_notice_whose_read_is_too_old_is_not_delivered() {
+    for confirmed in [false, true] {
+        let r = Rig::new();
+        set_focus_mode(&r, F, NotifyLevel::Quiet);
+        ready_notice(&r, READY);
+        r.after(READY_READ_MAX_AGE_MS);
+        if confirmed {
+            r.engine.confirm_ready(None, REPO, 7, r.now());
         }
-        review(&r, 7, "bob", "changes_requested");
+        r.after(MIN);
+        r.user_turn_starts(F);
+        r.turn_ends(F);
         r.after(30 * SEC);
-        let sent = r.last_delivery(F).fresh;
-        assert_eq!(
-            sent.contains("ready to merge"),
-            !push_after,
-            "push after {push_after}: {sent}"
-        );
+        assert_eq!(!r.deliveries_to(F).is_empty(), confirmed);
+        if !confirmed {
+            assert_eq!(ready_fate(&r), Outcome::Later);
+        }
     }
 }
 

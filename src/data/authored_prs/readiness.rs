@@ -4,7 +4,8 @@
 //! the required checks read from the base branch: a required check can be
 //! missing from the rollup altogether, so "every reported required check
 //! passed" is not one. Review state and Perri's verdict are never inputs,
-//! except that a review rule may explain a `BLOCKED`. See
+//! except that an outstanding required review may explain a `BLOCKED`, and
+//! only when nothing else can. See
 //! `docs/authored-prs.md`.
 
 use std::collections::BTreeSet;
@@ -15,8 +16,8 @@ use super::classify::{classify, RawContext, RawPr};
 use super::snapshot::ChecksState;
 use super::verdicts::is_full_sha;
 
-/// With no required check and none reported, workflows may not have started
-/// until the newest commit is this old.
+/// With no required check, a workflow that has not reported may not have
+/// started until the newest commit is this old.
 const NO_CHECKS_GRACE_MIN: i64 = 5;
 
 /// The ruleset rule types that cannot be what blocks a PR a review rule
@@ -137,14 +138,14 @@ fn no_required_rule(pr: &RawPr, now: DateTime<Utc>, readable: bool) -> Readiness
     if checks.state == ChecksState::Pending || checks.pending > 0 {
         return Readiness::Unsettled;
     }
-    let commit = pr.commits.nodes.last().map(|n| &n.commit);
-    let reported = commit
-        .and_then(|c| c.status_check_rollup.as_ref())
-        .is_some_and(|r| !r.contexts.nodes.is_empty() || r.contexts.total_count > 0);
-    let settled = reported
-        || commit
-            .and_then(|c| c.committed_date)
-            .is_some_and(|at| now - at >= Duration::minutes(NO_CHECKS_GRACE_MIN));
+    // One early check that passed says nothing about the workflows that have
+    // not registered yet.
+    let settled = pr
+        .commits
+        .nodes
+        .last()
+        .and_then(|n| n.commit.committed_date)
+        .is_some_and(|at| now - at >= Duration::minutes(NO_CHECKS_GRACE_MIN));
     if !settled {
         return Readiness::Unsettled;
     }
@@ -212,8 +213,10 @@ fn required_passed(pr: &RawPr, names: &BTreeSet<&str>) -> Readiness {
     }
 }
 
-/// Is `BLOCKED` explained by a required review, with nothing else in the
-/// rulesets that could be what blocks?
+/// Is an outstanding required review the only thing that can be what blocks?
+/// GitHub must say the review is outstanding, and every other setting that can
+/// block must have been read and be off (or, for conversation resolution,
+/// satisfied). Anything not read is not established.
 fn review_explains_block(pr: &RawPr) -> bool {
     let Some(base) = pr.base_ref.as_ref() else {
         return false;
@@ -224,10 +227,42 @@ fn review_explains_block(pr: &RawPr) -> bool {
         .as_ref()
         .is_some_and(|r| r.requires_approving_reviews)
         || rules.iter().any(|r| r.kind == "PULL_REQUEST");
-    requires_review
-        && rules
+    let outstanding = matches!(
+        pr.review_decision.as_deref(),
+        Some("REVIEW_REQUIRED" | "CHANGES_REQUESTED")
+    );
+    if !requires_review
+        || !outstanding
+        || !rules
             .iter()
             .all(|r| EXPLAINABLE_RULES.contains(&r.kind.as_str()))
+    {
+        return false;
+    }
+    // Whether each place that can require resolved conversations does.
+    let mut conversations = Vec::new();
+    if let Some(r) = base.branch_protection_rule.as_ref() {
+        let off = [
+            r.requires_commit_signatures,
+            r.requires_deployments,
+            r.lock_branch,
+            r.restricts_pushes,
+        ];
+        if off.iter().any(|setting| *setting != Some(false)) {
+            return false;
+        }
+        conversations.push(r.requires_conversation_resolution);
+    }
+    for rule in rules.iter().filter(|r| r.kind == "PULL_REQUEST") {
+        let parameters = rule.parameters.as_ref();
+        conversations.push(parameters.and_then(|p| p.required_review_thread_resolution));
+    }
+    let threads = &pr.review_threads;
+    let resolved = threads.total_count as usize <= threads.nodes.len()
+        && threads.nodes.iter().all(|t| t.is_resolved);
+    conversations
+        .iter()
+        .all(|required| *required == Some(false) || (*required == Some(true) && resolved))
 }
 
 #[cfg(test)]
@@ -265,6 +300,8 @@ mod tests {
             "headRefOid": "a".repeat(40),
             "mergeable": "MERGEABLE",
             "mergeStateStatus": state,
+            // Read only where a review rule could explain a `BLOCKED`.
+            "reviewDecision": "REVIEW_REQUIRED",
             "commits": {"nodes": [{"commit": {
                 "committedDate": "2027-01-15T07:00:00Z",
                 "statusCheckRollup": if checks.is_empty() {
@@ -287,7 +324,12 @@ mod tests {
         pr["baseRef"]["branchProtectionRule"] = json!({
             "requiresStatusChecks": true,
             "requiredStatusCheckContexts": names,
-            "requiresApprovingReviews": false
+            "requiresApprovingReviews": false,
+            "requiresConversationResolution": false,
+            "requiresCommitSignatures": false,
+            "requiresDeployments": false,
+            "lockBranch": false,
+            "restrictsPushes": false
         });
         pr
     }
@@ -298,7 +340,13 @@ mod tests {
     }
 
     fn rule(kind: &str) -> Value {
-        json!({"type": kind})
+        match kind {
+            "PULL_REQUEST" => json!({"type": kind, "parameters": {
+                "__typename": "PullRequestParameters",
+                "requiredReviewThreadResolution": false
+            }}),
+            _ => json!({"type": kind}),
+        }
     }
 
     fn check_rule(names: &[&str]) -> Value {
@@ -463,6 +511,16 @@ mod tests {
             ("no checks, young commit", young(4), Unsettled),
             ("no checks, five minutes old", young(6), NONE_REQUIRED),
             (
+                "one early check passed, young commit",
+                {
+                    let mut p = young(1);
+                    p["commits"]["nodes"][0]["commit"]["statusCheckRollup"] =
+                        json!({"contexts": {"totalCount": 1, "nodes": [passed("build")]}});
+                    p
+                },
+                Unsettled,
+            ),
+            (
                 "a failure past the first hundred",
                 truncated("FAILURE"),
                 NotReady,
@@ -589,6 +647,64 @@ mod tests {
             "CREATION",
         ] {
             rows.push((listed, ruleset(listed), REVIEW));
+        }
+        check_table(rows);
+    }
+
+    #[test]
+    fn a_block_with_anything_unread_or_another_possible_cause_is_not_ready() {
+        let blocked = || {
+            let mut p = with_rules(good("BLOCKED"), &[rule("PULL_REQUEST")]);
+            p["baseRef"]["branchProtectionRule"]["requiresApprovingReviews"] = json!(true);
+            p
+        };
+        let classic = |field: &str, value: Value| {
+            let mut p = blocked();
+            p["baseRef"]["branchProtectionRule"][field] = value;
+            p
+        };
+        let threads = |total: u32, resolved: &[bool]| {
+            let nodes: Vec<Value> = resolved.iter().map(|r| json!({"isResolved": r})).collect();
+            set(
+                classic("requiresConversationResolution", json!(true)),
+                "reviewThreads",
+                json!({"totalCount": total, "nodes": nodes}),
+            )
+        };
+        let mut ruleset_unread = blocked();
+        ruleset_unread["baseRef"]["rules"]["nodes"][0]["parameters"] = Value::Null;
+        let mut rows = vec![
+            ("the control", blocked(), REVIEW),
+            (
+                "changes requested",
+                set(blocked(), "reviewDecision", json!("CHANGES_REQUESTED")),
+                REVIEW,
+            ),
+            (
+                "approved",
+                set(blocked(), "reviewDecision", json!("APPROVED")),
+                NotReady,
+            ),
+            (
+                "no decision",
+                set(blocked(), "reviewDecision", Value::Null),
+                NotReady,
+            ),
+            ("every thread resolved", threads(2, &[true, true]), REVIEW),
+            ("an open thread", threads(2, &[true, false]), NotReady),
+            ("more threads than were read", threads(3, &[true]), NotReady),
+            ("ruleset parameters not read", ruleset_unread, NotReady),
+        ];
+        for field in [
+            "requiresCommitSignatures",
+            "requiresDeployments",
+            "lockBranch",
+            "restrictsPushes",
+        ] {
+            rows.push((field, classic(field, json!(true)), NotReady));
+        }
+        for field in ["requiresConversationResolution", "lockBranch"] {
+            rows.push((field, classic(field, Value::Null), NotReady));
         }
         check_table(rows);
     }

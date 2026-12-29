@@ -513,6 +513,79 @@ fn a_ready_notice_waits_for_the_hourly_cap() {
 }
 
 #[test]
+fn ready_turns_have_an_hourly_cap_of_their_own() {
+    use crate::data::authored_prs::auto_tell::Outcome;
+    let r = rig_with_a_told_pr_job();
+    let first = r.now() + MIN;
+    for k in 1..=6 {
+        r.advance(MIN);
+        ready(&r, k);
+        r.after(30 * SEC);
+        r.notice_turn(F);
+    }
+    assert_eq!(r.deliveries().len(), 7);
+    let fate = || r.engine.job_ready_outcome("j1", 0);
+    assert_eq!(fate(), Outcome::Told);
+
+    // The seventh is put off; what needs attention is not.
+    ready(&r, 7);
+    assert_eq!(fate(), Outcome::Later);
+    assert!(r.engine.pr_attention("j1", "merge conflicts"));
+    r.after(30 * SEC);
+    assert_eq!(r.deliveries().len(), 8);
+    let sent = r.last_delivery(F).fresh;
+    assert!(sent.contains("pr_needs_attention"), "{sent}");
+    assert!(!sent.contains("pr_ready"), "{sent}");
+    r.notice_turn(F);
+
+    // The cap rolls: the first turn started after `first`.
+    r.advance(first + HOUR + MIN - r.now());
+    ready(&r, 8);
+    r.after(30 * SEC);
+    assert_eq!(r.deliveries().len(), 9);
+}
+
+#[test]
+fn taking_back_a_jobs_ready_notice_keeps_its_success() {
+    let r = Rig::new();
+    let done = [job(F, "j1", "succeeded").with_pr(PR_URL)];
+    r.jobs(&done);
+    ready(&r, 1);
+    assert!(r.engine.retract_ready(Some("j1"), "acme/repo", 7));
+    r.after(30 * SEC);
+    assert_eq!(r.deliveries().len(), 1);
+    let sent = r.last_delivery(F).fresh;
+    assert!(sent.contains("state=\"succeeded\""), "{sent}");
+    assert!(!sent.contains("pr_ready"), "{sent}");
+    assert!(!sent.contains("required checks"), "{sent}");
+    // Told: too late to take back.
+    r.notice_turn(F);
+    ready(&r, 2);
+    r.after(30 * SEC);
+    r.notice_turn(F);
+    assert!(!r.engine.retract_ready(Some("j1"), "acme/repo", 7));
+}
+
+#[test]
+fn a_restart_forgets_a_waiting_ready_notice_and_keeps_the_jobs_own() {
+    let r = Rig::with_store();
+    r.jobs(&[]);
+    let done = [job(F, "j1", "succeeded").with_pr(PR_URL)];
+    r.jobs(&done);
+    ready(&r, 1);
+    let r = r.restart();
+    r.jobs(&done);
+    r.after(30 * SEC);
+    r.user_turn_starts(F);
+    r.turn_ends(F);
+    r.after(30 * SEC);
+    assert_eq!(r.deliveries().len(), 1, "{:?}", r.deliveries());
+    let sent = r.last_delivery(F).fresh;
+    assert!(sent.contains("state=\"succeeded\""), "{sent}");
+    assert!(!sent.contains("pr_ready"), "{sent}");
+}
+
+#[test]
 fn a_push_during_a_ready_only_turn_does_not_grow_the_loop_guard_chain() {
     let r = rig_with_a_told_pr_job();
     for k in 1..=5 {

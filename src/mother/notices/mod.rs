@@ -93,7 +93,7 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
 use jonesy_core::{Observed, ObserverId};
 
-use crate::data::authored_prs::auto_tell::JobPhase;
+use crate::data::authored_prs::auto_tell::{JobPhase, Outcome};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, watch};
 
@@ -656,6 +656,39 @@ impl NoticeEngine {
         routed
     }
 
+    /// What became of the ready notice handed over at `since_ms` for `job_id`.
+    pub fn job_ready_outcome(&self, job_id: &str, since_ms: i64) -> Outcome {
+        self.lock().ready_outcome(Some(job_id), "", 0, since_ms)
+    }
+
+    /// [`job_ready_outcome`](Self::job_ready_outcome), for a PR its focus
+    /// opened itself.
+    pub fn pr_ready_outcome(&self, repo: &str, number: u64, since_ms: i64) -> Outcome {
+        self.lock().ready_outcome(None, repo, number, since_ms)
+    }
+
+    /// Only a read sent after this says whether the PR is ready: see
+    /// `Teller::ready_read_after_ms`.
+    pub fn ready_read_after_ms(&self, job_id: Option<&str>, repo: &str, number: u64) -> i64 {
+        self.lock().ready_read_after_ms(job_id, repo, number)
+    }
+
+    /// A read sent at `read_ms` still shows the PR ready: what waits about it
+    /// is good until that read is too old.
+    pub fn confirm_ready(&self, job_id: Option<&str>, repo: &str, number: u64, read_ms: i64) {
+        self.lock().confirm_ready(job_id, repo, number, read_ms);
+    }
+
+    /// The PR is not ready any more: a ready notice about it that waits is
+    /// taken back. `false` when it was told already.
+    pub fn retract_ready(&self, job_id: Option<&str>, repo: &str, number: u64) -> bool {
+        let now = self.now();
+        let mut st = self.lock();
+        let (untold, effects) = st.retract_ready(job_id, repo, number, now);
+        self.finish(st, effects);
+        untold
+    }
+
     /// Where the job is, for a ready notice to wait on.
     pub fn job_phase(&self, job_id: &str) -> JobPhase {
         self.lock().job_phase(job_id)
@@ -686,8 +719,8 @@ impl NoticeEngine {
     ) -> bool {
         let now = self.now();
         let mut st = self.lock();
-        let routed = st.pr_notice(tag, repo, number, url, reason, facts, now);
-        self.finish(st, Vec::new());
+        let (routed, effects) = st.pr_notice(tag, repo, number, url, reason, facts, now);
+        self.finish(st, effects);
         routed
     }
 
@@ -784,7 +817,7 @@ impl NoticeEngine {
     /// `job_id` was just stamped (or first evaluated) as queued by `tag`. When
     /// `tag` is in a notice turn, the job is notice-born (loop guard).
     pub fn note_job_origin(&self, _job_id: &str, tag: &str) {
-        self.lock().note_job_origin(tag, None);
+        self.lock().note_job_origin(tag);
     }
 
     /// Look at the timers: windows that closed, cap holds whose hour rolled,
