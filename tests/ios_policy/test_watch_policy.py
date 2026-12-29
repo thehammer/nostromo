@@ -1,6 +1,6 @@
 """The Apple Watch app pairs through the iPhone and stays a thin, network-free, decision-free client.
 
-Source scan only (the watchOS compile is CI's; the behaviour is `Shared/NostromoKit/Tests`). Seven properties:
+Source scan only (the watchOS compile is CI's; the behaviour is `Shared/NostromoKit/Tests`). Nine properties:
 
   (a) Nothing under `iOS/NostromoWatch/` opens a connection or speaks an Act verb: no `URLSession` (and so
       no `URLSessionWebSocketTask`), no `NWConnection`, no `http://` or `https://` string literal, no
@@ -28,6 +28,12 @@ Source scan only (the watchOS compile is CI's; the behaviour is `Shared/Nostromo
       `print(`, `NSLog`, `os_log` or `Logger(`. `WatchLink.swift` also handles `didReceiveUserInfo` (the
       watch's queued request), and calls `WatchRelay.contextUpdate(` and `updateApplicationContext` (the
       latest snapshot body is the one thing the phone holds, as the application context).
+  (h) The watch's list is read-only. No `.swift` under `iOS/NostromoWatch/` other than the pairing and relay
+      files (`PairingView.swift`, `PhoneRelay.swift`) names `DeviceActClient` or `DeviceActStore`, calls
+      `.send(`, `sendMessage`, `transferUserInfo` or `updateApplicationContext`, or has `.swipeActions` or a
+      tap or long-press gesture; the only `Button` action allowed is the removed screen's
+      `pairing.acknowledgeRemoved()`. `NeedsYouListView.swift` is one of the files scanned.
+  (i) Those sources read the system's `redactionReasons` for `.privacy`, so the Kit can redact the list.
 
 Each check is a function over text (or a parsed plist) returning violations (empty == pass), with a
 "bites" test on synthetic input. Each real-tree test first asserts the tree it scans is not empty, so a
@@ -377,8 +383,82 @@ def entitlements_violations(ent):
 
 
 # --------------------------------------------------------------------------
+# (h) The list sends nothing; (i) it honours privacy redaction
+# --------------------------------------------------------------------------
+
+PAIRING_AND_RELAY_FILES = {"PairingView.swift", "PhoneRelay.swift"}
+LIST_VIEW = "NeedsYouListView.swift"
+
+LIST_SENDERS = re.compile(
+    r"\bDeviceActClient\b|\bDeviceActStore\b|\.send\s*\(|\bsendMessage\w*|\btransferUserInfo\b"
+    r"|\bupdateApplicationContext\b|\.swipeActions\b|\.onTapGesture\b|\.onLongPressGesture\b|\bTapGesture\b")
+ALLOWED_BUTTON_ACTION = "pairing.acknowledgeRemoved()"
+
+
+def _group(code, start, open_ch, close_ch):
+    """(what is inside, the index after the closer) of the group that opens at `start`."""
+    depth = 0
+    for j in range(start, len(code)):
+        if code[j] == open_ch:
+            depth += 1
+        elif code[j] == close_ch:
+            depth -= 1
+            if depth == 0:
+                return code[start + 1:j], j + 1
+    return code[start + 1:], len(code)
+
+
+def _skip_space(code, i):
+    while i < len(code) and code[i].isspace():
+        i += 1
+    return i
+
+
+def button_actions(bare):
+    """(offset, action text) of every `Button` in `bare` code: its `action:` argument, else its first
+    trailing closure; empty when neither is found."""
+    for m in re.finditer(r"\bButton\b", bare):
+        i = _skip_space(bare, m.end())
+        args = ""
+        if bare[i:i + 1] == "(":
+            args, i = _group(bare, i, "(", ")")
+        labelled = re.search(r"\baction\s*:\s*", args)
+        if labelled:
+            value = args[labelled.end():].strip()
+            value = _group(value, 0, "{", "}")[0] if value.startswith("{") else value.split(",")[0]
+            yield m.start(), value.strip()
+            continue
+        i = _skip_space(bare, i)
+        yield m.start(), _group(bare, i, "{", "}")[0].strip() if bare[i:i + 1] == "{" else ""
+
+
+def list_send_violations(rel, source):
+    bare = blank_strings(strip_comments(source))
+    out = ["%s:%d: uses %s" % (rel, _line(bare, m.start()), m.group(0).strip())
+           for m in LIST_SENDERS.finditer(bare)]
+    for offset, action in button_actions(bare):
+        if action != ALLOWED_BUTTON_ACTION:
+            out.append("%s:%d: a Button that does something other than %s"
+                       % (rel, _line(bare, offset), ALLOWED_BUTTON_ACTION))
+    return out
+
+
+def redaction_violations(sources):
+    bare = "\n".join(blank_strings(strip_comments(s)) for s in sources)
+    out = []
+    if not re.search(r"\bredactionReasons\b", bare):
+        out.append("the watch list never reads redactionReasons")
+    if not re.search(r"\.privacy\b", bare):
+        out.append("the watch list never checks for .privacy")
+    return out
+
+
+# --------------------------------------------------------------------------
 # The real tree
 # --------------------------------------------------------------------------
+
+def _list_sources():
+    return [f for f in _swift_files(WATCH_DIR) if os.path.basename(f) not in PAIRING_AND_RELAY_FILES]
 
 def _watch_dirs():
     return sorted(os.path.join(IOS, d) for d in os.listdir(IOS)
@@ -434,6 +514,19 @@ class WatchPolicyTests(unittest.TestCase):
             ent = plistlib.load(fh)
         self.assertTrue(ent, "the entitlements are empty")
         self.assertEqual(entitlements_violations(ent), [])
+
+    def test_h_the_watch_list_sends_nothing(self):
+        files = _list_sources()
+        self.assertIn(LIST_VIEW, [os.path.basename(f) for f in files],
+                      "no %s: the scan would pass without the list" % LIST_VIEW)
+        bad = [v for f in files for v in list_send_violations(_rel(f), _read(f))]
+        self.assertEqual(bad, [])
+
+    def test_i_the_watch_list_is_redacted_when_the_system_hides_private_content(self):
+        files = _list_sources()
+        self.assertIn(LIST_VIEW, [os.path.basename(f) for f in files],
+                      "no %s: the scan would pass without the list" % LIST_VIEW)
+        self.assertEqual(redaction_violations([_read(f) for f in files]), [])
 
 
 # --------------------------------------------------------------------------
@@ -620,6 +713,38 @@ class BitesTests(unittest.TestCase):
         self.assertTrue(entitlements_violations({k: v for k, v in good.items() if k != "com.apple.security.application-groups"}))
         self.assertTrue(entitlements_violations({**good, "com.apple.security.application-groups": ["group.app.nostromo"]}))
         self.assertTrue(entitlements_violations({**good, "com.apple.security.application-groups": []}))
+
+    READ_ONLY_LIST = (
+        'struct V: View {\n'
+        '  // never .send( here, and no Button { transport.send(x) }\n'
+        '  var body: some View {\n'
+        '    List { NavigationLink("Button .send(") { Text("x") } }.buttonStyle(.plain)\n'
+        '    Button(WatchPairingCopy.pairWithPhone) { pairing.acknowledgeRemoved() }\n'
+        '  }\n}\n')
+
+    def test_h_accepts_a_read_only_list_with_the_removed_screens_button(self):
+        self.assertEqual(list_send_violations("L.swift", self.READ_ONLY_LIST), [])
+
+    def test_h_bites_on_each_way_of_sending_or_acting(self):
+        for snippet in ("let c: DeviceActClient", "let s: DeviceActStore?", "transport.send(message)",
+                        "session.sendMessage(m, replyHandler: nil)", "session.transferUserInfo(m)",
+                        "try session.updateApplicationContext(m)", "row.swipeActions { x }",
+                        "row.onTapGesture { x() }", "row.onLongPressGesture { x() }",
+                        "row.gesture(TapGesture().onEnded { x() })",
+                        'Button("Deny") { model.deny(row) }', 'Button("Deny", action: model.deny)',
+                        "Button(action: { model.deny(row) }) { Text(row) }",
+                        'Button(role: .destructive) { model.deny(row) } label: { Text("x") }',
+                        "Button {\n  pairing.acknowledgeRemoved()\n  model.deny(row)\n} label: { Text(row) }"):
+            with self.subTest(snippet=snippet):
+                self.assertTrue(list_send_violations("L.swift", self.READ_ONLY_LIST + snippet + "\n"), snippet)
+
+    def test_i_bites_when_redaction_is_not_read_or_only_mentioned_in_a_comment(self):
+        good = ("@Environment(\\.redactionReasons) private var reasons\n"
+                "let hidden = reasons.contains(.privacy)\n")
+        self.assertEqual(redaction_violations([good]), [])
+        self.assertTrue(redaction_violations(["// redactionReasons .privacy\nlet x = 1\n"]))
+        self.assertTrue(redaction_violations([good.replace(".contains(.privacy)", ".isEmpty")]))
+        self.assertTrue(redaction_violations(["Text(label).privacySensitive()\n"]))
 
     def test_the_comment_stripper_keeps_strings_whole(self):
         code = strip_comments('let u = "https://x" // note\n/* gone */ let v = 1\n')

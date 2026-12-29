@@ -115,6 +115,22 @@ marked "as of <time>" once it is over a minute old. With the phone away the watc
 pocket answers live has not been measured. With the app open and the phone reachable, the screen shows "as of" but
 does not refresh on its own: a refresh happens when the app comes to the front or the phone's reachability changes.
 
+**The list.** What needs you, grouped by host, red first, then amber, oldest first
+(`NeedsYou/WatchNeedsYou.swift`). The number is `push_waiting.badge` and the rows come only from `push_waiting`; the
+other frames lend a focus label, a Mother job's reason and the host's kind. Red (a filled mark) is a waiting approval;
+amber (an outlined mark) is anything else. A session with a counted problem turns its host and the whole list red,
+with no number if nothing waits. An approval row says "Waiting for approval: answer it on your iPhone or <host>" and
+has no control. A work host, or a satellite of unknown kind, gets fixed words and "Details stay on <host>.". No
+prompt, view name, job title, repository or PR reference is drawn. When the system hides private content, names and
+reasons are redacted and counts stay. A satellite the watch has heard of that the primary no longer lists reads "not
+heard from" with when it was last seen. With no `push_waiting` frame the count is unknown: no number, and no host
+says "nothing waiting". Tapping a notification opens the list at its host.
+
+**For the complication.** After each successful snapshot the watch writes `summary.json`
+(`{count, state, as_of_ms}`, `count` left out when unknown, `state` one of `red`, `amber`, `quiet`) to its app group,
+beside `roster.json` (the satellites heard of: name, kind, last seen). Both are removed when the watch is no longer
+paired. `NeedsYouRule.state` is the one rule for the state.
+
 ## The HTTP surface
 
 HTTP/1.1, one request per connection, `Connection: close`. Responses are JSON with `Cache-Control: no-store`.

@@ -1,7 +1,7 @@
 // Nostromo watchOS — NostromoWatchApp.swift
 //
 // The Apple Watch app: its own device (View tier), paired through the iPhone, never connecting to the
-// primary itself. Not paired -> PairingView; paired or removed -> StatusView.
+// primary itself. Not paired -> PairingView; paired or removed -> NeedsYouListView.
 
 import SwiftUI
 import NostromoKit
@@ -27,7 +27,7 @@ private struct RootView: View {
         NavigationStack {
             switch pairing.state {
             case .paired, .removed:
-                StatusView(pairing: pairing)
+                NeedsYouListView(pairing: pairing)
             default:
                 PairingView(pairing: pairing)
             }
