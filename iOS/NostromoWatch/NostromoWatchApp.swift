@@ -1,7 +1,8 @@
 // Nostromo watchOS — NostromoWatchApp.swift
 //
 // The Apple Watch app: its own device (View tier), paired through the iPhone, never connecting to the
-// primary itself. Not paired -> PairingView; paired or removed -> NeedsYouListView.
+// primary itself. Not paired -> PairingView; paired or removed -> NeedsYouListView; can't tell yet (the
+// watch is locked) -> a line asking to unlock it.
 
 import SwiftUI
 import NostromoKit
@@ -31,6 +32,11 @@ private struct RootView: View {
             switch pairing.state {
             case .paired, .removed:
                 NeedsYouListView(pairing: pairing)
+            case .unknown:
+                // The credential can't be read yet: neither a list nor a pairing screen.
+                Text(WatchPairingCopy.unlockToContinue)
+                    .multilineTextAlignment(.center)
+                    .onAppear { model.becameActive() }
             default:
                 PairingView(pairing: pairing)
             }

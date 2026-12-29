@@ -3,7 +3,7 @@
   * Required-reason APIs: every use in the app, the notification extension or NostromoKit of an API
     Apple lists (UserDefaults, file timestamps, system boot time, disk space, active keyboards) has
     its category declared, with reason codes, in BOTH PrivacyInfo.xcprivacy files (the Kit is linked
-    into both bundles).
+    into both bundles). The same goes for the watch app's and its widget's manifests.
   * The manifests declare no tracking, no tracking domains and no collected data.
   * ITSAppUsesNonExemptEncryption is NO in both Info.plists, and no bundled crypto library exists.
   * One version for the app, the extension and the tests (iOS/Version.xcconfig); no target sets
@@ -26,12 +26,17 @@ REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 
 APP_MANIFEST = "iOS/Nostromo/PrivacyInfo.xcprivacy"
 EXT_MANIFEST = "iOS/NostromoNotificationService/PrivacyInfo.xcprivacy"
+WATCH_MANIFEST = "iOS/NostromoWatch/PrivacyInfo.xcprivacy"
+WIDGET_MANIFEST = "iOS/NostromoWatchWidgets/PrivacyInfo.xcprivacy"
+MANIFESTS = (("app", APP_MANIFEST), ("extension", EXT_MANIFEST), ("watch app", WATCH_MANIFEST),
+             ("watch widget", WIDGET_MANIFEST))
 APP_INFO = "iOS/Nostromo/Info.plist"
 EXT_INFO = "iOS/NostromoNotificationService/Info.plist"
 PBXPROJ = "iOS/Nostromo.xcodeproj/project.pbxproj"
 XCCONFIG = "iOS/Version.xcconfig"
 EXPORT_OPTIONS = "scripts/ExportOptions.plist"
-SCAN_DIRS = ["iOS/Nostromo", "iOS/NostromoNotificationService", "Shared/NostromoKit/Sources"]
+SCAN_DIRS = ["iOS/Nostromo", "iOS/NostromoNotificationService", "iOS/NostromoWatch", "iOS/NostromoWatchWidgets",
+             "Shared/NostromoKit/Sources"]
 
 # Apple's required-reason API categories -> a pattern for the symbols that put code in the category.
 CATEGORIES = {
@@ -104,7 +109,7 @@ def declared(manifest):
 def undeclared_api_uses(root):
     uses = uses_by_category(root)
     problems = []
-    for label, rel in (("app", APP_MANIFEST), ("extension", EXT_MANIFEST)):
+    for label, rel in MANIFESTS:
         if not os.path.isfile(os.path.join(root, *rel.split("/"))):
             problems.append(f"the {label} has no {rel}")
             continue
@@ -122,7 +127,7 @@ def undeclared_api_uses(root):
 
 def manifest_privacy_violations(root):
     problems = []
-    for rel in (APP_MANIFEST, EXT_MANIFEST):
+    for _, rel in MANIFESTS:
         m = _plist(root, rel)
         if m.get("NSPrivacyTracking") is not False:
             problems.append(f"{rel}: NSPrivacyTracking must be false")
@@ -181,8 +186,11 @@ def export_options_violations(root):
 
 def manifests_are_in_the_build(root):
     pbx = _read(root, PBXPROJ)
-    return [] if len(re.findall(r"PrivacyInfo\.xcprivacy in Resources \*/ = \{isa = PBXBuildFile", pbx)) == 2 else [
-        "both PrivacyInfo.xcprivacy files must be in a Resources build phase (app and extension)"]
+    built = re.findall(r"(\w+) /\* PrivacyInfo\.xcprivacy in Resources \*/ = \{isa = PBXBuildFile", pbx)
+    phases = re.findall(r"isa = PBXResourcesBuildPhase;(.*?)runOnlyForDeploymentPostprocessing", pbx, re.S)
+    holding = [p for p in phases if any(b in p for b in built)]
+    return [] if len(built) == len(MANIFESTS) and len(holding) == len(MANIFESTS) else [
+        "every PrivacyInfo.xcprivacy must be in its own target's Resources build phase"]
 
 
 class PrivacyManifestPolicyTests(unittest.TestCase):
@@ -200,6 +208,7 @@ class PrivacyManifestPolicyTests(unittest.TestCase):
         self.assertEqual(manifest_privacy_violations(REPO_ROOT), [])
 
     def test_the_manifests_are_built_into_the_app_and_the_extension(self):
+        # The watch app and its widget too.
         self.assertEqual(manifests_are_in_the_build(REPO_ROOT), [])
 
     def test_encryption_is_declared_exempt_and_nothing_bundled_contradicts_it(self):
@@ -219,7 +228,7 @@ class BitesTests(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.root = self._tmp.name
-        for rel in (APP_MANIFEST, EXT_MANIFEST, APP_INFO, EXT_INFO, PBXPROJ, XCCONFIG, EXPORT_OPTIONS):
+        for rel in (APP_MANIFEST, EXT_MANIFEST, WATCH_MANIFEST, WIDGET_MANIFEST, APP_INFO, EXT_INFO, PBXPROJ, XCCONFIG, EXPORT_OPTIONS):
             dest = os.path.join(self.root, *rel.split("/"))
             os.makedirs(os.path.dirname(dest), exist_ok=True)
             shutil.copy(os.path.join(REPO_ROOT, *rel.split("/")), dest)

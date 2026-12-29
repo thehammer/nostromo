@@ -18,6 +18,8 @@
 		WA0000000000000000000018 /* WatchLink.swift in Sources */ = {isa = PBXBuildFile; fileRef = WA0000000000000000000017 /* WatchLink.swift */; };
 		BT1800000000000000000004 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = BT1800000000000000000002 /* PrivacyInfo.xcprivacy */; };
 		BT1800000000000000000005 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = BT1800000000000000000003 /* PrivacyInfo.xcprivacy */; };
+		BT1800000000000000000009 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = BT1800000000000000000007 /* PrivacyInfo.xcprivacy */; };
+		BT1800000000000000000010 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = BT1800000000000000000008 /* PrivacyInfo.xcprivacy */; };
 		BP1600000000000000000021 /* NotificationExtensionBundleTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BP1600000000000000000020 /* NotificationExtensionBundleTests.swift */; };
 		BP1600000000000000000002 /* NotificationService.swift in Sources */ = {isa = PBXBuildFile; fileRef = BP1600000000000000000001 /* NotificationService.swift */; };
 		BP1600000000000000000006 /* NostromoNotificationService.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = BP1600000000000000000005 /* NostromoNotificationService.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
@@ -216,6 +218,8 @@
 		BT1800000000000000000001 /* Version.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; name = Version.xcconfig; path = Version.xcconfig; sourceTree = "<group>"; };
 		BT1800000000000000000002 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		BT1800000000000000000003 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
+		BT1800000000000000000007 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
+		BT1800000000000000000008 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		BP1600000000000000000020 /* NotificationExtensionBundleTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotificationExtensionBundleTests.swift; sourceTree = "<group>"; };
 		BP1600000000000000000001 /* NotificationService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotificationService.swift; sourceTree = "<group>"; };
 		BP1600000000000000000003 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
@@ -401,6 +405,7 @@
 				WA0000000000000000000019 /* NeedsYouSectionView.swift */,
 				WA0000000000000000000006 /* Info.plist */,
 				WA0000000000000000000007 /* NostromoWatch.entitlements */,
+				BT1800000000000000000007 /* PrivacyInfo.xcprivacy */,
 			);
 			path = NostromoWatch;
 			sourceTree = "<group>";
@@ -646,6 +651,7 @@
 				WW0000000000000000000012 /* NeedsYouEntryView.swift */,
 				WW0000000000000000000013 /* Info.plist */,
 				WW0000000000000000000014 /* NostromoWatchWidgets.entitlements */,
+				BT1800000000000000000008 /* PrivacyInfo.xcprivacy */,
 			);
 			path = NostromoWatchWidgets;
 			sourceTree = "<group>";
@@ -763,6 +769,7 @@
 			buildPhases = (
 				WW0000000000000000000035 /* Sources */,
 				WW0000000000000000000032 /* Frameworks */,
+				BT1800000000000000000011 /* Resources */,
 			);
 			buildRules = (
 			);
@@ -834,6 +841,14 @@
 /* End PBXProject section */
 
 /* Begin PBXResourcesBuildPhase section */
+		BT1800000000000000000011 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				BT1800000000000000000010 /* PrivacyInfo.xcprivacy in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		BT1800000000000000000006 /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
@@ -864,6 +879,7 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				BT1800000000000000000009 /* PrivacyInfo.xcprivacy in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
