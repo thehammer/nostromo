@@ -134,6 +134,16 @@ class FailedStartsPauseThePoolTests(AutoPauseCase):
         self.assert_auto_paused()
         self.assertEqual(len(self.fc.spawned), 3)
 
+    def test_a_long_job_in_one_slot_does_not_hide_the_failures_of_the_other(self):
+        self.begin(SLOTS=2)
+        healthy = self.fc.spawned[0]
+        self.fg.set_runner(self.runner_of(healthy), status="online", busy=True)
+        for _ in range(3):
+            self.assert_not_paused()
+            self.die_offline()
+        self.assert_auto_paused()
+        self.assertIsNone(healthy.poll(), "pausing must not stop the running job")
+
     def test_vms_never_online_that_hit_the_job_time_limit_count_as_failures(self):
         self.begin(MAX_JOB_MINUTES=5, IDLE_TIMEOUT_MIN=60)
         for _ in range(3):
