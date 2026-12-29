@@ -563,7 +563,8 @@ class ClassifyStepRustMacosTests(unittest.TestCase):
         self.assertIn("rsmac=true", script)
         self.assertIn("grep -qx 'rsmac=false' && rsmac=false", script)
         self.assertIn('echo "rsmac=$rsmac" >> "$GITHUB_OUTPUT"', script)
-        weakened = script.replace("grep -qx 'rsmac=false' && rsmac=false", "true")
+        # `cat` reads the pipe: a bare `true` can exit first, and pipefail then aborts the step on SIGPIPE.
+        weakened = script.replace("grep -qx 'rsmac=false' && rsmac=false", "cat >/dev/null")
         run = pr(plain_rs(), script=weakened)
         self.assertEqual(run.rsmac, "true")  # the weakened step never skips: it differs from the real one
         self.assertEqual(pr(plain_rs()).rsmac, "false")
