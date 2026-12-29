@@ -8,7 +8,9 @@
 //   * an explicit `deny_only` string wins over all of it, and one this build does not know stays
 //     `unknown` (Deny only, with the neutral words);
 //   * every golden the daemon wrote carries the `deny_only` key, so the daemon's frames never trip
-//     the missing-key rule.
+//     the missing-key rule;
+//   * a `protected_name` this build cannot read (unknown, the wrong type, absent) costs the name, never
+//     the card: it is still a protected-target card, Deny only, in the words without a name.
 
 import XCTest
 @testable import NostromoKit
@@ -68,11 +70,12 @@ final class ApprovalCardFailClosedTests: XCTestCase {
             ("approval-card-digest-heredoc.json", try ApprovalCardFixtures.object("approval-card-digest-heredoc.json")),
             ("approval-card-digest-non-ascii.json", try ApprovalCardFixtures.object("approval-card-digest-non-ascii.json")),
             ("approval-card-digest-plain-bash.json", try ApprovalCardFixtures.object("approval-card-digest-plain-bash.json")),
+            ("approval-card-digest-protected-target.json", try ApprovalCardFixtures.object("approval-card-digest-protected-target.json")),
             ("approval-card-digest-rlo.json", try ApprovalCardFixtures.object("approval-card-digest-rlo.json")),
             ("approval-card-digest-text-omitted.json", try ApprovalCardFixtures.object("approval-card-digest-text-omitted.json")),
             ("server-session-approval-card.json", try ApprovalCardFixtures.object("server-session-approval-card.json")),
         ]
-        XCTAssertEqual(objects.count, 8)
+        XCTAssertEqual(objects.count, 9)
 
         for (file, object) in objects {
             let card = try XCTUnwrap(object["card"] as? [String: Any], file)
@@ -80,6 +83,49 @@ final class ApprovalCardFailClosedTests: XCTestCase {
             // And each decodes without tripping the fail-closed rule for a missing key.
             XCTAssertNotEqual(try ApprovalCardFixtures.wire(card).denyOnly, .cantCheck, file)
         }
+    }
+
+    // MARK: - protected_name
+
+    func testAProtectedNameThatIsAbsentUnknownOrMalformedCostsOnlyTheName() throws {
+        let values: [(String, Any?)] = [
+            ("absent", nil),
+            ("null", NSNull()),
+            ("unknown", "a_name_from_a_newer_daemon"),
+            ("empty", ""),
+            ("request text", "/Users/rivera/.claude/settings.json"),
+            ("a number", 5),
+            ("a boolean", true),
+            ("an object", ["name": "claude_md"]),
+            ("an array", ["claude_md"]),
+        ]
+
+        for (what, value) in values {
+            var card = try goldenCard()
+            card["deny_only"] = "protected_target"
+            card["protected_name"] = value
+
+            let model = try ApprovalCardFixtures.model(card)
+
+            guard case .protectedTarget(_)? = model.card.denyOnly else {
+                XCTFail("\(what): not a protected-target card, but \(String(describing: model.card.denyOnly))")
+                continue
+            }
+            XCTAssertEqual(model.denyOnlyText, "Touches a protected location: Allow it on kobe", what)
+            XCTAssertTrue(model.isDenyOnly, what)
+            XCTAssertFalse(model.allowAvailable(atMs: insideLifetimeMs), what)
+        }
+    }
+
+    func testAProtectedNameBesideAnotherReasonChangesNothing() throws {
+        var card = try goldenCard()
+        card["deny_only"] = "settings_write"
+        card["protected_name"] = "claude_md"
+
+        let model = try ApprovalCardFixtures.model(card)
+
+        XCTAssertEqual(model.card.denyOnly, .settingsWrite)
+        XCTAssertEqual(model.denyOnlyText, "Changes to Claude's or Nostromo's own settings stay on kobe")
     }
 
     // MARK: - tool_kind and reason_kind

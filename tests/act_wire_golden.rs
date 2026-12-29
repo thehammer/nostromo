@@ -936,6 +936,7 @@ const APPROVAL_FIXTURES: &[&str] = &[
     "approval-card-digest-rlo.json",
     "approval-card-digest-non-ascii.json",
     "approval-card-digest-text-omitted.json",
+    "approval-card-digest-protected-target.json",
     "client-device-act-approve.json",
     "approve-signed-bytes.json",
     "server-session-approval-card.json",
