@@ -1449,7 +1449,8 @@ impl State {
     /// Is `event` the start of a notice turn that only says PRs are ready to
     /// merge? Every item of its generation (and any older one still untold, so
     /// that doubt counts toward the loop guard) has `ready` as its newest state
-    /// and none includes attention.
+    /// and holds nothing to act on: no attention, failure or question, and no
+    /// relay entry asking for something.
     fn is_ready_only_turn(&self, tag: &str, event: &TurnEvent) -> bool {
         let TurnEvent::Started {
             author: TurnAuthor::Injected { key, .. },
@@ -1475,7 +1476,12 @@ impl State {
         items.peek().is_some()
             && items.all(|f| {
                 f.item.states.last().is_some_and(|s| s == PULL_READY)
-                    && !f.item.states.iter().any(|s| s == PR_ATTENTION_KIND)
+                    && !f.item.states.iter().any(|s| {
+                        s == PR_ATTENTION_KIND
+                            || s == JobEvent::Failed.kind()
+                            || s == JobEvent::Awaiting.kind()
+                    })
+                    && !f.item.entries.iter().any(pr_notice::asks_for_action)
             })
     }
 

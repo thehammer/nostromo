@@ -466,7 +466,8 @@ under 6 hours old; at most 20 extra PRs a tick, and none whose head was already 
 
 In the PR lane, only the newest ready entry is drawn, first in `update`, and not at all once a push follows it.
 
-**Loop guard.** A push made in a notice turn that only says PRs are ready (no attention among its items) does not
+**Loop guard.** A push made in a notice turn that only says PRs are ready (no attention, requested change,
+comment review, failed check or failed job among its items) does not
 count as work the notice caused. So such a turn with no counted work ends a chain: an advisory check that keeps
 failing while the required ones pass is then bounded by the hourly cap, not the guard.
 

@@ -129,6 +129,17 @@ pub(super) fn ready_entry(reason: &str, now: i64) -> Entry {
     }
 }
 
+/// Does this relay entry give the owner something to do: a review other than an
+/// approval, or a failed check? Pushes, approvals and passed checks only ride
+/// along.
+pub(super) fn asks_for_action(entry: &Entry) -> bool {
+    match entry.kind.as_str() {
+        jonesy_github::REVIEW_SUBMITTED => fact_of(entry, E_REVIEW_STATE) != Some("approved"),
+        jonesy_github::CI_COMPLETED => fact_of(entry, E_CI_STATE) == Some("failure"),
+        _ => false,
+    }
+}
+
 /// `ready to merge: …` from the newest ready entry, unless a push follows it
 /// (the head it was about is gone).
 fn ready_line(entries: &[Entry]) -> Option<String> {

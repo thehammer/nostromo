@@ -2212,6 +2212,25 @@ fn the_newest_ready_entry_leads_the_update_and_a_later_push_drops_it() {
 }
 
 #[test]
+fn a_push_during_a_turn_with_a_review_and_a_ready_pr_still_counts() {
+    let r = Rig::with_pr_routing();
+    claim_pr(&r, F, 7, None);
+    claim_pr(&r, F, 8, None);
+    for k in 1..=4 {
+        review(&r, 7, &format!("rev{k}"), "changes_requested");
+        ready_notice(&r, &format!("required checks passed (head {k}{k}{k}{k})"));
+        r.after(30 * SEC);
+        assert_eq!(pr_deliveries(&r, F).len(), k.min(3), "notice {k}");
+        if k <= 3 {
+            r.notice_turn_starts(F);
+            push(&r, 8, None);
+            r.turn_ends(F);
+        }
+        r.advance(MIN);
+    }
+}
+
+#[test]
 fn a_push_during_a_ready_only_pr_turn_does_not_count_and_with_attention_it_does() {
     for with_attention in [false, true] {
         let r = Rig::with_pr_routing();
