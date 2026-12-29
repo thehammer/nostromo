@@ -243,6 +243,7 @@ _SCRIPTS_NOT_READ_BY_SWIFT = frozenset(
     (
         "scripts/ExportOptions.plist",
         "scripts/ci_main_alert.py",
+        "scripts/ci_pool_watchdog.py",
         "scripts/ci_python_skips.py",
         "scripts/ci_remote.py",
         "scripts/ci_rerun_lost_runners.py",
