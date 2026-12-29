@@ -15,7 +15,8 @@ to GitHub's 24-hour limit. This script cancels such a run, waits until it has en
 A run is stranded when one of its jobs has been queued on the label for STRANDED_MIN minutes while the
 pool cannot take it: the tier is off, or no host has a fresh heartbeat that offers slots or shows a running
 job. While the tier is on and some host does, nothing is read or done: a slow but alive pool is a person's
-call. It never changes the tier (the token cannot write variables).
+call. It never changes the tier (the token cannot write variables). While the tier is off and there is no
+heartbeat variable at all, the pool was never configured and no API call is made.
 
 Left alone: attempt MAX_ATTEMPT or later; runs from forks (routing never sends them to the pool); a
 person's dispatch on `main` (re-run with the workflow token it would pass for the scheduled full run,
@@ -282,6 +283,10 @@ class Watchdog:
             if not readable:
                 self.say("VARS_JSON is not a JSON object, so the pool's state is unknown: nothing done")
                 return
+        elif not trust.heartbeats(vars_json, now):
+            self.say("tier %s and no heartbeat variable: the pool is not configured, nothing to rescue"
+                     % (tier or "unset"))
+            return
         capacity = trust.pool_capacity(vars_json, now)
         if pool_can_take_jobs(tier, capacity):
             self.say("tier %s with %d slot(s): the pool can take its jobs, nothing to rescue" % (tier, capacity))

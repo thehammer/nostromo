@@ -260,7 +260,7 @@ class PoolCapacityTests(unittest.TestCase):
             " ",
             "%d" % stamp,
             "%d  2" % stamp,
-            "%d 2 3" % stamp,
+            "%d 2 3 4 5" % stamp,
             "%d two" % stamp,
             "-%d 2" % stamp,
             "%d -1" % stamp,
@@ -1175,7 +1175,7 @@ class FourFieldCapacityTests(unittest.TestCase):
     def test_malformed_heartbeats_add_nothing(self):
         stamp = NOW - 5
         malformed = [
-            "%d 2 1" % stamp,  # three fields
+            "%d 2 1 0 9" % stamp,  # five fields, a trailing count
             "%d 2 1 0 0" % stamp,  # five fields
             "%d 2 one 0" % stamp,  # a non-number
             "%d 2 1 none" % stamp,
@@ -1224,7 +1224,7 @@ class HeartbeatBusyTests(unittest.TestCase):
             ("zero slots", variables(beat4("MACA", slots=0))),
             ("too many slots", variables(beat4("MACA", slots=3))),
             ("stopped", variables({HB + "MACA": "0 0"})),
-            ("malformed", variables({HB + "MACA": "%d 2 1" % (NOW - 5)})),
+            ("malformed", variables({HB + "MACA": "%d 2 1 0 0" % (NOW - 5)})),
         ):
             with self.subTest(label):
                 self.assertIsNone(trust.heartbeat_busy(vars_json, NOW))
@@ -1249,7 +1249,7 @@ class HeartbeatBusyTests(unittest.TestCase):
             "zero-slot four-field": beat4("MACB", running=50, queued=50, slots=0),
             "stopped": {HB + "MACB": "0 0"},
             "too many slots": beat4("MACB", running=50, queued=50, slots=3),
-            "malformed": {HB + "MACB": "%d 2 50" % (NOW - 5)},
+            "malformed": {HB + "MACB": "%d 2 50 0 0" % (NOW - 5)},
             "bad host id": beat4("macb", running=50, queued=50),
         }
         for label, other in ignored.items():
@@ -1277,11 +1277,48 @@ class PoolWorkingTests(unittest.TestCase):
             "stopped": {HB + "MACA": "0 0"},
             "too many slots": beat4("MACA", running=2, slots=3),
             "bad host id": beat4("maca", running=2),
-            "malformed": {HB + "MACA": "%d 0 1" % (NOW - 5)},
+            "malformed": {HB + "MACA": "%d 0 1 0 0" % (NOW - 5)},
         }
         for name, part in rows.items():
             with self.subTest(name):
                 self.assertIs(self.working(part), False)
+
+
+# ---------------------------------------------------------------------------
+# Three-field heartbeats: `"<epoch> <slots> <running>"`, the queue is unknown
+# ---------------------------------------------------------------------------
+
+def beat3(host, running=0, slots=2, age=10, now=NOW):
+    return {HB + host: "%d %d %d" % (now - age, slots, running)}
+
+
+class ThreeFieldHeartbeatTests(unittest.TestCase):
+    def test_a_fresh_three_field_heartbeat_counts_its_slots(self):
+        self.assertEqual(trust.pool_capacity(variables(beat3("MACA", slots=1)), NOW), 1)
+        self.assertEqual(trust.pool_capacity(variables(beat3("MACA", running=2), beat4("MACB", slots=1)), NOW), 3)
+
+    def test_an_unknown_queue_is_never_counted_as_empty(self):
+        self.assertEqual(trust.pool_capacity(variables(beat3("MACA")), NOW), 2, "the host is fresh")
+        self.assertIsNone(busy_of(beat3("MACA")))
+        self.assertIsNone(busy_of(beat3("MACA", running=1)))
+        self.assertIsNone(busy_of(beat3("MACA", running=1), beat4("MACB", running=1, queued=3)))
+        self.assertIsNone(busy_of(beat4("MACA", queued=3), beat3("MACB")))
+
+    def test_a_recent_three_field_host_with_a_running_job_is_working(self):
+        for slots in (0, 2):
+            with self.subTest(slots=slots):
+                self.assertIs(trust.pool_working(variables(beat3("MACA", running=1, slots=slots)), NOW), True)
+
+    def test_a_three_field_host_that_is_idle_or_stale_is_not_working(self):
+        self.assertIs(trust.pool_working(variables(beat3("MACA", running=0, slots=0)), NOW), False)
+        self.assertIs(trust.pool_working(variables(beat3("MACA", running=1, slots=0, age=601)), NOW), False)
+
+    def test_routing_with_a_three_field_host_asks_the_api(self):
+        fake = FakeGitHub(runs=[run(7)], jobs={7: [job("queued")]})
+        code, out, err = call_main(only_pymac(vars_json=variables(beat3("MACA", running=1))), fake)
+        self.assertEqual((code, out), (0, PYMAC_POOL), err)
+        self.assertEqual(len(fake.calls), 2)
+        self.assertEqual(busy_lines(err), [FROM_API], err)
 
 
 class NoCalls:

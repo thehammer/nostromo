@@ -108,6 +108,10 @@ def stranded():
     return [job()]
 
 
+# A host that was configured and then stopped: the watchdog still looks at the queue.
+STOPPED_POOL = json.dumps({HB + "MACA": "0 0"})
+
+
 def beat(slots=2, age=10, fields="", now=NOW):
     return json.dumps({HB + "MACA": "%d %d%s" % (now - age, slots, fields)})
 
@@ -404,6 +408,18 @@ class FakeGitHub:
         return found[-1 if last else 0]
 
 
+class RefusingGitHub(FakeGitHub):
+    """Records every call it is given, of any shape, and refuses it."""
+
+    def __init__(self):
+        super().__init__()
+        self.attempts = []
+
+    def __call__(self, method, path):
+        self.attempts.append((method, path))
+        raise AssertionError("the API must not be called: %s %s" % (method, path))
+
+
 class WatchdogCase(unittest.TestCase):
     def setUp(self):
         self.gh = FakeGitHub()
@@ -411,7 +427,7 @@ class WatchdogCase(unittest.TestCase):
         os.close(handle)
         self.addCleanup(os.unlink, self.summary)
 
-    def invoke(self, argv, tier="off", vars_json="{}", summary=True, env_over=None):
+    def invoke(self, argv, tier="off", vars_json=STOPPED_POOL, summary=True, env_over=None):
         env = {"GITHUB_TOKEN": TOKEN, "TIER": tier, "VARS_JSON": vars_json}
         if summary:
             env["GITHUB_STEP_SUMMARY"] = self.summary
@@ -485,7 +501,6 @@ class PoolCanTakeItTests(WatchdogCase):
             "switched off": ("off", beat(2)),
             "tier unset": ("", beat(2)),
             "a misspelt tier": ("Pilot", beat(2)),
-            "off with unreadable variables": ("off", "not json"),
         }
         for name, (tier, vars_json) in rows.items():
             with self.subTest(name):
@@ -499,6 +514,52 @@ class PoolCanTakeItTests(WatchdogCase):
         out = self.go(tier="shards", vars_json=beat(0, fields=" 2 1"))
         self.assertEqual(self.gh.calls, [])
         self.assertRegex(out, r"(?i)running")
+
+    def test_a_three_field_heartbeat_with_a_running_job_means_the_host_is_alive(self):
+        """The queue is unknown (three fields), but the running count still says the pool works."""
+        self.gh.add(5001, jobs=[job(), job(status="in_progress")])
+        out = self.go(tier="shards", vars_json=beat(0, fields=" 1"))
+        self.assertEqual(self.gh.calls, [])
+        self.assertRegex(out, r"(?i)running")
+
+    def test_a_three_field_heartbeat_with_nothing_running_and_no_slots_is_rescued(self):
+        self.gh.add(5001)
+        self.go(tier="shards", vars_json=beat(0, fields=" 0"))
+        self.assertEqual(self.gh.rerun_ok, [5001])
+
+    def test_a_pool_that_is_off_and_was_never_configured_costs_no_api_call(self):
+        """No tier and no heartbeat variable at all: nothing can be queued for the pool."""
+        variables = {
+            "nothing": "{}",
+            "only the tier variable": json.dumps({"SELF_HOSTED_MACOS": "off"}),
+            "unrelated variables": json.dumps({"OTHER": "x", "SELF_HOSTED_MACOS_HEARTBEAT": "0 0"}),
+            "unreadable variables": "not json",
+        }
+        for tier in ("off", "", "Pilot"):
+            for name, vars_json in variables.items():
+                with self.subTest(name, tier=tier):
+                    self.gh = RefusingGitHub()
+                    self.gh.add(5001)
+                    out = self.go(tier=tier, vars_json=vars_json)
+                    # On the record, not on the outcome: main() swallows what the API raises.
+                    self.assertEqual(self.gh.attempts, [], out)
+                    lines = out.strip().splitlines()
+                    self.assertEqual(len(lines), 1, out)
+                    self.assertRegex(lines[0], r"(?i)heartbeat")
+
+    def test_a_pool_that_is_off_but_has_any_heartbeat_variable_is_still_inspected(self):
+        rows = {
+            "fresh": beat(2),
+            "stale": beat(2, age=86400),
+            "stopped": json.dumps({HB + "MACA": "0 0"}),
+            "malformed": json.dumps({HB + "MACA": "junk"}),
+        }
+        for name, vars_json in rows.items():
+            with self.subTest(name):
+                self.gh = FakeGitHub()
+                self.gh.add(5001)
+                self.go(tier="off", vars_json=vars_json)
+                self.assertEqual(self.gh.rerun_ok, [5001])
 
     def test_a_host_with_no_slots_and_nothing_running_cannot_take_the_job(self):
         self.gh.add(5001)

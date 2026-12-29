@@ -54,8 +54,9 @@ GROUP_NAMES = {
 
 _REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _HOST_ID = re.compile(r"^[A-Z0-9_]{1,32}$")
-# "<epoch> <slots>", or "<epoch> <slots> <running> <queued>" when the host has just read the queue.
-_HEARTBEAT = re.compile(r"^([0-9]{1,12}) ([0-9]{1,3})(?: ([0-9]{1,3}) ([0-9]{1,5}))?$")
+# "<epoch> <slots> <running> <queued>", or "<epoch> <slots> <running>" when the host has not just read
+# the whole queue. "<epoch> <slots>" is still read.
+_HEARTBEAT = re.compile(r"^([0-9]{1,12}) ([0-9]{1,3})(?: ([0-9]{1,3})(?: ([0-9]{1,5}))?)?$")
 
 
 # ---------------------------------------------------------------------------
@@ -114,8 +115,9 @@ def _vars(vars_json):
 
 
 def _heartbeats(vars_json, now):
-    """[(host_id, slots, age_s, fresh, counts)]; `counts` is (running, queued), or None without them
-    or when the heartbeat is not recent (whatever its slots)."""
+    """[(host_id, slots, age_s, fresh, counts)]; `counts` is (running, queued), with `queued` None when
+    the host did not say, or None without counts or when the heartbeat is not recent (whatever its
+    slots)."""
     out = []
     for name, value in sorted(_vars(vars_json).items()):
         if not isinstance(name, str) or not name.startswith(HEARTBEAT_PREFIX):
@@ -129,7 +131,9 @@ def _heartbeats(vars_json, now):
         age = now - stamp
         recent = -HEARTBEAT_MAX_SKEW_S <= age <= HEARTBEAT_MAX_AGE_S and slots <= MAX_SLOTS_PER_HOST
         fresh = recent and slots > 0
-        counts = (int(m.group(3)), int(m.group(4))) if recent and m.group(3) is not None else None
+        counts = None
+        if recent and m.group(3) is not None:
+            counts = (int(m.group(3)), None if m.group(4) is None else int(m.group(4)))
         out.append((host, slots if fresh else 0, age, fresh, counts))
     return out
 
@@ -142,12 +146,12 @@ def heartbeats(vars_json, now):
 
 def heartbeat_busy(vars_json, now):
     """Queued or running pool jobs according to the fresh heartbeats, or None when they cannot say
-    (no fresh host, or one without counts or with counts over COUNTS_MAX_AGE_S old). `running` is each
+    (no fresh host, or one without both counts or with counts over COUNTS_MAX_AGE_S old). `running` is each
     host's own, so it adds up; `queued` is the whole pool's queue as each host saw it, so the largest
     one counts."""
     counts = [c if age <= COUNTS_MAX_AGE_S else None
               for _host, _slots, age, fresh, c in _heartbeats(vars_json, now) if fresh]
-    if not counts or None in counts:
+    if not counts or any(c is None or c[1] is None for c in counts):
         return None
     return sum(running for running, _queued in counts) + max(queued for _running, queued in counts)
 

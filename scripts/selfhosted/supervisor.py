@@ -17,7 +17,7 @@ Apple's licence):
    VMs in a row whose runner never came online, pause the pool until `runnerctl resume`.
 6. Every 60 s, write the heartbeat variable `SELF_HOSTED_MACOS_HB_<HOST_ID>` =
    `"<epoch> <slots that may start now> <own VMs running a job> <jobs queued on the label>"`, without
-   the last two when the queue was not read in the last 120 s; the `changes` job routes to the pool
+   the last one when the whole queue was not read in the last 120 s; the `changes` job routes to the pool
    only while it is fresh and its slots are non-zero, and takes its busy count from the last two.
 
 The personal access token is read from the login Keychain and only ever goes into an HTTP
@@ -670,13 +670,16 @@ class Supervisor:
         if os.path.exists(self.paths.stop_flag):
             return STOPPED_HEARTBEAT
         now = self.clock()
-        value = "%d %d" % (int(now), self.capacity())
+        # The running count is this host's own, so it is known even when the queue is not.
+        value = "%d %d %d" % (int(now), self.capacity(), self._running())
         if self.last_queue_poll is None or now - self.last_queue_poll > QUEUE_FRESH_S:
             return value
         if not self.github.queue_complete:  # an undercount would hide a saturated pool
             return value
-        running = sum(1 for vm in self.vms.values() if vm.busy_seen)
-        return "%s %d %d" % (value, running, min(self.queued, MAX_QUEUED_REPORTED))
+        return "%s %d" % (value, min(self.queued, MAX_QUEUED_REPORTED))
+
+    def _running(self):
+        return sum(1 for vm in self.vms.values() if vm.busy_seen)
 
     def heartbeat(self, value=None):
         value = self.heartbeat_value() if value is None else value
@@ -951,6 +954,7 @@ class Supervisor:
             "pid": os.getpid(),
             "updated": int(self.clock()),
             "vms": sorted(vm.name for vm in self.vms.values()),
+            "running": self._running(),
             "heartbeat": self.last_heartbeat and int(self.last_heartbeat),
         }
         try:

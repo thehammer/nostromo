@@ -66,8 +66,8 @@ even after multiple attempts". On such a day the pool is most of the macOS capac
    `"<epoch seconds> <slots> <running> <queued>"`: the slots that may start now (0 while paused or guarded),
    this host's VMs that are running a job, and the jobs queued on the label across the whole pool. When its
    last good look at the queue is more than 120 s old, or GitHub listed only part of the active runs (over 50
-   of a kind), it leaves the last two out (`"<epoch seconds> <slots>"`).
-   A stopped host writes `0 0`. Routing ignores a heartbeat older than 600 s, so a dead host stops receiving
+   of a kind), the queue is unknown and it leaves only that one out (`"<epoch seconds> <slots> <running>"`).
+   A stopped or draining host writes `0 0`. Routing ignores a heartbeat older than 600 s, so a dead host stops receiving
    new runs within 10 minutes.
 
 On demand, not warm: a VM boots only for a queued job (about 30-90 s per job) and nothing idles in RAM.
@@ -148,12 +148,13 @@ A run goes self-hosted only if all of these hold, else every job is hosted (all 
 
 - **trusted trigger** (section 3, layer 2);
 - **the pool is alive:** at least one `SELF_HOSTED_MACOS_HB_<HOST_ID>` variable is
-  `"<epoch> <slots> <running> <queued>"` or `"<epoch> <slots>"`, at most 600 s old, with 1-2 slots. Capacity
+  `"<epoch> <slots> <running> <queued>"`, `"<epoch> <slots> <running>"` (queue unknown) or `"<epoch> <slots>"`,
+  at most 600 s old, with 1-2 slots. Capacity
   is the sum over fresh hosts, so a second host adds up with no code change;
 - **the pool is not saturated:** busy + planned ≤ 2 × capacity. "Busy" is the sum of `running` over the fresh
   hosts plus the largest `queued` among them (every host reports the same pool-wide queue, so it is not
   added up). That takes no API call, so a day with many active runs does not route hosted by itself. If
-  any fresh heartbeat has only two fields, or counts written more than 180 s ago (its host may have
+  any fresh heartbeat has no queue count (two or three fields), or counts written more than 180 s ago (its host may have
   just died), busy is counted through the API instead: the jobs on the label
   that are queued or in progress across active `CI` runs (read with the run's own token, `actions: read`;
   at most 16 calls in 15 s, and more active runs than that is an error). "Planned" is this run's tier jobs whose path gate is `true`. `Distributed app bundle` has its own
@@ -167,7 +168,8 @@ the API (a heartbeat has no recent counts)`.
 Two runs deciding at the same moment can overshoot by one run's jobs; those jobs wait for a slot. With the
 heartbeat's counts, "the same moment" is the time between two heartbeats, about a minute (3 minutes if its
 last queue read failed): every run that decides in it sees the same count, so several runs can overshoot.
-A pull request branch from before the four-field heartbeat reads it as invalid and stays hosted.
+A pull request branch from before the four-field heartbeat reads it as invalid and stays hosted, and so does
+one from before the three-field form while a host writes that.
 
 ## 5. Resource limits and controls
 
@@ -319,7 +321,8 @@ commit).
 **Runs already queued on the label are rescued automatically.** `.github/workflows/ci-pool-watchdog.yml` (every 10
 minutes, `scripts/ci_pool_watchdog.py`) looks for `CI` runs with a job queued on the label for 20 minutes or
 more while the pool cannot take it: the tier is off, or no host has a fresh heartbeat that offers slots or
-shows a running job (all are down, stopped, or paused or guarded with nothing left running). It cancels such
+shows a running job (all are down, stopped, or paused or guarded with nothing left running). While the tier
+is off and no heartbeat variable exists at all, the pool was never configured and it makes no API call. It cancels such
 a run (force-cancels it after 90 s, because GitHub otherwise gives a dead host's job 5 minutes), waits until it
 has ended and requests **Re-run all jobs**, so `changes` routes again, now hosted. To save the wait, do the same by hand (never "Re-run failed jobs").
 
@@ -444,7 +447,8 @@ The operator does these on `<runner-host>` and on github.com. No Mother job does
     - *Rollback:* `--body pilot` (or `off`).
 11. **Retire.** `gh variable set SELF_HOSTED_MACOS --body off`, `runnerctl stop --now`, `runnerctl
     uninstall-agent`, `gh variable delete SELF_HOSTED_MACOS_HB_MINI1`, revoke the token, `tart delete` the
-    images.
+    images. Delete the heartbeat variable only after a watchdog run with the tier `off`, at least 20 minutes
+    after the switch, shows nothing stranded: with no heartbeat variable left, deleting it turns the watchdog off.
 12. **Second host.** Repeat steps 1-8 on it with a different `--host-id` and `START_DELAY_S=60`. Capacity adds
     up automatically; no code change.
 

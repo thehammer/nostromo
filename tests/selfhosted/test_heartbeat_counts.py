@@ -1,7 +1,8 @@
 """The running and queued job counts in the heartbeat of the self-hosted macOS pool.
 
 `SELF_HOSTED_MACOS_HB_<HOST_ID>` is `"<epoch> <slots> <running> <queued>"` while the last successful
-queue poll is at most 120 s old, else `"<epoch> <slots>"`; a stopped pool writes `"0 0"`.
+queue poll is at most 120 s old and complete, else `"<epoch> <slots> <running>"` (queue unknown); a
+stopped pool writes `"0 0"`.
 
 Run with:
     python3 -I -m unittest discover -s tests/selfhosted -v
@@ -70,7 +71,7 @@ class CountTests(HeartbeatCase):
         self.fg.set_queued(3)
         self.fg.unlisted_runs = 1
         self.sup.tick()
-        self.assertEqual(self.heartbeat(), "%d 1" % self.now())
+        self.assertEqual(self.heartbeat(), "%d 1 0" % self.now())
         self.assertEqual(len(self.fc.spawned), 1, "the jobs it did see still get a VM")
         self.fg.unlisted_runs = 0
         self.tick_after(61)
@@ -108,13 +109,13 @@ class FreshnessTests(HeartbeatCase):
         self.tick_after(61)
         self.assertEqual(self.heartbeat(), "%d 2 0 5" % self.now())
         self.tick_after(60)
-        self.assertEqual(self.heartbeat(), "%d 2" % self.now(), "failed polls must not keep old counts fresh")
+        self.assertEqual(self.heartbeat(), "%d 2 0" % self.now(), "failed polls must not keep old counts fresh")
 
     def test_a_pool_that_never_read_the_queue_reports_no_counts(self):
         self.make_supervisor(SLOTS=2)
         self.fg.queue_down = True
         self.sup.tick()
-        self.assertEqual(self.heartbeat(), "%d 2" % self.now())
+        self.assertEqual(self.heartbeat(), "%d 2 0" % self.now())
 
     def test_the_counts_return_once_the_queue_can_be_read_again(self):
         self.good_poll_then_outage()
@@ -131,6 +132,38 @@ class FreshnessTests(HeartbeatCase):
         self.assertEqual(self.run_cli("stop"), 0)
         self.tick_after(61)
         self.assertEqual(self.heartbeat(), "0 0")
+
+
+class BusyHostWithAnUnknownQueueTests(HeartbeatCase):
+    """A host that offers no slots and cannot read the queue must still say that it is running a job,
+    or the watchdog takes it for dead and cancels the run."""
+
+    def assert_still_working(self, make_queue_unknown, ticks):
+        trips = dict(GUARDS)
+        for guard in ("pause flag", "load average above LOAD_MAX"):
+            with self.subTest(guard=guard):
+                self.build_world()
+                self.all_slots_busy()
+                self.tick_after(61)
+                trips[guard](self)
+                make_queue_unknown()
+                for _ in range(ticks):
+                    self.tick_after(61)
+                value = self.heartbeat()
+                self.assertEqual(value, "%d 0 1" % self.now())
+                self.assertIs(fk.trust.pool_working({VAR: value}, self.now()), True)
+
+    def test_a_paused_or_guarded_busy_host_reports_its_job_when_the_queue_is_down(self):
+        def down():
+            self.fg.queue_down = True
+
+        self.assert_still_working(down, ticks=3)  # 183 s without a good poll
+
+    def test_a_paused_or_guarded_busy_host_reports_its_job_when_the_queue_is_only_partly_read(self):
+        def partial():
+            self.fg.unlisted_runs = 1
+
+        self.assert_still_working(partial, ticks=1)
 
 
 class PollingWithoutAFreeSlotTests(HeartbeatCase):

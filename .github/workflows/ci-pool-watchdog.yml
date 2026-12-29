@@ -6,7 +6,9 @@ name: CI self-hosted pool watchdog
 # so `Detect changed paths` routes again, now hosted (docs/self-hosted-runners.md, section 8).
 #
 # It never changes the tier: `SELF_HOSTED_MACOS` is the operator's switch, and this token cannot write
-# variables. While the tier is on and the pool has slots it does nothing.
+# variables. While the tier is on and the pool has slots it does nothing. While the tier is off and no
+# heartbeat variable exists (the pool was never configured) it makes no API call. The job has no `if:` on
+# the tier on purpose: after a rollback to `off`, runs already queued on the pool still need rescuing.
 #
 # The step's `env:` is printed in this public log, so every repository variable is visible there, as in
 # the log of `Detect changed paths`. Variables are never for sensitive values.
