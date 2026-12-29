@@ -225,9 +225,11 @@ enum ServerMsg {
     /// The answer to a `perri_queue_act`, and to a `perri_queue_history` (matched by `request_id`).
     case perriQueueActResult(PerriQueueActResult)
     case perriQueueHistoryResp(PerriQueueHistoryResponse)
-    /// Broadcast snapshot of Fred's mailbox + calendar state.
+    /// Broadcast snapshot of Fred's mailbox + calendar state. `archive` is which messages are pending,
+    /// archived or moving back (empty from an older daemon).
     case fredState(mailbox: MailboxSnapshot, calendar: CalendarSnapshot,
-                   needsYou: FredNeedsYouSnapshot?, sources: [FredSourceStatus]?)
+                   needsYou: FredNeedsYouSnapshot?, sources: [FredSourceStatus]?,
+                   archive: [FredArchiveRow] = [])
     /// Broadcast snapshot of Teri's active todos.
     case teriState(TeriTodosSnapshot)
     /// Fred's Slack state, conversation list and answers (verified Mac app only).
@@ -2833,7 +2835,10 @@ class NostromodClient {
 
         case "fred_state":
             if let m = try? decoder.decode(FredStateResp.self, from: raw) {
-                return .fredState(mailbox: m.mailbox, calendar: m.calendar, needsYou: m.needs_you, sources: m.sources)
+                // Decoded apart, so a bad `archive` list reads as no rows instead of losing the frame.
+                let archive = (try? decoder.decode(FredStateArchive.self, from: raw))?.archive ?? []
+                return .fredState(mailbox: m.mailbox, calendar: m.calendar, needsYou: m.needs_you, sources: m.sources,
+                                  archive: archive)
             }
 
         case "slack_state":

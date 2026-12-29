@@ -5462,7 +5462,8 @@ extension FredSurfaceViewTests {
     @discardableResult
     private func consentSurface(_ capability: FredArchiveCapability = .off, isConnected: Bool = true,
                                 mailbox: MailboxSnapshot? = nil, prompt: DeviceFlowPrompt? = nil,
-                                log: ConsentLog? = nil) -> FredSurfaceView {
+                                log: ConsentLog? = nil,
+                                archive: FredArchiveStore? = nil) -> FredSurfaceView {
         let clock = self.clock
         let actions = log.map { log in
             FredArchiveConsentActions(grant: { log.grants += 1 }, turnOff: { log.turnOffs += 1 })
@@ -5474,6 +5475,7 @@ extension FredSurfaceViewTests {
             pasteboard: pasteboard,
             timeZone: TimeZone(identifier: "America/Chicago")!,
             scheduler: fakeScheduler.scheduler,
+            archive: archive,
             archiveConsent: actions,
             archiveGate: PersonGate(voiceOverEnabled: { false }, allowsSynthetic: { false }))
         _ = NSApplication.shared
@@ -6157,5 +6159,451 @@ extension FredSurfaceViewTests {
         try assertFocus("fred.undo.toast.button", in: w)
         typeKey(UndoKey.returnKey, in: w)
         XCTAssertEqual(log.undos, ["\(newer) m-2"])
+    }
+}
+
+// MARK: - "Moving back…" (AC20)
+//
+// The daemon says in `fred_state.archive` where each message being archived has got to. An Inbox row whose
+// message is `moving_back` says so, on screen and aloud. No other state, and no other row, does.
+
+@MainActor
+extension FredSurfaceViewTests {
+
+    private var movingBackID: String { "fred.row.movingBack" }
+
+    private func publishArchive(_ mailbox: MailboxSnapshot, _ rows: [FredArchiveRow]) {
+        sut.model = FredSurfaceModel(mailbox: mailbox, calendar: nil, isConnected: true, archiveRows: rows)
+        sut.layoutSubtreeIfNeeded()
+    }
+
+    private func movingBack(_ id: String) -> FredArchiveRow { FredArchiveRow(messageId: id, state: .movingBack) }
+
+    /// `m-0`, `m-1`, `m-2`, newest first, so row i is `m-i`.
+    private func threeMessages(without gone: Set<Int> = []) throws -> MailboxSnapshot {
+        try mailbox(items: (0..<3).filter { !gone.contains($0) }.map {
+            Mail(from: "Sender \($0) <s@x.com>", subject: "subject \($0)", ago: TimeInterval(60 * ($0 + 1)),
+                 id: "m-\($0)")
+        })
+    }
+
+    /// The subjects of the rows that show the marker. Also checks that each row's spoken label agrees.
+    private func markedSubjects(file: StaticString = #filePath, line: UInt = #line) throws -> [String] {
+        var out: [String] = []
+        for row in 0..<(try rowCount("fred.inbox.table", file: file, line: line)) {
+            let marker = try rowField("fred.inbox.table", row, movingBackID, file: file, line: line)
+            let spoken = try rowLabel("fred.inbox.table", row, file: file, line: line)
+            XCTAssertEqual(spoken.contains("Moving back…"), !marker.isHidden,
+                           "row \(row) says one thing and shows another: \(spoken)", file: file, line: line)
+            if !marker.isHidden {
+                XCTAssertEqual(marker.stringValue, "Moving back…", file: file, line: line)
+                out.append(try rowField("fred.inbox.table", row, "fred.row.subject", file: file, line: line).stringValue)
+            }
+        }
+        return out
+    }
+
+    func testARowBeingMovedBackShowsAndSpeaksMovingBackAndOtherRowsDoNot() throws {
+        let mail = try threeMessages()
+        makeView(mailbox: mail)
+        publishArchive(mail, [movingBack("m-1")])
+
+        XCTAssertEqual(try markedSubjects(), ["subject 1"])
+        XCTAssertTrue(visible(try rowField("fred.inbox.table", 1, movingBackID)))
+    }
+
+    func testPendingArchivedAndUnrecognisedStatesShowNoMarker() throws {
+        let mail = try threeMessages()
+        makeView(mailbox: mail)
+        publishArchive(mail, [FredArchiveRow(messageId: "m-0", state: .pending),
+                              FredArchiveRow(messageId: "m-1", state: .archived),
+                              FredArchiveRow(messageId: "m-2", state: .unknown)])
+
+        XCTAssertEqual(try markedSubjects(), [])
+    }
+
+    func testARowForAMessageThatIsNotListedMarksNothing() throws {
+        let mail = try threeMessages()
+        makeView(mailbox: mail)
+        publishArchive(mail, [movingBack("m-99"), movingBack("")])
+
+        XCTAssertEqual(try markedSubjects(), [])
+        XCTAssertEqual(try rowCount("fred.inbox.table"), 3, "no row is invented for it")
+    }
+
+    func testTheMarkerMatchesTheWholeIdIncludingTheAccountPrefix() throws {
+        let mail = try mailbox(items: [
+            Mail(from: "A <a@x.com>", subject: "work", ago: 60, id: "work:abc", account: "work"),
+            Mail(from: "B <b@x.com>", subject: "personal", ago: 120, id: "personal:abc", account: "personal"),
+        ])
+        makeView(mailbox: mail)
+
+        publishArchive(mail, [movingBack("personal:abc")])
+        XCTAssertEqual(try markedSubjects(), ["personal"], "the same native id in another account is another message")
+
+        publishArchive(mail, [movingBack("abc")])
+        XCTAssertEqual(try markedSubjects(), [], "the id without its account prefix names neither")
+    }
+
+    func testTheMarkerSurvivesAClockRefresh() throws {
+        let mail = try threeMessages()
+        makeView(mailbox: mail)
+        publishArchive(mail, [movingBack("m-1")])
+
+        sut.refreshClock()
+        advance(to: now.addingTimeInterval(10 * 60))
+
+        XCTAssertEqual(try markedSubjects(), ["subject 1"])
+        XCTAssertEqual(try rowField("fred.inbox.table", 1, "fred.row.time").stringValue, "12 min ago")
+    }
+
+    func testTheMarkerGoesWhenTheNextModelNoLongerSaysMovingBack() throws {
+        let mail = try threeMessages()
+        makeView(mailbox: mail)
+        let nextRows: [[FredArchiveRow]] = [[], [FredArchiveRow(messageId: "m-1", state: .archived)]]
+
+        for next in nextRows {
+            publishArchive(mail, [movingBack("m-1")])
+            XCTAssertEqual(try markedSubjects(), ["subject 1"])
+            publishArchive(mail, next)
+            XCTAssertEqual(try markedSubjects(), [], "after \(next)")
+        }
+    }
+
+    func testAModelThatSaysNothingAboutArchivingShowsNoMarker() throws {
+        let mail = try threeMessages()
+        makeView(mailbox: mail)
+        XCTAssertEqual(try markedSubjects(), [])
+
+        publishArchive(mail, [movingBack("m-1")])
+        render(mailbox: mail)
+        XCTAssertEqual(try markedSubjects(), [], "a model built without archive rows carries none over")
+    }
+
+    func testTheMarkerStaysWithItsMessageWhenTheRowsMove() throws {
+        makeView(mailbox: try threeMessages())
+        publishArchive(try threeMessages(), [movingBack("m-1")])
+        XCTAssertEqual(try markedSubjects(), ["subject 1"])
+
+        publishArchive(try threeMessages(without: [0]), [movingBack("m-1")])
+        XCTAssertEqual(try markedSubjects(), ["subject 1"], "it moved up a row")
+
+        publishArchive(try threeMessages(without: [1]), [movingBack("m-1")])
+        XCTAssertEqual(try markedSubjects(), [], "no other message inherits it")
+    }
+
+    func testTheSpokenLabelSaysMovingBackOnlyWhenAsked() throws {
+        let item = try XCTUnwrap(try threeMessages().items.first)
+
+        XCTAssertTrue(FredPresentation.inboxSpokenLabel(item, now: now, movingBack: true).contains("Moving back…"))
+        XCTAssertFalse(FredPresentation.inboxSpokenLabel(item, now: now, movingBack: false).contains("Moving back…"))
+        XCTAssertFalse(FredPresentation.inboxSpokenLabel(item, now: now).contains("Moving back…"))
+    }
+
+    // MARK: The frame and the store
+
+    /// A `fred_state` frame as the Mac client decodes it, with `archive` set to the given JSON value.
+    private func archiveRows(inFrameWith archive: Any?,
+                             file: StaticString = #filePath, line: UInt = #line) throws -> [FredArchiveRow] {
+        var object: [String: Any] = [
+            "type": "fred_state",
+            "mailbox": ["unread_count": 0, "items": [Any](), "stale": false] as [String: Any],
+            "calendar": ["events": [Any](), "sweater": "sage", "stale": false] as [String: Any],
+        ]
+        if let archive { object["archive"] = archive }
+        guard case .fredState(_, _, _, _, let rows) = try SlackTestFixtures.decode(object) else {
+            XCTFail("the whole frame should still decode as .fredState", file: file, line: line)
+            throw CocoaError(.coderReadCorrupt)
+        }
+        return rows
+    }
+
+    func testTheFramesArchiveListIsDecoded() throws {
+        let rows = try archiveRows(inFrameWith: [
+            ["message_id": "work:abc", "state": "moving_back"],
+            ["message_id": "m-1", "state": "pending"],
+            ["message_id": "m-2", "state": "archived"],
+        ])
+
+        XCTAssertEqual(rows, [movingBack("work:abc"), FredArchiveRow(messageId: "m-1", state: .pending),
+                              FredArchiveRow(messageId: "m-2", state: .archived)])
+    }
+
+    func testAMissingOrWrongTypedArchiveFieldGivesNoRowsAndTheFrameStillDecodes() throws {
+        XCTAssertEqual(try archiveRows(inFrameWith: nil), [], "an older daemon")
+        XCTAssertEqual(try archiveRows(inFrameWith: NSNull()), [], "null")
+        XCTAssertEqual(try archiveRows(inFrameWith: "moving_back"), [], "a string")
+        XCTAssertEqual(try archiveRows(inFrameWith: 3), [], "a number")
+        XCTAssertEqual(try archiveRows(inFrameWith: ["message_id": "m-1", "state": "moving_back"]), [],
+                       "an object, not a list")
+    }
+
+    func testABadArchiveRowIsSkippedAndTheRestAreKept() throws {
+        let archive: [Any] = [
+            "nonsense",
+            ["state": "moving_back"],
+            ["message_id": 7, "state": "moving_back"] as [String: Any],
+            ["message_id": "m-1", "state": "moving_back"],
+        ]
+
+        XCTAssertEqual(try archiveRows(inFrameWith: archive), [movingBack("m-1")])
+    }
+
+    func testTheStorePublishesTheFramesArchiveRowsAndReplacesThemWithTheNextFrames() throws {
+        let store = AppStore.shared
+        defer {
+            store.resetFredArchiveForTesting()
+            store.daemonDisconnectedForTesting()
+        }
+        let mail = try threeMessages()
+        let cal = try calendar()
+
+        store.applyForTesting(.fredState(mailbox: mail, calendar: cal, needsYou: nil, sources: nil,
+                                         archive: [movingBack("m-1")]))
+        XCTAssertEqual(store.fredArchiveRows, [movingBack("m-1")])
+
+        store.applyForTesting(.fredState(mailbox: mail, calendar: cal, needsYou: nil, sources: nil))
+        XCTAssertEqual(store.fredArchiveRows, [], "each frame carries the whole list")
+    }
+}
+
+
+// MARK: - Inbox options menu
+//
+// The pull-down on the Inbox pane header that turns archive on and off. Item 0 is the button's own title,
+// item 1 the one archive item; an item is chosen the way AppKit sends it.
+
+@MainActor
+extension FredSurfaceViewTests {
+
+    private var offCapabilities: [FredArchiveCapability] { [.off, .signingIn, .failed, .adminApprovalRequired] }
+
+    private func inboxMenuButton(file: StaticString = #filePath, line: UInt = #line) throws -> NSPopUpButton {
+        try requireView("fred.inbox.menu", file: file, line: line)
+    }
+
+    private func archiveItem(file: StaticString = #filePath, line: UInt = #line) throws -> NSMenuItem {
+        let button = try inboxMenuButton(file: file, line: line)
+        XCTAssertEqual(button.numberOfItems, 2, "the title and one archive item", file: file, line: line)
+        return try XCTUnwrap(button.item(at: 1), file: file, line: line)
+    }
+
+    private func chooseArchiveItem(file: StaticString = #filePath, line: UInt = #line) throws {
+        let menu = try XCTUnwrap(try inboxMenuButton(file: file, line: line).menu, file: file, line: line)
+        menu.update()
+        menu.performActionForItem(at: 1)
+        consentPump()
+    }
+
+    func testTheInboxHasAPullDownOptionsButton() throws {
+        consentSurface(log: ConsentLog())
+        let button = try inboxMenuButton()
+
+        XCTAssertTrue(visible(button))
+        XCTAssertGreaterThan(button.frame.width, 0)
+        XCTAssertGreaterThan(button.frame.height, 0)
+        XCTAssertTrue(button.pullsDown)
+        XCTAssertEqual(button.accessibilityLabel(), "Inbox options")
+        XCTAssertEqual(button.item(at: 0)?.attributedTitle?.string, "\u{22EF}")
+    }
+
+    func testTheMenuOffersEnableArchiveUntilArchiveIsOnAndThenTurnOffArchive() throws {
+        consentSurface(log: ConsentLog())
+        for capability in offCapabilities + [.on] {
+            consentUpdate(capability)
+            let item = try archiveItem()
+            XCTAssertTrue(visible(try inboxMenuButton()), "\(capability)")
+            XCTAssertEqual(item.title,
+                           capability == .on ? FredArchiveWording.turnOffArchive : FredArchiveWording.enableArchive,
+                           "\(capability)")
+            try inboxMenuButton().menu?.update()
+            XCTAssertTrue(item.isEnabled, "\(capability)")
+        }
+    }
+
+    func testChoosingEnableArchiveOpensTheConsentSheetWithoutGrantingAnything() throws {
+        for capability in offCapabilities {
+            let log = ConsentLog()
+            consentSurface(capability, log: log)
+
+            try chooseArchiveItem()
+
+            let sheet = try XCTUnwrap(sut.archiveConsentController, "\(capability)")
+            XCTAssertTrue(sheet.window.sheetParent === window, "\(capability)")
+            XCTAssertEqual(log.grants, 0, "\(capability)")
+            XCTAssertEqual(log.turnOffs, 0, "\(capability)")
+        }
+    }
+
+    func testChoosingTurnOffArchiveTurnsItOffAtOnceWithNoSheetOrConfirmation() throws {
+        let log = ConsentLog()
+        consentSurface(.on, log: log)
+
+        try chooseArchiveItem()
+
+        XCTAssertEqual(log.turnOffs, 1)
+        XCTAssertEqual(log.grants, 0)
+        XCTAssertNil(sut.archiveConsentController)
+        XCTAssertNil(window?.attachedSheet)
+    }
+
+    func testTheTitleStaysTurnOffArchiveUntilTheDaemonReportsTheChange() throws {
+        consentSurface(.on, log: ConsentLog())
+
+        try chooseArchiveItem()
+        sut.refreshClock()
+        XCTAssertEqual(try archiveItem().title, FredArchiveWording.turnOffArchive)
+
+        consentUpdate(.off)
+        XCTAssertEqual(try archiveItem().title, FredArchiveWording.enableArchive)
+    }
+
+    func testThereIsNoOptionsButtonWhenTheDaemonCannotArchive() throws {
+        consentSurface(.on, log: ConsentLog())
+        consentUpdate(.unsupported)
+        XCTAssertFalse(visible(try inboxMenuButton()))
+
+        consentUpdate(.off)
+        XCTAssertTrue(visible(try inboxMenuButton()), "it comes back")
+    }
+
+    func testThereIsNoOptionsButtonWithoutConsentActions() throws {
+        for capability in offCapabilities + [.on, .unsupported] {
+            consentSurface(capability, log: nil)
+            XCTAssertFalse(visible(try inboxMenuButton()), "\(capability)")
+        }
+    }
+
+    func testWhileDisconnectedTheItemIsDisabledSaysWhyAndDoesNothing() throws {
+        for capability in offCapabilities + [.on] {
+            let log = ConsentLog()
+            consentSurface(capability, isConnected: false, log: log)
+            try inboxMenuButton().menu?.update()
+            let item = try archiveItem()
+
+            XCTAssertFalse(item.isEnabled, "\(capability)")
+            XCTAssertEqual(item.toolTip, "Not connected to nostromd", "\(capability)")
+            try chooseArchiveItem()
+            XCTAssertNil(sut.archiveConsentController, "\(capability)")
+            XCTAssertNil(window?.attachedSheet, "\(capability)")
+            XCTAssertEqual(log.turnOffs, 0, "\(capability)")
+            XCTAssertEqual(log.grants, 0, "\(capability)")
+
+            sut.model.isConnected = true
+            consentPump()
+            try inboxMenuButton().menu?.update()
+            XCTAssertTrue(try archiveItem().isEnabled, "\(capability), reconnected")
+        }
+    }
+
+    func testRerenderingUpdatesTheSameButtonAndItemSoAnOpenMenuStaysOpen() throws {
+        consentSurface(log: ConsentLog())
+        let button = try inboxMenuButton()
+        let menu = try XCTUnwrap(button.menu)
+        let item = try archiveItem()
+
+        func assertSame(_ step: String) throws {
+            XCTAssertTrue(try inboxMenuButton() === button, step)
+            XCTAssertTrue(button.menu === menu, step)
+            XCTAssertTrue(try archiveItem() === item, step)
+        }
+        for capability in [FredArchiveCapability.signingIn, .on, .failed, .unsupported, .adminApprovalRequired] {
+            consentUpdate(capability)
+            try assertSame("\(capability)")
+        }
+        sut.model.isConnected = false
+        consentPump()
+        try assertSame("disconnected")
+        sut.refreshClock()
+        try assertSame("30 s refresh")
+    }
+
+    func testTheHeaderTextNeverRunsUnderTheButtonAndGetsTheWidthBackWithoutIt() throws {
+        let many = try mailbox(unread: 1_234_567_890, items: [Mail(from: "Ann <a@x.com>", subject: "hello")])
+        consentSurface(mailbox: many, log: ConsentLog())
+
+        for width in [CGFloat(900), 320] {
+            window?.setContentSize(NSSize(width: width, height: 420))
+            consentUpdate(.off)
+            sut.layoutSubtreeIfNeeded()
+            let button = try inboxMenuButton()
+            let header: NSTextField = try requireView("fred.inbox.header")
+            let pane: NSView = try requireView("fred.inbox.pane")
+            let buttonFrame = frameInSurface(button)
+            let withButton = header.frame.width
+
+            XCTAssertTrue(visible(button), "width \(width)")
+            XCTAssertGreaterThan(buttonFrame.width, 0, "width \(width)")
+            XCTAssertTrue(frameInSurface(pane).insetBy(dx: -0.5, dy: -0.5).contains(buttonFrame), "width \(width)")
+            XCTAssertFalse(frameInSurface(header).intersects(buttonFrame), "width \(width)")
+
+            consentUpdate(.unsupported)
+            sut.layoutSubtreeIfNeeded()
+            XCTAssertGreaterThan(header.frame.width, withButton, "width \(width)")
+        }
+    }
+
+    func testTheButtonTitleIsLegibleOnTheDarkPaneInAnyAppearance() throws {
+        consentSurface(log: ConsentLog())
+        let title = try XCTUnwrap(try inboxMenuButton().item(at: 0)?.attributedTitle)
+        XCTAssertGreaterThan(title.length, 0)
+        guard title.length > 0 else { return }
+        let color = try XCTUnwrap(title.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor)
+
+        func resolved(_ name: NSAppearance.Name) -> NSColor? {
+            var out: NSColor?
+            NSAppearance(named: name)?.performAsCurrentDrawingAppearance { out = color.usingColorSpace(.sRGB) }
+            return out
+        }
+        XCTAssertEqual(resolved(.aqua), resolved(.darkAqua), "not a dynamic colour")
+        for background in [Theme.bg, Theme.bgBar] {
+            XCTAssertGreaterThanOrEqual(TerminalChromeModel.contrastRatio(color, background), 4.5)
+        }
+    }
+
+    func testTheMenuHasNoKeyEquivalentsAndNoArchiveCommand() throws {
+        consentSurface(log: ConsentLog())
+        for capability in offCapabilities + [.on] {
+            consentUpdate(capability)
+            let items = try XCTUnwrap(try inboxMenuButton().menu).items
+            for item in items {
+                XCTAssertEqual(item.keyEquivalent, "", "\(capability): \(item.title)")
+                XCTAssertNotEqual(item.title, "Archive", "\(capability)")
+            }
+        }
+    }
+
+    func testOnlyTheInboxPaneHasTheOptionsButton() throws {
+        consentSurface(.on, log: ConsentLog())
+        func buttons(in view: NSView) -> [NSPopUpButton] {
+            let own = (view as? NSPopUpButton).map { [$0] } ?? []
+            return own + view.subviews.flatMap { buttons(in: $0) }
+        }
+        let inboxPane: NSView = try requireView("fred.inbox.pane")
+
+        let found = buttons(in: sut).filter { $0.accessibilityIdentifier() == "fred.inbox.menu" }
+        XCTAssertEqual(found.count, 1)
+        XCTAssertTrue(found.first?.isDescendant(of: inboxPane) ?? false)
+        for id in ["fred.today.menu", "fred.calendar.menu", "fred.needs.menu"] {
+            XCTAssertNil(find(id, in: sut), id)
+        }
+    }
+
+    func testAfterPermissionIsWithdrawnTheNextArchiveAttemptOpensTheConsentSheet() throws {
+        let sent = ArchiveLog()
+        let consent = ConsentLog()
+        let store = recordingStore(sent)
+        consentSurface(.on, mailbox: try inbox(2), log: consent, archive: store)
+        sut.archivePermit = { _, _, _ in .human(sourcePid: nil, sourceState: nil) }
+
+        store.setAvailability(.needsConsent)
+        consentUpdate(.off)
+        sut.requestArchive(messageId: "m-0", origin: .menu, event: nil, control: sut)
+        consentPump()
+
+        let sheet = try XCTUnwrap(sut.archiveConsentController)
+        XCTAssertTrue(sheet.window.sheetParent === window)
+        XCTAssertEqual(sent.ids, [], "nothing is archived")
+        XCTAssertEqual(consent.grants, 0)
     }
 }
