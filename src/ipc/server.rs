@@ -2160,6 +2160,7 @@ where
                 .into_iter()
                 .filter(|m| !covered_by_resume(&resume_covered, m))
                 .filter_map(|m| outbound(trust, m, &sensitive))
+                .filter_map(|m| for_device_kind(m, trust, Viewer::of(&origin, &hub)))
                 .chain(std::iter::once(withheld_msg_for(trust)));
             replay_messages(&mut writer, frames).await;
         }
@@ -2655,6 +2656,7 @@ where
                                 PeerTrust::Paired => retained_matching(&retained, &new_topics, Some(&topics))
                                     .into_iter()
                                     .filter_map(|m| outbound(trust, m, &sensitive))
+                                    .filter_map(|m| for_device_kind(m, trust, Viewer::of(&origin, &hub)))
                                     .collect(),
                                 PeerTrust::OperatorApp | PeerTrust::LocalOther => {
                                     retained_matching(&retained, &new_topics, Some(&topics))

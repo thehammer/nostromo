@@ -1786,12 +1786,14 @@ impl UplinkRelay {
                 let _ = tx.send(view.clone());
             }
         }
-        drop(a);
+        // Sent before the lock is let go, like `on_roster`'s: a report overtaken
+        // by an older one would leave the primary believing the older.
         if saved_in_memory {
             if let Some(up) = up {
                 send_cancel(&up, UplinkFrame::Client { msg: report });
             }
         }
+        drop(a);
         done.map_err(|e| e.reason())
     }
 
@@ -1952,10 +1954,11 @@ impl UplinkRelay {
         for tx in a.followers.values() {
             let _ = tx.send(view.clone());
         }
-        drop(a);
+        // Before the lock is let go (see `accept_device`).
         if let Some(up) = up {
             send_cancel(&up, UplinkFrame::Client { msg: report });
         }
+        drop(a);
     }
 
     /// The uplink is gone: nothing is accepted until the next roster.
