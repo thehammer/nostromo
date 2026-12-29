@@ -24,7 +24,7 @@ gate is on; otherwise it takes `ubuntu-24.04` and skips its steps.
 | `Rust macOS (platform code)` | macos-26 (ubuntu-24.04 when `rsmac` is `false`, where every step is skipped) | `cargo clippy --all-targets -- -D warnings` on macOS (every target, every macOS cfg), then `python3 scripts/ci_rust_macos.py run`: only the tests of the files that hold a `target_os` cfg (four `cargo test` commands, never the full suite; the count of code-identity tests that could not be exercised is reported, see below). Feeds `Build & Lint`. | none: the operator does not run cargo on the Mac; `Rust tests` stays on Linux | see "Where the time goes" |
 | `Detect changed paths` | ubuntu-24.04 | `scripts/ci_changes.py` over the PR's changed paths, or on a push to `main` over everything since the last green run; publishes `mac`, `kit`, `ios`, `code`, `pymac`, `rsmac`, `bundle` and `archive` | n/a | ~10 s |
 | `Python tooling tests` | ubuntu-24.04 | **the aggregate of the two Python parts below**: succeeds only if both did. This is the required check name, unchanged. | n/a | seconds after the slower part |
-| `Python tooling tests (Linux)` | ubuntu-24.04 | `make python-test-linux`: every Python suite minus the registered macOS-only tests, then `scripts/ci_python_skips.py` (fails on any unallowed skip). Pinned shellcheck 0.11.0 (sha256-checked). | `make python-test-linux` | ~3-4 min |
+| `Python tooling tests (Linux)` | ubuntu-24.04 | `make python-test-linux`: every Python suite minus the registered macOS-only tests, per test file, in parallel (`PY_JOBS`), then `scripts/ci_python_skips.py` (fails on any unallowed skip). Pinned shellcheck 0.11.0 (sha256-checked). | `make python-test-linux` | ~3-4 min |
 | `Python tooling tests (macOS-only set)` | macos-26 (ubuntu-24.04 when `pymac` is `false`, where every step is skipped) | `make python-test-macos-only`: only the tests registered in `tests/python_platforms.py` (about 64 of about 3,000), then the same skip check | `make python-test-macos-only` | ~1 min of tests |
 | `Mac tests shard 1/3`, `2/3`, `3/3` | macos-26 (x3, parallel) | `make mac-test SHARD=<n>`: one third of the `NostromoTests` classes (~10,450 tests in all, serial inside a shard); shard 1 also runs the compile gate | `make mac-test` (all classes) or `make mac-test SHARD=<n>` | see "Where the time goes" |
 | `Swift tests (Mac app)` | ubuntu-24.04 | **the aggregate of the three Mac shards** (`scripts/ci_mac_aggregate.py`): green only if every shard ran, passed and reported tests, and the total reaches the floor in `macOS/ci/mac-shards.json`. Takes no macOS slot. | n/a | seconds after the last shard |
@@ -604,7 +604,8 @@ directly and prints nothing.
 
 ### Local quick set and parallel Python suites
 
-`make python-test` is unchanged (every suite, serially: it is what CI runs). Extra
+`make python-test` is unchanged (every suite, serially). The PR checks run `make python-test-linux`
+and `make python-test-macos-only` instead (next section). Extra
 targets for local and gate use, over the same suites:
 
 | Target | What it runs | Time |
@@ -657,8 +658,28 @@ and exits 1. When tests were discovered but none is selected the run still passe
 filter explains it: on Linux when every discovered test is registered macOS-only (`tests/operator_pin`),
 on macOS when the suite has no registered test. A second line,
 `selection: suite=... discovered=N selected=M left-to-the-other-platform=K`, shows it in the log.
-An import error counts as a discovered test (the `_FailedTest` entry runs and fails). One process per suite. `python3 scripts/python_test_select.py list
+An import error counts as a discovered test (the `_FailedTest` entry runs and fails). `python3 scripts/python_test_select.py list
 --platform macos` prints the selected ids.
+
+**Linux runs one process per test file, in parallel.** `make python-test-linux` calls
+`scripts/python_test_select.py run-all --platform linux --jobs $(PY_JOBS) <every suite>`. It first runs
+`plan` on each suite, which keeps the suite-level checks (no tests, a stale key, an import layout that a
+per-file run would miss) and counts the selected tests of each file. If a plan fails, nothing runs. Then
+each file runs as its own `run --suite <dir> --pattern <file>` process, `PY_JOBS` at once. A file fails
+the job when its tests fail, when it takes more than 10 minutes, or when it selects a different number
+of tests than the plan counted, so a per-file run can never quietly run fewer tests. Logs are printed whole, in suite
+order, followed by a `=== summary` with the seconds of each file. The macOS-only set still runs one
+process per suite, serially.
+
+@@MEASURED@@
+
+**If a file fails only in the parallel run,** find what it shares with the others (a fixed port or path,
+or a wall-clock budget) and fix that in the test: a temp directory, or port 0. To compare, run
+it alone with `python3 scripts/python_test_select.py run --platform linux --suite <dir> --pattern <file>`,
+or everything serially with `make python-test-linux PY_JOBS=1`. If the cause is CPU contention on a time budget, make that file
+serial: add a tuple of such files to `scripts/python_test_select.py`, each with its reason, that `run-all` runs one at a time
+after the parallel phase, with a test that they still run and count. No file needs this today. Never skip the
+test or raise its timeout.
 
 **The skip check.** `scripts/ci_python_skips.py --log <file>` replaces the inline step: it matches how
 unittest reports a skip (`... skipped` per test, `(skipped=N)` in the summary), not the bare word, and
