@@ -10,9 +10,9 @@ next green run of that kind comments and closes it.
 
 It does nothing for a run that is not a `main` run, a run with a newer finished run of its kind (that
 run's own event decides), a cancelled run (superseded, or a person's cancel; but not one in which a
-macOS job hit its time limit), and a failure that the lost-runner re-run is about to retry. Once no
+macOS job was lost or timed out), and a failure that the lost-runner re-run is about to retry. Once no
 re-run follows, a lost or timed-out macOS job is a failure. What counts as lost, and what is re-run, is
-decided by scripts/ci_rerun_lost_runners.py.
+decided by scripts/ci_rerun_lost_runners.py. A new issue is assigned to the repository owner.
 
 `--dry-run` (or ALERT_DRY_RUN=true) writes nothing. `--replay` (or ALERT_REPLAY=true) also skips the
 stale check, to try a past run, and is accepted only with a dry run.
@@ -35,11 +35,10 @@ TITLES = {
 KIND_NAMES = {"push": "push run", "full": "scheduled full run"}
 # Who the issues opened with the workflow token belong to. Anyone can open one with our title.
 ISSUE_AUTHOR = "github-actions[bot]"
-# GitHub's annotations on a job or step stopped by its own time limit.
-TIME_LIMIT = ("exceeded the maximum execution time", "has timed out")
 FAILED = frozenset({"failure", "timed_out"})
 MAX_COMMITS = 30
 MAX_SUBJECT = 120
+PR_SUFFIX = re.compile(r" \(#\d{1,9}\)$")
 MAX_ISSUE_PAGES = 10
 
 
@@ -64,13 +63,13 @@ def annotated(job, annotations, *phrases):
     return any(p in str(n.get("message") or "") for n in annotations.get(job.get("id")) or () for p in phrases)
 
 
-def hit_time_limit(jobs, annotations):
-    """Whether a macOS job was stopped by its time limit. GitHub reports that job, and often the whole run,
-    as `cancelled`."""
+def lost_mac_job(jobs, annotations):
+    """Whether a macOS job was lost: stopped by its time limit, or never acquired by a runner. GitHub
+    reports that job, and often the whole run, as `cancelled`."""
     return any(
         lost.is_macos(j)
         and j.get("conclusion") not in lost.PASSING
-        and (j.get("conclusion") == "timed_out" or annotated(j, annotations, *TIME_LIMIT))
+        and (j.get("conclusion") == "timed_out" or annotated(j, annotations, *lost.INFRA_EVIDENCE))
         for j in jobs
     )
 
@@ -117,7 +116,12 @@ def _subject(commit):
     """The first line of a commit message as a code span, where `@name` and `#1` do nothing."""
     first = ((commit.get("commit") or {}).get("message") or "").split("\n", 1)[0]
     text = "".join(c for c in first if c.isprintable()).replace("`", "'").strip()
-    return "`%s` `%s`" % (str(commit.get("sha") or "")[:8], text[:MAX_SUBJECT] or "(no subject)")
+    if len(text) > MAX_SUBJECT:
+        # Keep a squash merge's trailing `(#N)`: the revert line refers to it.
+        number = PR_SUFFIX.search(text)
+        suffix = number.group(0) if number else ""
+        text = text[:MAX_SUBJECT - len(suffix)] + suffix
+    return "`%s` `%s`" % (str(commit.get("sha") or "")[:8], text or "(no subject)")
 
 
 def range_lines(repo, kind, head, green, comparison):
@@ -152,8 +156,8 @@ def failure_body(repo, kind, run, real, following, green, comparison):
     out += [
         "",
         "To reproduce: `gh run view %d --log-failed` for the logs, and `make ci-remote` on a branch for a fresh run." % run["id"],
-        "",
-        "The next green %s closes this issue (docs/ci.md)." % KIND_NAMES[kind],
+        "To undo a change: `gh pr revert <PR number>` (the number ends each subject above), then merge that PR; "
+        "it needs no macOS runner, and the next green %s closes this issue (docs/ci.md)." % KIND_NAMES[kind],
     ]
     return "\n".join(out)
 
@@ -195,12 +199,13 @@ def close(call, base, number, state_reason):
     call("PATCH", "%s/issues/%d" % (base, number), {"state": "closed", "state_reason": state_reason})
 
 
-def report(call, base, title, body, numbers):
+def report(call, base, title, body, numbers, owner):
     """Put a red run's report on the lowest open issue, opening one if there is none."""
     if numbers:
         comment(call, base, numbers[0], body)
         return
-    own = call("POST", "%s/issues" % base, {"title": title, "body": body})["number"]
+    issue = {"title": title, "body": body, "assignees": [owner]}
+    own = call("POST", "%s/issues" % base, issue)["number"]
     # Alerts of different runs can run at once, so another job may have opened one meanwhile.
     keep, duplicate = keep_and_close(own, open_issues(call, base, title))
     if duplicate is not None:
@@ -267,10 +272,10 @@ def main(argv=None, api=None):
         if job.get("conclusion") not in lost.PASSING
     }
     if conclusion == "cancelled" and (
-        not hit_time_limit(jobs, annotations)
+        not lost_mac_job(jobs, annotations)
         or any(annotated(j, annotations, lost.HUMAN_CANCEL) for j in jobs)
     ):
-        print("the %s concluded cancelled, not by a time limit: nothing to do" % KIND_NAMES[kind])
+        print("the %s concluded cancelled, not by a lost macOS job: nothing to do" % KIND_NAMES[kind])
         return 0
     if lost.decide(run, jobs, annotations)[0]:
         print("every failure is a lost macOS runner: the lost-runner re-run handles it")
@@ -289,7 +294,7 @@ def main(argv=None, api=None):
     action = "comment on issue #%d" % numbers[0] if numbers else "open an issue"
     print("%s: %s\n\n%s" % (action, title, body))
     if not dry_run:
-        report(call, base, title, body, numbers)
+        report(call, base, title, body, numbers, args.repo.split("/", 1)[0])
     return 0
 
 

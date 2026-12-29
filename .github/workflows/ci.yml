@@ -48,7 +48,11 @@ env:
   CARGO_INCREMENTAL: "0"
 
 jobs:
-  # Decides which job groups below can be skipped, with eight outputs:
+  # Decides which job groups below can be skipped, with eight outputs.
+  # A pull request takes NO macOS runner unless it is labelled `run-macos`: every output that can put a
+  # job on one (all but `code`) is forced to `false`, and `main` runs that work after the merge (docs/ci.md,
+  # "macOS checks run after merge"). The jobs still start and report success under their real names.
+  # The outputs:
   #   mac:  the Mac app shards (and the `Swift tests (Mac app)` aggregate);
   #   kit:  `Swift tests (NostromoKit)`;
   #   ios:  `iOS simulator build`;
@@ -61,14 +65,15 @@ jobs:
   # A group is skipped only when every changed path is provably irrelevant to it (see
   # scripts/ci_changes.py: default-run, short allow-lists, per-group app-area rules). What counts as
   # changed:
-  #   * pull request: what the PR changes;
+  #   * pull request with `run-macos`: what the PR changes (without the label only `code` depends on it);
   #   * push to `main`: everything since the last green run on `main` (scripts/ci_push_base.py), so a
   #     push run that was replaced or failed leaves no hole, and a red `main` keeps re-testing what
   #     broke. A force push, no green run in reach, or any error runs everything;
   #   * dispatches, including the scheduled full run: always everything, no classification.
   # The scheduled full run (ci-scheduled-full.yml: every 4 hours when `main` moved, and nightly) is the
   # safety net for a wrong skip. The job always succeeds, so it never blocks a merge by itself; if the
-  # classification fails for any reason all eight outputs are `true` and everything runs.
+  # classification fails for any reason all eight outputs are `true` and everything runs (on a pull
+  # request without `run-macos`, everything but the macOS work).
   changes:
     name: ${{ github.event_name == 'workflow_dispatch' && 'Detect changed paths (dispatch)' || 'Detect changed paths' }}
     # Pinned, not ubuntu-latest: a moving image broke the PTY tests on 2026-11-16; bump on purpose, after the tests tolerate it.
@@ -113,6 +118,8 @@ jobs:
           HEAD_SHA: ${{ github.sha }}
           BEFORE: ${{ github.event.before }}
           FORCED: ${{ github.event.forced }}
+          # Read from the event payload, so a label applies to runs that start after it is added.
+          RUN_MACOS: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'run-macos') }}
         run: |
           # pipefail: a `git diff` that dies after printing some paths must not hand the classifier
           # a partial list (it would say `false`); the failed pipeline leaves every output `true`.
@@ -154,6 +161,12 @@ jobs:
               printf '%s\n' "$out" | grep -qx 'archive=false' && archive=false
             fi
           fi
+          # Pull requests take no macOS runner unless labelled `run-macos`; `main` runs this work after merge.
+          deferred=false
+          if [ "$EVENT_NAME" = pull_request ] && [ "$RUN_MACOS" != true ]; then
+            case "$mac$kit$ios$pymac$rsmac$bundle" in *true*) deferred=true ;; esac
+            mac=false; kit=false; ios=false; pymac=false; rsmac=false; bundle=false; archive=false
+          fi
           # shellcheck disable=SC2129 # one line per output keeps each name greppable
           echo "mac=$mac" >> "$GITHUB_OUTPUT"
           echo "kit=$kit" >> "$GITHUB_OUTPUT"
@@ -163,6 +176,7 @@ jobs:
           echo "rsmac=$rsmac" >> "$GITHUB_OUTPUT"
           echo "bundle=$bundle" >> "$GITHUB_OUTPUT"
           echo "archive=$archive" >> "$GITHUB_OUTPUT"
+          echo "deferred=$deferred" >> "$GITHUB_OUTPUT"
           echo "Mac shards needed: $mac"
           echo "NostromoKit tests needed: $kit"
           echo "iOS build needed: $ios"
@@ -172,6 +186,20 @@ jobs:
           echo "Distributed app bundle needed: $bundle"
           echo "iOS archive check needed: $archive"
           git diff --no-renames --name-only "${base:-HEAD^1}" HEAD 2>/dev/null | head -50 || true
+
+      # `make ci-remote` reads this step's name and conclusion to tell a deferred run from a green one.
+      - name: macOS checks deferred to main
+        if: steps.classify.outputs.deferred == 'true'
+        run: |
+          {
+            echo "## macOS checks deferred to main"
+            echo
+            echo "The macOS checks did no work on this pull request. They run on main after merge."
+            echo "A green Swift check here does not mean Swift was compiled."
+            echo
+            echo "To run them on this pull request: add the run-macos label, then push (or close and reopen it)."
+            echo "To run them now without a push: use the ci-remote target with ONLY=swift DISPATCH=1 (docs/ci.md)."
+          } >> "$GITHUB_STEP_SUMMARY"
 
       # Routes this run's macOS jobs to the self-hosted pool or to hosted `macos-26`, once per run,
       # all or nothing (scripts/ci_mac_runner.py, rules in scripts/selfhosted/trust.py). Hosted unless
@@ -644,15 +672,18 @@ jobs:
   #     raw, unevaluated `name:` expression (measured: PR #370), so a required
   #     `Swift tests (Mac app)` would stay "Expected" and block the PR. With
   #     step-level gating the job still starts, reports success under its real
-  #     name in seconds and does none of the work. The gate skips only when EVERY
+  #     name in seconds and does none of the work. A pull request without the
+  #     `run-macos` label skips every macOS step whatever changed (see the `changes`
+  #     job). Otherwise the gate skips only when EVERY
   #     changed path is on the short allow-list in scripts/ci_changes.py; anything
   #     unknown, an empty diff or a classifier failure runs the jobs. That holds
-  #     for a pull request and for a push to `main`, which is compared with the
+  #     for a labelled pull request and for a push to `main`, which is compared with the
   #     last green run on `main`. Dispatches, including the scheduled full run,
   #     always run them.
   #   * Three Swift gates, one per job group (scripts/ci_changes.py): the shards and their
   #     aggregate use `mac`, NostromoKit uses `kit`, iOS uses `ios`. A Mac-only change runs
-  #     the shards and leaves Kit and iOS on Linux; an iOS-only change runs only iOS.
+  #     the shards and leaves Kit and iOS on Linux; an iOS-only change runs only iOS
+  #     (on `main`, or on a pull request labelled `run-macos`).
   #   * Two narrower gates for Release packaging work that a source change cannot break in a way the
   #     other jobs miss often enough to pay for: `bundle` for `Distributed app bundle` (not `mac`: a view
   #     change does not need a 34-minute Rust release build) and `archive`, together with `ios`, for the
@@ -660,7 +691,7 @@ jobs:
   #   * Runner choice: `runs-on` of the shard, NostromoKit and iOS jobs is
   #     `needs.changes.outputs.<own output> == 'true' && 'macos-26' || 'ubuntu-24.04'`
   #     (`needs` is available in a job's `runs-on`). When the gate skips every
-  #     step the job runs on Linux, so a docs-only PR does not wait for macOS
+  #     step the job runs on Linux, so a docs-only or deferred PR does not wait for macOS
   #     runners to run zero steps. Measured 2026-11-23, during a GitHub macOS
   #     capacity shortage: docs-only PRs #521 and #522 queued 40-49 min on
   #     these jobs ("not acquired by Runner of type hosted") and then failed.
