@@ -5,8 +5,12 @@
 //! * the size limits are measured on the request, never on its display;
 //! * a request whose display is not the exact rebuild of its input is never
 //!   Allow-able;
-//! * a write to Claude's or Nostromo's own settings is `settings_write` by its
-//!   target, whatever reason the CLI gave;
+//! * a file tool's write to Claude's or Nostromo's own settings is
+//!   `settings_write` by its target, whatever reason the CLI gave; a command or
+//!   another tool that only names a protected item is `protected_target`, with
+//!   the item's name from a closed list;
+//! * which requests a device may Allow is pinned by hand, apart from the reason
+//!   shown;
 //! * a Bash field other than `command` is on the card and in the digest, or
 //!   makes the card Deny-only;
 //! * the cheap ways to hide a remote command are `remote_command`;
@@ -21,7 +25,7 @@ use super::device::{
     PHONE_MAX_LINES, PHONE_MAX_SCALARS, WATCH_ALLOWABLE_TOOLS, WATCH_MAX_LINE_SCALARS,
     WATCH_MAX_SIGNED_SCALARS,
 };
-use super::device_rules::{protected_path, request_size, MAX_EXTRA_CHARS};
+use super::device_rules::{protected_path, request_size, ProtectedName, MAX_EXTRA_CHARS};
 use super::display::{ApprovalDisplay, COMMAND_TOO_LARGE_LINE};
 use super::request::{McpTool, ToolKind};
 use super::wire::{ApprovalPreviewWire, ApprovalRequestWire, DeviceNonce, PreviewState};
@@ -462,7 +466,7 @@ fn an_allowable_card_shows_the_exact_request_in_full_and_every_card_is_safe_to_s
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
-// settings_write: by target, whatever the reason
+// settings_write and protected_target: by target, whatever the reason
 // ═════════════════════════════════════════════════════════════════════════════
 
 #[test]
@@ -529,12 +533,12 @@ fn a_file_tool_on_an_ordinary_path_is_allowable() {
 }
 
 #[test]
-fn any_other_tool_carrying_a_protected_path_is_settings_write() {
+fn any_other_tool_carrying_a_protected_path_is_protected_target() {
     let req = request(
         "mcp__fs__write_file",
         json!({ "path": "~/.claude/settings.json", "content": "{}" }),
     );
-    assert_eq!(only(&req), Some(DenyOnly::SettingsWrite));
+    assert_eq!(only(&req), Some(DenyOnly::ProtectedTarget));
     let req = request(
         "mcp__fs__write_file",
         json!({ "path": "/Users/x/repo/notes.txt", "content": "{}" }),
@@ -543,7 +547,7 @@ fn any_other_tool_carrying_a_protected_path_is_settings_write() {
 }
 
 #[test]
-fn a_bash_command_that_names_a_protected_target_is_settings_write() {
+fn a_bash_command_that_names_a_protected_target_is_protected_target() {
     for command in [
         "echo '{}' > ~/.claude/settings.json",
         "echo '{}' >> .claude/settings.local.json",
@@ -572,20 +576,20 @@ fn a_bash_command_that_names_a_protected_target_is_settings_write() {
     ] {
         assert_eq!(
             only(&bash(command)),
-            Some(DenyOnly::SettingsWrite),
+            Some(DenyOnly::ProtectedTarget),
             "{command}"
         );
     }
 }
 
 #[test]
-fn a_bash_command_is_only_a_mention_so_a_substring_of_a_name_is_settings_write_too() {
+fn a_bash_command_is_only_a_mention_so_a_substring_of_a_name_is_protected_target_too() {
     // For a command the check is "does it name it at all": `.claudeignore`
     // contains `.claude`, so a command that names it is held back. (A file
     // tool compares whole components, and allows it.)
     assert_eq!(
         only(&bash("cat .claudeignore")),
-        Some(DenyOnly::SettingsWrite)
+        Some(DenyOnly::ProtectedTarget)
     );
     assert_eq!(
         only(&file_tool(
@@ -599,19 +603,19 @@ fn a_bash_command_is_only_a_mention_so_a_substring_of_a_name_is_settings_write_t
 }
 
 #[test]
-fn a_bash_command_run_from_inside_a_protected_folder_is_settings_write() {
+fn a_bash_command_run_from_inside_a_protected_folder_is_protected_target() {
     for cwd in [
         "/repo/.claude",
         "/Users/x/repo/.claude/hooks",
         "/Users/x/.nostromo",
     ] {
         let req = request_in("Bash", json!({ "command": "ls" }), Some(cwd), "ask_rule");
-        assert_eq!(only(&req), Some(DenyOnly::SettingsWrite), "{cwd}");
+        assert_eq!(only(&req), Some(DenyOnly::ProtectedTarget), "{cwd}");
     }
 }
 
 #[test]
-fn an_ordinary_bash_command_is_not_settings_write() {
+fn an_ordinary_bash_command_is_not_held_as_a_protected_target() {
     for command in [
         "cargo test",
         "git status",
@@ -682,7 +686,7 @@ fn bracket_and_brace_patterns_are_read_generously() {
     ] {
         assert_eq!(
             only(&bash(command)),
-            Some(DenyOnly::SettingsWrite),
+            Some(DenyOnly::ProtectedTarget),
             "{command}"
         );
     }
@@ -951,8 +955,8 @@ fn ordinary_commands_that_look_a_little_like_them_are_allowable() {
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
-// precedence: too_long > hidden_characters > secret > settings_write >
-// stays_on_host > remote_command
+// precedence: too_long > hidden_characters > secret > settings_write /
+// protected_target > stays_on_host > remote_command
 // ═════════════════════════════════════════════════════════════════════════════
 
 #[test]
@@ -968,20 +972,20 @@ fn hidden_characters_win_over_a_secret() {
 }
 
 #[test]
-fn a_secret_wins_over_settings_write() {
+fn a_secret_wins_over_protected_target() {
     let req = bash(&format!("echo {TOKEN} > ~/.claude/settings.json"));
     assert_eq!(only(&req), Some(DenyOnly::Secret));
 }
 
 #[test]
-fn settings_write_wins_over_stays_on_host() {
+fn protected_target_wins_over_stays_on_host() {
     let req = bash_because("echo x > ~/.claude/settings.json", "safety_check");
-    assert_eq!(only(&req), Some(DenyOnly::SettingsWrite));
+    assert_eq!(only(&req), Some(DenyOnly::ProtectedTarget));
     let req = bash_with(
         "echo x > ~/.claude/settings.json",
         json!({ "dangerouslyDisableSandbox": true }),
     );
-    assert_eq!(only(&req), Some(DenyOnly::SettingsWrite));
+    assert_eq!(only(&req), Some(DenyOnly::ProtectedTarget));
 }
 
 #[test]
@@ -1468,9 +1472,9 @@ fn every_phone_reason_wins_over_a_wrist_limit_for_a_watch() {
             DenyOnly::SettingsWrite,
         ),
         (
-            "settings_write (a long bash)",
+            "protected_target (a long bash)",
             bash(&wide("echo x > ~/.claude/settings.json")),
-            DenyOnly::SettingsWrite,
+            DenyOnly::ProtectedTarget,
         ),
         (
             "stays_on_host",
@@ -1852,4 +1856,392 @@ fn which_requests_a_device_may_allow_is_fixed() {
         }
     }
     assert!(allowable >= 50 && held >= 140, "{allowable} / {held}");
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// protected_target: the reason a card shows, and the name of the protected item
+// ═════════════════════════════════════════════════════════════════════════════
+
+const CARD_KINDS: [DeviceKind; 3] = [DeviceKind::Iphone, DeviceKind::Ipad, DeviceKind::Watch];
+
+/// The reason and the protected item's name on a phone's card for `req`.
+fn shown(req: &ApprovalRequestWire) -> (Option<DenyOnly>, Option<ProtectedName>) {
+    let card = card_for(DeviceKind::Iphone, req);
+    (card.deny_only, card.protected_name)
+}
+
+fn protected_as(name: ProtectedName) -> (Option<DenyOnly>, Option<ProtectedName>) {
+    (Some(DenyOnly::ProtectedTarget), Some(name))
+}
+
+#[test]
+fn a_command_that_only_reads_about_a_plan_under_claude_says_it_touches_a_protected_location() {
+    let req = bash("git check-ignore -v .claude/plans/pool-watchdog-inert-fixup.md");
+    for kind in CARD_KINDS {
+        assert_eq!(
+            deny_only_for(kind, &req),
+            Some(DenyOnly::ProtectedTarget),
+            "{kind:?}"
+        );
+        let card = card_for(kind, &req);
+        assert_eq!(card.deny_only, Some(DenyOnly::ProtectedTarget), "{kind:?}");
+        assert_eq!(
+            card.protected_name,
+            Some(ProtectedName::ClaudeFolder),
+            "{kind:?}"
+        );
+        assert!(!card.text_omitted, "{kind:?}: the command is still shown");
+        assert!(card_safe(&card), "{kind:?}");
+        let json = serde_json::to_value(&card).unwrap();
+        assert_eq!(json["deny_only"], json!("protected_target"), "{kind:?}");
+        assert_eq!(json["protected_name"], json!("claude_folder"), "{kind:?}");
+    }
+}
+
+#[test]
+fn a_redirect_into_the_settings_file_is_protected_target_because_it_is_a_command() {
+    assert_eq!(
+        shown(&bash("echo x > ~/.claude/settings.json")),
+        protected_as(ProtectedName::ClaudeFolder)
+    );
+}
+
+#[test]
+fn a_file_tool_on_a_protected_path_stays_settings_write_and_names_nothing() {
+    let mut requests: Vec<(String, ApprovalRequestWire)> = Vec::new();
+    for tool in FILE_TOOLS {
+        for path in [
+            "~/.claude/settings.json",
+            "~/.claude.json",
+            "/repo/CLAUDE.md",
+            "~/.config/nostromo/config.toml",
+        ] {
+            requests.push((
+                format!("{tool} {path}"),
+                file_tool(tool, path, CWD, "ask_rule"),
+            ));
+        }
+    }
+    for (tool, input) in [
+        ("Write", json!({ "content": "x" })),
+        ("NotebookEdit", json!({ "new_source": "x" })),
+    ] {
+        requests.push((format!("{tool} with no path"), request(tool, input)));
+    }
+    for (name, req) in requests {
+        assert_eq!(shown(&req), (Some(DenyOnly::SettingsWrite), None), "{name}");
+        let json = serde_json::to_value(card_for(DeviceKind::Iphone, &req)).unwrap();
+        assert!(json.get("protected_name").is_none(), "{name}: {json}");
+    }
+}
+
+#[test]
+fn the_reason_settings_write_from_the_cli_stays_settings_write_and_names_nothing() {
+    for command in ["ls", "cat .claude/settings.json"] {
+        assert_eq!(
+            shown(&bash_because(command, "settings_write")),
+            (Some(DenyOnly::SettingsWrite), None),
+            "{command}"
+        );
+    }
+    let req = request_in(
+        "mcp__fs__write_file",
+        json!({ "path": "~/.claude/settings.json" }),
+        Some(CWD),
+        "settings_write",
+    );
+    assert_eq!(shown(&req), (Some(DenyOnly::SettingsWrite), None));
+}
+
+#[test]
+fn a_bash_request_with_no_readable_command_is_settings_write_and_names_nothing() {
+    for input in [json!({}), json!({ "command": 5 })] {
+        for cwd in [CWD, "/repo/.claude"] {
+            let req = request_in("Bash", input.clone(), Some(cwd), "ask_rule");
+            assert_eq!(
+                shown(&req),
+                (Some(DenyOnly::SettingsWrite), None),
+                "{input} from {cwd}"
+            );
+        }
+    }
+}
+
+#[test]
+fn each_protected_item_a_command_names_is_reported_by_its_own_name() {
+    for (command, name) in [
+        ("cat ~/.claude.json", ProtectedName::ClaudeJson),
+        ("cat .claude/settings.json", ProtectedName::ClaudeFolder),
+        ("rm -rf ~/.nostromo", ProtectedName::NostromoFolder),
+        ("cat CLAUDE.local.md", ProtectedName::ClaudeLocalMd),
+        ("echo hi > CLAUDE.md", ProtectedName::ClaudeMd),
+        ("echo hi > ./AGENTS.md", ProtectedName::AgentsMd),
+        ("cat .mcp.json", ProtectedName::McpJson),
+        (
+            "cat ~/.config/nostromo/config.toml",
+            ProtectedName::NostromoConfig,
+        ),
+    ] {
+        assert_eq!(shown(&bash(command)), protected_as(name), "{command}");
+    }
+}
+
+#[test]
+fn quotes_escapes_and_upper_case_do_not_change_the_name_reported() {
+    for command in [
+        "cp x .cla''ude/settings.json",
+        "echo '{}' > .cla\"\"ude/settings.json",
+        "cp x .cl\\aude/settings.json",
+        "cp x ~/.CLAUDE/settings.json",
+    ] {
+        assert_eq!(
+            shown(&bash(command)),
+            protected_as(ProtectedName::ClaudeFolder),
+            "{command}"
+        );
+    }
+}
+
+#[test]
+fn another_tool_carrying_a_protected_path_is_protected_target_with_its_name() {
+    for (path, name) in [
+        ("~/.claude/settings.json", ProtectedName::ClaudeFolder),
+        ("/Users/x/.claude.json", ProtectedName::ClaudeJson),
+        ("/repo/.mcp.json", ProtectedName::McpJson),
+    ] {
+        let req = request("mcp__fs__write_file", json!({ "path": path }));
+        assert_eq!(shown(&req), protected_as(name), "{path}");
+    }
+}
+
+#[test]
+fn the_folder_a_command_runs_in_names_the_protected_item() {
+    for (cwd, name) in [
+        ("/repo/.claude", ProtectedName::ClaudeFolder),
+        ("/Users/x/repo/.claude/hooks", ProtectedName::ClaudeFolder),
+        ("/Users/x/.nostromo", ProtectedName::NostromoFolder),
+    ] {
+        let req = request_in("Bash", json!({ "command": "ls" }), Some(cwd), "ask_rule");
+        assert_eq!(shown(&req), protected_as(name), "{cwd}");
+    }
+}
+
+#[test]
+fn the_working_folder_is_looked_at_before_the_command() {
+    let req = request_in(
+        "Bash",
+        json!({ "command": "cat ~/.claude/settings.json" }),
+        Some("/Users/x/.nostromo"),
+        "ask_rule",
+    );
+    assert_eq!(shown(&req), protected_as(ProtectedName::NostromoFolder));
+}
+
+#[test]
+fn claude_json_is_not_reported_as_the_claude_folder() {
+    let json_file = bash("cat ~/.claude.json");
+    assert_eq!(shown(&json_file), protected_as(ProtectedName::ClaudeJson));
+    assert_eq!(
+        serde_json::to_value(card_for(DeviceKind::Iphone, &json_file)).unwrap()["protected_name"],
+        json!("claude_json")
+    );
+}
+
+#[test]
+fn when_a_command_names_several_items_the_first_in_the_priority_order_is_reported() {
+    // Each command names two neighbours in the order, the later one first.
+    for (command, name) in [
+        ("cat .claude/x ~/.claude.json", ProtectedName::ClaudeJson),
+        ("cp ~/.nostromo/x .claude/y", ProtectedName::ClaudeFolder),
+        (
+            "cat CLAUDE.local.md ~/.nostromo/x",
+            ProtectedName::NostromoFolder,
+        ),
+        (
+            "cat CLAUDE.md CLAUDE.local.md",
+            ProtectedName::ClaudeLocalMd,
+        ),
+        ("cat AGENTS.md CLAUDE.md", ProtectedName::ClaudeMd),
+        ("cat .mcp.json AGENTS.md", ProtectedName::AgentsMd),
+        (
+            "cat ~/.config/nostromo/config.toml .mcp.json",
+            ProtectedName::McpJson,
+        ),
+    ] {
+        assert_eq!(shown(&bash(command)), protected_as(name), "{command}");
+    }
+}
+
+#[test]
+fn a_match_only_through_a_glob_or_an_unresolvable_path_gives_the_reason_with_no_name() {
+    let mut requests: Vec<(String, ApprovalRequestWire)> = [
+        "cp x .cl*/settings.json",
+        "cp x .c[l]aude/settings.json",
+        "cp x .c?aude/settings.json",
+        "cat .cl{a,b}ude/x",
+        "cat CLA*.md",
+    ]
+    .iter()
+    .map(|c| (c.to_string(), bash(c)))
+    .collect();
+    requests.push((
+        "a relative path with no working folder".to_string(),
+        request_in(
+            "mcp__fs__write_file",
+            json!({ "path": "../x" }),
+            None,
+            "ask_rule",
+        ),
+    ));
+    for (name, req) in requests {
+        assert_eq!(
+            shown(&req),
+            (Some(DenyOnly::ProtectedTarget), None),
+            "{name}"
+        );
+        let json = serde_json::to_value(card_for(DeviceKind::Iphone, &req)).unwrap();
+        assert!(json.get("protected_name").is_none(), "{name}: {json}");
+    }
+}
+
+#[test]
+fn the_name_is_from_a_closed_list_and_never_text_of_the_request() {
+    let req = request_in(
+        "Bash",
+        json!({ "command": "cat /Users/x/zanzibar-9f3k/.claude/quokka-7731.md" }),
+        Some("/Users/x/narwhal-5521"),
+        "ask_rule",
+    );
+    let card = card_for(DeviceKind::Iphone, &req);
+    assert_eq!(card.protected_name, Some(ProtectedName::ClaudeFolder));
+    let json = serde_json::to_value(&card).unwrap();
+    assert_eq!(json["protected_name"], json!("claude_folder"));
+}
+
+#[test]
+fn the_names_are_these_words_on_the_wire_and_an_unknown_word_still_decodes() {
+    for (name, word) in [
+        (ProtectedName::ClaudeJson, "claude_json"),
+        (ProtectedName::ClaudeFolder, "claude_folder"),
+        (ProtectedName::NostromoFolder, "nostromo_folder"),
+        (ProtectedName::ClaudeLocalMd, "claude_local_md"),
+        (ProtectedName::ClaudeMd, "claude_md"),
+        (ProtectedName::AgentsMd, "agents_md"),
+        (ProtectedName::McpJson, "mcp_json"),
+        (ProtectedName::NostromoConfig, "nostromo_config"),
+    ] {
+        assert_eq!(serde_json::to_value(name).unwrap(), json!(word));
+        let back: ProtectedName = serde_json::from_value(json!(word)).unwrap();
+        assert_eq!(back, name, "{word}");
+    }
+    let unknown: ProtectedName = serde_json::from_value(json!("a_name_from_the_future")).unwrap();
+    assert_eq!(unknown, ProtectedName::Unknown);
+    assert_eq!(
+        serde_json::to_value(DenyOnly::ProtectedTarget).unwrap(),
+        json!("protected_target")
+    );
+}
+
+#[test]
+fn a_card_from_a_host_that_sends_no_name_still_decodes() {
+    let card = card_for(DeviceKind::Iphone, &bash("cat .claude/x"));
+    let mut json = serde_json::to_value(&card).unwrap();
+    assert!(json
+        .as_object_mut()
+        .unwrap()
+        .remove("protected_name")
+        .is_some());
+    let decoded: super::device::DeviceApprovalCardWire = serde_json::from_value(json).unwrap();
+    assert_eq!(decoded.protected_name, None);
+    assert_eq!(decoded.deny_only, Some(DenyOnly::ProtectedTarget));
+}
+
+#[test]
+fn only_a_protected_target_card_carries_a_name() {
+    let mut requests: Vec<(String, ApprovalRequestWire)> = corpus()
+        .into_iter()
+        .map(|(n, r)| (n.to_string(), r))
+        .collect();
+    for row in pinned_table() {
+        requests.push((
+            row.name.clone(),
+            request_in(row.tool, row.input, row.cwd.as_deref(), "ask_rule"),
+        ));
+    }
+    let mut named = 0;
+    for (name, req) in requests {
+        for kind in CARD_KINDS {
+            let card = card_for(kind, &req);
+            if card.protected_name.is_some() {
+                named += 1;
+                assert_eq!(
+                    card.deny_only,
+                    Some(DenyOnly::ProtectedTarget),
+                    "{kind:?}: {name}"
+                );
+            }
+        }
+    }
+    assert!(named > 0, "some of these cards carry a name");
+}
+
+#[test]
+fn the_card_digest_does_not_cover_the_protected_name() {
+    let card = card_for(DeviceKind::Iphone, &bash("cat .claude/x"));
+    assert_eq!(card.protected_name, Some(ProtectedName::ClaudeFolder));
+    for other_name in [None, Some(ProtectedName::McpJson)] {
+        let mut other = card.clone();
+        other.protected_name = other_name;
+        assert_eq!(card_digest(&other), card.card_digest, "{other_name:?}");
+    }
+}
+
+#[test]
+fn too_long_hidden_characters_and_a_secret_win_over_protected_target() {
+    for (command, why) in [
+        (
+            format!("echo {} > ~/.claude/x", "a".repeat(5_000)),
+            DenyOnly::TooLong,
+        ),
+        (
+            "echo \u{200B} > .claude/x".to_string(),
+            DenyOnly::HiddenCharacters,
+        ),
+        (
+            format!("echo {TOKEN} > ~/.claude/settings.json"),
+            DenyOnly::Secret,
+        ),
+    ] {
+        assert_eq!(shown(&bash(&command)), (Some(why), None), "{why:?}");
+    }
+}
+
+#[test]
+fn protected_target_wins_over_stays_on_host_remote_command_and_the_wrist_limit() {
+    let expected = protected_as(ProtectedName::ClaudeFolder);
+    assert_eq!(
+        shown(&bash_because("cat .claude/x", "safety_check")),
+        expected,
+        "a safety check"
+    );
+    assert_eq!(
+        shown(&bash_with(
+            "cat .claude/x",
+            json!({ "dangerouslyDisableSandbox": true })
+        )),
+        expected,
+        "the sandbox switched off"
+    );
+    assert_eq!(
+        shown(&bash("ssh host cat .claude/settings.json")),
+        expected,
+        "a remote command"
+    );
+    let wide = bash(&format!("cat .claude/x {}", "a".repeat(130)));
+    let card = card_for(DeviceKind::Watch, &wide);
+    assert_eq!(
+        (card.deny_only, card.protected_name),
+        expected,
+        "too long for a wrist as well"
+    );
 }

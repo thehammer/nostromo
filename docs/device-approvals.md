@@ -44,7 +44,10 @@ Every new enum has `#[serde(other)] Unknown`. The committed fixtures are `tests/
   card holds the exact `display` and, for Bash, `extras` (`[{name, value}]`, sorted by name: every Bash input field
   other than `command` and the model's own `description` label, such as `timeout` and `run_in_background`; values
   as text; empty for every other tool), never the raw `input`, `options`, session-rule candidates, repository root,
-  environment values, the reason's rule text or the persisted rules. It is re-sent (same card id, nonce and digest)
+  environment values, the reason's rule text or the persisted rules. A `protected_target` card may also carry
+  `protected_name`, one of `claude_json`, `claude_folder`, `nostromo_folder`, `claude_local_md`, `claude_md`,
+  `agents_md`, `mcp_json` or `nostromo_config`, and omitted otherwise. It is a closed value, never text from the
+  request, and it is not in the card digest. It is re-sent (same card id, nonce and digest)
   when its preview counts arrive, and it ends with the existing `session_approval_stall` for the same `stall_id`.
 * **Answer:** `device_act_approve { host, tag, card_id, card_digest, nonce, answer, proof }`, signed with kind
   `"approve"` over the usual canonical bytes; the body hash is over `"{card_id}\n{card_digest}\n{answer}\n{nonce}"`.
@@ -53,7 +56,7 @@ Every new enum has `#[serde(other)] Unknown`. The committed fixtures are `tests/
 * **New refusals:** `approvals_off`, `request_changed`, `timed_out`, `deny_only`, `not_pending`; a phone clock more than
   10 s behind the card's creation is the existing `clock_skew`.
 * **`deny_only` kinds on the card:** `too_long`, `hidden_characters`, `secret`, `settings_write` (new in the Perri
-  round), `stays_on_host`, `remote_command`, `wrist_limit` (a watch's card only), plus `unknown` for a kind a newer
+  round), `protected_target`, `stays_on_host`, `remote_command`, `wrist_limit` (a watch's card only), plus `unknown` for a kind a newer
   daemon adds.
 * **Switch (operator app only):** `device_approvals_set { request_id, enabled, operator_nonce }`,
   `device_approvals_get { request_id }`, answered and broadcast to the operator app's connections as
@@ -157,7 +160,8 @@ why, for (precedence in this order, `src/approvals/device.rs`):
 | `too_long` | over 4,000 Unicode scalars (newlines not counted) or 80 lines, **measured on the request itself** (for Bash the command; for every other tool all the strings in its input) and on the display; also whenever the display is not the exact rebuild of the request's input, is the placeholder for a command over 32 KiB, or is `unparsed` (a command the tokenizer cannot read whole). No text is sent: `text_omitted` is true |
 | `hidden_characters` | direction controls, zero-width and other format characters, control characters except `\n` and `\t`, unusual spaces (U+00A0, U+2000-200A, U+3000...), in the text or in an extra |
 | `secret` | the chat redactor would change the text, an extra or the working folder; the card carries the **redacted** text |
-| `settings_write` | the **target** is Claude's or Nostromo's own configuration, whatever reason Claude Code gave (also a `settings_write` reason): a Write, Edit, MultiEdit or NotebookEdit whose path (normalised: `~`, `$HOME`, relative to the session's cwd, `.` and `..` resolved lexically, case-insensitive) has a `.claude` or `.nostromo` component, or is `~/.claude.json`, `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `.mcp.json`, or Nostromo's `config.toml`; for Bash, any command that names such a path at all (also in a redirection, `tee`, `cp`, `mv`, `sed -i`, `install`, `ln`, a quote-split name, or a glob that could match one), or that runs from inside such a folder. One Allow here could write an allow-everything rule, so it never leaves the Mac |
+| `settings_write` | a write to Claude's or Nostromo's own configuration: a `settings_write` reason from Claude Code; a Write, Edit, MultiEdit or NotebookEdit whose path (normalised: `~`, `$HOME`, relative to the session's cwd, `.` and `..` resolved lexically, case-insensitive) is a protected target or cannot be read; or a Bash request with no readable `command`. A protected target has a `.claude` or `.nostromo` component, or is `~/.claude.json`, `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `.mcp.json`, or Nostromo's `config.toml`. The phone says "Changes to Claude's or Nostromo's own settings stay on <host>" |
+| `protected_target` | the same check and precedence, for anything else it holds back: a Bash command that names a protected target at all (also in a redirection, `tee`, `cp`, `mv`, `sed -i`, `install`, `ln`, a quote-split name, or a glob that could match one) or runs from inside such a folder, and any other tool carrying a protected path. The check cannot tell a read from a write. The phone says "Touches a protected location (`.claude`): Allow it on <host>", or without the parentheses when `protected_name` is absent (a glob or an unresolvable path). If several names match, the first in the order of "The wire" is sent; for Bash the working folder is looked at before the command. One Allow here could write an allow-everything rule, so it never leaves the Mac |
 | `stays_on_host` | a safety-check prompt, `dangerouslyDisableSandbox` set on a Bash command, or a tool that needs Claude Code's own interface (`ExitPlanMode`, any `AskUserQuestion` that reaches here) |
 | `remote_command` | a remote or production command (see the table below) |
 | `wrist_limit` | **a watch only**, after every reason above (a request the phone would mark keeps that reason on the watch): a tool not on the watch's allow-list (`WATCH_ALLOWABLE_TOOLS`, today exactly `Bash`; so every file write or edit, every MCP tool, any tool added later and any other spelling or casing of a name); an `rm` / `rmdir` / `mv` preview; a command (the display reassembled) that is not exactly one line or is over 120 Unicode scalars; or more than 280 Unicode scalars in the display's text (each line's original text, as the digest hashes it), the working folder and every extra's name and value together. One rule function, run on the request by the host and again on the card by the primary before a watch is given it (see "Mixed versions" in [device-watch.md](device-watch.md#mixed-versions)). The full text is sent (`text_omitted` is false); the words "Too long for your watch" belong to the watch app |
@@ -177,9 +181,19 @@ every one. **The operator's review of the exact text on the card is the control*
 | an `AWS_*`, `AZURE_*`, `GOOGLE_*`, `GCLOUD_*`, `CLOUDSDK_*`, `KUBECONFIG`, `KUBE_*`, `TF_*`, `SSH_*` or `DOCKER_HOST` assignment anywhere in the command (so `AWS_PROFILE=prod ls`, `export KUBECONFIG=x`, `env AWS_...=x cmd`) | credentials passed through a file the command only reads |
 | a command the tokenizer cannot read whole (`too_long`, with no text sent) | |
 
-The `settings_write` Bash rule is best effort in the same way: a path assembled in a variable
+The protected-target Bash rule (`protected_target`) is best effort in the same way: a path assembled in a variable
 (`d=.cla; d=${d}ude; echo x > $d/settings.json`) is not seen. The card shows the exact text, and the Mac's own
-guards still apply.
+guards still apply. `/var` and the other system folders are not part of this check (they only limit which approval
+rules may be remembered).
+
+Mixed versions:
+
+| Mix | Result |
+|---|---|
+| New daemon, old app | Deny only, "This kind of request stays on <host>" |
+| New session host, old primary | the primary passes the kind on as `unknown` and drops the name: same words, Deny only |
+| Old daemon, new app | `settings_write` and its sentence |
+| New app, unknown or malformed `protected_name` | the sentence without a name; the card still decodes |
 
 A watch holding Act is sent the same cards as a phone, judged by `deny_only_for(Watch, …)`: the phone's table, then
 the wrist row. Its answers arrive over the watch's HTTP path ([device-watch.md](device-watch.md)) and are the same

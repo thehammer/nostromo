@@ -17,6 +17,7 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use super::device_rules::ProtectedName;
 use super::device_rules::{self as rules, CardExtra, MAX_EXTRA_CHARS};
 use super::display::{
     invisible_token, is_unusual_space, original_text, ApprovalDisplay, DisplayLine, LineKind,
@@ -64,6 +65,10 @@ pub enum DenyOnly {
     /// write can change what future prompts are needed, which never leaves
     /// the Mac.
     SettingsWrite,
+    /// A command, or a tool that is not a file tool, that names one of those
+    /// targets: it may only read it, which the check cannot tell. The card's
+    /// `protected_name` says which.
+    ProtectedTarget,
     /// The text holds hidden characters.
     HiddenCharacters,
     /// Too long to show whole, or not shown whole for any reason (a command
@@ -152,6 +157,10 @@ pub struct DeviceApprovalCardWire {
     pub created_at_ms: u64,
     pub deadline_at_ms: u64,
     pub deny_only: Option<DenyOnly>,
+    /// Which protected item a `protected_target` card names, when it can be
+    /// read off. Words only, and not in the digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protected_name: Option<ProtectedName>,
 }
 
 /// `base64url(SHA-256(request_id))`, 43 characters. The request id itself
@@ -324,7 +333,7 @@ fn extras_redacted(extras: &[CardExtra]) -> Vec<CardExtra> {
 
 /// Why `req` is Deny-only from a device of `kind` (`None`: Allow once is
 /// offered too). Precedence: `too_long`, `hidden_characters`, `secret`,
-/// `settings_write`, `stays_on_host`, `remote_command`, then, for a watch only,
+/// `settings_write` or `protected_target` (one check), `stays_on_host`, `remote_command`, then, for a watch only,
 /// `wrist_limit`. A request the phone would mark keeps that reason on a watch.
 ///
 /// **The one invariant.** `None` only when the digest covers the exact bytes
@@ -382,8 +391,11 @@ fn phone_deny_only(req: &ApprovalRequestWire, extras: &[CardExtra]) -> Option<De
     if redactor_changes(req) || extras_redacted(extras) != extras {
         return Some(DenyOnly::Secret);
     }
-    if req.reason.kind == ReasonKind::SettingsWrite || rules::touches_protected_target(req) {
+    if req.reason.kind == ReasonKind::SettingsWrite {
         return Some(DenyOnly::SettingsWrite);
+    }
+    if rules::touches_protected_target(req) {
+        return Some(protected_kind(req));
     }
     if req.reason.kind == ReasonKind::SafetyCheck
         || matches!(req.tool_name.as_str(), "ExitPlanMode" | "AskUserQuestion")
@@ -395,6 +407,19 @@ fn phone_deny_only(req: &ApprovalRequestWire, extras: &[CardExtra]) -> Option<De
         return Some(DenyOnly::RemoteCommand);
     }
     None
+}
+
+/// How a request that [`rules::touches_protected_target`] holds back is
+/// described: a write (a file tool, or a command that cannot be read) or a
+/// mention. Either way it is Deny-only.
+fn protected_kind(req: &ApprovalRequestWire) -> DenyOnly {
+    match req.tool_name.as_str() {
+        "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => DenyOnly::SettingsWrite,
+        "Bash" if req.input.get("command").and_then(|c| c.as_str()).is_none() => {
+            DenyOnly::SettingsWrite
+        }
+        _ => DenyOnly::ProtectedTarget,
+    }
 }
 
 /// What the wrist rule reads: what a person reads and signs on a card. Built
@@ -558,6 +583,9 @@ pub fn card_for(kind: DeviceKind, req: &ApprovalRequestWire) -> DeviceApprovalCa
         created_at_ms: req.created_at_ms,
         deadline_at_ms: req.deadline_at_ms,
         deny_only,
+        protected_name: (deny_only == Some(DenyOnly::ProtectedTarget))
+            .then(|| rules::protected_name(req))
+            .flatten(),
     };
     card.card_digest = card_digest(&card);
     card
