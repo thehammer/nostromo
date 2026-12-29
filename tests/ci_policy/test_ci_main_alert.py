@@ -352,11 +352,39 @@ class CancelledTimeLimitTests(AlertCase):
             with self.subTest(kind):
                 self.quiet(FakeApi(make(conclusion="cancelled"), [over_limit(name)]), "re-run")
 
-    def test_a_cancelled_run_with_only_a_not_acquired_job_does_nothing(self):
-        for attempt in (1, 2):
-            with self.subTest(attempt=attempt):
-                target = failed_push(conclusion="cancelled", run_attempt=attempt)
-                self.quiet(FakeApi(target, [lost()]), "cancelled")
+    def test_pmm8_a_cancelled_run_with_a_not_acquired_job_is_quiet_on_attempt_1(self):
+        for target in (failed_push(conclusion="cancelled"), failed_full(conclusion="cancelled")):
+            with self.subTest(event=target["event"]):
+                self.quiet(FakeApi(target, [lost()]), "re-run")
+
+    def test_pmm8_a_cancelled_run_with_a_not_acquired_job_opens_on_attempt_2(self):
+        for kind, make, _name, title in self.KINDS:
+            with self.subTest(kind):
+                spec = lost("Mac tests shard 1/3" + (" (dispatch)" if kind == "full" else ""))
+                body = self.opens(FakeApi(make(conclusion="cancelled", run_attempt=2), [spec]), title)
+                self.assertTrue(
+                    any("Mac tests shard 1/3" in ln and "not re-run" in ln for ln in body.splitlines()), body)
+
+    def test_pmm8_every_infrastructure_evidence_phrase_counts_on_a_macos_job(self):
+        for phrase in mrt.load("ci_rerun_lost_runners").INFRA_EVIDENCE:
+            with self.subTest(phrase):
+                spec = over_limit("Mac tests shard 2/3", "The runner: %s." % phrase)
+                target = failed_push(conclusion="cancelled", run_attempt=2)
+                self.opens(FakeApi(target, [spec]), PUSH_TITLE)
+
+    def test_a_cancelled_macos_job_with_no_infrastructure_evidence_stays_quiet(self):
+        target = failed_push(conclusion="cancelled", run_attempt=2)
+        self.quiet(FakeApi(target, [over_limit("Mac tests shard 2/3", "The operation was canceled.")]), "cancelled")
+
+    def test_a_not_acquired_linux_job_in_a_cancelled_run_stays_quiet(self):
+        target = failed_push(conclusion="cancelled", run_attempt=2)
+        self.quiet(FakeApi(target, [over_limit("Rust tests", NOT_ACQUIRED, labels=LIN)]), "cancelled")
+
+    def test_a_person_cancel_or_a_newer_push_beside_a_lost_runner_keeps_it_quiet(self):
+        for name, note in (("person", BY_PERSON), ("newer push", NEWER_PUSH)):
+            with self.subTest(name):
+                jobs = [lost(), job("Rust tests", "cancelled", notes=[note], steps=False)]
+                self.quiet(FakeApi(failed_push(conclusion="cancelled", run_attempt=2), jobs))
 
     def test_a_person_cancel_or_a_newer_push_on_any_job_keeps_it_quiet(self):
         rows = {
@@ -639,6 +667,14 @@ class BodyTests(AlertCase):
         body = self.opens(self.api(commits=[commit(n) for n in range(1, 251)], total=400), PUSH_TITLE)
         self.assertIn("and 370 more", body)
 
+    def test_a_long_subject_is_cut_but_keeps_its_pull_request_number(self):
+        long = "x" * 200
+        body = self.opens(self.api(commits=[commit(1, long + " (#929)"), commit(2, long)]), PUSH_TITLE)
+        subjects = re.findall(r"`(x[^`]*)`", body)
+        self.assertEqual([len(s) for s in subjects], [120, 120])
+        self.assertTrue(subjects[0].endswith(" (#929)"), subjects[0])
+        self.assertEqual(subjects[1], "x" * 120)
+
     def test_commit_subjects_cannot_notify_anyone_or_link_issues(self):
         messages = [
             "fix for @octocat closes #1",
@@ -653,6 +689,27 @@ class BodyTests(AlertCase):
                 for line in lines:
                     self.assertEqual(line.count("`") % 2, 0, line)
                     self.assertNotIn(needle, re.sub(r"`[^`]*`", "", line), line)
+
+
+class AssigneeAndUndoTests(AlertCase):
+    KINDS = (("push", failed_push, PUSH_TITLE), ("full", failed_full, FULL_TITLE))
+
+    def test_pmm9_a_created_issue_is_assigned_to_the_repository_owner(self):
+        for kind, make, _title in self.KINDS:
+            with self.subTest(kind):
+                api = FakeApi(make(), [real_linux()])
+                alert(api)
+                (body,) = created(api)
+                self.assertEqual(body.get("assignees"), [REPO.split("/")[0]])
+
+    def test_the_body_says_how_to_undo_the_change(self):
+        for kind, make, title in self.KINDS:
+            with self.subTest(kind):
+                body = self.opens(FakeApi(make(), [real_linux()]), title)
+                lines = [ln for ln in body.splitlines() if "gh pr revert <PR number>" in ln]
+                self.assertEqual(len(lines), 1, body)
+                for phrase in ("merge", "no macOS runner", "closes this issue"):
+                    self.assertIn(phrase, lines[0])
 
 
 class DryRunAndArgumentTests(AlertCase):

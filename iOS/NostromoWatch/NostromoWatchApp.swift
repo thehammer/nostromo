@@ -21,6 +21,7 @@ struct NostromoWatchApp: App {
 private struct RootView: View {
     @EnvironmentObject var model: WatchAppModel
     @ObservedObject var pairing: WatchPairingModel
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         NavigationStack {
@@ -30,6 +31,9 @@ private struct RootView: View {
             default:
                 PairingView(pairing: pairing)
             }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { model.becameActive() }
         }
         .sheet(item: $model.openOnPhone) { request in
             OpenOnPhoneView(host: request.host)
