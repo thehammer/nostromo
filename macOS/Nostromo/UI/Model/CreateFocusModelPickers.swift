@@ -62,7 +62,7 @@ final class CreateFocusModelPickers {
         return Choice(model: selectedModel ?? resolvedStartModel, effort: selectedEffort)
     }
 
-    /// The alias shown in the Model picker; nil for "Default".
+    /// The alias (or newer version's full name) shown in the Model picker; nil for "Default".
     var selectedModel: String? { modelPopup.selectedItem?.representedObject as? String }
     /// The level shown in the Effort picker; nil for "Default".
     var selectedEffort: String? { effortPopup.selectedItem?.representedObject as? String }
@@ -121,31 +121,35 @@ final class CreateFocusModelPickers {
     private func rebuildModelItems(selecting alias: String?) {
         modelPopup.removeAllItems()
         add(defaultModelTitle(), value: nil, to: modelPopup)
-        for family in (store.catalog?.families ?? []).sorted(by: { $0.rank < $1.rank }) {
-            add(family.displayName, value: family.alias, to: modelPopup)
+        if let catalog = store.catalog {
+            for family in catalog.families.sorted(by: { $0.rank < $1.rank }) {
+                add(family.displayName, value: family.alias, to: modelPopup)
+                for version in ModelPresentation.newerVersions(of: family.alias, in: catalog) {
+                    add("\(version.displayName) \u{2014} \(ModelPresentation.newerHint)",
+                        value: version.alias, to: modelPopup)
+                }
+            }
         }
-        select(alias.flatMap(familyAlias(for:)), in: modelPopup)
+        select(alias.flatMap(rowAlias(for:)), in: modelPopup)
     }
 
     /// "Agent default (Sonnet)" when the agent starts on a model of its own, else "CLI default".
     private func defaultModelTitle() -> String {
         guard let model = resolvedStartModel else { return Self.cliDefaultTitle }
-        let alias = familyAlias(for: model)
-        let name = store.catalog?.families.first { $0.alias == alias }?.displayName
-            ?? ModelPresentation.familyName(forModel: model)
+        let name = catalogRow(for: model)?.displayName ?? ModelPresentation.familyName(forModel: model)
         return "Agent default (\(name))"
     }
 
     private func rebuildEffortItems(keeping level: String?) {
         let model = selectedModel ?? resolvedStartModel
-        let family = model.flatMap(familyAlias(for:)).flatMap { alias in store.catalog?.families.first { $0.alias == alias } }
+        let row = model.flatMap(catalogRow(for:))
         effortPopup.removeAllItems()
         add("Default", value: nil, to: effortPopup)
         for level in ModelPresentation.effortLevels {
             let item = add(level, value: level, to: effortPopup)
             // A known model offers only the levels it lists (none at all: no effort support, as
             // in the model popup); "Default", or a model the catalogue lacks, offers every level.
-            if let family { item.isEnabled = family.efforts.contains(level) }
+            if let row { item.isEnabled = row.efforts.contains(level) }
         }
         // No model to attach an effort to: the picker is off, and an effort picked earlier goes.
         effortPopup.isEnabled = model != nil
@@ -154,12 +158,17 @@ final class CreateFocusModelPickers {
         select(model == nil ? nil : wanted, in: effortPopup)
     }
 
-    /// The alias of the family `model` (an alias or a full name) belongs to, if the catalogue has it.
-    private func familyAlias(for model: String) -> String? {
-        guard let families = store.catalog?.families else { return nil }
-        if families.contains(where: { $0.alias == model }) { return model }
+    /// The picker row `model` (an alias or a full name) selects: its own, if it has one, else its
+    /// family's.
+    private func rowAlias(for model: String) -> String? {
+        guard let catalog = store.catalog else { return nil }
+        if catalog.row(for: model) != nil { return model }
         let family = ModelPresentation.familyName(forModel: model).lowercased()
-        return families.first { $0.alias == family }?.alias
+        return catalog.families.first { $0.alias == family }?.alias
+    }
+
+    private func catalogRow(for model: String) -> ModelFamilyWire? {
+        rowAlias(for: model).flatMap { store.catalog?.row(for: $0) }
     }
 
     @discardableResult
