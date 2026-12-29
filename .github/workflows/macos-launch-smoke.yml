@@ -47,6 +47,10 @@ on:
 jobs:
   launch-smoke:
     name: Launch smoke (advisory)
+    # On a pull request only with the `run-macos` label (docs/ci.md, "macOS checks run after merge");
+    # pushes to `main` run it as before. A job-level skip is safe here: the name is a plain string and
+    # the check is not required.
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'run-macos')
     # Pinned, not `macos-latest`: a silent runner-image rollover is exactly
     # the kind of environmental change that would produce an unexplained red
     # (or false green) on an unrelated PR. The operator's own machine is

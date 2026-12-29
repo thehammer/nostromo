@@ -49,6 +49,20 @@ final class FredArchiveWireTests: XCTestCase {
                        + [nil])
     }
 
+    func testEveryServerResultFrameArrivesAsAFredArchiveResultMessage() throws {
+        let serverFrames = try frames("server")
+        XCTAssertFalse(serverFrames.isEmpty)
+
+        for frame in serverFrames {
+            let expected = try JSONDecoder().decode(FredArchiveResult.self, from: frame)
+            guard case .fredArchiveResult(let result) = ServerMsg.decode(from: frame) else {
+                XCTFail("\(expected.requestId) did not decode as fredArchiveResult")
+                continue
+            }
+            XCTAssertEqual(result, expected)
+        }
+    }
+
     func testUnrecognisedWordsFallBackToUnknown() throws {
         let r = try decode(FredArchiveResult.self,
                            #"{"request_id":"x","op":"shred","ok":false,"reason":"from_the_future"}"#)

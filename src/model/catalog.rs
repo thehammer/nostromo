@@ -9,6 +9,7 @@
 //! The catalogue is cached on disk so a daemon whose probe fails still offers
 //! the families it last saw, flagged `stale`.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
@@ -159,22 +160,96 @@ impl ModelCatalog {
     pub fn families_wire(&self) -> Vec<ModelFamilyWire> {
         self.families
             .iter()
-            .map(|e| ModelFamilyWire {
-                alias: e.value.clone(),
-                display_name: e
-                    .display_name
-                    .clone()
-                    .unwrap_or_else(|| family_display(&e.value)),
-                resolved: e.resolved_model.clone(),
-                efforts: if e.supports_effort {
-                    e.supported_effort_levels.clone()
-                } else {
-                    vec![]
-                },
-                rank: family_rank(&e.value),
-            })
+            .map(|e| wire_row(e, family_display(&e.value)))
             .collect()
     }
+
+    /// The pinned versions newer than what their family's alias resolves to,
+    /// in family order, oldest first. Each row's `alias` is the full name to
+    /// ask for.
+    pub fn newer_wire(&self) -> Vec<ModelFamilyWire> {
+        let mut rows = Vec::new();
+        for family in &self.families {
+            let Some(default) = family.resolved_model.as_deref().and_then(parse_version) else {
+                continue;
+            };
+            if default.family != family.value {
+                continue;
+            }
+            // A default such as `claude-sonnet-6` is version 6.0.
+            let floor = (default.major, default.minor.unwrap_or(0));
+            // Keyed by version, so a version listed twice is offered once
+            // (an undated name in preference to a dated one).
+            let mut newer: BTreeMap<(u32, u32), &ModelEntry> = BTreeMap::new();
+            for entry in &self.pinned {
+                let Some(ModelVersion {
+                    family: name,
+                    major,
+                    minor: Some(minor),
+                }) = parse_version(&entry.value)
+                else {
+                    continue;
+                };
+                if name != family.value || (major, minor) <= floor {
+                    continue;
+                }
+                let kept = newer.entry((major, minor)).or_insert(entry);
+                if entry.value.len() < kept.value.len() {
+                    *kept = entry;
+                }
+            }
+            rows.extend(newer.into_values().map(|e| ModelFamilyWire {
+                resolved: Some(e.value.clone()),
+                ..wire_row(e, e.value.clone())
+            }));
+        }
+        rows
+    }
+}
+
+/// A row as sent to clients, named `fallback_name` when the CLI gave no name.
+fn wire_row(e: &ModelEntry, fallback_name: String) -> ModelFamilyWire {
+    ModelFamilyWire {
+        alias: e.value.clone(),
+        display_name: e.display_name.clone().unwrap_or(fallback_name),
+        resolved: e.resolved_model.clone(),
+        efforts: if e.supports_effort {
+            e.supported_effort_levels.clone()
+        } else {
+            vec![]
+        },
+        rank: family_rank(&e.value),
+    }
+}
+
+/// The parts of a `claude-<family>-<major>[-<minor>][-<yyyymmdd>]` name.
+struct ModelVersion<'a> {
+    family: &'a str,
+    major: u32,
+    minor: Option<u32>,
+}
+
+/// `None` for any other shape of name.
+fn parse_version(name: &str) -> Option<ModelVersion<'_>> {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let number = |s: &str| digits(s).then(|| s.parse::<u32>().ok()).flatten();
+    let mut parts: Vec<&str> = name.strip_prefix("claude-")?.split('-').collect();
+    if parts.last().is_some_and(|p| p.len() == 8 && digits(p)) {
+        parts.pop();
+    }
+    let (family, major, minor) = match parts[..] {
+        [family, major] => (family, major, None),
+        [family, major, minor] => (family, major, Some(number(minor)?)),
+        _ => return None,
+    };
+    if family.is_empty() || !family.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return None;
+    }
+    Some(ModelVersion {
+        family,
+        major: number(major)?,
+        minor,
+    })
 }
 
 /// `"opus"` → `"Opus"`.

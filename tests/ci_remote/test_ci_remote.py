@@ -243,6 +243,58 @@ class ParseFailedLogEdgeTests(ModuleTestCase):
         self.assertEqual([s.rstrip() for s in result["Quiet"]], ["[unparsed] something happened"])
 
 
+NEXTEST_FIXTURES = os.path.join(REPO_ROOT, "tests", "ci_policy", "fixtures")
+SHARD_JOB = "Rust tests shard 2/4"
+
+
+def nextest_lines(name):
+    """A real coloured `cargo nextest` log, line by line."""
+    with open(os.path.join(NEXTEST_FIXTURES, "nextest_partitioned_%s.txt" % name), encoding="utf-8") as f:
+        return f.read().splitlines()
+
+
+def as_log(lines, job=SHARD_JOB):
+    """`lines` as `gh run view --log-failed` prints them for `job`."""
+    return "".join(line(job, text) + "\n" for text in lines)
+
+
+# `gh` renders ESC as the two characters `^[`; real ESC bytes can arrive too.
+ESCAPES = ("\x1b", "^[")
+
+
+class ParseNextestLogTests(ModuleTestCase):
+    def test_each_failed_test_is_listed_once_by_binary_and_name(self):
+        # nextest prints a failure when it happens and again after the summary; the captured output
+        # of the failing test (`test a_failing_test ... FAILED`, indented) adds nothing.
+        expected = {
+            "failing": ["nostromo::zz_fixture an_exiting_test", "nostromo::zz_fixture a_failing_test"],
+            "aborted": ["nostromo::zz_fixture an_aborting_test"],
+        }
+        for name, items in expected.items():
+            for escape in ESCAPES:
+                with self.subTest(fixture=name, escape=escape):
+                    text = as_log(nextest_lines(name)).replace("\x1b", escape)
+                    self.assertEqual(self.mod.parse_failed_log(text), {SHARD_JOB: items})
+
+    def test_every_failing_status_is_listed_and_a_pass_a_leak_or_a_slow_note_is_not(self):
+        real = next(l for l in nextest_lines("aborted") if "SIGABRT" in l)
+        slow = next(l for l in nextest_lines("cut_off") if "SLOW" in l)
+
+        def status(word, test):
+            return real.replace("SIGABRT", word, 1).replace("an_aborting_test", test)
+
+        lines = [slow, status("PASS", "passed"), status("LEAK", "leaked"),
+                 status("FAIL", "failed"), status("SIGSEGV", "segfaulted"), status("TIMEOUT", "timed_out"),
+                 status("LEAK-FAIL", "leak_failed"), status("FAIL + LEAK", "failed_and_leaked"),
+                 status("ABORT SIG 42", "aborted"),
+                 "        FAIL [  12.002s] (  4/103) nostromo ipc::a::tests::uncoloured_and_padded"]
+        self.assertEqual(self.mod.parse_failed_log(as_log(lines)), {SHARD_JOB: [
+            "nostromo::zz_fixture failed", "nostromo::zz_fixture segfaulted", "nostromo::zz_fixture timed_out",
+            "nostromo::zz_fixture leak_failed", "nostromo::zz_fixture failed_and_leaked",
+            "nostromo::zz_fixture aborted", "nostromo ipc::a::tests::uncoloured_and_padded",
+        ]})
+
+
 # ---------------------------------------------------------------------------
 # select_run
 # ---------------------------------------------------------------------------
@@ -472,7 +524,8 @@ def view(status, conclusion, jobs, url=RUN_URL, event=None):
 
 CHANGES = "Detect changed paths"
 MAC_JOBS = ["Mac tests shard 1/3", "Mac tests shard 2/3", "Mac tests shard 3/3", "Swift tests (Mac app)"]
-RUST_JOBS = ["Rust format", "Rust clippy", "Rust tests", "Rust macOS (platform code)", "Build & Lint"]
+RUST_SHARD_JOBS = ["Rust tests shard %d/4" % k for k in (1, 2, 3, 4)]
+RUST_JOBS = ["Rust format", "Rust clippy", "Rust tests", "Rust macOS (platform code)", "Build & Lint"] + RUST_SHARD_JOBS
 PYTHON_JOBS = ["Python tooling tests", "Python tooling tests (Linux)", "Python tooling tests (macOS-only set)"]
 
 
@@ -521,6 +574,13 @@ class ExpectedGroupJobsTests(ModuleTestCase):
         aggregate = importlib.import_module("ci_mac_aggregate")
         self.assertEqual(self.mod.MAC_SHARD_COUNT, aggregate.SHARD_COUNT)
 
+    def test_the_rust_shard_count_matches_the_aggregate_gate(self):
+        if SCRIPTS_DIR not in sys.path:
+            sys.path.insert(0, SCRIPTS_DIR)
+        aggregate = importlib.import_module("ci_rust_shards")
+        self.assertEqual(self.mod.RUST_SHARD_COUNT, 4)
+        self.assertEqual(self.mod.RUST_SHARD_COUNT, aggregate.SHARD_COUNT)
+
 
 class GroupSettledTests(ModuleTestCase):
     SWIFT_DONE = all_done([CHANGES] + MAC_JOBS + ["Swift tests (NostromoKit)", "iOS simulator build", "tvOS simulator build"])
@@ -544,6 +604,16 @@ class GroupSettledTests(ModuleTestCase):
     def test_a_shard_still_running_is_not_settled(self):
         jobs = [(n, "in_progress", None) if n == "Mac tests shard 2/3" else (n, st, c) for n, st, c in self.SWIFT_DONE]
         self.assertFalse(self.mod.group_settled(jobs_view(jobs), "mac"))
+
+    def test_the_rust_group_waits_for_every_shard_to_be_listed_and_finished(self):
+        done = all_done([CHANGES] + RUST_JOBS)
+        self.assertTrue(self.mod.group_settled(jobs_view(done), "rust"))
+        for shard in RUST_SHARD_JOBS:
+            with self.subTest(shard=shard):
+                listed = [j for j in done if j[0] != shard]
+                self.assertFalse(self.mod.group_settled(jobs_view(listed), "rust"))
+                running = [(n, "in_progress", None) if n == shard else (n, st, c) for n, st, c in done]
+                self.assertFalse(self.mod.group_settled(jobs_view(running), "rust"))
 
     def test_a_failed_changes_job_settles_the_group(self):
         run = jobs_view([(CHANGES, "completed", "failure")])
@@ -887,6 +957,19 @@ class JobInGroupTests(ModuleTestCase):
         self.assertFalse(g("Mac tests shard x/3", "mac"))
         self.assertFalse(g("Mac tests shard 1/3 extra", "mac"))
 
+    def test_rust_test_shards_are_counted_by_the_rust_group_only(self):
+        for name in RUST_SHARD_JOBS:
+            for job in (name, name + " (dispatch)"):
+                with self.subTest(job=job):
+                    self.assertTrue(self.mod.job_in_group(job, "rust"))
+                    for only in ("swift", "python", "mac", "kit", "ios", "tv"):
+                        self.assertFalse(self.mod.job_in_group(job, only), only)
+
+    def test_the_rust_shard_regex_is_strict(self):
+        for name in ("Rust tests shard x/4", "Rust tests shard 1/4 extra", "Old Rust tests shard 1/4"):
+            with self.subTest(name=name):
+                self.assertFalse(self.mod.job_in_group(name, "rust"))
+
     def test_detect_changed_paths_is_in_every_group(self):
         for only in ("rust", "python", "swift", "mac", "kit", "ios", "all"):
             self.assertTrue(self.mod.job_in_group("Detect changed paths", only), only)
@@ -994,6 +1077,16 @@ class CliAttachTests(CliHarness):
         p = self.run_cli("--branch", "feature/x", "--only", "swift", *self.FAST)
         self.assertEqual(p.returncode, 1, self.combined)
         self.assertIn("FAILED iOS simulator build: skipped", p.stdout)
+
+    def test_a_failed_rust_shard_is_reported_as_the_rust_check_with_the_test_name(self):
+        self.config["pr_runs"] = [pr_run(777)]
+        jobs = [(CHANGES, "completed", "success")] + [
+            (n, "completed", "failure" if n in (SHARD_JOB, "Rust tests") else "success") for n in RUST_JOBS]
+        self.config["views"] = [view("completed", "failure", jobs)]
+        self.config["log_failed"] = as_log(nextest_lines("failing")).replace("\x1b", "^[")
+        p = self.run_cli("--branch", "feature/x", "--only", "rust", *self.FAST)
+        self.assertEqual(p.returncode, 1, self.combined)
+        self.assertIn("FAILED Rust tests / shard 2: nostromo::zz_fixture a_failing_test", p.stdout)
 
     def test_failed_lines_only_for_selected_jobs(self):
         self.config["pr_runs"] = [pr_run(777)]
@@ -1290,6 +1383,130 @@ class CliStaleDispatchTests(CliHarness):
 
 
 # ---------------------------------------------------------------------------
+# A pull_request run whose macOS checks were deferred to main
+# ---------------------------------------------------------------------------
+
+MARKER = "macOS checks deferred to main"
+
+
+def deferred_view(jobs=None, marker="success", event="pull_request", status="completed",
+                  conclusion="success", marker_job=CHANGES):
+    """A run whose `marker_job` carries the marker step with conclusion `marker` (None: no such step)."""
+    payload = view(status, conclusion, jobs or SWIFT_OK, url="https://x/runs/777", event=event)
+    for job in payload["jobs"]:
+        steps = [{"name": "Set up job", "conclusion": "success", "status": "completed"},
+                 {"name": "Classify changed paths", "conclusion": "success", "status": "completed"}]
+        if marker is not None and job["name"] == marker_job:
+            steps.append({"name": MARKER, "conclusion": marker, "status": "completed"})
+        job["steps"] = steps
+    return payload
+
+
+class DeferredMacosChecksTests(CliHarness):
+    MACOS_GROUPS = ("swift", "mac", "kit", "ios", "tv")
+
+    def run_pr(self, only, payload):
+        self.config["pr_runs"] = [pr_run(777)]
+        self.config["views"] = [payload]
+        return self.run_cli("--branch", "feature/x", "--only", only, *self.FAST)
+
+    def deferred_lines(self):
+        return [ln for ln in self.proc.stdout.splitlines() + self.proc.stderr.splitlines()
+                if "deferred" in ln.lower()]
+
+    def fresh(self):
+        """A new fake gh/git directory for the next row of a table."""
+        self.doCleanups()
+        self.setUp()
+
+    def assert_nothing_verified(self, only):
+        self.assertEqual(self.proc.returncode, 3, self.combined)
+        self.assertIn("deferred", self.combined)
+        self.assertIn("nothing was verified", self.combined.lower())
+        self.assertIn("make ci-remote ONLY=%s DISPATCH=1" % only, self.combined)
+        self.assertNotIn("did not include", self.combined)
+        self.assertEqual(self.calls_matching("gh", "workflow", "run"), [], "never dispatches by itself")
+
+    def test_the_marker_is_a_module_constant(self):
+        self.assertEqual(getattr(load_module(), "DEFERRED_STEP", None), MARKER)
+
+    def test_pmm7_a_green_deferred_run_is_not_a_pass_for_a_macos_group(self):
+        for only in self.MACOS_GROUPS:
+            with self.subTest(only=only):
+                self.fresh()
+                self.run_pr(only, deferred_view())
+                self.assert_nothing_verified(only)
+
+    def test_pmm7_run_id_of_a_deferred_run_exits_3_too(self):
+        for only in self.MACOS_GROUPS:
+            with self.subTest(only=only):
+                self.fresh()
+                self.config["views"] = [deferred_view()]
+                self.run_cli("--run-id", "777", "--only", only, *self.FAST)
+                self.assert_nothing_verified(only)
+
+    def test_pmm7_an_early_stop_while_the_run_is_still_going_detects_the_deferral(self):
+        jobs = SWIFT_OK + [("Rust tests", "queued", None)]
+        self.run_pr("swift", deferred_view(jobs, status="in_progress", conclusion=None))
+        self.assertIn("Stopped waiting", self.combined)
+        self.assert_nothing_verified("swift")
+
+    def test_pmm7_a_failed_selected_job_of_a_deferred_run_still_exits_1(self):
+        jobs = [(n, st, "failure" if n == "iOS simulator build" else c) for n, st, c in SWIFT_OK]
+        self.run_pr("swift", deferred_view(jobs, conclusion="failure"))
+        self.assertEqual(self.proc.returncode, 1, self.combined)
+        self.assertIn("FAILED iOS simulator build: failure", self.proc.stdout)
+
+    def test_pmm7_other_groups_keep_their_verdict_and_say_the_macos_parts_were_deferred(self):
+        jobs = SWIFT_OK + [(n, "completed", "success") for n in RUST_JOBS + PYTHON_JOBS]
+        for only in ("all", "rust", "python"):
+            with self.subTest(only=only, verdict="green"):
+                self.fresh()
+                self.run_pr(only, deferred_view(jobs))
+                self.assertEqual(self.proc.returncode, 0, self.combined)
+                self.assertEqual(len(self.deferred_lines()), 1, self.combined)
+                self.assertIn("macOS", self.deferred_lines()[0])
+        for only, bad in (("all", "Rust tests"), ("rust", "Rust tests"), ("python", "Python tooling tests")):
+            with self.subTest(only=only, verdict="red"):
+                self.fresh()
+                red = [(n, st, "failure" if n == bad else c) for n, st, c in jobs]
+                self.run_pr(only, deferred_view(red, conclusion="failure"))
+                self.assertEqual(self.proc.returncode, 1, self.combined)
+                self.assertEqual(len(self.deferred_lines()), 1, self.combined)
+
+    def assert_judged_as_before(self):
+        self.assertEqual(self.proc.returncode, 0, self.combined)
+        self.assertEqual(self.deferred_lines(), [], self.combined)
+
+    def test_pmm7_a_run_without_the_marker_behaves_as_before(self):
+        rows = {
+            "no such step": deferred_view(marker=None),
+            "marker step skipped": deferred_view(marker="skipped"),
+            "marker on another job": deferred_view(marker_job="Swift tests (NostromoKit)"),
+            "payload without steps": view("completed", "success", SWIFT_OK, event="pull_request"),
+        }
+        for name, payload in rows.items():
+            for only in ("swift", "all"):
+                with self.subTest(name, only=only):
+                    self.fresh()
+                    self.run_pr(only, payload)
+                    self.assert_judged_as_before()
+
+    def test_pmm7_a_dispatch_or_push_run_is_never_deferred(self):
+        for event in ("workflow_dispatch", "push"):
+            with self.subTest(event=event):
+                self.fresh()
+                self.config["views"] = [deferred_view(event=event)]
+                self.run_cli("--run-id", "777", "--only", "swift", *self.FAST)
+                self.assert_judged_as_before()
+
+    def test_pmm7_a_forced_dispatch_is_never_deferred(self):
+        self.config["views"] = [deferred_view(event="workflow_dispatch")]
+        self.run_cli("--branch", "feature/x", "--only", "swift", "--dispatch", *self.FAST)
+        self.assert_judged_as_before()
+
+
+# ---------------------------------------------------------------------------
 # Belt and braces: this suite itself must never skip.
 # ---------------------------------------------------------------------------
 
@@ -1299,9 +1516,15 @@ class ShardAttributionTests(ModuleTestCase):
         self.assertEqual(d("Mac tests shard 2/3"), "Swift tests (Mac app) / shard 2")
         self.assertEqual(d("Mac tests shard 3/3 (dispatch)"), "Swift tests (Mac app) (dispatch) / shard 3")
 
+    def test_rust_shard_job_names_read_as_the_rust_check_they_belong_to(self):
+        d = self.mod.display_job_name
+        self.assertEqual(d("Rust tests shard 2/4"), "Rust tests / shard 2")
+        self.assertEqual(d("Rust tests shard 2/4 (dispatch)"), "Rust tests (dispatch) / shard 2")
+
     def test_other_job_names_are_unchanged(self):
         d = self.mod.display_job_name
-        for name in ("Swift tests (Mac app)", "Build & Lint", "Swift tests (NostromoKit) (dispatch)", "Mac tests shard x/3"):
+        for name in ("Swift tests (Mac app)", "Build & Lint", "Swift tests (NostromoKit) (dispatch)", "Mac tests shard x/3",
+                     "Rust tests", "Rust tests shard x/4"):
             self.assertEqual(d(name), name)
 
     def test_failed_log_keys_stay_raw_so_attribution_is_a_display_concern(self):

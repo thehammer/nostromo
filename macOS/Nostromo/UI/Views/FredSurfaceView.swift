@@ -646,10 +646,12 @@ final class FredSurfaceView: NSView {
         undoToastView.isHidden = toast == nil || isArchiveNoticeShown
     }
 
-    /// Undo this window's archive, for a person's gesture only.
-    func requestUndo(_ event: NSEvent?) {
-        guard undoToast != nil, case .human = undoPermit(event, undoToastView.button) else { return }
+    /// Undo this window's archive, for a person's gesture only. True when the undo was asked for.
+    @discardableResult
+    func requestUndo(_ event: NSEvent?) -> Bool {
+        guard undoToast != nil, case .human = undoPermit(event, undoToastView.button) else { return false }
         archive?.undo()
+        return true
     }
 
     /// Put the notice under its row, or at the bottom of the left pane area, and size that row to match.
@@ -851,13 +853,19 @@ final class FredSurfaceView: NSView {
         }
     }
 
-    /// ⌘⇧M in the Slack tab marks the conversation (or thread) on screen read; ⌃⌘A archives the message
-    /// in focus. Both act for a person's key press only.
+    /// ⌘⇧M in the Slack tab marks the conversation (or thread) on screen read; ⌘Z undoes the archive while
+    /// its toast is on screen; ⌃⌘A archives the message in focus. All act for a person's key press only.
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask).subtracting([.capsLock, .numericPad, .function])
         if event.type == .keyDown, flags == [.command, .shift], event.charactersIgnoringModifiers?.lowercased() == "m",
            selectedTab == .slack, !slackTab.isHiddenOrHasHiddenAncestor, window?.isKeyWindow == true,
            event.window === window, slackTab.handleMarkReadKey(event) {
+            return true
+        }
+        // Otherwise ⌘Z stays the Edit menu's Undo.
+        if event.type == .keyDown, flags == .command, event.charactersIgnoringModifiers?.lowercased() == "z",
+           !undoToastView.isHiddenOrHasHiddenAncestor, window?.isKeyWindow == true,
+           event.window === window, requestUndo(event) {
             return true
         }
         // A held key must not archive message after message.

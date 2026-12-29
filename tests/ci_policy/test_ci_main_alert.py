@@ -46,7 +46,7 @@ def job(name, conclusion="success", labels=LIN, failed_step=None, notes=(), step
             "notes": list(notes)}
 
 
-def real_linux(name="Rust tests"):
+def real_linux(name="Rust tests shard 1/4"):
     return job(name, "failure", failed_step="Test", notes=[EXIT2])
 
 
@@ -230,14 +230,14 @@ class FailureKindTests(AlertCase):
             self.opens(FakeApi(failed_full(), jobs), FULL_TITLE)
 
     def test_a_linux_timeout_is_a_real_failure(self):
-        self.opens(FakeApi(failed_push(), [job("Rust tests", "timed_out")]), PUSH_TITLE)
+        self.opens(FakeApi(failed_push(), [job("Rust tests shard 1/4", "timed_out")]), PUSH_TITLE)
 
     def test_a_real_failure_beside_a_lost_runner_still_opens(self):
         body = self.opens(FakeApi(failed_push(), [real_linux(), lost()]), PUSH_TITLE)
-        self.assertIn("Rust tests", body)
+        self.assertIn("Rust tests shard 1/4", body)
 
     def test_a_push_run_the_lost_runner_rerun_will_handle_does_nothing(self):
-        api = FakeApi(failed_push(), [job("Rust tests"), lost(), aggregate()])
+        api = FakeApi(failed_push(), [job("Rust tests shard 1/4"), lost(), aggregate()])
         self.quiet(api, "re-run")
 
     def test_infrastructure_only_failures_the_rerun_will_handle_open_nothing(self):
@@ -258,7 +258,7 @@ class FailureKindTests(AlertCase):
                 self.quiet(FakeApi(target, jobs))
 
     def test_in_a_dispatch_run_every_suffixed_aggregate_follows_its_parts(self):
-        for name in ("Build & Lint", "Swift tests (Mac app)", "Python tooling tests"):
+        for name in ("Build & Lint", "Rust tests", "Swift tests (Mac app)", "Python tooling tests"):
             with self.subTest(name):
                 jobs = [lost("Mac tests shard 1/3 (dispatch)"), aggregate(name + " (dispatch)")]
                 self.quiet(FakeApi(failed_full(), jobs))
@@ -286,7 +286,7 @@ class InfraAfterRerunTests(AlertCase):
         self.assertIn(api.jobs[0]["html_url"], body)
 
     def test_f1_1_a_push_run_still_timed_out_on_attempt_2_opens_the_push_issue(self):
-        jobs = [job("Rust tests"), timed_out("Mac tests shard 3/3")]
+        jobs = [job("Rust tests shard 1/4"), timed_out("Mac tests shard 3/3")]
         body = self.opens(FakeApi(failed_push(run_attempt=2), jobs), PUSH_TITLE)
         self.assert_line(body, "Mac tests shard 3/3", "timed out on a macOS runner", "not re-run")
 
@@ -300,7 +300,7 @@ class InfraAfterRerunTests(AlertCase):
     def test_f1_2_a_job_cancelled_by_a_newer_push_beside_only_infra_failures_stays_quiet(self):
         rows = {
             "a macOS job": over_limit("Mac tests shard 2/3", NEWER_PUSH),
-            "a Linux job": job("Rust tests", "cancelled", notes=[NEWER_PUSH], steps=False),
+            "a Linux job": job("Rust tests shard 1/4", "cancelled", notes=[NEWER_PUSH], steps=False),
         }
         for name, superseded in rows.items():
             for attempt in (1, 2):
@@ -315,7 +315,7 @@ class InfraAfterRerunTests(AlertCase):
     def test_f2_2_a_full_run_with_only_a_lost_runner_is_quiet_on_attempt_1_and_opens_on_attempt_2(self):
         jobs = [
             lost("Mac tests shard 1/3 (dispatch)"),
-            job("Rust tests (dispatch)"),
+            job("Rust tests shard 1/4 (dispatch)"),
             aggregate("Swift tests (Mac app) (dispatch)"),
         ]
         with self.subTest(attempt=1):
@@ -352,18 +352,53 @@ class CancelledTimeLimitTests(AlertCase):
             with self.subTest(kind):
                 self.quiet(FakeApi(make(conclusion="cancelled"), [over_limit(name)]), "re-run")
 
-    def test_a_cancelled_run_with_only_a_not_acquired_job_does_nothing(self):
-        for attempt in (1, 2):
-            with self.subTest(attempt=attempt):
-                target = failed_push(conclusion="cancelled", run_attempt=attempt)
-                self.quiet(FakeApi(target, [lost()]), "cancelled")
+    def test_pmm8_a_cancelled_run_with_a_not_acquired_job_is_quiet_on_attempt_1(self):
+        for target in (failed_push(conclusion="cancelled"), failed_full(conclusion="cancelled")):
+            with self.subTest(event=target["event"]):
+                self.quiet(FakeApi(target, [lost()]), "re-run")
+
+    def test_pmm8_a_cancelled_run_with_a_not_acquired_job_opens_on_attempt_2(self):
+        for kind, make, _name, title in self.KINDS:
+            with self.subTest(kind):
+                spec = lost("Mac tests shard 1/3" + (" (dispatch)" if kind == "full" else ""))
+                body = self.opens(FakeApi(make(conclusion="cancelled", run_attempt=2), [spec]), title)
+                self.assertTrue(
+                    any("Mac tests shard 1/3" in ln and "not re-run" in ln for ln in body.splitlines()), body)
+
+    def test_pmm8_every_infrastructure_evidence_phrase_counts_on_a_macos_job(self):
+        for phrase in mrt.load("ci_rerun_lost_runners").INFRA_EVIDENCE:
+            with self.subTest(phrase):
+                spec = over_limit("Mac tests shard 2/3", "The runner: %s." % phrase)
+                target = failed_push(conclusion="cancelled", run_attempt=2)
+                self.opens(FakeApi(target, [spec]), PUSH_TITLE)
+
+    def test_a_cancelled_macos_job_with_no_infrastructure_evidence_stays_quiet(self):
+        target = failed_push(conclusion="cancelled", run_attempt=2)
+        self.quiet(FakeApi(target, [over_limit("Mac tests shard 2/3", "The operation was canceled.")]), "cancelled")
+
+    def test_a_not_acquired_linux_job_in_a_cancelled_run_stays_quiet(self):
+        target = failed_push(conclusion="cancelled", run_attempt=2)
+        self.quiet(FakeApi(target, [over_limit("Rust tests shard 1/4", NOT_ACQUIRED, labels=LIN)]), "cancelled")
+
+    def test_a_not_acquired_rust_shard_stays_quiet_although_the_rust_tests_aggregate_failed(self):
+        shard = over_limit("Rust tests shard 1/4", NOT_ACQUIRED, labels=LIN)
+        jobs = [shard, aggregate("Rust tests"), aggregate("Build & Lint")]
+        for conclusion in ("cancelled", "failure"):
+            with self.subTest(conclusion):
+                self.quiet(FakeApi(failed_push(conclusion=conclusion, run_attempt=2), jobs), "cancelled")
+
+    def test_a_person_cancel_or_a_newer_push_beside_a_lost_runner_keeps_it_quiet(self):
+        for name, note in (("person", BY_PERSON), ("newer push", NEWER_PUSH)):
+            with self.subTest(name):
+                jobs = [lost(), job("Rust tests shard 1/4", "cancelled", notes=[note], steps=False)]
+                self.quiet(FakeApi(failed_push(conclusion="cancelled", run_attempt=2), jobs))
 
     def test_a_person_cancel_or_a_newer_push_on_any_job_keeps_it_quiet(self):
         rows = {
             "person, macOS": over_limit("Mac tests shard 2/3", BY_PERSON),
-            "person, Linux": job("Rust tests", "cancelled", notes=[BY_PERSON], steps=False),
+            "person, Linux": job("Rust tests shard 1/4", "cancelled", notes=[BY_PERSON], steps=False),
             "newer push, macOS": over_limit("Mac tests shard 2/3", NEWER_PUSH),
-            "newer push, Linux": job("Rust tests", "cancelled", notes=[NEWER_PUSH], steps=False),
+            "newer push, Linux": job("Rust tests shard 1/4", "cancelled", notes=[NEWER_PUSH], steps=False),
         }
         for name, other in rows.items():
             with self.subTest(name):
@@ -372,7 +407,7 @@ class CancelledTimeLimitTests(AlertCase):
 
     def test_a_linux_job_over_its_limit_in_a_cancelled_run_stays_quiet(self):
         target = failed_push(conclusion="cancelled", run_attempt=2)
-        self.quiet(FakeApi(target, [over_limit("Rust tests", labels=LIN)]), "cancelled")
+        self.quiet(FakeApi(target, [over_limit("Rust tests shard 1/4", labels=LIN)]), "cancelled")
 
 
 class IssueAuthorTests(AlertCase):
@@ -483,7 +518,7 @@ class DispatchInputTests(AlertCase):
         api = FakeApi(failed_push(), [real_linux()])
         code, out = alert(api, env={"ALERT_DRY_RUN": "true", "ALERT_REPLAY": "false"})
         self.assertEqual((code, api.writes()), (0, []), out)
-        self.assertIn("Rust tests", out)
+        self.assertIn("Rust tests shard 1/4", out)
 
     def test_an_empty_or_false_dry_run_variable_still_writes(self):
         # On a `workflow_run` event the inputs are empty.
@@ -516,7 +551,7 @@ class DispatchInputTests(AlertCase):
                 code, out = alert(api, **how)
                 self.assertEqual((code, api.writes()), (0, []), out)
                 self.assertNotIn("stale", out)
-                self.assertIn("Rust tests", out)
+                self.assertIn("Rust tests shard 1/4", out)
 
     def test_replay_skips_only_the_stale_check(self):
         api = FakeApi(failed_push(event="pull_request"), [real_linux()])
@@ -532,7 +567,7 @@ class DedupTests(AlertCase):
         self.assertEqual(created(api), [])
         ((number, body),) = comments(api)
         self.assertEqual(number, 3)
-        self.assertIn("Rust tests", body)
+        self.assertIn("Rust tests shard 1/4", body)
         self.assertEqual(len(api.writes()), 1)
 
     def test_only_an_exact_title_of_an_issue_counts(self):
@@ -609,7 +644,7 @@ class BodyTests(AlertCase):
         self.assertFalse(any(ord(c) >= 0x2600 for c in body), "plain text, no emoji")
 
     def test_the_full_run_range_starts_at_the_last_green_full_run(self):
-        api = FakeApi(failed_full(60), [real_linux("Rust tests (dispatch)")], runs=[full(40), run(55)])
+        api = FakeApi(failed_full(60), [real_linux("Rust tests shard 1/4 (dispatch)")], runs=[full(40), run(55)])
         body = self.opens(api, FULL_TITLE)
         self.assertIn("compare/%s...%s" % (sha(40), sha(60)), body)
 
@@ -639,6 +674,14 @@ class BodyTests(AlertCase):
         body = self.opens(self.api(commits=[commit(n) for n in range(1, 251)], total=400), PUSH_TITLE)
         self.assertIn("and 370 more", body)
 
+    def test_a_long_subject_is_cut_but_keeps_its_pull_request_number(self):
+        long = "x" * 200
+        body = self.opens(self.api(commits=[commit(1, long + " (#929)"), commit(2, long)]), PUSH_TITLE)
+        subjects = re.findall(r"`(x[^`]*)`", body)
+        self.assertEqual([len(s) for s in subjects], [120, 120])
+        self.assertTrue(subjects[0].endswith(" (#929)"), subjects[0])
+        self.assertEqual(subjects[1], "x" * 120)
+
     def test_commit_subjects_cannot_notify_anyone_or_link_issues(self):
         messages = [
             "fix for @octocat closes #1",
@@ -655,12 +698,33 @@ class BodyTests(AlertCase):
                     self.assertNotIn(needle, re.sub(r"`[^`]*`", "", line), line)
 
 
+class AssigneeAndUndoTests(AlertCase):
+    KINDS = (("push", failed_push, PUSH_TITLE), ("full", failed_full, FULL_TITLE))
+
+    def test_pmm9_a_created_issue_is_assigned_to_the_repository_owner(self):
+        for kind, make, _title in self.KINDS:
+            with self.subTest(kind):
+                api = FakeApi(make(), [real_linux()])
+                alert(api)
+                (body,) = created(api)
+                self.assertEqual(body.get("assignees"), [REPO.split("/")[0]])
+
+    def test_the_body_says_how_to_undo_the_change(self):
+        for kind, make, title in self.KINDS:
+            with self.subTest(kind):
+                body = self.opens(FakeApi(make(), [real_linux()]), title)
+                lines = [ln for ln in body.splitlines() if "gh pr revert <PR number>" in ln]
+                self.assertEqual(len(lines), 1, body)
+                for phrase in ("merge", "no macOS runner", "closes this issue"):
+                    self.assertIn(phrase, lines[0])
+
+
 class DryRunAndArgumentTests(AlertCase):
     def test_a_dry_run_prints_the_title_and_body_and_writes_nothing(self):
         api = FakeApi(failed_push(), [real_linux()])
         code, out = alert(api, dry=True)
         self.assertEqual((code, api.writes()), (0, []))
-        for expected in (PUSH_TITLE, "Rust tests", api.target["html_url"]):
+        for expected in (PUSH_TITLE, "Rust tests shard 1/4", api.target["html_url"]):
             self.assertIn(expected, out)
 
     def test_a_dry_run_neither_comments_nor_closes(self):

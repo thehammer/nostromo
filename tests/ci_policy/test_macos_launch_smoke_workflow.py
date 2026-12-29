@@ -46,6 +46,8 @@ import os
 import re
 import unittest
 
+import test_pr_macos_deferral as deferral
+
 REPO_ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 WORKFLOW_PATH = os.path.join(
     REPO_ROOT, ".github", "workflows", "macos-launch-smoke.yml"
@@ -284,6 +286,18 @@ def check_cancels_only_superseded_pr_runs(text):
     return violations
 
 
+def check_launch_smoke_needs_the_label_on_pull_requests(text):
+    """An unlabelled pull request takes no macOS runner: the job-level `if:` skips it unless the PR
+    carries `run-macos`. Pushes to `main` always run it (the `paths:` filters are unchanged)."""
+    body = _job_body(text, "launch-smoke")
+    if body is None:
+        return ["no `launch-smoke:` job found"]
+    cond = deferral.job_if(body)
+    if cond != deferral.LABEL_IF:
+        return ["`launch-smoke` job-level `if:` is %r, expected `%s`" % (cond, deferral.LABEL_IF)]
+    return []
+
+
 def check_paths_filter_includes_all_required(text):
     """Every launch-behaviour-relevant path prefix from the plan is present
     in the `paths:` filter, so a PR touching any of them actually runs the
@@ -505,6 +519,10 @@ class RealWorkflowPolicyTests(RequiresWorkflowFile, unittest.TestCase):
         violations = check_cancels_only_superseded_pr_runs(self._workflow_text())
         self.assertEqual(violations, [], violations)
 
+    def test_launch_smoke_needs_the_label_on_pull_requests(self):
+        violations = check_launch_smoke_needs_the_label_on_pull_requests(self._workflow_text())
+        self.assertEqual(violations, [], violations)
+
     def test_paths_filter_includes_all_required(self):
         violations = check_paths_filter_includes_all_required(self._workflow_text())
         self.assertEqual(violations, [], violations)
@@ -564,6 +582,27 @@ class CancelsOnlySupersededPrRunsTests(unittest.TestCase):
     def test_bites_when_cancel_is_unconditional(self):
         text = self.GOOD.replace("${{ github.event_name == 'pull_request' }}", "true")
         self.assertTrue(check_cancels_only_superseded_pr_runs(text))
+
+
+class LabelGateTests(unittest.TestCase):
+    GOOD = (
+        "jobs:\n  launch-smoke:\n    name: Launch smoke (advisory)\n"
+        "    if: %s\n    runs-on: macos-26\n" % deferral.LABEL_IF
+    )
+
+    def test_passes_on_the_label_condition(self):
+        self.assertEqual(check_launch_smoke_needs_the_label_on_pull_requests(self.GOOD), [])
+
+    def test_bites_without_the_condition_or_with_a_weaker_one(self):
+        for name, text in (
+            ("removed", self.GOOD.replace("    if: %s\n" % deferral.LABEL_IF, "")),
+            ("always true", self.GOOD.replace(deferral.LABEL_IF, "always()")),
+            ("skips pushes too", self.GOOD.replace("github.event_name != 'pull_request' || ", "")),
+            ("another label", self.GOOD.replace("run-macos", "macos")),
+            ("step level only", self.GOOD.replace("    if: ", "        if: ")),
+        ):
+            with self.subTest(name):
+                self.assertTrue(check_launch_smoke_needs_the_label_on_pull_requests(text))
 
 
 class RunsOnPinnedTests(unittest.TestCase):
