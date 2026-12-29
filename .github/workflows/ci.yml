@@ -555,7 +555,7 @@ jobs:
     # Pinned, not ubuntu-latest: a moving image broke the PTY tests on 2026-11-16; bump on purpose, after the tests tolerate it.
     runs-on: ubuntu-24.04
     # A normal run takes a few minutes; the runner script stops one hung test file after 10.
-    timeout-minutes: 15
+    timeout-minutes: 20
     # A newer push to a PR supersedes this job. Per event, and only pull_request runs are
     # cancelled: a main push or a dispatch run is never cancelled by another run.
     concurrency:
@@ -592,6 +592,10 @@ jobs:
           set -o pipefail
           make python-test-linux PY_JOBS=4 2>&1 | tee /tmp/pytests.txt
           python3 scripts/ci_python_skips.py --log /tmp/pytests.txt
+
+      - name: TEMPORARY measurement
+        if: needs.changes.outputs.code == 'true'
+        run: scripts/ptp_measure.sh 4 6 8
 
   python-tooling-macos:
     needs: [changes, rust-fmt]
