@@ -85,6 +85,11 @@ async fn case_1_a_work_mac_is_turned_on_at_that_mac_with_the_apps_nonce_and_post
     }
     // A decision from before is left for a person, now and after the arming.
     let before = work.propose(work.c.decision(0));
+    // The rig's clock is a minute behind the one decisions are stamped by: turn
+    // it on after `before`, whether or not the runner has looked at that yet.
+    let proposed = work.engine.store().get(&before).unwrap().created_at;
+    work.clock.set(proposed.timestamp_millis() + 1);
+    tokio::time::sleep(Duration::from_millis(5)).await;
     work.arm_at_mac().await;
     assert_eq!(
         ended_by(&work.auto.state()),
@@ -160,6 +165,8 @@ async fn case_2_a_work_macs_uplink_carries_only_the_nameless_card_and_no_canary(
     let states: BTreeSet<&str> = cards
         .iter()
         .map(|c| c["msg"]["auto"]["state"].as_str().unwrap())
+        // The first card can be from before GitHub said whose token it is.
+        .filter(|s| *s != "unavailable")
         .collect();
     assert_eq!(
         states,
@@ -894,7 +901,7 @@ async fn the_card_goes_with_the_link_and_comes_back_with_it() {
             .filter(|m| card_of(m, WORK).is_some())
             .count()
     };
-    assert_eq!(kept(&primary), 1);
+    Rig::wait_until("the primary to keep the card", || kept(&primary) == 1).await;
 
     work.tap.cut();
     Rig::wait_until("the primary to forget the card", || kept(&primary) == 0).await;
@@ -914,7 +921,8 @@ async fn the_card_goes_with_the_link_and_comes_back_with_it() {
         card_in(conn, WORK, AutoStatus::On).await;
     }
     assert!(work.tap.cards().len() > sent);
-    assert_eq!(kept(&primary), 1);
+    // Written and kept by two receivers of the same frame, in either order.
+    Rig::wait_until("the primary to keep the card", || kept(&primary) == 1).await;
 }
 
 /// What an older primary makes of a newer satellite: frames it does not know

@@ -402,6 +402,7 @@ _RUST_PLATFORM_FILES = frozenset(
         "tests/graph_connect_timeout.rs",
         "tests/linux_startup.rs",
         "tests/peer_code_identity_macos.rs",
+        "tests/perri_auto.rs",
         "tests/ws_heartbeat.rs",
     )
 )

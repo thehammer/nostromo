@@ -328,6 +328,10 @@ impl StillClock {
         )))
     }
 
+    fn set(&self, ms: i64) {
+        self.0.store(ms, Ordering::SeqCst);
+    }
+
     fn advance(&self, by: Duration) {
         self.0.fetch_add(by.as_millis() as i64, Ordering::SeqCst);
     }
@@ -678,11 +682,18 @@ impl AutoSat {
     /// Propose PR `number + n` and wait until auto mode has posted it and said so.
     async fn post(&self, n: u64) {
         let before = self.auto.state().posts_since_armed;
-        self.propose(self.c.decision(n));
-        Rig::wait_until("auto mode to post the review", || {
-            self.auto.state().posts_since_armed == before + 1
-        })
-        .await;
+        let id = self.propose(self.c.decision(n));
+        let start = std::time::Instant::now();
+        while self.auto.state().posts_since_armed != before + 1 {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "auto mode did not post the review: {:#?}\n{:#?}\n{:#?}",
+                self.auto.state(),
+                self.engine.store().get(&id),
+                self.auto.log(None, 200),
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 
     fn audit_path(&self) -> PathBuf {

@@ -105,6 +105,16 @@ struct Record {
     configured_rules_version: Option<u32>,
 }
 
+impl Record {
+    fn is_ours(&self, grant_id: &str) -> bool {
+        match (&self.armed, &self.ended) {
+            (Some(a), _) => a.is_ours(grant_id),
+            (None, Some(e)) => e.grants.iter().any(|g| g == grant_id),
+            (None, None) => false,
+        }
+    }
+}
+
 /// Why a transition changed nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StoreError {
@@ -461,22 +471,17 @@ impl AutoStore {
     /// Is `grant_id` one of the latest arming's, the current one or an earlier
     /// one, whether or not that arming has ended?
     pub fn is_ours(&self, grant_id: &str) -> bool {
-        let inner = self.lock();
-        match (&inner.record.armed, &inner.record.ended) {
-            (Some(a), _) => a.is_ours(grant_id),
-            (None, Some(e)) => e.grants.iter().any(|g| g == grant_id),
-            (None, None) => false,
-        }
+        self.lock().record.is_ours(grant_id)
     }
 
     /// Count one auto outcome under `grant_id`. `true` when it was the
     /// [`MAX_FAILURES`]th failure in a row. An outcome of an earlier arming
     /// counts for nothing.
     pub fn count(&self, grant_id: &str, outcome: Outcome) -> bool {
-        if !self.is_ours(grant_id) {
+        let mut inner = self.lock();
+        if !inner.record.is_ours(grant_id) {
             return false;
         }
-        let mut inner = self.lock();
         let mut next = inner.record.clone();
         match outcome {
             Outcome::Posted => {

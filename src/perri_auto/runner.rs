@@ -24,6 +24,7 @@ use super::{
     Unavailable,
 };
 use crate::data::perri_decisions::post::PostEventTrigger;
+use crate::data::perri_decisions::store::TransitionError;
 use crate::data::perri_decisions::{
     review_digest, review_for, Answer, AutoAnswerResult, AutoGate, AutoSkip, DecisionState, Engine,
     PerriDecision, PostEvent, PrResult, Recommendation,
@@ -459,11 +460,12 @@ impl PerriAuto {
     }
 
     /// Say on the card and in the audit why `d` is left to a person. `false`,
-    /// and nothing audited, when the card could not take the reason: someone
-    /// answered it meanwhile, or it could not be saved.
+    /// and nothing audited, when someone answered it meanwhile. A reason the
+    /// card could not save is audited all the same.
     fn skip(&self, engine: &Engine, d: &PerriDecision, why: AutoSkip) -> bool {
-        if engine.store().set_auto_skip(&d.id, why).is_err() {
-            return false;
+        match engine.store().set_auto_skip(&d.id, why) {
+            Ok(()) | Err(TransitionError::SaveFailed) => {}
+            Err(_) => return false,
         }
         self.record_skipped(d, why);
         true
@@ -584,7 +586,8 @@ impl PerriAuto {
             return;
         }
         let grant = e.grant_id.clone().unwrap_or_default();
-        let rows = self.outcome_rows(engine, e);
+        // First, so nobody ever sees a counted post that is not on record.
+        self.record(&self.outcome_rows(engine, e));
         let mut trip = None;
         let mut failed = false;
         let mut identity_changed = false;
@@ -616,7 +619,6 @@ impl PerriAuto {
                 | PrResult::Unknown => failed = true,
             }
         }
-        self.record(&rows);
         // An outcome of an earlier arming says nothing about this one.
         if self.store.is_ours(&grant) {
             // A decision is one post, however many PRs its batch has.

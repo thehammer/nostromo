@@ -1108,7 +1108,7 @@ async fn a_stale_perri_auto_section_is_one_warning_without_its_values_and_turns_
     std::fs::create_dir_all(&config).unwrap();
     std::fs::write(
         config.join("config.toml"),
-        "[perri_auto]\nrepos = [\"value-marker/one\"]\nmax_posts_per_hour = 7431\n\
+        "[perri_auto]\nrepos = [\"value-marker/one\"]\nmax_posts_per_hour = 7431920586174\n\
          allow_on_work_egress = true\nenabled = true\n",
     )
     .unwrap();
@@ -1148,7 +1148,7 @@ async fn a_stale_perri_auto_section_is_one_warning_without_its_values_and_turns_
     for key in ["repos", "max_posts_per_hour", "allow_on_work_egress"] {
         assert!(about[0].contains(key), "{key} is named: {}", about[0]);
     }
-    for value in ["value-marker", "7431"] {
+    for value in ["value-marker", "7431920586174"] {
         assert!(!log.contains(value), "{value} was logged");
     }
 }
