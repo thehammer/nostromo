@@ -40,22 +40,23 @@ struct PerriView: View {
 
     var body: some View {
         let hosted = store.perriSections(primaryName: HostNames.primary)
+        let cardHosts = store.perriReviewCardHosts(primaryName: HostNames.primary)
         let showsPrimary = store.showsPrimary(primaryName: HostNames.primary)
         let primaryHasContent = showsPrimary
             && !(store.perriPrimaryRows.isEmpty && store.perriCurrentPr(for: Self.builtInTag) == nil)
         Group {
             if !store.connected && !store.hasLastKnownContent {
                 disconnectedView
-            } else if !primaryHasContent && hosted.isEmpty {
+            } else if !primaryHasContent && hosted.isEmpty && cardHosts.isEmpty {
                 emptyView
             } else {
-                contentList(hosted: hosted, showsPrimary: primaryHasContent)
+                contentList(hosted: hosted, cardHosts: cardHosts, showsPrimary: primaryHasContent)
             }
         }
         .animation(.easeInOut(duration: 0.25), value: store.connected)
         .animation(.easeInOut(duration: 0.25), value: store.perriQueue.count)
         .reportsScreen(VisibleScreen.perri(
-            satellites: Set(hosted.map(\.host.name)), primaryHasContent: primaryHasContent))
+            satellites: Set(hosted.map(\.host.name)).union(cardHosts), primaryHasContent: primaryHasContent))
         .toolbar { ToolbarItem(placement: .topBarLeading) { HostScopePicker() } }
         .safeAreaInset(edge: .top, spacing: 0) {
             MissedUpdatesBanner(topics: MissedUpdatesNotice.perriTopics)
@@ -161,7 +162,7 @@ struct PerriView: View {
         return out
     }
 
-    private func contentList(hosted: [PerriHostSection], showsPrimary: Bool) -> some View {
+    private func contentList(hosted: [PerriHostSection], cardHosts: [String], showsPrimary: Bool) -> some View {
         let now = Date()
         let zone = TimeZone.current
         let blocks = blocks(hosted: hosted, showsPrimary: showsPrimary)
@@ -177,8 +178,13 @@ struct PerriView: View {
                 }
             }
 
+            // A Mac's review card heads its block; a Mac with a card and no rows comes after the blocks.
             ForEach(blocks) { block in
+                if !block.isPrimary, cardHosts.contains(block.id) { cardSection(host: block.id) }
                 blockSections(block, now: now, zone: zone)
+            }
+            ForEach(cardHosts.filter { host in !blocks.contains { !$0.isPrimary && $0.id == host } }, id: \.self) {
+                cardSection(host: $0)
             }
 
             if showsPrimary, let pr = store.perriCurrentPr(for: Self.builtInTag) {
@@ -186,6 +192,12 @@ struct PerriView: View {
             }
         }
         .listStyle(.insetGrouped)
+    }
+
+    private func cardSection(host: String) -> some View {
+        Section {
+            PerriReviewCardView(host: host, starts: store.perriStartStore, act: store.deviceActStore)
+        }
     }
 
     // MARK: - One Mac's queue

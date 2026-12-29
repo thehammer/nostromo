@@ -158,6 +158,10 @@ public final class DaemonStore: ObservableObject {
     @Published public private(set) var hostedPerri: [String: HostedPerriState] = [:]
     @Published public private(set) var hostedDecisions: [String: [HostedDecision]] = [:]
 
+    /// Each personal satellite's `perri_device_state` (gate, run, decision cards) by host name, replaced by
+    /// each frame. In memory only: like a decision's prompt, Perri's reasoning is not written to disk.
+    @Published public private(set) var hostedPerriDevice: [String: PerriDeviceState] = [:]
+
     /// The satellites connected to the primary, from `Hosts`.
     @Published public private(set) var hostInfos: [HostInfoWire] = []
 
@@ -256,7 +260,7 @@ public final class DaemonStore: ObservableObject {
     /// satellite that is not connected (or any, while the phone's own link is down) is last-known.
     public func hostEntries(primaryName: String) -> [HostEntry] {
         let withContent = Set(hostedMotherJobs.keys).union(hostedSessions.keys).union(hostedFocuses.keys)
-            .union(hostedPerri.keys).union(hostedDecisions.keys)
+            .union(hostedPerri.keys).union(hostedPerriDevice.keys).union(hostedDecisions.keys)
             .union(shownApprovalCounts.keys.filter { !$0.isEmpty })
         return hostRoster.entries(primaryName: primaryName, hostsWithContent: withContent,
                                   linkLive: (connected || isReconnectingQuietly) && !isStale)
@@ -453,7 +457,8 @@ public final class DaemonStore: ObservableObject {
     public var hasLastKnownContent: Bool {
         !motherJobs.isEmpty || !sessions.isEmpty || !focuses.isEmpty || !perriPrimaryRows.isEmpty
             || !hostedMotherJobs.isEmpty || !hostedSessions.isEmpty || !hostedFocuses.isEmpty
-            || hostedPerri.values.contains { !$0.allRows.isEmpty } || !hostedDecisions.isEmpty
+            || hostedPerri.values.contains { !$0.allRows.isEmpty } || !hostedPerriDevice.isEmpty
+            || !hostedDecisions.isEmpty
             || approvalCounts.contains { !$0.key.isEmpty && $0.value.values.contains { $0 > 0 } }
             || cachedApprovalCounts.contains { $0.value.values.contains { $0 > 0 } }
     }
@@ -532,6 +537,9 @@ public final class DaemonStore: ObservableObject {
     public let decisionActions: DecisionActions
     /// Signs and sends a change to the primary's Perri queue (one Face ID per action).
     public let perriQueueActions: PerriQueueActions
+    /// Signs and sends Start review, and says where this phone's last tap on it stands per Mac. A view that
+    /// draws a review card observes it: the card reads it, and this store does not republish it.
+    public let perriStartStore: PerriStartStore
 
     /// The legacy TCP client, when that is the transport (Settings → Advanced → Local network).
     public var legacyClient: NetworkClient? { client as? NetworkClient }
@@ -615,6 +623,8 @@ public final class DaemonStore: ObservableObject {
                                                session: session, clock: clock)
         self.perriQueueActions = PerriQueueActions(transport: client, client: actClient, store: actStore,
                                                    session: session, clock: clock)
+        self.perriStartStore = PerriStartStore(transport: client, client: actClient, store: actStore,
+                                               session: session, clock: clock)
         self.scopeDefaults = scopeDefaults
         self.sessionActivity = SessionActivityTracker(store: SessionSeenStore(defaults: scopeDefaults))
         self.scopeSelection = HostScope(storageValue: scopeDefaults.string(forKey: Self.scopeDefaultsKey))
@@ -875,6 +885,7 @@ public final class DaemonStore: ObservableObject {
         hostedSessions = [:]
         hostedFocuses  = [:]
         hostedPerri    = [:]
+        hostedPerriDevice = [:]
         hostedDecisions = [:]
         resolvedHostedDecisions = []
         hostRoster     = HostRoster()
@@ -959,6 +970,7 @@ public final class DaemonStore: ObservableObject {
         // Nothing of Act survives a wipe: the key, the session, the unsent drafts, the answers to decisions.
         decisionActions.wipe()
         perriQueueActions.wipe()
+        perriStartStore.wipe()
         decisionEndings = [:]
         endedDecisionCards = [:]
         endedDecisionOrder = []
@@ -1042,6 +1054,9 @@ public final class DaemonStore: ObservableObject {
             state.curation = curation
             if let current { state.currents[tag] = current } else { state.currents.removeValue(forKey: tag) }
             hostedPerri[host] = state
+        case .perriDeviceState(let state):
+            hostedPerriDevice[host] = state
+            perriStartStore.noteProjection(host: host, state: state)
         case .decisionRequest(let tag, let requestId, let prompt, let detail, let choices, _,
                               let deadlineMs, let youMayAnswer, let staysOnHost):
             let key = "\(host)|\(requestId)"
@@ -1480,6 +1495,40 @@ public final class DaemonStore: ObservableObject {
                                                  deferredTo: deferredTo, until: until, flags: flags))
     }
 
+    // MARK: - Perri's review on a personal Mac
+
+    /// The Macs that have a review card under the current scope, in name order: a personal satellite that
+    /// sent its `perri_device_state`, and a work satellite whose queue is listed (its card only says that
+    /// details stay there).
+    public func perriReviewCardHosts(primaryName: String) -> [String] {
+        let scope = displayScope(primaryName: primaryName)
+        return HostScopeOptions.ordered(hostEntries(primaryName: primaryName)).filter { host in
+            guard !host.isPrimary, scope.matches(host: host.name, egress: host.egress) else { return false }
+            return host.egress == .personal ? hostedPerriDevice[host.name] != nil
+                                            : hostedPerri[host.name]?.allRows.isEmpty == false
+        }.map(\.name)
+    }
+
+    /// `host`'s review card as it reads now, or nil when it has none.
+    public func perriReviewCard(host: String, primaryName: String) -> PerriReviewCardModel? {
+        guard let entry = hostEntries(primaryName: primaryName).first(where: { $0.name == host && !$0.isPrimary })
+        else { return nil }
+        return PerriReviewCardModel(PerriReviewCardInput(
+            host: host, egress: entry.egress,
+            // Not `entry.connected`, which is also false while this phone's own link is down.
+            isAway: hostRoster.records[host]?.connected != true, lastSeen: entry.lastSeen,
+            isCurrent: (connected || isReconnectingQuietly) && !isStale,
+            projection: hostedPerriDevice[host], holdsAct: perriStartStore.holdsAct,
+            isAccepted: deviceActStore.hostsAccepted.contains(host), device: deviceActStore.deviceName,
+            attempt: perriStartStore.attempts[host], now: now()))
+    }
+
+    /// The operator tapped Start review on `host`'s card. Nothing happens unless that card offers it now.
+    public func startPerriReview(host: String, primaryName: String) {
+        guard perriReviewCard(host: host, primaryName: primaryName)?.control == .start(isEnabled: true) else { return }
+        perriStartStore.start(host: host)
+    }
+
     /// Load a specific PR into the Perri current-PR view.
     ///
     /// The daemon writes `current-pr.json` directly (via
@@ -1725,6 +1774,7 @@ extension DaemonStore {
         if phase == .active {
             hostedChat?.actions.didBecomeActive()
             for kept in retainedActions { kept.didBecomeActive() }
+            perriStartStore.didBecomeActive()
         }
         sceneActive = (phase == .active)
         updateSessionBackstop()
