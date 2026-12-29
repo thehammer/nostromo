@@ -1,0 +1,56 @@
+name: CI self-hosted pool watchdog
+
+# Rescues `CI` runs whose macOS jobs are queued on the self-hosted pool while the pool is off or dead.
+# Routing is decided once per run, so those jobs would wait up to 24 hours, and required checks with
+# them. The script in the step below cancels such a run after 20 minutes and requests "Re-run all jobs",
+# so `Detect changed paths` routes again, now hosted (docs/self-hosted-runners.md, section 8).
+#
+# It never changes the tier: `SELF_HOSTED_MACOS` is the operator's switch, and this token cannot write
+# variables. While the tier is on and the pool has slots it does nothing.
+#
+# The step's `env:` is printed in this public log, so every repository variable is visible there, as in
+# the log of `Detect changed paths`. Variables are never for sensitive values.
+#
+# Security: this workflow can write to Actions, so it runs only from `main`, on a timer or by hand, checks
+# out two files of `main` without persisting credentials, and runs nothing from a pull request. It must
+# never name the pool's runner label (the script reads it from trust.py): only ci.yml may, and nothing
+# here can run on the pool. tests/ci_policy/test_ci_pool_watchdog.py guards these properties.
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+# Write access to Actions to cancel and re-run runs; read access to contents for the checkout of main.
+permissions:
+  actions: write
+  contents: read
+
+# One at a time: two could cancel and re-run the same run.
+concurrency:
+  group: ci-pool-watchdog
+  cancel-in-progress: false
+
+jobs:
+  watchdog:
+    name: Rescue runs stranded on the pool
+    # Pinned, not ubuntu-latest: a moving image broke the PTY tests on 2026-11-16; bump on purpose, after the tests tolerate it.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: main
+          persist-credentials: false
+          sparse-checkout: |
+            scripts/ci_pool_watchdog.py
+            scripts/selfhosted/trust.py
+          sparse-checkout-cone-mode: false
+
+      - name: Cancel and re-run the runs the pool cannot take
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          TIER: ${{ vars.SELF_HOSTED_MACOS }}
+          VARS_JSON: ${{ toJSON(vars) }}
+        run: python3 -I scripts/ci_pool_watchdog.py --repo "$GITHUB_REPOSITORY"

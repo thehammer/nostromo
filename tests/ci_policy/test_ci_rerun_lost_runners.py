@@ -799,6 +799,44 @@ class SelfHostedPoolJobTests(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
+# A run cancelled by the workflow token, which is how scripts/ci_pool_watchdog.py cancels a stranded
+# run before it re-runs ALL of its jobs. This script must not get in the way with a second re-run.
+# ---------------------------------------------------------------------------
+
+BOT_CANCEL = "The run was canceled by @github-actions[bot]."
+
+
+class WatchdogCancelledRunTests(unittest.TestCase):
+    SHAPES = {
+        "a lost hosted macOS job": [J("Mac tests shard 1/3", "cancelled", MAC, [], [BOT_CANCEL])],
+        "a lost hosted macOS job with runner evidence too": [
+            J("Mac tests shard 1/3", "cancelled", MAC, [], [NOT_ACQUIRED, BOT_CANCEL])
+        ],
+        "a cancelled hosted job beside another lost shard": [
+            J("Mac tests shard 1/3", "cancelled", MAC, [], [BOT_CANCEL]),
+            lost_shard(3),
+        ],
+        "a pool job": [pool_shard(1, "cancelled", [], [BOT_CANCEL])],
+        "a pool job beside a lost hosted shard": [pool_shard(1, "cancelled", [], [BOT_CANCEL]), lost_shard(3)],
+    }
+
+    def test_a_run_cancelled_by_the_workflow_token_is_not_rerun(self):
+        for name, specs in self.SHAPES.items():
+            for over in ({}, {"event": "push", "head_branch": "main"}, FULL):
+                with self.subTest(name, event=over.get("event", "pull_request")):
+                    rerun, reasons = decide(run_dict(**dict(over, conclusion="cancelled")), specs)
+                    self.assertFalse(rerun, reasons)
+
+    def test_main_posts_nothing_for_such_a_run(self):
+        for name, specs in self.SHAPES.items():
+            with self.subTest(name):
+                api = FakeApi(run=run_dict(id=5, conclusion="cancelled"), specs=specs)
+                code, _, _ = run_main(["--repo", "o/r", "--run-id", "5"], api)
+                self.assertEqual(code, 0)
+                self.assertEqual(api.posts(), [])
+
+
+# ---------------------------------------------------------------------------
 # main() with a fake API
 # ---------------------------------------------------------------------------
 
