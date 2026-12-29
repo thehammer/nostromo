@@ -973,6 +973,24 @@ const DECIDE_FIXTURES: &[&str] = &[
     "server-device-act-result-decide.json",
 ];
 
+/// The Perri-from-devices fixtures `tests/act_perri_golden.rs` commits here
+/// (its `NAMES`).
+const PERRI_DEVICE_FIXTURES: &[&str] = &[
+    "perri-card-digest-single.json",
+    "perri-card-digest-batch-3.json",
+    "perri-card-digest-protected.json",
+    "perri-card-digest-non-ascii-title.json",
+    "perri-card-digest-redacted-reasoning.json",
+    "perri-start-signed-bytes.json",
+    "perri-decide-signed-bytes.json",
+    "client-device-act-perri-start.json",
+    "client-device-act-perri-decide.json",
+    "server-perri-device-state.json",
+    "server-perri-review-text.json",
+    "server-perri-review-text-withheld.json",
+    "server-device-act-result-perri.json",
+];
+
 #[tokio::test]
 async fn the_fixture_directory_holds_exactly_the_files_built_here() {
     let f = fixtures().await;
@@ -991,6 +1009,8 @@ async fn the_fixture_directory_holds_exactly_the_files_built_here() {
         .chain(APPROVAL_FIXTURES.iter().map(|s| s.to_string()))
         // Built by `tests/act_decide_golden.rs`.
         .chain(DECIDE_FIXTURES.iter().map(|s| s.to_string()))
+        // Built by `tests/act_perri_golden.rs`.
+        .chain(PERRI_DEVICE_FIXTURES.iter().map(|s| s.to_string()))
         // Built by `images_golden`.
         .chain(images_golden::NAMES.iter().map(|s| s.to_string()))
         // Built by `perri_queue_golden`.
@@ -1530,6 +1550,7 @@ mod slice2 {
                 by,
                 choice,
                 revision: None,
+                run_id: None,
             } => {
                 assert!(at_ms > 1_700_000_000_000 && server_time_ms > 1_700_000_000_000);
                 ServerMsg::DeviceActResult {
@@ -1542,6 +1563,7 @@ mod slice2 {
                     by,
                     choice,
                     revision: None,
+                    run_id: None,
                 }
             }
             other => panic!("not a result: {other:?}"),
@@ -2492,6 +2514,8 @@ fn the_device_activity_vocabulary_matches_the_committed_file() {
             ActState::Answered => "answered",
             ActState::AnsweredElsewhere => "answered_elsewhere",
             ActState::Lost => "lost",
+            ActState::RunStarted => "run_started",
+            ActState::RunInProgress => "run_in_progress",
             ActState::Unknown => "unknown",
         }
     }
@@ -2506,6 +2530,8 @@ fn the_device_activity_vocabulary_matches_the_committed_file() {
         ActState::Answered,
         ActState::AnsweredElsewhere,
         ActState::Lost,
+        ActState::RunStarted,
+        ActState::RunInProgress,
         ActState::Unknown,
     ];
     let refusals = [
@@ -2539,6 +2565,10 @@ fn the_device_activity_vocabulary_matches_the_committed_file() {
         ActRefusal::PerriOff,
         ActRefusal::NotFound,
         ActRefusal::NoEffectOnChecks,
+        ActRefusal::PerriUnavailable,
+        ActRefusal::DecisionChanged,
+        ActRefusal::DecisionStale,
+        ActRefusal::NotOpen,
         ActRefusal::Unknown,
     ];
     // The names the daemon writes are serde's, not the ones above: check they agree.
@@ -2559,6 +2589,10 @@ fn the_device_activity_vocabulary_matches_the_committed_file() {
         nostromo::ipc::act::ActivityKind::Status,
         nostromo::ipc::act::ActivityKind::AddedWatch,
         nostromo::ipc::act::ActivityKind::ChangedReviewQueue,
+        nostromo::ipc::act::ActivityKind::StartedReview,
+        nostromo::ipc::act::ActivityKind::ApprovedPr,
+        nostromo::ipc::act::ActivityKind::RequestedChanges,
+        nostromo::ipc::act::ActivityKind::LeftReview,
     ]
     .iter()
     .map(|k| serde_json::to_value(k).unwrap())
@@ -2825,6 +2859,7 @@ mod images_golden {
             by: None,
             choice: None,
             revision: None,
+            run_id: None,
         };
         json!({
             "too_many_images": result(ActRefusal::TooManyImages),
@@ -3116,6 +3151,7 @@ mod perri_queue_golden {
                 by: None,
                 choice: None,
                 revision,
+                run_id: None,
             }
         };
         let refused = |r| result(ActState::Refused, Some(r), None);

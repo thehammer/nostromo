@@ -187,6 +187,7 @@ fn the_pair_watch_verb_the_code_and_a_refusal_are_committed_and_decode() {
         by: None,
         choice: None,
         revision: None,
+        run_id: None,
     };
     check(
         watch_dir(),
@@ -440,6 +441,7 @@ fn the_act_answer_is_committed_with_the_result_the_watch_waits_for_and_pending_f
         by: Some("Apple Watch".into()),
         choice: Some("allow_once".into()),
         revision: None,
+        run_id: None,
     };
     let answer = json!({
         "v": 1,

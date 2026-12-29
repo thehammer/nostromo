@@ -3,8 +3,9 @@
 Perri reviews a PR in her queue, drafts the review and **proposes a decision**; the decision waits on this Mac
 until someone answers it; the daemon then posts exactly the review that answer implies, once. This is the daemon
 half (job 1 of the Perri-from-devices plan; PRD `docs/prds/device-chat-and-perri-review.md`, Feature B).
-Decisions are proposed by the headless run (`perri-run`, see "Runs" below). No device can see or answer a
-decision yet (job 4). The Mac shows them from job 3.
+Decisions are proposed by the headless run (`perri-run`, see "Runs" below). An accepted Act phone can see and
+answer them through [perri-from-devices.md](perri-from-devices.md) (job 4, off by default). The Mac shows them from
+job 3.
 
 Code: `src/data/perri_decisions/` (record, mapping, store, engine, digest), `src/mcp/tools/perri_decisions.rs`
 (the two MCP tools), `src/ipc/server.rs` (`perri_decisions_reply`, the operator-app verbs).
@@ -156,7 +157,8 @@ title, author, reasoning, draft text, path or anything GitHub said. One line per
 trigger was auto), one per refusal.
 
 None of it leaves this Mac: the frames are `LocalOnly`, `redact_for_uplink_metadata` drops them, no network peer may
-send the verbs, and the push engine maps none of them. Job 4 adds a separate, capped device projection.
+send the verbs, and the push engine maps none of them. A device sees only the separate, capped projection
+(`perri_device_state`) and, on request, one draft's text: [perri-from-devices.md](perri-from-devices.md).
 
 ## Runs
 

@@ -1,0 +1,47 @@
+{
+  "bytes_b64": "bm9zdHJvbW8tcGVycmktZGVjaXNpb24vMQpBYkNkRWZHaElqS2xNbk9wUXJTdFV2Cm4wTmMzLW4wTmMzX24wTmMzLW4wTmMKMTc5NDk5OTk5MDAwMApzaW5nbGUKY29tbWVudAoxCjE2OmNhcmVmZWVkL3dlYi1hcHAJNQlhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhCTI3OlJlYWQgdGhlIHRva2VuIGZyb20gdGhlIGVudgk2OmRhbmEtawk0MTgJc3VjY2VzcwkwCjIJMQkwCjY1OlRoZSBvbGQgdG9rZW4gW3JlZGFjdGVkOiBhcGktdG9rZW5dIGlzIHN0aWxsIGluIHRoZSB0ZXN0IGZpeHR1cmUuCmFwcHJvdmUJMQkwCS0KLQo",
+  "card": {
+    "answered": null,
+    "answers": [
+      "approve",
+      "leave"
+    ],
+    "auto_skip": null,
+    "batch_label": null,
+    "card_digest": "u0gyYWONZQLPv9J_3RSdnM0XYZRMbLU9NM0rDFGLYWI",
+    "counts": {
+      "blocking": 2,
+      "minor": 1,
+      "nit": 0
+    },
+    "id": "AbCdEfGhIjKlMnOpQrStUv",
+    "kind": "single",
+    "nonce": "n0Nc3-n0Nc3_n0Nc3-n0Nc",
+    "not_posted": null,
+    "offered_at_ms": 1794999990000,
+    "prs": [
+      {
+        "author": "dana-k",
+        "changed_lines": 418,
+        "ci": "success",
+        "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "number": 5,
+        "protected": false,
+        "repo": "carefeed/web-app",
+        "title": "Read the token from the env"
+      }
+    ],
+    "reasoning": "The old token [redacted: api-token] is still in the test fixture.",
+    "reasoning_withheld": false,
+    "recommendation": "comment",
+    "review": {
+      "comment_count": 0,
+      "event": "approve",
+      "has_text": true,
+      "text_withheld": null
+    },
+    "stale_reason": null,
+    "state": "open"
+  },
+  "digest": "u0gyYWONZQLPv9J_3RSdnM0XYZRMbLU9NM0rDFGLYWI"
+}

@@ -528,6 +528,15 @@ impl ActRouter {
         msg: &ClientMsg,
     ) -> Result<(), ActRefusal> {
         let key = hub.act_key(device_id).ok_or(ActRefusal::NotAct)?;
+        // Perri's verbs come from an iPhone or iPad over the paired socket: a
+        // watch (or any kind with wrist limits) is refused, closed.
+        if matches!(action.kind, ActKind::PerriStart | ActKind::PerriDecide)
+            && hub
+                .device_kind(device_id)
+                .is_none_or(|k| k.rules().wrist_limits || k.rules().read_only)
+        {
+            return Err(ActRefusal::NotAct);
+        }
         match hub.router().host_egress(action.host) {
             None => return Err(ActRefusal::HostUnreachable),
             // A work host takes a decision's answer and nothing else.
@@ -630,6 +639,7 @@ impl ActRouter {
                             by: None,
                             choice: None,
                             revision: None,
+                            run_id: None,
                         },
                     );
                     return Ok(());
@@ -709,6 +719,7 @@ impl ActRouter {
                 by: None,
                 choice: None,
                 revision: None,
+                run_id: None,
             },
         );
         // Every refusal is counted in the log, and a flood (a copied token
@@ -889,6 +900,7 @@ impl ActRouter {
             at_ms,
             by,
             choice,
+            run_id,
             ..
         } = msg
         else {
@@ -948,6 +960,11 @@ impl ActRouter {
                     .filter(|_| is_answer_state(state))
                     .map(|c| chat_safe::redacted_name(c, QUESTION_TEXT_CAP, &record.name)),
                 revision: None,
+                // A run's id only with a start's states, and only in its own form.
+                run_id: run_id.filter(|id| {
+                    matches!(state, ActState::RunStarted | ActState::RunInProgress)
+                        && crate::data::perri_decisions::valid_id(id)
+                }),
             },
         ))
     }
@@ -967,7 +984,11 @@ fn bounded(s: &str) -> String {
 fn is_final_on_refusal(kind: ActKind) -> bool {
     matches!(
         kind,
-        ActKind::Approve | ActKind::Decide | ActKind::PerriQueue
+        ActKind::Approve
+            | ActKind::Decide
+            | ActKind::PerriQueue
+            | ActKind::PerriStart
+            | ActKind::PerriDecide
     )
 }
 
@@ -1008,6 +1029,7 @@ mod refused_cap_tests {
             }),
             decide: None,
             perri_queue: None,
+            perri_decide: None,
             images: &[],
             checked: None,
             proof,
@@ -1111,6 +1133,7 @@ mod refused_cap_tests {
             by: None,
             choice: None,
             revision: None,
+            run_id: None,
         };
         let work = SatelliteRecord {
             name: "w".into(),
@@ -1152,6 +1175,7 @@ mod refused_cap_tests {
             approve: None,
             decide: None,
             perri_queue: None,
+            perri_decide: None,
             images: &images,
             checked: None,
             proof: &p,

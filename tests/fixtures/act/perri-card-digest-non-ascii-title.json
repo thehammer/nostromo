@@ -1,0 +1,47 @@
+{
+  "bytes_b64": "bm9zdHJvbW8tcGVycmktZGVjaXNpb24vMQpBYkNkRWZHaElqS2xNbk9wUXJTdFV2Cm4wTmMzLW4wTmMzX24wTmMzLW4wTmMKMTc5NDk5OTk5MDAwMApzaW5nbGUKYXBwcm92ZQoxCjE2OmNhcmVmZWVkL3dlYi1hcHAJODgJZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZgk0OTpDYWbDqSBtZW51OiDCq25hw692ZcK7IHLDqXN1bcOpIOKAlCDml6XmnKzoqp4g4pyTCTY6ZGFuYS1rCTQxOAlzdWNjZXNzCTAKMgkxCTAKMjM6Q29weSBvbmx5OyBsb29rcyByaWdodC4KYXBwcm92ZQkwCTAJLQotCg",
+  "card": {
+    "answered": null,
+    "answers": [
+      "approve",
+      "leave"
+    ],
+    "auto_skip": null,
+    "batch_label": null,
+    "card_digest": "38s5dtfXTW3AWzveVs8f44-JgLvoqGNjD6AKJfxjaA0",
+    "counts": {
+      "blocking": 2,
+      "minor": 1,
+      "nit": 0
+    },
+    "id": "AbCdEfGhIjKlMnOpQrStUv",
+    "kind": "single",
+    "nonce": "n0Nc3-n0Nc3_n0Nc3-n0Nc",
+    "not_posted": null,
+    "offered_at_ms": 1794999990000,
+    "prs": [
+      {
+        "author": "dana-k",
+        "changed_lines": 418,
+        "ci": "success",
+        "head_sha": "ffffffffffffffffffffffffffffffffffffffff",
+        "number": 88,
+        "protected": false,
+        "repo": "carefeed/web-app",
+        "title": "Café menu: «naïve» résumé — 日本語 ✓"
+      }
+    ],
+    "reasoning": "Copy only; looks right.",
+    "reasoning_withheld": false,
+    "recommendation": "approve",
+    "review": {
+      "comment_count": 0,
+      "event": "approve",
+      "has_text": false,
+      "text_withheld": null
+    },
+    "stale_reason": null,
+    "state": "open"
+  },
+  "digest": "38s5dtfXTW3AWzveVs8f44-JgLvoqGNjD6AKJfxjaA0"
+}

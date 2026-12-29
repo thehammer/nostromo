@@ -173,6 +173,7 @@ def paired_device_violations(rust_source, swift_source):
 # Act tier slice 4: the five signed Act verbs the phone may send, and nothing around them.
 RUST_ACT_RE = re.compile(r"const ACT_DEVICE_VERBS: &\[&str\] = &\[(.*?)\];", re.S)
 RUST_ACT_AHEAD_RE = re.compile(r"const ACT_DEVICE_VERBS_AHEAD_OF_THE_PHONE: &\[&str\] = &\[(.*?)\];", re.S)
+RUST_ACT_UNSENT_RE = re.compile(r"const ACT_DEVICE_VERBS_NO_PHONE_SENDS_YET: &\[&str\] = &\[(.*?)\];", re.S)
 SWIFT_ACT_RE = re.compile(r"static let actDeviceTypes: Set<String> = \[(.*?)\]", re.S)
 SWIFT_ALLOWS_RE = re.compile(r"static func allows\(type: String\) -> Bool \{(.*?)\}", re.S)
 ALLOWS_SETS = {"allowedTypes", "pairedDeviceTypes", "actDeviceTypes"}
@@ -202,6 +203,15 @@ def rust_act_ahead_verbs(source):
     """The wire `type` values of `ACT_DEVICE_VERBS_AHEAD_OF_THE_PHONE`: verbs the daemon takes that the
     phone may already send (or is about to). Empty when the list is absent."""
     m = RUST_ACT_AHEAD_RE.search(source)
+    if not m:
+        return set()
+    return {_camel_to_snake(n) for n in re.findall(r'"([A-Za-z0-9]+)"', m.group(1))}
+
+
+def rust_act_unsent_verbs(source):
+    """The wire `type` values of `ACT_DEVICE_VERBS_NO_PHONE_SENDS_YET`: verbs the daemon takes that the
+    phone must not list until its own job adds them. Empty when the list is absent."""
+    m = RUST_ACT_UNSENT_RE.search(source)
     if not m:
         return set()
     return {_camel_to_snake(n) for n in re.findall(r'"([A-Za-z0-9]+)"', m.group(1))}
@@ -466,6 +476,21 @@ class ActDeviceVerbPolicyTests(unittest.TestCase):
         self.assertEqual(rust_act_ahead_verbs(self.RUST + self.AHEAD), {"device_act_pair_watch"})
         self.assertEqual(rust_act_device_verbs(self.RUST + self.AHEAD), rust_act_device_verbs(self.RUST))
         self.assertEqual(rust_act_ahead_verbs(self.RUST), set())
+
+    def test_the_verbs_no_phone_sends_yet_are_exactly_perris_three_and_the_phone_lists_none(self):
+        unsent = rust_act_unsent_verbs(_read(PEER_RS))
+        self.assertEqual(unsent, {"device_act_perri_decide", "device_act_perri_start", "perri_review_read"})
+        phone = swift_act_device_types(_read(WS_CLIENT))
+        self.assertTrue(phone, "the phone's act set must have been found")
+        self.assertEqual(unsent & phone, set(),
+                         "the phone sends it now: move it to ACT_DEVICE_VERBS in src/ipc/peer.rs")
+
+    def test_a_phone_verb_the_daemon_says_no_phone_sends_yet_is_still_a_violation(self):
+        rust = self.RUST + '\nconst ACT_DEVICE_VERBS_NO_PHONE_SENDS_YET: &[&str] = &["DeviceActPerriStart"];'
+        self.assertEqual(rust_act_unsent_verbs(rust), {"device_act_perri_start"})
+        self.assertEqual(act_list_violations(rust, self.swift()), [])
+        swift = self.swift(act=self.FIVE + ', "device_act_perri_start"')
+        self.assertEqual(len(act_list_violations(rust, swift)), 1)
 
     def test_act_list_bites_when_either_list_is_missing(self):
         self.assertTrue(act_list_violations("", self.swift()))
