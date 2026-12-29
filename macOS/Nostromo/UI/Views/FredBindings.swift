@@ -16,8 +16,6 @@ enum FredBindings {
             needsYou: store.fredNeedsYou, sources: store.fredSources, slackState: store.slackState,
             archiveCapability: store.fredArchiveCapability, archivePrompt: store.fredArchivePrompt,
             archiveRows: store.fredArchiveRows),
-            // The app's one archive store, so every window sees the same archived mail. AppKit calls this on main.
-            archive: MainActor.assumeIsolated { store.fredArchive },
             detail: detailActions(store),
             slack: slackActions(store),
             // The existing manual-refresh frame with `fred: true`: the daemon wakes
@@ -31,6 +29,8 @@ enum FredBindings {
             onOpened: {
                 store.client.send(.refresh(source: nil, fred: true, fredSource: .calendar, fredReason: .opened))
             },
+            // The app's one archive store, so every window sees the same archived mail. AppKit calls this on main.
+            archive: MainActor.assumeIsolated { store.fredArchive },
             archiveConsent: FredArchiveConsentActions(grant: { store.requestFredArchiveConsent() },
                                                       turnOff: { store.turnOffFredArchive() }))
         // `@Published` publishes before the property changes, so combine the
