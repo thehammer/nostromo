@@ -92,6 +92,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
 use jonesy_core::{Observed, ObserverId};
+
+use crate::data::authored_prs::auto_tell::{JobPhase, Outcome};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, watch};
 
@@ -99,7 +101,7 @@ use self::batch::HoldReason;
 use self::detect::JobEvent;
 use self::limits::{DayCount, DAY_MS};
 use self::pr_claims::{PrClaim, PrNoticeFacts, PrTold};
-use self::state::{Effect, LaneEffect, State};
+use self::state::{Effect, LaneEffect, State, UnwantedReady};
 use self::store::Store;
 use super::audit::{MotherAudit, MotherAuditEvent};
 use super::origin::NotifyLevel;
@@ -263,6 +265,11 @@ pub trait SessionPort: Send + Sync {
     /// Whether `tag` has a session that can take a message now. A session
     /// that started while a delivery was failing is found out by this.
     fn is_live(&self, _tag: &str) -> bool {
+        false
+    }
+    /// Whether the message handed over under `key` still waits in `tag`'s
+    /// queue, unwritten.
+    fn is_queued(&self, _tag: &str, _key: &str) -> bool {
         false
     }
     /// Take back a queued, unwritten notice for `tag`.
@@ -449,7 +456,8 @@ impl NoticeEngine {
         self.changes.subscribe()
     }
 
-    fn now(&self) -> i64 {
+    /// The time on the engine's clock (milliseconds since the epoch).
+    pub(crate) fn now(&self) -> i64 {
         self.clock.now_ms()
     }
 
@@ -626,6 +634,71 @@ impl NoticeEngine {
         routed
     }
 
+    /// `job_id`'s PR is ready to merge, for `reason`: told like
+    /// [`pr_attention`](Self::pr_attention), as `state="pr_ready"`.
+    pub fn pr_ready(&self, job_id: &str, reason: &str) -> bool {
+        let now = self.now();
+        let mut st = self.lock();
+        let (routed, effects) = st.pr_ready(job_id, reason, now);
+        self.finish(st, effects);
+        routed
+    }
+
+    /// `tag` owns the PR `repo#number` at `url`, which it opened itself, and it
+    /// is ready to merge, for `reason`: an `update` of its PR notice.
+    pub fn pr_ready_notice(
+        &self,
+        tag: &str,
+        repo: &str,
+        number: u64,
+        url: &str,
+        reason: &str,
+    ) -> bool {
+        let now = self.now();
+        let mut st = self.lock();
+        let routed = st.pr_ready_notice(tag, repo, number, url, reason, now);
+        self.finish(st, Vec::new());
+        routed
+    }
+
+    /// What became of the ready notice handed over at `since_ms` for `job_id`.
+    pub fn job_ready_outcome(&self, job_id: &str, since_ms: i64) -> Outcome {
+        self.lock().ready_outcome(Some(job_id), "", 0, since_ms)
+    }
+
+    /// [`job_ready_outcome`](Self::job_ready_outcome), for a PR its focus
+    /// opened itself.
+    pub fn pr_ready_outcome(&self, repo: &str, number: u64, since_ms: i64) -> Outcome {
+        self.lock().ready_outcome(None, repo, number, since_ms)
+    }
+
+    /// Only a read sent after this says whether the PR is ready: see
+    /// `Teller::ready_read_after_ms`.
+    pub fn ready_read_after_ms(&self, job_id: Option<&str>, repo: &str, number: u64) -> i64 {
+        self.lock().ready_read_after_ms(job_id, repo, number)
+    }
+
+    /// A read sent at `read_ms` still shows the PR ready: what waits about it
+    /// is good until that read is too old.
+    pub fn confirm_ready(&self, job_id: Option<&str>, repo: &str, number: u64, read_ms: i64) {
+        self.lock().confirm_ready(job_id, repo, number, read_ms);
+    }
+
+    /// The PR is not ready any more: a ready notice about it that waits is
+    /// taken back. `false` when it was told already.
+    pub fn retract_ready(&self, job_id: Option<&str>, repo: &str, number: u64) -> bool {
+        let now = self.now();
+        let mut st = self.lock();
+        let (untold, effects) = st.retract_ready(job_id, repo, number, now);
+        self.finish(st, effects);
+        untold
+    }
+
+    /// Where the job is, for a ready notice to wait on.
+    pub fn job_phase(&self, job_id: &str) -> JobPhase {
+        self.lock().job_phase(job_id)
+    }
+
     /// `tag` owns the PR `repo#number` at `url`, which it opened itself (no
     /// Mother job is involved), and the PR needs attention, for `reason`: one
     /// clean line composed from structured facts. The focus is told in a
@@ -651,8 +724,8 @@ impl NoticeEngine {
     ) -> bool {
         let now = self.now();
         let mut st = self.lock();
-        let routed = st.pr_notice(tag, repo, number, url, reason, facts, now);
-        self.finish(st, Vec::new());
+        let (routed, effects) = st.pr_notice(tag, repo, number, url, reason, facts, now);
+        self.finish(st, effects);
         routed
     }
 
@@ -749,7 +822,8 @@ impl NoticeEngine {
     /// `job_id` was just stamped (or first evaluated) as queued by `tag`. When
     /// `tag` is in a notice turn, the job is notice-born (loop guard).
     pub fn note_job_origin(&self, _job_id: &str, tag: &str) {
-        self.lock().note_job_origin(tag, None);
+        let now = self.now();
+        self.lock().note_job_origin(tag, now);
     }
 
     /// Look at the timers: windows that closed, cap holds whose hour rolled,
@@ -758,8 +832,32 @@ impl NoticeEngine {
         let now = self.now();
         let mut st = self.lock();
         let (effects, shown) = st.tick(now);
+        let unwanted = st.unwanted_ready();
         self.finish(st, effects);
         self.show(shown);
+        self.take_back_queued(unwanted);
+    }
+
+    /// Take back the ready notices taken for written whose message the session
+    /// still has in its queue (it writes nothing while a sign-in is pending).
+    /// Only the session knows, and its lock comes before the engine's.
+    fn take_back_queued(&self, unwanted: Vec<UnwantedReady>) {
+        let Some(port) = self.port().filter(|_| !unwanted.is_empty()) else {
+            return;
+        };
+        for ready in unwanted {
+            let key = if ready.lane == pr_notice::PR_LANE {
+                pr_notice_key(&ready.tag, ready.gen)
+            } else {
+                notice_key(&ready.tag, ready.gen)
+            };
+            if port.is_queued(&ready.tag, &key) {
+                let now = self.now();
+                let mut st = self.lock();
+                let effects = st.take_back_unwritten(&ready.subject, now);
+                self.finish(st, effects);
+            }
+        }
     }
 
     /// Apply the app's `MotherNoticeSettingsSet`.
@@ -926,6 +1024,11 @@ impl NoticeEngine {
                         st.delivered(&tag, &lane, gen, None, now);
                         let effects = st.drop_undrawable(&tag, &lane, now);
                         self.finish(st, effects);
+                        continue;
+                    }
+                    // The lock was released since this was decided.
+                    let now = self.now();
+                    if !self.lock().begin_delivery(&tag, &lane, gen, now) {
                         continue;
                     }
                     let result = match self.port() {

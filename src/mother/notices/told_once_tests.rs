@@ -154,3 +154,39 @@ fn a_pr_notice_the_session_already_wrote_is_never_written_again_while_its_echo_i
     assert_eq!(r.deliveries_to(F).len(), 3, "nothing is sent again");
     assert_eq!(first.key, pr_notice_key(F, 1));
 }
+
+#[test]
+fn a_ready_notice_the_session_already_wrote_is_never_written_again_while_its_echo_is_pending() {
+    let ready = |r: &Rig, number: u64| {
+        assert!(r.engine.pr_ready_notice(
+            F,
+            "acme/app",
+            number,
+            &format!("https://github.com/acme/app/pull/{number}"),
+            "required checks passed (head 1a2b3c4d)"
+        ));
+    };
+    let r = Rig::new();
+    r.user_turn_starts(F);
+    r.reply(F, Reply::Queued);
+    ready(&r, 7);
+    r.after(30 * SEC);
+    // The user turn ends; the session writes notice 1. No echo yet.
+    r.turn_ends(F);
+    r.advance(10 * SEC);
+    ready(&r, 8);
+    r.after(30 * SEC);
+
+    // As for the attention notice above: the replacement of notice 2 must not
+    // carry #7 again.
+    r.reply(F, Reply::Replaced);
+    r.advance(10 * SEC);
+    ready(&r, 9);
+    r.after(30 * SEC);
+
+    let third = r.last_delivery(F);
+    assert_eq!(r.deliveries_to(F).len(), 3);
+    assert!(third.merged.contains("number=\"8\""), "{}", third.merged);
+    assert!(third.merged.contains("number=\"9\""), "{}", third.merged);
+    assert!(!third.merged.contains("number=\"7\""), "{}", third.merged);
+}

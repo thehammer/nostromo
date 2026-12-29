@@ -136,7 +136,7 @@ public enum WakeMarkerText {
     /// The style of a job in `state`.
     public static func style(forState state: String) -> MotherNoticeStyle {
         switch state {
-        case "succeeded", "pr_merged": return .succeeded
+        case "succeeded", "pr_merged", "pr_ready": return .succeeded
         case "failed": return .failed
         case "awaiting": return .attention
         case "running", "queued", "pr_opened": return .running
@@ -317,6 +317,7 @@ public enum WakeMarkerText {
         case "awaiting": return "needs you"
         case "pr_merged": return "PR merged"
         case "pr_opened": return "PR opened"
+        case "pr_ready": return "PR ready to merge"
         case "running": return "running"
         case "queued": return "queued"
         default:

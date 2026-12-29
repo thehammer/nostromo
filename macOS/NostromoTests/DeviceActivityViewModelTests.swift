@@ -231,6 +231,63 @@ final class DeviceActivityDaemonEnumTests: XCTestCase {
                        "Refused: Decisions from devices are turned off on this Mac")
     }
 
+    func testThePerriFromDevicesWordsReadInWordsAndItsOffIsTheSwitchNotTheQueue() throws {
+        func line(kind: String, result: String?, reason: String?) -> String {
+            DeviceAdminCopy.activityResult(DeviceActivityEntryWire(
+                ts: Date(timeIntervalSince1970: 1_800_000_000), deviceId: "d1", deviceName: "Ada's iPhone",
+                kind: kind, actionId: "a1", result: result, reason: reason))
+        }
+        let url = repoRoot().appendingPathComponent("tests/fixtures/act/activity-vocabulary.json")
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: [String]])
+        let daemonKinds = try XCTUnwrap(json["kinds"])
+
+        let kinds: [(kind: String, words: String)] = [
+            ("started_review", "Started Perri's review"),
+            ("approved_pr", "Approved a PR"),
+            ("requested_changes", "Requested changes on a PR"),
+            ("left_review", "Left a review for this Mac"),
+        ]
+        for (kind, words) in kinds {
+            XCTAssertTrue(daemonKinds.contains(kind), "the daemon writes `\(kind)`")
+            XCTAssertEqual(DeviceAdminCopy.activityKind(kind), words, kind)
+        }
+
+        let results: [(result: String, words: String)] = [
+            ("run_started", "Review started"),
+            ("run_in_progress", "A review was already running"),
+        ]
+        for (result, words) in results {
+            XCTAssertTrue(try daemonStates().contains(result), "the daemon writes `\(result)`")
+            XCTAssertEqual(line(kind: "started_review", result: result, reason: nil), words, result)
+        }
+
+        let reasons: [(reason: String, words: String)] = [
+            ("perri_unavailable", "Perri is not set up here"),
+            ("decision_changed", "The decision changed"),
+            ("decision_stale", "The PR changed since Perri read it"),
+            ("not_open", "The decision is no longer open"),
+        ]
+        for (reason, words) in reasons {
+            XCTAssertTrue(try daemonRefusals().contains(reason), "the daemon writes `\(reason)`")
+            for result in [nil, "refused"] {
+                XCTAssertEqual(line(kind: "approved_pr", result: result, reason: reason), "Refused: " + words,
+                               "\(reason) (result \(result ?? "none"))")
+            }
+        }
+
+        // `perri_off` names the switch on a Perri-from-devices entry, and keeps the queue's word on the queue's.
+        for (kind, _) in kinds {
+            for result in [nil, "refused"] {
+                XCTAssertEqual(line(kind: kind, result: result, reason: "perri_off"),
+                               "Refused: Perri from devices is off", "\(kind) (result \(result ?? "none"))")
+            }
+        }
+        XCTAssertEqual(line(kind: "changed_review_queue", result: "refused", reason: "perri_off"),
+                       "Refused: The review queue is not running on this Mac")
+        XCTAssertEqual(line(kind: "changed_review_queue", result: nil, reason: "perri_off"),
+                       "Refused: " + (DeviceAdminCopy.reasonWords["perri_off"] ?? "nil"))
+    }
+
     func testEveryReasonTheDaemonCanWriteHasWordsHere() throws {
         for reason in try daemonRefusals() {
             XCTAssertNotNil(DeviceAdminCopy.reasonWords[reason], "no words for the daemon's reason `\(reason)`")

@@ -664,6 +664,11 @@ async fn an_allow_for_a_deny_only_card_is_refused_and_a_deny_of_it_succeeds() {
         ("chars", long_chars, DenyOnly::TooLong),
         ("lines", long_lines, DenyOnly::TooLong),
         ("secret", secret.into(), DenyOnly::Secret),
+        (
+            "protected",
+            "git check-ignore -v .claude/plans/x.md".into(),
+            DenyOnly::ProtectedTarget,
+        ),
     ];
     for (name, command, why) in rows {
         let wire = w.hold_bash(&format!("deny_only_{name}"), &command).await;

@@ -1114,7 +1114,8 @@ What it does NOT catch on a pull request: (a) a change to an unlisted file that 
 function that `#[cfg(target_os = "macos")]` code calls); the scheduled full run on `main`, where `rsmac` is always
 `true`, is the net for that; (b) behavioural differences in code without a platform cfg (POSIX `libc` code that behaves differently
 on macOS), beyond `tests/run_orphan_sweep.rs`. Compile-only on macOS: `src/terminal/session.rs` (no tests),
-`tests/ws_heartbeat.rs` (timing test of Linux ACK behaviour) and `tests/linux_startup.rs` (Linux-only).
+`tests/ws_heartbeat.rs` (timing test of Linux ACK behaviour), `tests/act_perri.rs` (its silent-uplink test uses the
+same ACK trick) and `tests/linux_startup.rs` (Linux-only).
 
 **The `bundle` and `archive` gates.** `Distributed app bundle` (52.6 minutes: a 34-minute link-time-optimised Rust
 release build of five binaries and a 10-minute Release app build) and the TestFlight archive step (6.2 of the iOS

@@ -34,6 +34,7 @@ const FILES: &[&str] = &[
     "approval-card-digest-rlo.json",
     "approval-card-digest-non-ascii.json",
     "approval-card-digest-text-omitted.json",
+    "approval-card-digest-protected-target.json",
     "client-device-act-approve.json",
     "approve-signed-bytes.json",
     "server-session-approval-card.json",
@@ -193,6 +194,14 @@ fn the_card_digest_vectors_match_the_contract() {
             "req-golden-omitted",
             "Bash",
             json!({ "command": format!("echo {}", "a".repeat(5_000)) }),
+        ),
+    );
+    vector(
+        "approval-card-digest-protected-target.json",
+        &wire(
+            "req-golden-protected",
+            "Bash",
+            json!({ "command": "git check-ignore -v .claude/plans/x.md" }),
         ),
     );
 }
@@ -397,6 +406,7 @@ fn the_card_the_gate_the_switch_and_the_results_are_committed() {
                 by: by.map(str::to_owned),
                 choice: choice.map(str::to_owned),
                 revision: None,
+                run_id: None,
             }
         };
     let refused = |r| result(ActState::Refused, Some(r), None, None);

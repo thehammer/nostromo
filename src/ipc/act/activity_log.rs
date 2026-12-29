@@ -3,7 +3,9 @@
 //! `NOSTROMO_DEVICE_ACTIVITY_PATH` overrides it).
 //!
 //! Never message text: who (device id and name), where (host, tag, the
-//! focus's redacted label), what (kind, action id) and how it ended (state,
+//! focus's redacted label; a Perri line's label is instead built from the
+//! repo name and number, or a batch's count and words, and is not passed
+//! through the redactor), what (kind, action id) and how it ended (state,
 //! reason). A `received` line is fsynced before the session is touched (see
 //! `executor`); the others are ordinary appends. Lines older than 35 days are
 //! pruned when the log opens and then daily; past 64 MiB whole lines are
@@ -48,7 +50,11 @@ pub fn is_action_line(e: &ActivityEntry) -> bool {
         | ActivityKind::DeniedRequest
         | ActivityKind::AnsweredDecision
         | ActivityKind::AddedWatch
-        | ActivityKind::ChangedReviewQueue => true,
+        | ActivityKind::ChangedReviewQueue
+        | ActivityKind::StartedReview
+        | ActivityKind::ApprovedPr
+        | ActivityKind::RequestedChanges
+        | ActivityKind::LeftReview => true,
     }
 }
 

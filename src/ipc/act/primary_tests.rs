@@ -298,6 +298,7 @@ fn result_msg(host: &str, action_id: &str, state: ActState) -> ServerMsg {
         by: None,
         choice: None,
         revision: None,
+        run_id: None,
     }
 }
 
@@ -427,7 +428,9 @@ impl Draft {
             ActKind::Answer => "answer",
             ActKind::Approve => "approve",
             ActKind::Decide => "decide",
-            ActKind::PerriQueue => unreachable!("a perri_queue is drafted in its own tests"),
+            ActKind::PerriQueue | ActKind::PerriStart | ActKind::PerriDecide => {
+                unreachable!("the Perri verbs are drafted in their own tests")
+            }
         };
         let bytes = canonical(
             kind,
@@ -495,7 +498,9 @@ impl Draft {
                     proof,
                 }
             }
-            ActKind::PerriQueue => unreachable!("a perri_queue is drafted in its own tests"),
+            ActKind::PerriQueue | ActKind::PerriStart | ActKind::PerriDecide => {
+                unreachable!("the Perri verbs are drafted in their own tests")
+            }
         }
     }
 }
@@ -1696,6 +1701,7 @@ fn answer_result(
         by: Some(by.into()),
         choice: Some(choice.into()),
         revision: None,
+        run_id: None,
     }
 }
 

@@ -363,6 +363,21 @@ pub struct AuthoredPr {
     /// `attention_key`.
     #[serde(skip)]
     pub base_name: String,
+    /// The PR is ready to merge at this head and its owner has not been told
+    /// so; stays in the daemon.
+    #[serde(skip)]
+    pub ready: Option<ReadyRow>,
+}
+
+/// See [`AuthoredPr::ready`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadyRow {
+    /// The full 40-hex head.
+    pub head: String,
+    pub none_required: bool,
+    pub review_blocks: bool,
+    /// When the read this was judged from was sent.
+    pub read_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -561,6 +576,7 @@ mod tests {
             conflicts_checked_at: None,
             attention_key: String::new(),
             base_name: String::new(),
+            ready: None,
         };
         let v = serde_json::to_value(&pr).unwrap();
         let obj = v.as_object().unwrap();

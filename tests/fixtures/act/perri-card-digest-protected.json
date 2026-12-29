@@ -1,0 +1,46 @@
+{
+  "bytes_b64": "bm9zdHJvbW8tcGVycmktZGVjaXNpb24vMQpBYkNkRWZHaElqS2xNbk9wUXJTdFV2Cm4wTmMzLW4wTmMzX24wTmMzLW4wTmMKMTc5NDk5OTk5MDAwMApzaW5nbGUKcmVxdWVzdF9jaGFuZ2VzCjEKMjE6Y2FyZWZlZWQvYWRtaW4tcG9ydGFsCTkxMgllZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlCTI0OlNob3cgdGhlIHJlc2lkZW50J3Mgcm9vbQk2OmRhbmEtawk0MTgJc3VjY2VzcwkxCjIJMQkwCjA6CnJlcXVlc3RfY2hhbmdlcwkxCTIJcHJvdGVjdGVkCi0K",
+  "card": {
+    "answered": null,
+    "answers": [
+      "leave"
+    ],
+    "auto_skip": null,
+    "batch_label": null,
+    "card_digest": "ZYa4979UzdTwM8uaxajiUyUvW-D2NO-Jjb0VS7Sgxi0",
+    "counts": {
+      "blocking": 2,
+      "minor": 1,
+      "nit": 0
+    },
+    "id": "AbCdEfGhIjKlMnOpQrStUv",
+    "kind": "single",
+    "nonce": "n0Nc3-n0Nc3_n0Nc3-n0Nc",
+    "not_posted": null,
+    "offered_at_ms": 1794999990000,
+    "prs": [
+      {
+        "author": "dana-k",
+        "changed_lines": 418,
+        "ci": "success",
+        "head_sha": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "number": 912,
+        "protected": true,
+        "repo": "carefeed/admin-portal",
+        "title": "Show the resident's room"
+      }
+    ],
+    "reasoning": "",
+    "reasoning_withheld": true,
+    "recommendation": "request_changes",
+    "review": {
+      "comment_count": 2,
+      "event": "request_changes",
+      "has_text": true,
+      "text_withheld": "protected"
+    },
+    "stale_reason": null,
+    "state": "open"
+  },
+  "digest": "ZYa4979UzdTwM8uaxajiUyUvW-D2NO-Jjb0VS7Sgxi0"
+}

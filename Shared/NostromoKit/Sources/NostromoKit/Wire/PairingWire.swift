@@ -42,7 +42,7 @@ public struct SecretToken: Equatable, CustomStringConvertible, CustomDebugString
 }
 
 /// What a satellite host may do with content (`Egress`). `work` is metadata only.
-public enum HostEgress: String, Equatable, Sendable {
+public enum HostEgress: String, Codable, Equatable, Sendable {
     case work
     case personal
 }

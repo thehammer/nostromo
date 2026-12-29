@@ -1984,3 +1984,118 @@ fn a_job_queued_before_the_conversation_was_resumed_notifies_the_resumed_focus()
         "the stamp is never rewritten"
     );
 }
+
+// ── ready to merge ──────────────────────────────────────────────────────────
+
+const READY_REASON: &str = "required checks passed (head 1a2b3c4d)";
+
+#[test]
+fn a_ready_pr_is_told_as_the_jobs_change_in_one_message_with_its_success() {
+    let pr = "https://github.com/acme/repo/pull/11";
+    // The element is the attention element with its own state, byte for byte.
+    let told = |ready: bool| {
+        let r = Rig::new();
+        let job_in = |state: &str| {
+            job(F, "a", state)
+                .titled("Fix the export")
+                .with_pr(pr)
+                .costing(1.5)
+        };
+        r.jobs(&[job_in("running")]);
+        r.after(30 * SEC);
+        // A job first seen with a PR is one wake of its own (`pr_opened`).
+        let before = r.deliveries().len();
+        r.jobs(&[job_in("succeeded")]);
+        if ready {
+            assert!(r.engine.pr_ready("a", READY_REASON));
+        } else {
+            assert!(r.engine.pr_attention("a", READY_REASON));
+        }
+        r.after(30 * SEC);
+        assert_eq!(r.deliveries().len(), before + 1, "one wake for both");
+        assert_eq!(r.status("a"), (NoticeStatus::Told, None));
+        element_for(&r.deliveries()[before].fresh, "a").to_owned()
+    };
+    let element = told(true);
+    assert_eq!(attr(&element, "state").as_deref(), Some("pr_ready"));
+    assert_eq!(attr(&element, "since").as_deref(), Some("succeeded"));
+    assert_eq!(attr(&element, "reason").as_deref(), Some(READY_REASON));
+    assert_eq!(
+        element,
+        told(false).replace("pr_needs_attention", "pr_ready")
+    );
+}
+
+#[test]
+fn a_job_is_running_until_it_has_ended_and_its_failure_has_been_told() {
+    use crate::data::authored_prs::auto_tell::JobPhase;
+    use crate::data::authored_prs::notice::JobEnd;
+    let r = Rig::new();
+    assert_eq!(r.engine.job_phase("nope"), JobPhase::Unknown);
+    for state in ["queued", "running", "awaiting"] {
+        r.jobs(&[job(F, "a", state)]);
+        assert_eq!(r.engine.job_phase("a"), JobPhase::Running, "{state}");
+    }
+    r.jobs(&[job(F, "a", "succeeded")]);
+    assert_eq!(
+        r.engine.job_phase("a"),
+        JobPhase::Ended(JobEnd::Succeeded),
+        "a success joins the ready notice, held or not"
+    );
+    r.after(30 * SEC);
+
+    for (id, state, end) in [
+        ("f", "failed", JobEnd::Failed),
+        ("c", "cancelled", JobEnd::Cancelled),
+    ] {
+        r.notice_turn(F);
+        r.jobs(&[job(F, id, state)]);
+        assert_eq!(
+            r.engine.job_phase(id),
+            JobPhase::Running,
+            "{state}: its own reason is not told yet"
+        );
+        r.after(30 * SEC);
+        assert_eq!(r.engine.job_phase(id), JobPhase::Ended(end), "{state}");
+    }
+}
+
+#[test]
+fn ready_notices_obey_the_switches_and_say_what_became_of_them() {
+    use crate::data::authored_prs::auto_tell::{Outcome, Teller};
+    let r = Rig::new();
+    r.jobs(&[
+        job(F, "a", "succeeded"),
+        job(G, "b", "succeeded"),
+        job_of_kind(OriginKind::Unverified, Some(F), "c", "succeeded"),
+    ]);
+    r.after(30 * SEC);
+    r.notice_turn(F);
+    r.notice_turn(G);
+    let engine: &dyn Teller = r.engine.as_ref();
+    let before = r.deliveries().len();
+
+    assert!(!engine.tell_ready("c", READY_REASON), "nobody to tell");
+    assert!(!engine.tell_ready("no-such-job", READY_REASON));
+    let sent = r.now();
+    assert!(engine.tell_ready("a", READY_REASON));
+    assert_eq!(engine.ready_outcome("a", sent), Outcome::Waiting);
+    assert_eq!(engine.outcome("a", sent), Outcome::Waiting, "not attention");
+    r.after(30 * SEC);
+    assert_eq!(engine.ready_outcome("a", sent), Outcome::Told);
+
+    set_focus(&r, G, NotifyLevel::Off);
+    let sent = r.now();
+    assert!(engine.tell_ready("b", READY_REASON), "routed, then dropped");
+    assert!(r.engine.pr_ready_notice(
+        G,
+        "acme/app",
+        7,
+        "https://github.com/acme/app/pull/7",
+        READY_REASON
+    ));
+    r.after(HOUR);
+    assert_eq!(engine.ready_outcome("b", sent), Outcome::NotTold);
+    assert_eq!(engine.pr_outcome("acme/app", 7, sent), Outcome::NotTold);
+    assert_eq!(r.deliveries().len(), before + 1, "only F was told");
+}

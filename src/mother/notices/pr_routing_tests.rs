@@ -10,7 +10,7 @@
 use super::*;
 use crate::mother::notices::NoticeScope;
 
-use crate::data::authored_prs::auto_tell::AutoTell;
+use crate::data::authored_prs::auto_tell::{AutoTell, Outcome, READY_READ_MAX_AGE_MS};
 use crate::data::authored_prs::snapshot::{
     AuthoredPr, Checks, ChecksState, Group, Lifecycle, Owner, OwnerKind, Review, ReviewState,
 };
@@ -552,6 +552,7 @@ fn linked_row(number: u64, tag: &str) -> AuthoredPr {
         conflicts_checked_at: None,
         attention_key: "k1".to_owned(),
         base_name: String::new(),
+        ready: None,
     }
 }
 
@@ -2109,4 +2110,308 @@ fn with_routing_off_ids_change_nothing_told() {
     r.after(2 * HOUR);
     assert!(r.deliveries_to(F).is_empty(), "{:?}", r.deliveries_to(F));
     assert_eq!(shown(&mut rx), 2);
+}
+
+// ── ready to merge, in the PR lane ──────────────────────────────────────────
+
+const READY: &str = "required checks passed (head aaaa1111)";
+
+/// PR 7, which F opened itself, is ready to merge.
+fn ready_notice(r: &Rig, reason: &str) {
+    assert!(r.engine.pr_ready_notice(F, REPO, 7, URL, reason));
+}
+
+#[test]
+fn a_ready_pr_is_told_in_the_pr_lane_byte_for_byte_with_its_own_title() {
+    let r = Rig::new();
+    let sent = r.now();
+    ready_notice(&r, READY);
+    r.after(30 * SEC);
+    let d = r.last_delivery(F);
+    assert!(d.key.starts_with("pr-notice:"), "{}", d.key);
+    assert_eq!(d.fresh, update(&format!("ready to merge: {READY}")));
+    match parse_pr_notice_origin(&d.fresh) {
+        Some(TurnOrigin::InjectedContext { title, .. }) => {
+            assert_eq!(title, "PR Acme/App#7 is ready to merge")
+        }
+        other => panic!("not a PR notice origin: {other:?}"),
+    }
+    r.notice_turn(F);
+    assert_eq!(
+        r.engine.pr_notice_status(REPO, 7, sent),
+        Some(NoticeStatus::Told)
+    );
+}
+
+/// What became of the ready notice handed over for PR 7.
+fn ready_fate(r: &Rig) -> Outcome {
+    r.engine.pr_ready_outcome(REPO, 7, 0)
+}
+
+#[test]
+fn attention_in_the_same_window_takes_the_ready_notice_s_place() {
+    for attention_first in [true, false] {
+        let r = Rig::new();
+        let attention = || {
+            assert!(r
+                .engine
+                .pr_notice(F, REPO, 7, URL, "failing checks: \"lint\""))
+        };
+        if attention_first {
+            attention();
+            ready_notice(&r, READY);
+        } else {
+            ready_notice(&r, READY);
+            attention();
+        }
+        assert_eq!(ready_fate(&r), Outcome::Later);
+        r.after(30 * SEC);
+        let sent = r.last_delivery(F).fresh;
+        assert!(
+            sent.contains("reason=\"failing checks: &quot;lint&quot;\""),
+            "attention first {attention_first}: {sent}"
+        );
+        assert!(
+            !sent.contains("ready to merge"),
+            "attention first {attention_first}: {sent}"
+        );
+
+        // Still ready once that is told: a message of its own.
+        r.notice_turn(F);
+        ready_notice(&r, READY);
+        r.after(30 * SEC);
+        r.notice_turn(F);
+        let sent = r.last_delivery(F).fresh;
+        assert_eq!(sent, update(&format!("ready to merge: {READY}")));
+        assert_eq!(ready_fate(&r), Outcome::Told);
+    }
+}
+
+#[test]
+fn a_ready_notice_never_moves_the_window_of_what_asks_for_action() {
+    let alone = Rig::with_pr_routing();
+    claim_pr(&alone, F, 7, Some(H1));
+    alone.advance(20 * SEC);
+    review(&alone, 7, "bob", "changes_requested");
+    alone.after(30 * SEC);
+    assert_eq!(pr_deliveries(&alone, F).len(), 1);
+
+    let r = Rig::with_pr_routing();
+    claim_pr(&r, F, 7, Some(H1));
+    ready_notice(&r, READY);
+    r.advance(20 * SEC);
+    review(&r, 7, "bob", "changes_requested");
+    // One more try in the middle of its window.
+    r.advance(20 * SEC);
+    ready_notice(&r, READY);
+    r.after(10 * SEC);
+    let sent = pr_deliveries(&r, F);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(sent[0].fresh.contains("changes requested by bob"));
+    assert!(!sent[0].fresh.contains("ready to merge"));
+}
+
+#[test]
+fn a_push_takes_back_the_ready_notice_and_keeps_what_else_waited() {
+    let approved = |r: &Rig| review(r, 7, "bob", "approved");
+    let r = Rig::with_pr_routing();
+    claim_pr(&r, F, 7, Some(H1));
+    approved(&r);
+    ready_notice(&r, READY);
+    push(&r, 7, Some(H2));
+    assert_eq!(ready_fate(&r), Outcome::Later);
+    // An approval and a push wake nobody; what asks for action brings them.
+    review(&r, 7, "ann", "changes_requested");
+    r.after(30 * SEC);
+    let sent = r.last_delivery(F).fresh;
+    assert!(!sent.contains("ready to merge"), "{sent}");
+    assert!(sent.contains("approved by bob"), "{sent}");
+    assert!(sent.contains("changes requested by ann"), "{sent}");
+
+    // Ready at the new head: news again, with the newest text only.
+    r.notice_turn(F);
+    ready_notice(&r, READY);
+    ready_notice(&r, "required checks passed (head bbbb2222)");
+    r.after(30 * SEC);
+    let sent = r.last_delivery(F).fresh;
+    assert_eq!(sent.matches("ready to merge").count(), 1, "{sent}");
+    assert!(sent.contains("(head bbbb2222)"), "{sent}");
+}
+
+#[test]
+fn a_ready_notice_whose_read_is_too_old_is_not_delivered() {
+    for confirmed in [false, true] {
+        let r = Rig::new();
+        set_focus_mode(&r, F, NotifyLevel::Quiet);
+        ready_notice(&r, READY);
+        r.after(READY_READ_MAX_AGE_MS);
+        if confirmed {
+            r.engine.confirm_ready(None, REPO, 7, r.now());
+        }
+        r.after(MIN);
+        r.user_turn_starts(F);
+        r.turn_ends(F);
+        r.after(30 * SEC);
+        assert_eq!(!r.deliveries_to(F).is_empty(), confirmed);
+        if !confirmed {
+            assert_eq!(ready_fate(&r), Outcome::Later);
+        }
+    }
+}
+
+#[test]
+fn a_ready_notice_that_waited_out_a_sleep_is_later_not_lost() {
+    let r = Rig::new();
+    set_focus_mode(&r, F, NotifyLevel::Quiet);
+    ready_notice(&r, READY);
+    r.after(30 * SEC);
+    // The Mac sleeps: no tick for two hours.
+    r.after(2 * HOUR);
+    r.after(SEC);
+    assert_eq!(ready_fate(&r), Outcome::Later);
+}
+
+/// A ready notice waits behind the user's turn, which ends: its message is
+/// written, and the turn it begins is still to start.
+fn written_ready_notice() -> Rig {
+    let r = Rig::new();
+    r.reply(F, Reply::Queued);
+    r.user_turn_starts(F);
+    ready_notice(&r, READY);
+    r.after(30 * SEC);
+    assert_eq!(r.deliveries_to(F).len(), 1);
+    r.turn_ends(F);
+    r
+}
+
+#[test]
+fn a_ready_notice_already_written_is_told_once_whatever_happens_before_its_turn_starts() {
+    let r = written_ready_notice();
+    assert!(!r.engine.retract_ready(None, REPO, 7), "too late");
+    r.notice_turn(F);
+    assert_eq!(ready_fate(&r), Outcome::Told);
+    r.after(HOUR);
+    assert_eq!(r.deliveries_to(F).len(), 1);
+}
+
+#[test]
+fn a_written_ready_notice_that_was_lost_is_not_sent_again_once_it_was_retracted() {
+    let r = written_ready_notice();
+    assert!(!r.engine.retract_ready(None, REPO, 7));
+    // The user's own message came first and cleared the queue.
+    r.user_turn_starts(F);
+    assert_eq!(ready_fate(&r), Outcome::Later);
+    r.turn_ends(F);
+    r.after(HOUR);
+    assert_eq!(r.deliveries_to(F).len(), 1);
+}
+
+#[test]
+fn a_ready_notice_a_sign_in_keeps_in_the_queue_is_still_taken_back() {
+    let r = written_ready_notice();
+    // The turn ended for want of a sign-in: nothing was written after all.
+    let key = r.last_delivery(F).key;
+    r.port.queued.lock().unwrap().push(key);
+    assert!(!r.engine.retract_ready(None, REPO, 7));
+    r.after(SEC);
+    assert_eq!(ready_fate(&r), Outcome::Later);
+    assert_eq!(r.port.withdrawn_prs.lock().unwrap().len(), 1);
+    assert_eq!(r.deliveries_to(F).len(), 1);
+}
+
+#[test]
+fn a_ready_notice_taken_back_before_its_hand_over_leaves_an_older_message_queued() {
+    let r = Rig::with_store();
+    r.reply(F, Reply::Queued);
+    r.user_turn_starts(F);
+    assert!(r.engine.pr_ready_notice(F, REPO, 8, URL, READY));
+    r.after(30 * SEC);
+    let older = r.last_delivery(F).key;
+    ready_notice(&r, READY);
+    retract_at_the_next_write(&r);
+    r.after(30 * SEC);
+    assert_eq!(ready_fate(&r), Outcome::Later);
+    assert_eq!(r.last_delivery(F).key, older, "PR 7's was not handed over");
+    assert!(r.port.withdrawn_prs.lock().unwrap().is_empty());
+    r.turn_ends(F);
+    r.notice_turn(F);
+    assert_eq!(r.engine.pr_ready_outcome(REPO, 8, 0), Outcome::Told);
+}
+
+/// PR 7's ready notice is retracted while the store is next written: after a
+/// tick decided what to hand over, and before it does.
+fn retract_at_the_next_write(r: &Rig) {
+    let engine = Arc::downgrade(&r.engine);
+    // The retraction writes the store too: only the first write retracts.
+    let done = std::sync::atomic::AtomicBool::new(false);
+    *r.engine.before_write.lock().unwrap() = Some(Arc::new(move || {
+        if !done.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            let engine = engine.upgrade().expect("the engine");
+            assert!(engine.retract_ready(None, REPO, 7));
+        }
+    }));
+}
+
+#[test]
+fn a_ready_notice_taken_back_between_the_decision_and_the_hand_over_is_not_handed_over() {
+    let r = Rig::with_store();
+    ready_notice(&r, READY);
+    r.advance(30 * SEC);
+    retract_at_the_next_write(&r);
+    r.tick();
+    r.after(HOUR);
+    assert!(r.deliveries_to(F).is_empty(), "{:?}", r.deliveries_to(F));
+    assert_eq!(ready_fate(&r), Outcome::Later);
+    // The lane is not left waiting for it.
+    ready_notice(&r, READY);
+    r.after(30 * SEC);
+    assert_eq!(r.deliveries_to(F).len(), 1);
+}
+
+#[test]
+fn a_push_during_a_turn_with_a_review_and_a_ready_pr_still_counts() {
+    let r = Rig::with_pr_routing();
+    claim_pr(&r, F, 7, None);
+    claim_pr(&r, F, 8, None);
+    for k in 1..=4 {
+        review(&r, 7, &format!("rev{k}"), "changes_requested");
+        ready_notice(&r, &format!("required checks passed (head {k}{k}{k}{k})"));
+        r.after(30 * SEC);
+        assert_eq!(pr_deliveries(&r, F).len(), k.min(3), "notice {k}");
+        if k <= 3 {
+            r.notice_turn_starts(F);
+            push(&r, 8, None);
+            r.turn_ends(F);
+        }
+        r.advance(MIN);
+    }
+}
+
+#[test]
+fn a_push_during_a_ready_only_pr_turn_does_not_count_and_with_attention_it_does() {
+    for with_attention in [false, true] {
+        let r = Rig::with_pr_routing();
+        claim_pr(&r, F, 7, None);
+        claim_pr(&r, F, 8, None);
+        for k in 1..=4 {
+            if with_attention {
+                let why = format!("{k} failing checks");
+                assert!(r.engine.pr_notice(F, REPO, 7, URL, &why));
+            }
+            ready_notice(&r, &format!("required checks passed (head {k}{k}{k}{k})"));
+            r.after(30 * SEC);
+            let expected = if with_attention { k.min(3) } else { k };
+            assert_eq!(
+                pr_deliveries(&r, F).len(),
+                expected,
+                "attention {with_attention}, notice {k}"
+            );
+            if expected == k {
+                r.notice_turn_starts(F);
+                push(&r, 8, None);
+                r.turn_ends(F);
+            }
+            r.advance(MIN);
+        }
+    }
 }
