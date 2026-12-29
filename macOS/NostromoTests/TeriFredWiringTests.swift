@@ -83,6 +83,15 @@ final class TeriFredWiringTests: XCTestCase {
                       "Fred coming on screen asks for a calendar refresh with reason opened")
     }
 
+    /// Every window's surface is given the app's one archive store; without it the surface offers no archive.
+    /// `FredBindings` needs the app's live store, so this is a source-as-text pin.
+    func testFredBindingsGiveEverySurfaceTheSharedArchiveStore() throws {
+        let fred = try Self.source("UI/Views/FredBindings.swift")
+        XCTAssertTrue(fred.contains("archive: MainActor.assumeIsolated { store.fredArchive }"),
+                      "the Fred surface must be given the app's archive store")
+        XCTAssertFalse(fred.contains("FredArchiveStore("), "a per-window store would split the archive record")
+    }
+
     // MARK: - Fred archive: availability
 
     @MainActor
