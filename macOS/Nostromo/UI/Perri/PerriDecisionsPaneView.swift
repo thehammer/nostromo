@@ -32,10 +32,17 @@ final class PerriDecisionsPaneView: NSStackView {
     /// The decision cards, in on-screen order.
     var decisionCards: [PerriDecisionCardView] { cardsStack.arrangedSubviews.compactMap { $0 as? PerriDecisionCardView } }
 
-    /// Called when the pane's height may have changed.
-    var onSizeChange: (() -> Void)?
+    /// Called with the pane's content height after each measurement, always on a later main-queue turn.
+    var onHeightChange: ((CGFloat) -> Void)?
+
+    /// The width SwiftUI last offered; the next measurement lays the pane out at it.
+    var offeredWidth: CGFloat = 480 {
+        didSet { if offeredWidth != measuredWidth { scheduleMeasure() } }
+    }
 
     private var fixedWidth: NSLayoutConstraint?
+    private var measuredWidth: CGFloat = 0
+    private var measurePending = false
 
     private let store: PerriDecisionsStore
     private let gate: PersonGate
@@ -120,36 +127,58 @@ final class PerriDecisionsPaneView: NSStackView {
         sizeChanged()
     }
 
-    /// The height the pane needs at `width`.
-    func height(forWidth width: CGFloat) -> CGFloat {
-        fixedWidth?.constant = width
-        layoutSubtreeIfNeeded()
-        layoutSubtreeIfNeeded()
-        return fittingSize.height
+    private func sizeChanged() { scheduleMeasure() }
+
+    /// Measures on a later main-queue turn. The pane must never be laid out from inside SwiftUI's update
+    /// (`sizeThatFits`, `updateNSView`): laying out the cards there makes AppKit controls render their own SwiftUI
+    /// content mid-update, and AttributeGraph aborts.
+    private func scheduleMeasure() {
+        guard !measurePending else { return }
+        measurePending = true
+        DispatchQueue.main.async { [weak self] in self?.measure() }
     }
 
-    private func sizeChanged() {
-        invalidateIntrinsicContentSize()
-        onSizeChange?()
+    /// Lays the pane out at the offered width (twice, so wrapping labels pick up their width) and reports the
+    /// height it needs.
+    private func measure() {
+        measurePending = false
+        measuredWidth = offeredWidth
+        fixedWidth?.constant = offeredWidth
+        layoutSubtreeIfNeeded()
+        layoutSubtreeIfNeeded()
+        onHeightChange?(fittingSize.height)
     }
 }
 
 /// The pane inside the SwiftUI queue: sized to its content at the width SwiftUI offers.
+///
+/// `sizeThatFits` lays nothing out. It notes the offered width and answers with `height`, which the pane measured
+/// on an earlier main-queue turn and reported into SwiftUI state; a new width or new content is measured on the
+/// next turn and the new height re-sizes the pane.
 struct PerriDecisionsPaneHost: NSViewRepresentable {
     let store: PerriDecisionsStore
     let queueWaiting: Int
+    @Binding var height: CGFloat
 
     func makeNSView(context: Context) -> PerriDecisionsPaneView {
-        PerriDecisionsPaneView(store: store, queueWaiting: queueWaiting)
+        let view = PerriDecisionsPaneView(store: store, queueWaiting: queueWaiting)
+        view.onHeightChange = reportHeight
+        return view
     }
 
     func updateNSView(_ view: PerriDecisionsPaneView, context: Context) {
+        view.onHeightChange = reportHeight
         view.queueWaiting = queueWaiting
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: PerriDecisionsPaneView, context: Context) -> CGSize? {
         let width = max(proposal.width ?? 480, 240)
-        return CGSize(width: width, height: max(nsView.height(forWidth: width), 1))
+        nsView.offeredWidth = width
+        return CGSize(width: width, height: max(height, 1))
+    }
+
+    private func reportHeight(_ measured: CGFloat) {
+        if height != measured { height = measured }
     }
 }
 
@@ -157,10 +186,11 @@ struct PerriDecisionsPaneHost: NSViewRepresentable {
 struct PerriDecisionsSection: View {
     @ObservedObject var store: PerriDecisionsStore
     let queueWaiting: Int
+    @State private var paneHeight: CGFloat = 1
 
     var body: some View {
         if store.available {
-            PerriDecisionsPaneHost(store: store, queueWaiting: queueWaiting)
+            PerriDecisionsPaneHost(store: store, queueWaiting: queueWaiting, height: $paneHeight)
         }
     }
 }
