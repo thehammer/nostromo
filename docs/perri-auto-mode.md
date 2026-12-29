@@ -97,7 +97,9 @@ The grant is on no wire.
 host's link ends. An Apple TV, a watch, another Mac and an unauthenticated peer are never sent it.
 
 `device_arm` says whether an accepted Act iPhone or iPad could turn it on there: `allowed`, `at_mac_only`, `switched_off`
-("Perri from devices" is off), `perri_off`, `not_configured_at_mac` or `unavailable`.
+("Perri from devices" is off), `perri_off`, `not_configured_at_mac` or `unavailable`. A work Mac always says
+`at_mac_only`, and so does a Mac with no uplink, the primary included: no device's signed verb reaches one, and an arm
+that names it is `host_unreachable`. Its card and its off work like any other Mac's.
 
 ### From a device
 
