@@ -315,18 +315,143 @@ final class TeriFredWiringTests: XCTestCase {
         XCTAssertTrue(store.fredArchive.wasArchived(Self.messageId))
     }
 
+    // MARK: - Fred archive: a disconnect before the answer (AC29)
+
+    @MainActor
+    func testADisconnectPutsAnUnansweredUnreadMessageBackAndCountsItAgain() throws {
+        let store = AppStore.shared
+        store.resetFredArchiveForTesting()
+        defer { store.resetFredArchiveForTesting() }
+        try archive([Self.unreadRow], from: [Self.unreadRow, Self.otherRow], unread: 2)
+        try applyMailbox(archive: "granted", rows: [Self.otherRow], unread: 1)
+
+        disconnect()
+
+        XCTAssertEqual(mailboxIds(), [Self.otherRow.id, Self.unreadRow.id].sorted())
+        XCTAssertEqual(store.fredMailbox?.unreadCount, 2)
+        let restored = store.fredMailbox?.items.first { $0.id == Self.unreadRow.id }
+        XCTAssertEqual(restored?.subject, Self.unreadRow.subject)
+        XCTAssertEqual(restored?.isRead, false)
+        XCTAssertFalse(store.fredArchive.wasArchived(Self.unreadRow.id))
+    }
+
+    @MainActor
+    func testADisconnectPutsAnUnansweredReadMessageBackWithoutChangingTheUnreadCount() throws {
+        let store = AppStore.shared
+        store.resetFredArchiveForTesting()
+        defer { store.resetFredArchiveForTesting() }
+        try archive([Self.readRow], from: [Self.readRow, Self.otherRow], unread: 1)
+        try applyMailbox(archive: "granted", rows: [Self.otherRow], unread: 1)
+
+        disconnect()
+
+        XCTAssertEqual(mailboxIds(), [Self.otherRow.id, Self.readRow.id].sorted())
+        XCTAssertEqual(store.fredMailbox?.unreadCount, 1)
+        XCTAssertFalse(store.fredArchive.wasArchived(Self.readRow.id))
+    }
+
+    @MainActor
+    func testADisconnectNeverRestoresAConfirmedArchiveEvenWithItsUndoUnanswered() throws {
+        let store = AppStore.shared
+        defer { store.resetFredArchiveForTesting() }
+        for undoSent in [false, true] {
+            store.resetFredArchiveForTesting()
+            let sent = try archive([Self.unreadRow], from: [Self.unreadRow, Self.otherRow], unread: 2)
+            answer(try XCTUnwrap(sent.requests.first), .archive, ok: true)
+            try applyMailbox(archive: "granted", rows: [Self.otherRow], unread: 1)
+            if undoSent { XCTAssertTrue(store.fredArchive.undo()) }
+
+            disconnect()
+
+            XCTAssertEqual(mailboxIds(), [Self.otherRow.id], "undo sent: \(undoSent)")
+            XCTAssertEqual(store.fredMailbox?.unreadCount, 1, "undo sent: \(undoSent)")
+        }
+    }
+
+    @MainActor
+    func testADisconnectBeforeTheRowHasLeftTheMailboxDoesNotListOrCountItTwice() throws {
+        let store = AppStore.shared
+        store.resetFredArchiveForTesting()
+        defer { store.resetFredArchiveForTesting() }
+        try archive([Self.unreadRow], from: [Self.unreadRow, Self.otherRow], unread: 2)
+
+        disconnect()
+
+        XCTAssertEqual(mailboxIds(), [Self.otherRow.id, Self.unreadRow.id].sorted())
+        XCTAssertEqual(store.fredMailbox?.unreadCount, 2)
+    }
+
+    @MainActor
+    func testADisconnectPutsEveryUnansweredArchiveBack() throws {
+        let store = AppStore.shared
+        store.resetFredArchiveForTesting()
+        defer { store.resetFredArchiveForTesting() }
+        let rows = [Self.unreadRow, Self.readRow, Self.otherRow]
+        try archive([Self.unreadRow, Self.readRow], from: rows, unread: 2)
+        try applyMailbox(archive: "granted", rows: [Self.otherRow], unread: 1)
+
+        disconnect()
+
+        XCTAssertEqual(mailboxIds(), rows.map(\.id).sorted())
+        XCTAssertEqual(store.fredMailbox?.unreadCount, 2)
+        XCTAssertFalse(store.fredArchive.wasArchived(Self.unreadRow.id))
+        XCTAssertFalse(store.fredArchive.wasArchived(Self.readRow.id))
+    }
+
+    @MainActor
+    func testAfterARestoreTheNextMailboxWinsAndNothingIsResentOrRestoredAgain() throws {
+        let store = AppStore.shared
+        store.resetFredArchiveForTesting()
+        defer { store.resetFredArchiveForTesting() }
+        let sent = try archive([Self.unreadRow], from: [Self.unreadRow, Self.otherRow], unread: 2)
+        try applyMailbox(archive: "granted", rows: [Self.otherRow], unread: 1)
+        disconnect()
+        XCTAssertEqual(mailboxIds(), [Self.otherRow.id, Self.unreadRow.id].sorted())
+
+        store.setDaemonConnectedForTesting(true)
+        drainMainQueue()
+        try applyMailbox(archive: "granted", rows: [Self.otherRow], unread: 1)
+        drainMainQueue()
+
+        XCTAssertEqual(mailboxIds(), [Self.otherRow.id])
+        XCTAssertEqual(store.fredMailbox?.unreadCount, 1)
+
+        disconnect()
+
+        XCTAssertEqual(mailboxIds(), [Self.otherRow.id])
+        XCTAssertEqual(store.fredMailbox?.unreadCount, 1)
+        XCTAssertEqual(sent.requests.count, 1, "nothing is resent")
+    }
+
     // MARK: - Fred archive helpers
 
     private static let messageId = "work:synthetic-message-1"
     private static let windowId = "synthetic-window-1"
     private static let message = FredArchiveMessage(id: messageId, subject: "Synthetic subject")
 
-    /// A `fred_state` frame whose mailbox reports `archive` as given; nil leaves the key out.
+    private struct Row {
+        let id: String
+        let subject: String
+        let isRead: Bool
+    }
+
+    private static let unreadRow = Row(id: "work:synthetic-unread", subject: "Synthetic unread", isRead: false)
+    private static let readRow = Row(id: "work:synthetic-read", subject: "Synthetic read", isRead: true)
+    private static let otherRow = Row(id: "work:synthetic-other", subject: "Synthetic other", isRead: false)
+
+    /// A `fred_state` frame whose mailbox reports `archive` as given (nil leaves the key out),
+    /// listing `rows` with `unread` as its `unread_count`.
     @MainActor
-    private func applyMailbox(archive status: String?) throws {
-        let mailbox = status.map { #"{"archive":{"status":"\#($0)"}}"# } ?? "{}"
-        let raw = Data(#"{"type":"fred_state","mailbox":\#(mailbox),"calendar":{}}"#.utf8)
-        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: raw) as? [String: Any])
+    private func applyMailbox(archive status: String?, rows: [Row] = [], unread: Int = 0) throws {
+        var mailbox: [String: Any] = [
+            "unread_count": unread,
+            "items": rows.map { row -> [String: Any] in
+                ["id": row.id, "from": "Synthetic Sender", "subject": row.subject, "is_read": row.isRead]
+            },
+        ]
+        if let status { mailbox["archive"] = ["status": status] }
+        let object: [String: Any] = ["type": "fred_state", "mailbox": mailbox, "calendar": [String: Any]()]
+        let raw = try JSONSerialization.data(withJSONObject: object)
         let frame = NostromodClient(socketPath: "/dev/null").decode(type_: "fred_state", json: object, raw: raw)
         guard case .fredState = frame else { return XCTFail("got \(frame)") }
         AppStore.shared.applyForTesting(frame)
@@ -355,6 +480,42 @@ final class TeriFredWiringTests: XCTestCase {
         XCTAssertEqual(sent.map(\.op), [.archive])
         XCTAssertEqual(sent.map(\.messageId), [Self.messageId])
         return try XCTUnwrap(sent.first).requestId
+    }
+
+    /// What the capturing sender was asked to archive, including anything sent later.
+    private final class SentArchives {
+        var requests: [String] = []
+    }
+
+    /// Lists `rows`, then archives each of `targets` through a capturing sender that reports success.
+    @MainActor
+    @discardableResult
+    private func archive(_ targets: [Row], from rows: [Row], unread: Int) throws -> SentArchives {
+        let store = AppStore.shared
+        try makeArchiveReady()
+        try applyMailbox(archive: "granted", rows: rows, unread: unread)
+        let sent = SentArchives()
+        store.fredArchiveSender = { op, requestId, _ in
+            if op == .archive { sent.requests.append(requestId) }
+            return true
+        }
+        for row in targets {
+            let message = FredArchiveMessage(id: row.id, subject: row.subject)
+            XCTAssertEqual(store.fredArchive.commit(message, origin: .swipe, windowId: Self.windowId), .sent)
+        }
+        XCTAssertEqual(sent.requests.count, targets.count)
+        return sent
+    }
+
+    @MainActor
+    private func disconnect() {
+        AppStore.shared.daemonDisconnectedForTesting()
+        drainMainQueue()
+    }
+
+    @MainActor
+    private func mailboxIds() -> [String] {
+        (AppStore.shared.fredMailbox?.items.map(\.id) ?? []).sorted()
     }
 
     @MainActor
