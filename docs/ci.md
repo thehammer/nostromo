@@ -1020,7 +1020,7 @@ real name, and skips the rest.
 | `pymac` | `Python tooling tests (macOS-only set)` | in the `pymac` list below (docs, Rust, the Swift app and test sources, fixtures, Python suites without a macOS-only test) |
 | `rsmac` | `Rust macOS (platform code)` | skippable under the `rsmac` rules below |
 | `bundle` | `Distributed app bundle` | skippable under the `bundle` and `archive` rules below |
-| `archive` | the steps `Archive for TestFlight (unsigned) and check it` and `Archive without the watch app (unsigned), as TestFlight uploads it` of `iOS simulator build` (they need `ios` too) | skippable under the `bundle` and `archive` rules below |
+| `archive` | the step `Archive for TestFlight (unsigned) and check it` of `iOS simulator build` (the step needs `ios` too) | skippable under the `bundle` and `archive` rules below |
 
 The base list, skippable for all three Swift groups: `docs/**`, `.claude/**`, `src/**`, `build.rs`,
 `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `tests/**/*.rs` outside `tests/fixtures/`, and the
@@ -1118,9 +1118,9 @@ on macOS), beyond `tests/run_orphan_sweep.rs`. Compile-only on macOS: `src/termi
 same ACK trick) and `tests/linux_startup.rs` (Linux-only).
 
 **The `bundle` and `archive` gates.** `Distributed app bundle` (52.6 minutes: a 34-minute link-time-optimised Rust
-release build of five binaries and a 10-minute Release app build) and the TestFlight archive steps (the committed
-project's is 6.2 of the iOS job's 18 minutes; a second one archives without the watch app, and the job's limit is 40
-minutes) check packaging. Most source changes cannot break packaging, so each has its own gate. Both run by
+release build of five binaries and a 10-minute Release app build) and the TestFlight archive step (archiving the
+committed project is 6.2 of the iOS job's 18 minutes; the step then archives again without the watch app, and the
+job's limit is 40 minutes) check packaging. Most source changes cannot break packaging, so each has its own gate. Both run by
 default: a gate is `false` only when every changed path is on its explicit skippable list and is not a trigger.
 
 | Changed paths | `bundle` | `archive` |

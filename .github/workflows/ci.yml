@@ -1220,14 +1220,8 @@ jobs:
           cd ..
           python3 -I scripts/ios_archive_check.py archive "$RUNNER_TEMP/Nostromo.xcarchive"
           python3 -I scripts/ios_archive_check.py entitlements-file iOS/Nostromo/Nostromo.entitlements
-
-      # What `make testflight` uploads while the watch app has no signing profiles (docs/testflight.md): the
-      # same unsigned archive, from a copy of HEAD whose project leaves the watch app out. The step above
-      # still archives the committed project, watch app included.
-      - name: Archive without the watch app (unsigned), as TestFlight uploads it
-        if: needs.changes.outputs.ios == 'true' && needs.changes.outputs.archive == 'true'
-        run: |
-          set -o pipefail
+          # What `make testflight` uploads while the watch app has no signing profiles (docs/testflight.md): the
+          # same unsigned archive, from a copy of HEAD whose project leaves the watch app out.
           python3 -I scripts/ios_without_watch.py stage . "$RUNNER_TEMP/without-watch"
           identity=()
           while IFS= read -r setting; do identity+=("$setting"); done < <(SRCROOT="$PWD" scripts/build-identity.sh print)

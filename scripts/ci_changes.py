@@ -472,6 +472,7 @@ _BUNDLE_SKIPPABLE_FILES = frozenset(
         "scripts/ci_mac_aggregate.py",
         "scripts/ci_watchos_sdk.sh",
         "scripts/ios_archive_check.py",
+        "scripts/ios_without_watch.py",
         "scripts/mac_shards.py",
     )
 )

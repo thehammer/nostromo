@@ -30,8 +30,7 @@
 #   NOSTROMO_PROFILE_WATCH          the watch app's App Store profile (com.hammer.nostromo.ios.watchkitapp)
 #   NOSTROMO_PROFILE_WATCH_WIDGETS  its widgets' profile (...watchkitapp.widgets); needed, together with the one
 #                                   above, only when the project has a NostromoWatchWidgets target
-# Uploading
-# sends that .ipa with `xcrun altool --upload-app` (iTMSTransporter if this Xcode's altool cannot upload),
+# Uploading sends that .ipa with `xcrun altool --upload-app` (iTMSTransporter if this Xcode's altool cannot upload),
 # authenticating with an App Store Connect API key from the environment:
 #   ASC_KEY_ID, ASC_ISSUER_ID, ASC_KEY_PATH (the .p8 under its Apple name AuthKey_<ASC_KEY_ID>.p8,
 #   kept outside the repo, mode 0600). The key needs only the App Manager role.

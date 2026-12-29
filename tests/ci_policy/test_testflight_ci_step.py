@@ -7,11 +7,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 CI = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
 STEP = "Archive for TestFlight (unsigned) and check it"
-NO_WATCH_STEP = "Archive without the watch app (unsigned), as TestFlight uploads it"
 
 
-def step_body(name=STEP):
-    start = CI.index(f"- name: {name}")
+def step_body():
+    start = CI.index(f"- name: {STEP}")
     nxt = CI.find("\n      - name:", start + 1)
     return CI[start:nxt]
 
@@ -33,22 +32,13 @@ class TestflightCiStepTests(unittest.TestCase):
         self.assertEqual(
             conditions, ["needs.changes.outputs.ios == 'true' && needs.changes.outputs.archive == 'true'"])
 
-    def test_the_archive_without_the_watch_app_is_built_from_a_staged_copy_and_checked(self):
-        body = step_body(NO_WATCH_STEP)
-        for needle in ("scripts/ios_without_watch.py stage",
+    def test_the_step_also_archives_a_staged_copy_without_the_watch_app_and_checks_it(self):
+        _, staged = step_body().split("scripts/ios_without_watch.py stage")
+        for needle in ("scripts/build-identity.sh print",
                        'archive -project "$RUNNER_TEMP/without-watch/iOS/Nostromo.xcodeproj"',
-                       "-configuration Release", "CODE_SIGNING_ALLOWED=NO", "scripts/build-identity.sh print",
-                       "ios_archive_check.py archive", "--no-watch"):
-            self.assertIn(needle, body)
-
-    def test_the_archive_without_the_watch_app_runs_on_the_ios_job_under_the_same_condition(self):
-        start = CI.index("  ios-simulator-build:\n")
-        following = re.search(r"(?m)^  [\w-]+:\n", CI[start + 3:])
-        job = CI[start:start + 3 + following.start()] if following else CI[start:]
-        self.assertIn(f"- name: {NO_WATCH_STEP}", job)
-        conditions = re.findall(r"(?m)^        if:[ \t]*(.*?)[ \t]*$", step_body(NO_WATCH_STEP))
-        self.assertEqual(
-            conditions, ["needs.changes.outputs.ios == 'true' && needs.changes.outputs.archive == 'true'"])
+                       "-configuration Release", "CODE_SIGNING_ALLOWED=NO", "ios_archive_check.py archive",
+                       "--no-watch"):
+            self.assertIn(needle, staged)
 
     def test_no_workflow_signs_uploads_or_holds_an_app_store_connect_key(self):
         for wf in (ROOT / ".github" / "workflows").glob("*.yml"):
