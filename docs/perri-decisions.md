@@ -70,10 +70,11 @@ of a batch (with nothing posted, the decision goes back to `open` instead). Late
 review. Leave posts nothing and moves `open` to `left`. A `left` decision stays answerable at the Mac only; `skip`
 is recorded as `left` with no answers. Nothing answers any other state.
 
-**Auto mode** (job 7a finishes it): `auto_answer` gives Perri's recommended answer only for an `open` decision with
+**Auto mode** ([perri-auto-mode.md](perri-auto-mode.md), off by default): `auto_answer` gives Perri's recommended answer only for an `open` decision with
 `confidence = high`, no incomplete checks, no denied commands and no secret-looking draft. It never touches a
 `left` decision. The engine's auto trigger also needs live passing checks for an approval, and asks the kill switch
-(`AutoGate::still_armed`) immediately before each POST. The only gate in this job is `NeverArmed`: nothing auto-posts.
+(`AutoGate::still_armed`) immediately before each POST. The daemon's gate is `perri_auto::PerriAuto`, a permission a person gives at that Mac;
+`NeverArmed` is the default where none is wired.
 
 ## Posting
 

@@ -769,6 +769,7 @@ impl DeviceLimits {
                 | ActKind::PerriQueue
                 | ActKind::PerriStart
                 | ActKind::PerriDecide
+                | ActKind::PerriAuto
         ) && self.messages.take(now) != Verdict::Allow
         {
             return false;
