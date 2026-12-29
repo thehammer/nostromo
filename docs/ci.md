@@ -24,7 +24,7 @@ gate is on; otherwise it takes `ubuntu-24.04` and skips its steps.
 | `Rust macOS (platform code)` | macos-26 (ubuntu-24.04 when `rsmac` is `false`, where every step is skipped) | `cargo clippy --all-targets -- -D warnings` on macOS (every target, every macOS cfg), then `python3 scripts/ci_rust_macos.py run`: only the tests of the files that hold a `target_os` cfg (four `cargo test` commands, never the full suite; the count of code-identity tests that could not be exercised is reported, see below). Feeds `Build & Lint`. | none: the operator does not run cargo on the Mac; `Rust tests` stays on Linux | see "Where the time goes" |
 | `Detect changed paths` | ubuntu-24.04 | `scripts/ci_changes.py` over the PR's changed paths, or on a push to `main` over everything since the last green run; publishes `mac`, `kit`, `ios`, `code`, `pymac`, `rsmac`, `bundle` and `archive` | n/a | ~10 s |
 | `Python tooling tests` | ubuntu-24.04 | **the aggregate of the two Python parts below**: succeeds only if both did. This is the required check name, unchanged. | n/a | seconds after the slower part |
-| `Python tooling tests (Linux)` | ubuntu-24.04 | `make python-test-linux`: every Python suite minus the registered macOS-only tests, per test file, in parallel (`PY_JOBS`), then `scripts/ci_python_skips.py` (fails on any unallowed skip). Pinned shellcheck 0.11.0 (sha256-checked). | `make python-test-linux` | ~3-4 min |
+| `Python tooling tests (Linux)` | ubuntu-24.04 | `make python-test-linux`: every Python suite minus the registered macOS-only tests, per test file, in parallel (`PY_JOBS`), then `scripts/ci_python_skips.py` (fails on any unallowed skip). Pinned shellcheck 0.11.0 (sha256-checked). | `make python-test-linux` | ~2.5-3 min |
 | `Python tooling tests (macOS-only set)` | macos-26 (ubuntu-24.04 when `pymac` is `false`, where every step is skipped) | `make python-test-macos-only`: only the tests registered in `tests/python_platforms.py` (about 64 of about 3,000), then the same skip check | `make python-test-macos-only` | ~1 min of tests |
 | `Mac tests shard 1/3`, `2/3`, `3/3` | macos-26 (x3, parallel) | `make mac-test SHARD=<n>`: one third of the `NostromoTests` classes (~10,450 tests in all, serial inside a shard); shard 1 also runs the compile gate | `make mac-test` (all classes) or `make mac-test SHARD=<n>` | see "Where the time goes" |
 | `Swift tests (Mac app)` | ubuntu-24.04 | **the aggregate of the three Mac shards** (`scripts/ci_mac_aggregate.py`): green only if every shard ran, passed and reported tests, and the total reaches the floor in `macOS/ci/mac-shards.json`. Takes no macOS slot. | n/a | seconds after the last shard |
@@ -671,7 +671,11 @@ of tests than the plan counted, so a per-file run can never quietly run fewer te
 order, followed by a `=== summary` with the seconds of each file. The macOS-only set still runs one
 process per suite, serially.
 
-@@MEASURED@@
+`ci.yml` passes `PY_JOBS=4`, one per vCPU of the ubuntu-24.04 runner (`nproc` is 4). Measured there on
+2026-12-28 with 132 files and 5,448 tests: 159-163 s at 4, 170 s at 6 and 180 s at 8, against 369-497 s for
+the serial loop. More workers than cores only slows the timing-sensitive QA scripts down. Five repeats at 4 were all green
+(143-159 s, median 149 s), which makes the job about 2.5-3 minutes. The total work divided by four cores is the limit, not
+one file: the longest is about 65-75 s (`tests/ci_policy/test_testflight_script.py`).
 
 **If a file fails only in the parallel run,** find what it shares with the others (a fixed port or path,
 or a wall-clock budget) and fix that in the test: a temp directory, or port 0. To compare, run
