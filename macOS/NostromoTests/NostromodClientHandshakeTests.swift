@@ -941,6 +941,111 @@ final class NostromodClientHandshakeTests: XCTestCase {
         XCTAssertEqual(consentFrames(connection: 1).count, 0, "a refused consent was retried after the reconnect")
     }
 
+    // MARK: - Fred archive and undo
+    //
+    // `fred_archive` and `fred_undo_archive` are accepted from the verified app alone, so each carries the
+    // connection's nonce. With no nonce, or no connection, nothing is written. Nothing is queued or resent,
+    // and no daemon feature gates them.
+
+    private func archiveFrames(connection i: Int) -> [[String: Any]] {
+        ["fred_archive", "fred_undo_archive"].flatMap { daemon.frames(connection: i, ofType: $0).map(\.json) }
+    }
+
+    func testAFredArchiveEchoesTheNonceFromTheWelcome() throws {
+        let c = try connectClient(to: [.init(features: nil, operatorNonce: "nonce-A1")])
+        waitForWelcome(connection: 0, c)
+
+        XCTAssertTrue(c.fredArchive(requestId: "req-arc", messageId: "msg-1", committedAtMs: 1_800_000_000_123))
+        waitForFrame(connection: 0, type: "fred_archive")
+
+        let frame = try XCTUnwrap(archiveFrames(connection: 0).first)
+        XCTAssertEqual(Set(frame.keys), ["type", "request_id", "message_id", "committed_at_ms", "operator_nonce"], "\(frame)")
+        XCTAssertEqual(frame["request_id"] as? String, "req-arc")
+        XCTAssertEqual(frame["message_id"] as? String, "msg-1")
+        XCTAssertEqual((frame["committed_at_ms"] as? NSNumber)?.int64Value, 1_800_000_000_123)
+        XCTAssertEqual(frame["operator_nonce"] as? String, "nonce-A1")
+    }
+
+    func testAFredUndoArchiveEchoesTheNonceFromTheWelcome() throws {
+        let c = try connectClient(to: [.init(features: nil, operatorNonce: "nonce-U1")])
+        waitForWelcome(connection: 0, c)
+
+        XCTAssertTrue(c.fredUndoArchive(requestId: "req-undo", messageId: "msg-2", requestedAtMs: 1_800_000_000_456))
+        waitForFrame(connection: 0, type: "fred_undo_archive")
+
+        let frame = try XCTUnwrap(archiveFrames(connection: 0).first)
+        XCTAssertEqual(Set(frame.keys), ["type", "request_id", "message_id", "requested_at_ms", "operator_nonce"], "\(frame)")
+        XCTAssertEqual(frame["request_id"] as? String, "req-undo")
+        XCTAssertEqual(frame["message_id"] as? String, "msg-2")
+        XCTAssertEqual((frame["requested_at_ms"] as? NSNumber)?.int64Value, 1_800_000_000_456)
+        XCTAssertEqual(frame["operator_nonce"] as? String, "nonce-U1")
+    }
+
+    func testWithNoNonceNeitherFredArchiveVerbIsSent() throws {
+        let c = try connectClient(to: [.init(features: nil)])
+        waitForWelcome(connection: 0, c)
+
+        XCTAssertFalse(c.fredArchive(requestId: "req-arc", messageId: "msg-1", committedAtMs: 1))
+        XCTAssertFalse(c.fredUndoArchive(requestId: "req-undo", messageId: "msg-1", requestedAtMs: 2))
+        probeAfterConsent(connection: 0, c)
+
+        XCTAssertEqual(archiveFrames(connection: 0).count, 0, "an archive verb was written with no nonce")
+    }
+
+    func testFredArchiveVerbsNeverCarryAPreviousConnectionsNonce() throws {
+        let c = try connectClient(to: [
+            .init(features: nil, end: .afterFirstDecisionAnswer, operatorNonce: "nonce-old"),
+            .init(features: nil),
+        ])
+        waitForWelcome(connection: 0, c)
+        c.decisionAnswer(requestId: "req-before", choiceId: "approve")
+        waitForDecisionAnswer(connection: 0)
+
+        waitForWelcome(connection: 1, c)
+        XCTAssertFalse(c.fredArchive(requestId: "req-arc", messageId: "msg-1", committedAtMs: 1),
+                       "the old connection's nonce was reused")
+        XCTAssertFalse(c.fredUndoArchive(requestId: "req-undo", messageId: "msg-1", requestedAtMs: 2),
+                       "the old connection's nonce was reused")
+        probeAfterConsent(connection: 1, c)
+
+        XCTAssertEqual(archiveFrames(connection: 1).count, 0)
+    }
+
+    func testASentFredArchiveIsNotResentAfterAReconnectAndTheNextVerbCarriesTheNewNonce() throws {
+        let c = try connectClient(to: [
+            .init(features: nil, end: .afterFirstDecisionAnswer, operatorNonce: "nonce-old"),
+            .init(features: nil, operatorNonce: "nonce-new"),
+        ])
+        waitForWelcome(connection: 0, c)
+        XCTAssertTrue(c.fredArchive(requestId: "req-arc", messageId: "msg-1", committedAtMs: 1))
+        waitForFrame(connection: 0, type: "fred_archive")
+        c.decisionAnswer(requestId: "req-before", choiceId: "approve")   // drops the connection
+
+        waitForWelcome(connection: 1, c)
+        probeAfterConsent(connection: 1, c)
+        XCTAssertEqual(archiveFrames(connection: 1).count, 0, "the archive was resent after the reconnect")
+
+        XCTAssertTrue(c.fredUndoArchive(requestId: "req-undo", messageId: "msg-1", requestedAtMs: 2))
+        waitForFrame(connection: 1, type: "fred_undo_archive")
+        XCTAssertEqual(archiveFrames(connection: 1).map { $0["operator_nonce"] as? String }, ["nonce-new"])
+    }
+
+    func testFredArchiveVerbsBeforeTheClientConnectsAreRefusedAndNeverSentLater() throws {
+        daemon = FakeDaemon(scripts: [.init(features: nil, operatorNonce: "nonce-later")])
+        try daemon.start()
+        let c = NostromodClient(socketPath: daemon.path)
+        client = c
+
+        XCTAssertFalse(c.fredArchive(requestId: "req-arc", messageId: "msg-1", committedAtMs: 1))
+        XCTAssertFalse(c.fredUndoArchive(requestId: "req-undo", messageId: "msg-1", requestedAtMs: 2))
+
+        c.start()
+        waitForWelcome(connection: 0, c)
+        probeAfterConsent(connection: 0, c)
+
+        XCTAssertEqual(archiveFrames(connection: 0).count, 0, "a refused verb was queued and sent on connect")
+    }
+
     // MARK: - Fred archive updates
     //
     // `fredArchiveUpdates` carries what this daemon says about archiving. A `fred_state` frame carries

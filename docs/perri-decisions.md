@@ -242,7 +242,9 @@ The prompt (`src/perri_run/prompt.rs`, pinned by `tests/fixtures/perri_run/promp
   own config): `safe.bareRepository=explicit` (a bare repository inside a PR cannot supply config that runs a
   program), `core.fsmonitor=false`, `core.hooksPath=/dev/null`, `core.symlinks=false` (a checkout in the scratch
   directory makes no symlink out of it), `protocol.ext.allow=never`, `GIT_ALLOW_PROTOCOL=https:file`,
-  `GIT_TERMINAL_PROMPT=0`, and `GH_HOST=github.com`. The run policy refuses `env`, assignments and `$`, so the model cannot change them.
+  `GIT_TERMINAL_PROMPT=0`, and `GH_HOST=github.com`. The git-lfs filter is off (`filter.lfs.process`, `smudge` and
+  `clean` empty, `filter.lfs.required=false`, `GIT_LFS_SKIP_SMUDGE=1`): a PR's `.lfsconfig` could otherwise make a
+  checkout contact any host. An LFS file is checked out as its pointer. The run policy refuses `env`, assignments and `$`, so the model cannot change them.
 - `CLAUDE_CODE_DISABLE_CLAUDE_MDS=1` (`PERRI_RUN_CLI_ENV`): the CLI loads no `CLAUDE.md`, so a PR checked out under
   `./wt/pr<N>` cannot bring one (nested or not) that the CLI would treat as instructions.
 - `CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR=1` (`PERRI_RUN_CLI_ENV`): every Bash command starts in the scratch
@@ -296,7 +298,7 @@ The table (flags not listed are refused; long flags match exactly):
 | `gh api <path>` | one path, not `graphql`, not a full URL; `-X`/`--method` only `GET` (any case, any form); `--paginate`, `--jq`/`-q`, `--cache`, `-H 'Accept: …'` only; never `-f`, `-F`, `--field`, `--raw-field`, `--input` |
 | `git log`, `show`, `diff`, `grep`, `status`, `rev-parse`, `ls-files`, `blame`, `cat-file`, `merge-base`, `branch --list` | the read flags of each (no `--output`, `--ext-diff`, `--textconv`, `--open-files-in-pager`); global options only `-C <dir>` inside the scratch directory (git opens the whole repository around it, so not even the review rules), `--no-pager`; the operands of `diff` and `grep`, which read plain files outside a repository, are judged as paths; no flag value or operand starts with `-` (git could read it as a flag) |
 | `git fetch`, `git clone`, `git worktree add/remove/list` | every path argument and the `-C` directory inside the scratch directory; the repository is a remote name (fetch) or `https://github.com/…` (no local path or `file://`, which would copy a repository the run may not read; no other host, no `ssh`, scp-style or `ext::` source); no `--upload-pack`, `--template`, `-c` |
-| `jq`, `rg`, `grep`, `cat`, `head`, `tail`, `wc`, `sort`, `uniq` (one input), `cut`, `tr`, `ls`, `diff`, `date` (not `-s` or `-r`), `echo`, `printf` (no options), `basename`, `dirname`, `test`, `true` | the reviewed flags of each (`rg` never `--pre`; `sort` never `-o`; a `jq` program never `include`s or `import`s a module); every file they read is a readable one; never a flag that follows the symlinks found on the way (`rg -L`, `grep -R`, `ls -L`, `diff -r`) |
+| `jq`, `rg`, `grep`, `cat`, `head`, `tail`, `wc`, `sort`, `uniq` (one input), `cut`, `tr`, `ls`, `diff`, `date` (not `-s` or `-r`), `echo`, `printf` (no options), `basename`, `dirname`, `test`, `true` | the reviewed flags of each (`rg` never `--pre`; `sort` never `-o`; a `jq` program, `gh --jq` included, never `include`s or `import`s a module and never uses the `env` builtin, which prints the environment); every file they read is a readable one; never a flag that follows the symlinks found on the way (`rg -L`, `grep -R`, `ls -L`, `diff -r`) |
 | `cd` | into the scratch directory only, as an absolute path or a `./` path (a bare name could resolve through `CDPATH` or a zsh named directory); no options, `-`, `+N` or `~` |
 | `sed` | `-n` with a print-only script (`10,20p`, `/re/p`); never `-i`, `w`, `e` |
 | `find` | the reviewed tests and `-print`, `-print0`, `-printf`, `-ls`, `-prune`, `-quit`; never one that runs, deletes, writes or follows symlinks (`-exec`, `-delete`, `-fprint`, `-L`, `-follow`, ...) |
@@ -343,7 +345,8 @@ restarts on its own.
 session manager how the session stands (its state, the result that ended its latest turn, its background tasks)
 instead of waiting for `max_minutes`. A result that reached the spend cap ends the run as such, whatever the state. An
 idle session with no background task has ended its turn, as its result says: `done`, or failed with that result's cost.
-No live session (or a crashed one) is gone. An idle session whose latest turn has no result is still listened to.
+No live session (or a crashed one) is gone; if its latest turn ended in an error result, that error and its cost are
+still reported. An idle session whose latest turn has no result is still listened to.
 
 **Progress** is derived from the store and the snapshot on every change (never counted by hand), so it is true after
 a restart: `reviewed` (snapshot PRs with a decision from this run, any recommendation, or carried over), `decided` (of
@@ -385,6 +388,41 @@ PerriRunWire {
 ```
 
 `redact_for_uplink_metadata` drops both frames, no network peer may send the verbs, and the push engine maps none.
+
+## On the Mac
+
+The Perri pane shows two things above the queue when the daemon advertises `perri_decisions_v1` or `perri_run_v1`
+(neither flag: nothing new). If that connection drops, the card says "Not connected". A build the daemon has not
+verified as the operator says it cannot start or answer reviews, and Start is off. A run state this build does not
+know reads "Unknown state on <host>", with Start off.
+
+Code: `macOS/Nostromo/Data/PerriDecisionsWire.swift` (the wire, unknown words read `unknown`), `PerriDecisionsStore.swift` (what the daemon last said; the three requests the Mac may send),
+`macOS/Nostromo/UI/Perri/` (`PerriCardModels.swift` holds every sentence; the views only draw them). The pane is
+`PerriCuratedQueueView`, the live one; `PerriView.swift` is not on screen on the Mac.
+
+- **The review card**: "Perri on kobe · 27 PRs waiting" and **Start review**; while a run is queued or running, its
+  progress ("Reviewing · 6 of 27 · 3 decisions waiting"), who started it and **Stop review**; after it, how it ended
+  (done, or why it failed, with the stop detail the Mac alone shows). Start needs a person: a `PersonPressButton`
+  through `PersonGate`, so a synthetic or app-control event, a stale event and an Accessibility press with VoiceOver
+  off send nothing. It has no confirmation step (it posts nothing). Stop is a tightening: no gesture, no confirmation.
+- **A card per decision** (open and left first, then posting, then the last 24 hours): the PR, her recommendation with
+  counts, her reasoning, her **full draft** as plain text (selectable, monospaced, its own scroll; never markdown,
+  never a link), and exactly the answers the daemon offers, minus Leave (Leave is the device's "answer it at the Mac";
+  at the Mac the operator just does not click), the recommended one first. No button that leads to a post has a key
+  shortcut or is a default button. Discuss and skip have no buttons. The card shows the head (7 characters) the review
+  would post on. A click on an answer only opens an inline confirmation ("Approve <repo> #<n>?", "Request changes on
+  <repo> #<n>?", or "Approve <repo> #<n> against Perri's recommendation?"); its **Post** acts for a single click after the
+  confirmation has been on screen 0.6 s, through the same gate. The request carries the connection's operator nonce.
+  After Post the card reads "Sending…", with no buttons, until the daemon refuses or its list shows the decision
+  moved. A send that fails, or a refusal, is said on the card. Post sends only if the store still holds exactly the
+  decision the card shows (the request carries the id alone, and a new list can arrive before the card is redrawn);
+  otherwise nothing is sent, the confirmation closes and the card reads "This review changed. Look at it again before
+  posting."
+  The card then shows the daemon's word, never its own click: "Posting…", then "Approved on this Mac · 7:42 am",
+  "Approved from <device> · 7:42 am" (job 4 needs no Mac change), "Approved by auto mode · 7:42 am" with an "Auto" tag,
+  "Answered on GitHub", or why it was not posted. A click that loses the race reads "Already approved from <who>".
+- Open decisions also say "Not posted by auto mode: <why>" (`auto_skip`), "Perri's confidence: medium|low" and "Perri
+  could not check everything on this PR" when those fields say so.
 
 ## Threat notes
 

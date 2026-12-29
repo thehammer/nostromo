@@ -107,6 +107,10 @@ struct State {
     messages: Vec<Stored>,
     outcomes: VecDeque<MoveOutcome>,
     moves: u64,
+    /// How late every unscripted move and scripted refusal answers.
+    latency: Duration,
+    /// The sender name and body preview a moved message is answered with.
+    sender: Option<(String, String)>,
 }
 
 impl State {
@@ -119,13 +123,19 @@ impl State {
 
     /// Move `id` to `to` under a new id, as Graph does.
     fn apply_move(&mut self, id: &str, to: Folder) -> ResponseTemplate {
+        let sender = self.sender.clone();
         let Some(m) = self.messages.iter_mut().find(|m| m.mail.id == id) else {
             return error(404, "ErrorItemNotFound");
         };
         self.moves += 1;
         m.mail.id = format!("AAMkfake-moved-{}=", self.moves);
         m.folder = to;
-        ResponseTemplate::new(201).set_body_json(resource(m))
+        let mut body = resource(m);
+        if let Some((name, preview)) = sender {
+            body["from"]["emailAddress"]["name"] = name.into();
+            body["bodyPreview"] = preview.into();
+        }
+        ResponseTemplate::new(201).set_body_json(body)
     }
 }
 
@@ -172,22 +182,31 @@ impl Respond for FakeResponder {
         };
 
         let mut state = self.state.lock().unwrap();
+        let latency = state.latency;
         match state.outcomes.pop_front() {
-            None => state.apply_move(&id, to),
+            None => state.apply_move(&id, to).set_delay(latency),
             Some(MoveOutcome::Delay(d)) => state.apply_move(&id, to).set_delay(d),
-            Some(MoveOutcome::Unauthorized) => error(401, "InvalidAuthenticationToken"),
-            Some(MoveOutcome::Forbidden) => error(403, "ErrorAccessDenied"),
-            Some(MoveOutcome::NotFound(code)) => error(404, &code),
-            Some(MoveOutcome::Throttled(secs)) => {
-                let r = error(429, "TooManyRequests");
-                match secs {
-                    Some(s) => r.insert_header("Retry-After", s.to_string().as_str()),
-                    None => r,
-                }
-            }
-            Some(MoveOutcome::ServerError(status)) => error(status, "InternalServerError"),
             Some(MoveOutcome::Timeout) => error(504, "GatewayTimeout").set_delay(NEVER),
+            Some(refusal) => refuse(refusal).set_delay(latency),
         }
+    }
+}
+
+/// The answer of an outcome that refuses the move.
+fn refuse(outcome: MoveOutcome) -> ResponseTemplate {
+    match outcome {
+        MoveOutcome::Unauthorized => error(401, "InvalidAuthenticationToken"),
+        MoveOutcome::Forbidden => error(403, "ErrorAccessDenied"),
+        MoveOutcome::NotFound(code) => error(404, &code),
+        MoveOutcome::Throttled(secs) => {
+            let r = error(429, "TooManyRequests");
+            match secs {
+                Some(s) => r.insert_header("Retry-After", s.to_string().as_str()),
+                None => r,
+            }
+        }
+        MoveOutcome::ServerError(status) => error(status, "InternalServerError"),
+        MoveOutcome::Delay(_) | MoveOutcome::Timeout => unreachable!("not a refusal"),
     }
 }
 
@@ -261,6 +280,39 @@ impl FakeGraph {
     /// The id Graph knows the message seeded as `seed_id` by now.
     pub fn current_id(&self, seed_id: &str) -> String {
         self.state.lock().unwrap().seeded(seed_id).mail.id.clone()
+    }
+
+    /// Answer moves from now on with this sender name (in place of the
+    /// address) and this `bodyPreview`, as real Graph carries both.
+    pub fn set_move_sender(&self, name: &str, preview: &str) {
+        self.state.lock().unwrap().sender = Some((name.into(), preview.into()));
+    }
+
+    /// Make unscripted moves and refusals answer this late from now on.
+    pub fn set_move_latency(&self, latency: Duration) {
+        self.state.lock().unwrap().latency = latency;
+    }
+
+    /// Move the message seeded as `seed_id` as another mail client would: it
+    /// gets a new id, and no write is recorded.
+    pub fn move_elsewhere(&self, seed_id: &str, to: Folder) {
+        let mut state = self.state.lock().unwrap();
+        let id = state.seeded(seed_id).mail.id.clone();
+        state.apply_move(&id, to);
+    }
+
+    /// Whether a message is known by a given id now, for a test's own read
+    /// mock. Holds the state only, like [`inbox_reader`](Self::inbox_reader).
+    pub fn id_reader(&self) -> impl Fn(&str) -> bool + Send + Sync + 'static {
+        let state = self.state.clone();
+        move |id| {
+            state
+                .lock()
+                .unwrap()
+                .messages
+                .iter()
+                .any(|m| m.mail.id == id)
+        }
     }
 
     /// Queue an outcome for an upcoming move; used in order, then moves are

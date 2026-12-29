@@ -392,3 +392,147 @@ final class WithheldWireTests: XCTestCase {
         guard case .unknown = ServerMsg.decode(from: json) else { return XCTFail("expected .unknown") }
     }
 }
+
+// MARK: - Archive consent
+
+final class FredArchiveConsentWireTests: XCTestCase {
+
+    private func frame(archive: String?) -> Data {
+        let archiveMember = archive.map { #", "archive": \#($0)"# } ?? ""
+        return Data("""
+        {
+            "type": "fred_state",
+            "mailbox": { "unread_count": 3, "items": [], "stale": false\(archiveMember) },
+            "calendar": { "events": [], "sweater": "sage", "stale": false }
+        }
+        """.utf8)
+    }
+
+    private func decodedMailbox(archive: String?,
+                         file: StaticString = #filePath, line: UInt = #line) throws -> MailboxSnapshot {
+        guard case .fredState(let mailbox, _, _, _) = ServerMsg.decode(from: frame(archive: archive)) else {
+            XCTFail("expected the whole frame to decode as .fredState", file: file, line: line)
+            throw CocoaError(.coderReadCorrupt)
+        }
+        return mailbox
+    }
+
+    private func state(_ json: String) throws -> FredArchiveConsentState {
+        try JSONDecoder.nostromo.decode(FredArchiveConsentState.self, from: Data(json.utf8))
+    }
+
+    private let promptJSON = """
+    {
+        "status": "needs_consent",
+        "prompt": {
+            "kind": "device_code",
+            "provider": "microsoft",
+            "verification_uri": "https://microsoft.com/devicelogin",
+            "user_code": "WXYZ-5678",
+            "expires_at": "2026-06-08T09:30:00Z"
+        },
+        "message": "Sign in to allow archiving."
+    }
+    """
+
+    func testEveryDaemonStatusWordDecodesToItsStatus() throws {
+        let expected: [(String, FredArchiveConsentStatus)] = [
+            ("off", .off),
+            ("needs_consent", .needsConsent),
+            ("granted", .granted),
+            ("declined", .declined),
+            ("admin_approval_required", .adminApprovalRequired),
+        ]
+        for (word, status) in expected {
+            let decoded = try state(#"{"status":"\#(word)"}"#)
+            XCTAssertEqual(decoded.status, status, word)
+            XCTAssertNil(decoded.prompt, "an omitted prompt is nil (\(word))")
+            XCTAssertNil(decoded.message, "an omitted message is nil (\(word))")
+        }
+    }
+
+    func testAnUnrecognisedStatusIsUnknownAndNeverGranted() throws {
+        for word in ["revoked", "Granted", "GRANTED", "granted ", "needsConsent", ""] {
+            let decoded = try state(#"{"status":"\#(word)"}"#)
+            XCTAssertEqual(decoded.status, .unknown, "'\(word)'")
+        }
+    }
+
+    func testAnUnrecognisedStatusDoesNotBreakTheWholeFredStateFrame() throws {
+        let mailbox = try decodedMailbox(archive: #"{"status":"something_new","message":"From a newer daemon."}"#)
+        XCTAssertEqual(mailbox.unreadCount, 3)
+        XCTAssertEqual(mailbox.archive?.status, .unknown)
+        XCTAssertEqual(mailbox.archive?.message, "From a newer daemon.")
+    }
+
+    func testAPendingSignInCarriesItsPromptAndMessageInsideAFredStateFrame() throws {
+        let archive = try XCTUnwrap(try decodedMailbox(archive: promptJSON).archive)
+        XCTAssertEqual(archive.status, .needsConsent)
+        XCTAssertEqual(archive.message, "Sign in to allow archiving.")
+
+        let prompt = try XCTUnwrap(archive.prompt)
+        XCTAssertEqual(prompt.verificationUri, "https://microsoft.com/devicelogin")
+        XCTAssertEqual(prompt.userCode, "WXYZ-5678")
+        XCTAssertEqual(prompt.provider, "microsoft")
+        XCTAssertTrue(prompt.isDeviceCodeSignIn)
+    }
+
+    func testTheArchiveSignInPromptIsNotMistakenForTheMailboxSignInPrompt() throws {
+        XCTAssertNil(try decodedMailbox(archive: promptJSON).authPrompt)
+    }
+
+    func testAFredStateFrameWithoutAnArchiveKeyMeansArchiveIsUnsupported() throws {
+        let mailbox = try decodedMailbox(archive: nil)
+        XCTAssertNil(mailbox.archive)
+        XCTAssertEqual(mailbox.unreadCount, 3)
+    }
+
+    func testASnapshotBuiltWithoutArchiveStateHasNone() {
+        let snapshot = MailboxSnapshot(generatedAt: nil, unreadCount: 0, items: [],
+                                       stale: false, error: nil, authPrompt: nil)
+        XCTAssertNil(snapshot.archive)
+    }
+
+    func testAStateBuiltWithOnlyAStatusHasNoPromptOrMessage() {
+        let state = FredArchiveConsentState(status: .off)
+        XCTAssertNil(state.prompt)
+        XCTAssertNil(state.message)
+    }
+
+    func testArchiveStateSurvivesASnapshotRoundTrip() throws {
+        let prompt = DeviceFlowPrompt(verificationUri: "https://microsoft.com/devicelogin",
+                                      userCode: "WXYZ-5678",
+                                      expiresAt: Date(timeIntervalSince1970: 1_780_000_000))
+        let original = MailboxSnapshot(
+            generatedAt: nil, unreadCount: 0, items: [], stale: false, error: nil, authPrompt: nil,
+            archive: FredArchiveConsentState(status: .adminApprovalRequired,
+                                             prompt: prompt, message: "Ask your admin."))
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let back = try JSONDecoder.nostromo.decode(MailboxSnapshot.self, from: encoder.encode(original))
+        XCTAssertEqual(back.archive, original.archive)
+    }
+
+    // MARK: - Request
+
+    private func wireObject(_ request: FredArchiveConsentRequest) throws -> NSDictionary {
+        let object = try JSONSerialization.jsonObject(with: JSONEncoder().encode(request))
+        return try XCTUnwrap(object as? NSDictionary)
+    }
+
+    func testAConsentRequestWithoutANonceWritesExactlyTypeAndAction() throws {
+        XCTAssertEqual(try wireObject(FredArchiveConsentRequest(action: .enable)),
+                       ["type": "fred_archive_consent", "action": "enable"] as NSDictionary)
+        XCTAssertEqual(try wireObject(FredArchiveConsentRequest(action: .turnOff)),
+                       ["type": "fred_archive_consent", "action": "turn_off"] as NSDictionary)
+    }
+
+    func testAConsentRequestWithANonceWritesItAsOperatorNonce() throws {
+        XCTAssertEqual(
+            try wireObject(FredArchiveConsentRequest(action: .enable, operatorNonce: "ab12")),
+            ["type": "fred_archive_consent", "action": "enable", "operator_nonce": "ab12"] as NSDictionary)
+        XCTAssertEqual(
+            try wireObject(FredArchiveConsentRequest(action: .turnOff, operatorNonce: "cd34")),
+            ["type": "fred_archive_consent", "action": "turn_off", "operator_nonce": "cd34"] as NSDictionary)
+    }
+}

@@ -25,4 +25,15 @@ final class DeviceKindCopyTests: XCTestCase {
         let unknown = DeviceSummary(id: "dev_u", name: "X", kind: "unknown", pairedAt: Date())
         XCTAssertFalse(unknown.canHoldAct)
     }
+
+    func testAnAppleTVReadsAsAppleTV() {
+        XCTAssertEqual(DeviceKindCopy.label("appletv"), "Apple TV")
+    }
+
+    func testAnAppleTVCanNeverHoldActEvenWithAWatchTier() {
+        let tv = DeviceSummary(id: "dev_t", name: "Living Room", kind: "appletv", pairedAt: Date(), tier: "watch")
+        XCTAssertFalse(tv.canHoldAct)
+        let tvNoTier = DeviceSummary(id: "dev_t2", name: "Den", kind: "appletv", pairedAt: Date())
+        XCTAssertFalse(tvNoTier.canHoldAct)
+    }
 }

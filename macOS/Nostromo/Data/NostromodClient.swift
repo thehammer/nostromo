@@ -368,6 +368,10 @@ enum ServerMsg {
     case deviceRevoked(DeviceRevokedWire)
     case deviceAdminError(DeviceAdminErrorWire)
     case deviceAdminLevel(DeviceAdminLevelWire)
+    case deviceTvRequests(DeviceTvRequestsWire)
+    case deviceTvApproveResp(DeviceTvApproveRespWire)
+    case deviceTvRequestsChanged
+    case deviceTvProfile(DeviceTvProfileWire)
     case uplinkSecurityState(UplinkSecurityStateWire)
     // ── device actions (Act tier; this Mac's own daemon, operator app only) ──
     case deviceActAcceptances(DeviceActAcceptancesWire)
@@ -375,6 +379,11 @@ enum ServerMsg {
     case focusDevicePresence(FocusDevicePresenceWire)
     case focusDeviceGates(FocusDeviceGatesWire)
     case deviceApprovalsState(DeviceApprovalsStateWire)
+    // ── Perri's review decisions and her headless run (`perri_decisions_v1`, `perri_run_v1`; operator app only) ──
+    case perriDecisions(PerriDecisionsFrame)
+    case perriDecisionAnswerResult(PerriDecisionAnswerResultWire)
+    case perriRunState(PerriRunStateFrame)
+    case perriRunStartResult(PerriRunStartResultWire)
     // ── device sharing (`device_sharing_v1`; this Mac's own daemon, operator app only) ──
     case deviceSharingState(DeviceSharingStateWire)
     case deviceSharingResult(DeviceSharingResultWire)
@@ -1512,6 +1521,32 @@ class NostromodClient {
         send(ClientDeviceSetTier(requestId: requestId, device: device, tier: tier), type: "device_set_tier")
     }
 
+    func deviceTvRequests(requestId: String) {
+        guard daemonAdvertisesDevices else { return }
+        send(ClientDeviceTvRequests(requestId: requestId), type: "device_tv_requests")
+    }
+
+    func deviceTvApprove(requestId: String, code: String) {
+        guard daemonAdvertisesDevices else { return }
+        send(ClientDeviceTvApprove(requestId: requestId, code: code), type: "device_tv_approve")
+    }
+
+    func deviceTvDeny(requestId: String, code: String) {
+        guard daemonAdvertisesDevices else { return }
+        send(ClientDeviceTvDeny(requestId: requestId, code: code), type: "device_tv_deny")
+    }
+
+    func deviceTvProfile(requestId: String, device: String) {
+        guard daemonAdvertisesDevices else { return }
+        send(ClientDeviceTvProfile(requestId: requestId, device: device), type: "device_tv_profile")
+    }
+
+    func deviceTvSetLevel(requestId: String, device: String, host: String, tag: String?, level: String?) {
+        guard daemonAdvertisesDevices else { return }
+        send(ClientDeviceTvSetLevel(requestId: requestId, device: device, host: host, tag: tag, level: level),
+             type: "device_tv_set_level")
+    }
+
     /// The Act acceptance verbs: written only to a daemon that advertised `devices`, and only with this
     /// connection's operator nonce (the daemon answers them for the verified app alone). False = nothing sent.
     @discardableResult
@@ -1574,6 +1609,59 @@ class NostromodClient {
     }
 
     static let deviceDecisionsFeature = "device_decisions_v1"
+
+    // MARK: Perri's decisions and run (`perri_decisions_v1`, `perri_run_v1`)
+
+    static let perriDecisionsFeature = "perri_decisions_v1"
+    static let perriRunFeature = "perri_run_v1"
+
+    var supportsPerriDecisions: Bool {
+        sendLock.lock(); defer { sendLock.unlock() }
+        return advertisedFeatures.contains(NostromodClient.perriDecisionsFeature)
+    }
+
+    var supportsPerriRun: Bool {
+        sendLock.lock(); defer { sendLock.unlock() }
+        return advertisedFeatures.contains(NostromodClient.perriRunFeature)
+    }
+
+    /// The verbs below go to this Mac's own daemon, only when it advertised the feature, and over a connection
+    /// that has the operator nonce. False: nothing was sent.
+    @discardableResult
+    func perriDecisionsGet(requestId: String) -> Bool {
+        sendOperatorNonceVerb("perri_decisions_get", requiring: NostromodClient.perriDecisionsFeature) { _ in
+            ClientPerriDecisionsGet(requestId: requestId)
+        }
+    }
+
+    /// Posts exactly the review `answer` implies, once. The nonce rides with it; the person gate is the caller's.
+    @discardableResult
+    func perriDecisionAnswer(requestId: String, decisionId: String, answer: PerriAnswer) -> Bool {
+        sendOperatorNonceVerb("perri_decision_answer", requiring: NostromodClient.perriDecisionsFeature) {
+            ClientPerriDecisionAnswer(requestId: requestId, decisionId: decisionId, answer: answer, operatorNonce: $0)
+        }
+    }
+
+    @discardableResult
+    func perriRunGet(requestId: String) -> Bool {
+        sendOperatorNonceVerb("perri_run_get", requiring: NostromodClient.perriRunFeature) { _ in
+            ClientPerriRunGet(requestId: requestId)
+        }
+    }
+
+    @discardableResult
+    func perriRunStart(requestId: String) -> Bool {
+        sendOperatorNonceVerb("perri_run_start", requiring: NostromodClient.perriRunFeature) {
+            ClientPerriRunStart(requestId: requestId, operatorNonce: $0)
+        }
+    }
+
+    @discardableResult
+    func perriRunStop(requestId: String) -> Bool {
+        sendOperatorNonceVerb("perri_run_stop", requiring: NostromodClient.perriRunFeature) { _ in
+            ClientPerriRunStop(requestId: requestId)
+        }
+    }
 
     /// Whether the current connection's daemon advertised `device_decisions_v1`.
     var supportsDeviceDecisions: Bool {
@@ -1661,8 +1749,7 @@ class NostromodClient {
             return false
         }
         guard let body = try? encoder.encode(build(nonce)) else { return false }
-        writeFrameLocked(body, to: curFd, type: type, tag: nil)
-        return true
+        return writeFrameLocked(body, to: curFd, type: type, tag: nil)
     }
 
     /// Fred's Slack verbs. The daemon answers them for the verified app alone (`operator_nonce`), and
@@ -1698,6 +1785,24 @@ class NostromodClient {
         sendOperatorNonceVerb("slack_mark_read", requiring: nil) {
             SlackMarkReadRequest(requestId: requestId, conversation: conversation, threadTs: threadTs,
                                  upToTs: upToTs, operatorNonce: $0)
+        }
+    }
+
+    /// Move one message to the Archive folder. False = nothing was sent, and nothing is queued.
+    @discardableResult
+    func fredArchive(requestId: String, messageId: String, committedAtMs: Int64) -> Bool {
+        sendOperatorNonceVerb("fred_archive", requiring: nil) {
+            FredArchiveRequest(requestId: requestId, messageId: messageId, committedAtMs: committedAtMs,
+                               operatorNonce: $0)
+        }
+    }
+
+    /// Move an archived message back. Sent, or not, as `fredArchive` is.
+    @discardableResult
+    func fredUndoArchive(requestId: String, messageId: String, requestedAtMs: Int64) -> Bool {
+        sendOperatorNonceVerb("fred_undo_archive", requiring: nil) {
+            FredUndoArchiveRequest(requestId: requestId, messageId: messageId, requestedAtMs: requestedAtMs,
+                                   operatorNonce: $0)
         }
     }
 
@@ -3084,6 +3189,21 @@ class NostromodClient {
             if let m = try? decoder.decode(DeviceAdminLevelWire.self, from: raw) { return .deviceAdminLevel(m) }
             log.error("failed to decode device_admin_level")
 
+        case "device_tv_requests_resp":
+            if let m = try? decoder.decode(DeviceTvRequestsWire.self, from: raw) { return .deviceTvRequests(m) }
+            log.error("failed to decode device_tv_requests_resp")
+
+        case "device_tv_approve_resp":
+            if let m = try? decoder.decode(DeviceTvApproveRespWire.self, from: raw) { return .deviceTvApproveResp(m) }
+            log.error("failed to decode device_tv_approve_resp")
+
+        case "device_tv_requests_changed":
+            return .deviceTvRequestsChanged
+
+        case "device_tv_profile_resp":
+            if let m = try? decoder.decode(DeviceTvProfileWire.self, from: raw) { return .deviceTvProfile(m) }
+            log.error("failed to decode device_tv_profile_resp")
+
         case "uplink_security_state":
             if let m = try? decoder.decode(UplinkSecurityStateWire.self, from: raw) { return .uplinkSecurityState(m) }
             log.error("failed to decode uplink_security_state")
@@ -3115,6 +3235,24 @@ class NostromodClient {
         case "device_approvals_state":
             if let m = try? decoder.decode(DeviceApprovalsStateWire.self, from: raw) { return .deviceApprovalsState(m) }
             log.error("failed to decode device_approvals_state")
+
+        case "perri_decisions":
+            if let m = try? decoder.decode(PerriDecisionsFrame.self, from: raw) { return .perriDecisions(m) }
+            log.error("failed to decode perri_decisions")
+
+        case "perri_decision_answer_result":
+            if let m = try? decoder.decode(PerriDecisionAnswerResultWire.self, from: raw) {
+                return .perriDecisionAnswerResult(m)
+            }
+            log.error("failed to decode perri_decision_answer_result")
+
+        case "perri_run_state":
+            if let m = try? decoder.decode(PerriRunStateFrame.self, from: raw) { return .perriRunState(m) }
+            log.error("failed to decode perri_run_state")
+
+        case "perri_run_start_result":
+            if let m = try? decoder.decode(PerriRunStartResultWire.self, from: raw) { return .perriRunStartResult(m) }
+            log.error("failed to decode perri_run_start_result")
 
         case "device_decisions_state":
             // Rides the approvals case: `AppStore` routes that one to the device model, which splits on the flag.

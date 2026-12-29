@@ -221,8 +221,13 @@ pub fn perri_run_restrictions(cfg: &PerriRunConfig, readable: &[PathBuf]) -> Ses
 /// a checkout makes no symlinks (a path inside the scratch directory stays
 /// inside); only HTTPS and local transports; git never prompts. `gh` talks to
 /// github.com by default (`GH_HOST`).
-pub const PERRI_RUN_GIT_ENV: [(&str, &str); 14] = [
-    ("GIT_CONFIG_COUNT", "5"),
+///
+/// The git-lfs filter of the operator's own config is off: a PR's `.lfsconfig`
+/// names the host git-lfs contacts, with its own HTTP client that
+/// `GIT_ALLOW_PROTOCOL` does not govern. An empty command is no filter, and
+/// not `required`, so a checkout leaves the pointer file as it is.
+pub const PERRI_RUN_GIT_ENV: [(&str, &str); 23] = [
+    ("GIT_CONFIG_COUNT", "9"),
     ("GIT_CONFIG_KEY_0", "safe.bareRepository"),
     ("GIT_CONFIG_VALUE_0", "explicit"),
     ("GIT_CONFIG_KEY_1", "core.fsmonitor"),
@@ -233,6 +238,15 @@ pub const PERRI_RUN_GIT_ENV: [(&str, &str); 14] = [
     ("GIT_CONFIG_VALUE_3", "false"),
     ("GIT_CONFIG_KEY_4", "protocol.ext.allow"),
     ("GIT_CONFIG_VALUE_4", "never"),
+    ("GIT_CONFIG_KEY_5", "filter.lfs.process"),
+    ("GIT_CONFIG_VALUE_5", ""),
+    ("GIT_CONFIG_KEY_6", "filter.lfs.smudge"),
+    ("GIT_CONFIG_VALUE_6", ""),
+    ("GIT_CONFIG_KEY_7", "filter.lfs.clean"),
+    ("GIT_CONFIG_VALUE_7", ""),
+    ("GIT_CONFIG_KEY_8", "filter.lfs.required"),
+    ("GIT_CONFIG_VALUE_8", "false"),
+    ("GIT_LFS_SKIP_SMUDGE", "1"),
     ("GIT_ALLOW_PROTOCOL", "https:file"),
     ("GIT_TERMINAL_PROMPT", "0"),
     ("GH_HOST", "github.com"),
