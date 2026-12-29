@@ -643,7 +643,31 @@ final class FredSurfaceView: NSView {
     private func updateUndoToast() {
         let toast = undoToast
         if let toast { undoToastView.show(toast) }
-        undoToastView.isHidden = toast == nil || isArchiveNoticeShown
+        let hides = toast == nil || isArchiveNoticeShown
+        // Read first: AppKit may move the focus itself when the button is hidden.
+        let movesFocus = hides && window?.firstResponder === undoToastView.button
+        undoToastView.isHidden = hides
+        if movesFocus { window?.makeFirstResponder(leftTable) }
+    }
+
+    /// The table of the left pane the selected tab shows (the Slack tab has none).
+    private var leftTable: FredTable? {
+        [inboxPane, needsYouPane, calendarPane].first { !$0.isHidden }?.table
+    }
+
+    /// Tab from a left pane's table: to Undo while the toast is up. False leaves Tab to the table.
+    private func focusUndo() -> Bool {
+        guard !undoToastView.isHidden, let window else { return false }
+        return window.makeFirstResponder(undoToastView.button)
+    }
+
+    /// Shift-Tab on Undo: back to the left table, or the normal order where there is none.
+    private func leaveUndoBackwards() {
+        if let leftTable {
+            window?.makeFirstResponder(leftTable)
+        } else {
+            window?.selectKeyView(preceding: undoToastView.button)
+        }
     }
 
     /// Undo this window's archive, for a person's gesture only. True when the undo was asked for.
@@ -990,6 +1014,11 @@ final class FredSurfaceView: NSView {
         addSubview(noticeHost)
         undoToastView.isHidden = true
         undoToastView.onUndo = { [weak self] in self?.requestUndo(NSApp.currentEvent) }
+        undoToastView.button.onPress = { [weak self] event in self?.requestUndo(event) }
+        undoToastView.button.onBackTab = { [weak self] in self?.leaveUndoBackwards() }
+        for pane in [inboxPane, needsYouPane, calendarPane] {
+            pane.table.onTab = { [weak self] in self?.focusUndo() ?? false }
+        }
         addSubview(undoToastView)
 
         needsYouPane.table.dataSource = needsYouRows
@@ -1202,12 +1231,18 @@ extension FredSurfaceView: NSMenuDelegate {
 /// Reports selection changes and treats Return as "open this row's detail".
 final class FredTable: NSTableView {
     var onSelectionChange: ((FredTable) -> Void)?
+    /// A plain Tab. True when it was used.
+    var onTab: (() -> Bool)?
     /// Stands in for `clickedRow`, which is read-only, in tests.
     var clickedRowOverride: Int?
     /// The row a context menu is for, or -1.
     var menuRow: Int { clickedRowOverride ?? clickedRow }
 
     override func keyDown(with event: NSEvent) {
+        if event.keyCode == 48, event.modifierFlags.isDisjoint(with: [.shift, .control, .option, .command]),
+           onTab?() == true {
+            return
+        }
         if event.keyCode == 36 || event.keyCode == 76, selectedRow >= 0 {
             onSelectionChange?(self)
         } else {
@@ -1669,7 +1704,7 @@ final class FredUndoToastView: NSView {
     var onUndo: (() -> Void)?
 
     private let label = NSTextField(labelWithString: "")
-    let button = NSButton(title: "", target: nil, action: nil)
+    let button = FredUndoButton(title: "", target: nil, action: nil)
 
     init() {
         super.init(frame: .zero)
@@ -1685,6 +1720,7 @@ final class FredUndoToastView: NSView {
         addSubview(label)
 
         button.isBordered = false   // a system bezel dims in a window that isn't key
+        button.focusRingType = .exterior
         button.target = self
         button.action = #selector(undoPressed)
         button.setAccessibilityIdentifier("fred.undo.toast.button")
@@ -1725,6 +1761,38 @@ final class FredUndoToastView: NSView {
     }
 
     @objc private func undoPressed() { onUndo?() }
+}
+
+/// The toast's Undo. Takes the keyboard whenever it is shown, with or without the system's full keyboard
+/// access: Space or Return presses it, Tab moves on, Shift-Tab goes back.
+final class FredUndoButton: NSButton {
+    /// Space, Return or keypad Enter, with the key press for the gesture check (a key-up would be refused).
+    var onPress: ((NSEvent) -> Void)?
+    var onBackTab: (() -> Void)?
+
+    override var acceptsFirstResponder: Bool { !isHiddenOrHasHiddenAncestor }
+    override var canBecomeKeyView: Bool { !isHiddenOrHasHiddenAncestor }
+
+    override var focusRingMaskBounds: NSRect { bounds }
+    override func drawFocusRingMask() { bounds.fill() }
+
+    override func keyDown(with event: NSEvent) {
+        guard event.modifierFlags.isDisjoint(with: [.control, .option, .command]) else {
+            return super.keyDown(with: event)
+        }
+        switch event.keyCode {
+        case 36, 49, 76:   // Return, Space, keypad Enter
+            if !event.isARepeat { onPress?(event) }
+        case 48:   // Tab
+            if event.modifierFlags.contains(.shift) {
+                onBackTab?()
+            } else {
+                window?.selectKeyView(following: self)
+            }
+        default:
+            super.keyDown(with: event)
+        }
+    }
 }
 
 // MARK: - Inbox rows
