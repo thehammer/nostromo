@@ -240,10 +240,12 @@ jobs:
           if printf '%s\n' "$out" | grep -qx 'sh_rest=true'; then echo "sh_rest=true" >> "$GITHUB_OUTPUT"; fi
 
   # ---------------------------------------------------------------------------
-  # Rust. Four independent jobs run in parallel (the fourth, `rust-macos`, only
+  # Rust. Four independent parts run in parallel (the fourth, `rust-macos`, only
   # uses a macOS runner when a platform file changed) and `Build & Lint` (the
   # required status check) is the aggregate of them: it succeeds only if all
-  # four did.
+  # four did. The tests part is itself split: `rust-test-shard` is four parallel
+  # jobs that each build everything and run a quarter of the tests, and
+  # `rust-test` is their aggregate, which keeps the required name `Rust tests`.
   #
   # No cargo cache, on purpose. The old job cached `target` plus the registry
   # under a key with a restore-keys fallback: the cache was ~7.6 GB, restoring
@@ -255,11 +257,12 @@ jobs:
   #
   # `cargo build --all-targets` is gone: `clippy --all-targets` type-checks
   # every target (lib, bins, tests; the repo has no examples or benches) and
-  # `cargo nextest run` compiles and links the lib, the bins and every test binary on
-  # a full run (pushes to `main`, dispatches, most pull requests); one that only changes
-  # test files may build and run fewer (`Select Rust tests` in `rust-test`).
+  # `cargo nextest run` compiles and links the lib, the bins and every test binary in
+  # each shard on a full run (pushes to `main`, dispatches, most pull requests); a pull
+  # request that only changes test files may build and run fewer (`Select Rust tests` in
+  # `rust-test-shard`).
   #
-  # Docs-only gate. The three parts and `Python tooling tests (Linux)` are gated by the
+  # Docs-only gate. The Linux parts and `Python tooling tests (Linux)` are gated by the
   # `code` output of the `changes` job exactly the way the Swift jobs are gated by
   # `swift` (see "Shared decisions" below): step-level `if:`, no job-level `if:`,
   # `runs-on` switched to Linux when every step is skipped, check names unchanged.
@@ -325,13 +328,23 @@ jobs:
             dist/systemd/nostromd.service > "$prefix/nostromd.service"
           systemd-analyze verify "$prefix/nostromd.service"
 
-  rust-test:
+  # The Rust tests run as four parallel shards (scripts/ci_rust_shards.py; docs/ci.md, "How the Rust
+  # tests are sharded"). Each builds for itself on its own runner, on purpose: handing one build to the
+  # others costs more wall time than it saves. nextest's `slice:N/4` deals the tests of every binary out
+  # one by one, so the slices together are exactly the full list. A small selection runs whole in shard 1
+  # and the other three stop after a few seconds. `rust-test` below is the aggregate.
+  # `fail-fast: false` so one run shows every failing shard.
+  rust-test-shard:
     needs: changes
     if: github.event_name != 'workflow_dispatch' || contains(fromJSON('["all","rust"]'), inputs.only)
-    name: ${{ github.event_name == 'workflow_dispatch' && 'Rust tests (dispatch)' || 'Rust tests' }}
+    name: ${{ github.event_name == 'workflow_dispatch' && format('Rust tests shard {0}/4 (dispatch)', matrix.shard) || format('Rust tests shard {0}/4', matrix.shard) }}
     # Pinned, not ubuntu-latest: a moving image broke the PTY tests on 2026-11-16; bump on purpose, after the tests tolerate it.
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
 
     steps:
       # Depth 2 fetches both parents of a pull request's merge commit: `HEAD^1..HEAD`
@@ -339,21 +352,6 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 2
-
-      - name: Install Rust toolchain
-        if: needs.changes.outputs.code == 'true'
-        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master 2026-11-15 (no release tags)
-        with:
-          toolchain: 1.100.0
-
-      # cargo-nextest, pinned: the action by commit SHA (tag v2.90.8) and the tool by exact
-      # version, so a new release changes nothing until someone bumps both here.
-      # `tests/ci_policy/test_nextest_pin.py` holds the pin.
-      - name: Install cargo-nextest
-        if: needs.changes.outputs.code == 'true'
-        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
-        with:
-          tool: cargo-nextest@0.9.152
 
       # A pull request that only changes test files under `tests/` builds and runs the test binaries
       # it can affect, as cargo target flags (scripts/ci_rust_test_filter.py holds the rules; docs/ci.md,
@@ -377,20 +375,47 @@ jobs:
           echo "args=$args" >> "$GITHUB_OUTPUT"
           if [ -n "$args" ]; then echo "Selected: $args"; else echo "Full suite"; fi
 
-      # A hung test must fail this step with its name, not leave a silent job
-      # until the 45-minute limit cancels it (a cancelled job also hides which
-      # test hung). The step limit is under the job limit and over a green run
-      # (libtest measured 2026-11-23: 14.5 to 17 minutes green, 20 minutes on the
-      # slow runs; nextest runs the tests in parallel across binaries and is
-      # expected to be several minutes faster, the cold build staying 4 to 6);
+      # What this shard does with the selection: a slice of it, all of it, or nothing. If the script
+      # fails or prints anything unexpected this step fails, no test runs and `Rust tests` fails.
+      - name: Plan this shard
+        if: needs.changes.outputs.code == 'true'
+        id: plan
+        env:
+          SHARD: ${{ matrix.shard }}
+          ARGS: ${{ steps.select.outputs.args }}
+        run: |
+          out=$(python3 -I scripts/ci_rust_shards.py plan --shard "$SHARD" --shards 4 --args="$ARGS")
+          re=$'^mode=(partitioned|single|idle)\npartition=(slice:[1-4]/4)?\nrun=(true|false)\ndoc=(true|false)$'
+          if ! [[ "$out" =~ $re ]]; then echo "::error::unexpected plan: $out"; exit 1; fi
+          printf '%s\n' "$out" | tee -a "$GITHUB_OUTPUT"
+
+      - name: Install Rust toolchain
+        if: needs.changes.outputs.code == 'true' && steps.plan.outputs.run == 'true'
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master 2026-11-15 (no release tags)
+        with:
+          toolchain: 1.100.0
+
+      # cargo-nextest, pinned: the action by commit SHA (tag v2.90.8) and the tool by exact
+      # version, so a new release changes nothing until someone bumps both here.
+      # `tests/ci_policy/test_nextest_pin.py` holds the pin.
+      - name: Install cargo-nextest
+        if: needs.changes.outputs.code == 'true' && steps.plan.outputs.run == 'true'
+        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        with:
+          tool: cargo-nextest@0.9.152
+
+      # A hung test must fail this step with its name, not leave a silent job until the job
+      # limit cancels it (a cancelled job also hides which test hung). The step limit is under
+      # the job limit and over a green shard (the cold build plus a quarter of the tests: docs/ci.md).
       # `--no-fail-fast` reports every failing test, not only the first.
       # No retries (`.config/nextest.toml`): a retry would hide a flake.
-      # `Build & Lint` still needs this job to succeed: a step timeout fails the job.
+      # `--partition slice:N/4` is the only partition allowed (tests/ci_policy/test_nextest_pin.py),
+      # because `Rust tests` checks that the four slices were cut from the same list.
       - name: Test
-        if: needs.changes.outputs.code == 'true'
+        if: needs.changes.outputs.code == 'true' && steps.plan.outputs.run == 'true'
         id: test
         shell: bash
-        timeout-minutes: 35
+        timeout-minutes: 25
         env:
           # The tracker fuzz oracle runs 100 interleavings per PR (default 400;
           # `.github/workflows/deep-fuzz.yml` runs 5000 on a schedule). The
@@ -399,22 +424,27 @@ jobs:
           TRACKER_FUZZ_COUNT: "100"
           # Empty means every binary. Unquoted below on purpose: the words are separate flags.
           RUST_TEST_ARGS: ${{ steps.select.outputs.args }}
-        run: cargo nextest run --no-fail-fast $RUST_TEST_ARGS 2>&1 | tee "$RUNNER_TEMP/nextest.log"
+          # Empty means the whole selection.
+          RUST_TEST_PARTITION: ${{ steps.plan.outputs.partition }}
+        run: cargo nextest run --no-fail-fast $RUST_TEST_ARGS ${RUST_TEST_PARTITION:+--partition "$RUST_TEST_PARTITION"} 2>&1 | tee "$RUNNER_TEMP/nextest.log"
 
-      # nextest does not run doc tests.
+      # nextest does not run doc tests. One shard is enough.
       - name: Doc tests
-        if: needs.changes.outputs.code == 'true'
+        if: needs.changes.outputs.code == 'true' && steps.plan.outputs.doc == 'true'
         run: cargo test --doc
 
       # nextest prints `SLOW [> 60.000s] <binary> <test>` for a slow test and a
       # `PASS`/`FAIL`/... line with the same `<binary> <test>` when it ends: what
-      # is left over is what was running when the step ended.
+      # is left over is what was running when the step ended. The log is coloured
+      # (CARGO_TERM_COLOR=always), so the escape codes go first or nothing matches.
       - name: Name the tests still running
-        if: ${{ needs.changes.outputs.code == 'true' && always() && steps.test.outcome != 'success' }}
+        if: ${{ needs.changes.outputs.code == 'true' && always() && steps.test.outcome != 'success' && steps.test.outcome != 'skipped' }}
         shell: bash
         run: |
-          log="$RUNNER_TEMP/nextest.log"
-          [ -f "$log" ] || exit 0
+          [ -f "$RUNNER_TEMP/nextest.log" ] || exit 0
+          log="$RUNNER_TEMP/plain.log"
+          esc=$(printf '\033')
+          LC_ALL=C sed "s/${esc}\[[0-9;]*[A-Za-z]//g" "$RUNNER_TEMP/nextest.log" > "$log"
           # SLOW lines carry a placeholder counter `(───────)`, finished lines a real one
           # `(103/103)`: drop the counter from both before comparing.
           strip() { sed -E 's/^ *[A-Z]+ +\[[^]]*\] +(\([^)]*\) +)?//'; }
@@ -422,6 +452,60 @@ jobs:
           grep -a -E '^ *[A-Z]+ +\[' "$log" | grep -a -v -E '^ *SLOW \[' | strip | sort -u > "$RUNNER_TEMP/finished.txt"
           comm -23 "$RUNNER_TEMP/slow.txt" "$RUNNER_TEMP/finished.txt" \
             | while IFS= read -r name; do echo "::error::still running when the step ended: $name"; done
+
+      # What this shard ran and what failed, for the aggregate. It judges nothing, so it runs (and
+      # uploads) after a failed `Test` too; a shard that never gets here has no report, which fails.
+      - name: Write shard report
+        if: ${{ needs.changes.outputs.code == 'true' && always() }}
+        env:
+          SHARD: ${{ matrix.shard }}
+          MODE: ${{ steps.plan.outputs.mode }}
+          ARGS: ${{ steps.select.outputs.args }}
+          PARTITION: ${{ steps.plan.outputs.partition }}
+          TEST_OUTCOME: ${{ steps.test.outcome }}
+        run: |
+          python3 -I scripts/ci_rust_shards.py report --shard "$SHARD" --mode="$MODE" --args="$ARGS" --partition="$PARTITION" \
+            --log "$RUNNER_TEMP/nextest.log" --test-outcome="$TEST_OUTCOME" --out "$RUNNER_TEMP/rust-shard-$SHARD.json"
+
+      - name: Upload shard report
+        if: ${{ needs.changes.outputs.code == 'true' && always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: rust-shard-report-${{ matrix.shard }}
+          path: ${{ runner.temp }}/rust-shard-${{ matrix.shard }}.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14
+
+  # The `Rust tests` check, an aggregate of the shards (same pattern as `Swift tests (Mac app)`).
+  # `always()` makes it run (and fail) when a shard failed, was cancelled or was SKIPPED; a skipped
+  # required check counts as passing, so the verdict is computed by scripts/ci_rust_shards.py
+  # (unit-tested), never by a bare `needs` conclusion. Its log names every failed or hung test.
+  # Do not weaken it.
+  rust-test:
+    needs: [changes, rust-test-shard]
+    if: always() && (github.event_name != 'workflow_dispatch' || contains(fromJSON('["all","rust"]'), inputs.only))
+    name: ${{ github.event_name == 'workflow_dispatch' && 'Rust tests (dispatch)' || 'Rust tests' }}
+    # Pinned, not ubuntu-latest: a moving image broke the PTY tests on 2026-11-16; bump on purpose, after the tests tolerate it.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Download shard reports
+        if: needs.changes.outputs.code == 'true'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: rust-shard-report-*
+          path: rust-shard-reports
+          merge-multiple: true
+
+      - name: Every Rust test shard must have run and passed
+        env:
+          CODE: ${{ needs.changes.outputs.code }}
+          SHARDS: ${{ needs.rust-test-shard.result }}
+        run: python3 -I scripts/ci_rust_shards.py aggregate --code="$CODE" --shards-result="$SHARDS" --reports rust-shard-reports
 
   # The daemon's platform-specific Rust on macOS, the hosts it really runs on. The Linux jobs above
   # cannot compile or run a `target_os = "macos"` branch. This job type-checks EVERY target for macOS

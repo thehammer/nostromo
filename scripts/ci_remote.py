@@ -95,9 +95,14 @@ _GROUP_JOBS = {
     "ios": ("iOS simulator build",),
     "tv": ("tvOS simulator build",),
 }
-_MAC_SHARD = re.compile(r"^Mac tests shard \d+/\d+$")
-# Keep equal to scripts/ci_mac_aggregate.py:SHARD_COUNT (a test asserts it).
+# Keep equal to SHARD_COUNT in scripts/ci_mac_aggregate.py and scripts/ci_rust_shards.py (tests assert it).
 MAC_SHARD_COUNT = 3
+RUST_SHARD_COUNT = 4
+# Group -> (name prefix of its matrix jobs, how many, the check they feed).
+_SHARDS = {
+    "mac": ("Mac tests shard", MAC_SHARD_COUNT, "Swift tests (Mac app)"),
+    "rust": ("Rust tests shard", RUST_SHARD_COUNT, "Rust tests"),
+}
 
 # `gh run view --log-failed` renders ESC as the two characters `^[`; real ESC
 # bytes are handled too.
@@ -110,12 +115,16 @@ _SWIFT_TESTING = re.compile(
     r'^\s*✘ Test (?:"([^"]+)"|(\S+)) (?:failed|recorded an issue)'
 )
 _CARGO_TEST = re.compile(r"^test (\S+) \.\.\. FAILED")
+# A final status of cargo-nextest, printed as `FAIL [   0.002s] (4/6) <binary> <test>`.
+_NEXTEST = re.compile(
+    r"^ *(?:FAIL|TIMEOUT|LEAK-FAIL|XFAIL|ABORT|SIG[A-Z0-9 ]+?) +\[[^\]]*\] +(?:\([^)]*\) +)?(\S+ \S+)\s*$"
+)
 _RUSTC_ERROR = re.compile(r"^error(?:\[\w+\])?: (.+)$")
 _RUSTC_ARROW = re.compile(r"^\s*--> (\S+?):(\d+):\d+")
 _SWIFT_COMPILE = re.compile(r"^(\S.*?\.swift):(\d+):\d+: error: (.*)$")
 _UNITTEST = re.compile(r"^(?:FAIL|ERROR): (\w+) \(([\w.]+)\)")
 _ARROW_LOOKAHEAD = 3
-_MAC_SHARD_JOB = re.compile(r"^Mac tests shard (\d+)/\d+( \(dispatch\))?$")
+_SHARD_JOB = re.compile(r"^(.+ shard) (\d+)/\d+( \(dispatch\))?$")
 
 
 # ---------------------------------------------------------------------------
@@ -135,11 +144,12 @@ def parse_failed_log(text):
 
 def display_job_name(job):
     """`Mac tests shard 2/3 (dispatch)` -> `Swift tests (Mac app) (dispatch) / shard 2`, so a
-    shard failure reads as a failure of the Mac check it belongs to."""
-    m = _MAC_SHARD_JOB.match(job)
-    if not m:
-        return job
-    return "Swift tests (Mac app)%s / shard %s" % (m.group(2) or "", m.group(1))
+    shard failure reads as a failure of the check it belongs to."""
+    m = _SHARD_JOB.match(job)
+    for prefix, _, check in _SHARDS.values():
+        if m and m.group(1) == prefix:
+            return "%s%s / shard %s" % (check, m.group(3) or "", m.group(2))
+    return job
 
 
 def select_run(runs, head_sha, not_before):
@@ -184,7 +194,7 @@ def job_in_group(job_name, only):
     for group in groups:
         if name in _GROUP_JOBS.get(group, ()):
             return True
-        if group == "mac" and _MAC_SHARD.match(name):
+        if group in _SHARDS and re.match(re.escape(_SHARDS[group][0]) + r" \d+/\d+$", name):
             return True
     return False
 
@@ -194,8 +204,9 @@ def expected_group_jobs(only):
     names = [CHANGES_JOB]
     groups = ("mac", "kit", "ios", "tv") if only == "swift" else (only,)
     for group in groups:
-        if group == "mac":
-            names += ["Mac tests shard %d/%d" % (i, MAC_SHARD_COUNT) for i in range(1, MAC_SHARD_COUNT + 1)]
+        if group in _SHARDS:
+            prefix, count, _ = _SHARDS[group]
+            names += ["%s %d/%d" % (prefix, i, count) for i in range(1, count + 1)]
         names += _GROUP_JOBS.get(group, ())
     return names
 
@@ -303,6 +314,8 @@ def _failures_in(lines):
         elif m := _SWIFT_TESTING.match(line):
             add(m.group(1) or m.group(2))
         elif m := _CARGO_TEST.match(line):
+            add(m.group(1))
+        elif m := _NEXTEST.match(line):
             add(m.group(1))
         elif m := _UNITTEST.match(line):
             name, where = m.groups()

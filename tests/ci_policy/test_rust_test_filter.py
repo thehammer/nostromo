@@ -482,7 +482,7 @@ def nul(*paths):
 
 def workflow_args_regex():
     """The `re=` the `Select Rust tests` step holds the script's line to."""
-    script = hg._run_script(hg._step(hg._job(CI_YML.read_text(), "rust-test"), "Select Rust tests"))
+    script = hg._run_script(hg._step(hg._job(CI_YML.read_text(), "rust-test-shard"), "Select Rust tests"))
     found = re.search(r"(?m)^re='(.*)'$", script)
     assert found, "the step defines no re='...'"
     return found.group(1)
@@ -792,16 +792,16 @@ def check_checkout_depth(job):
     step = re.search(r"(?m)^      - uses: actions/checkout@.*\n(?:        .*\n|\n)*", job)
     if step and re.search(r"(?m)^        with:\n(?:          .*\n)*?          fetch-depth: 2\s*$", step.group(0)):
         return []
-    return ["the rust-test checkout must set `fetch-depth: 2`, or there is no HEAD^1 to diff against"]
+    return ["the rust-test-shard checkout must set `fetch-depth: 2`, or there is no HEAD^1 to diff against"]
 
 
 def check_select_step(job):
     names = re.findall(r"(?m)^      - name: (.*)$", job)
     if "Select Rust tests" not in names or "Test" not in names:
-        return ["rust-test needs a `Select Rust tests` step and a `Test` step"]
+        return ["rust-test-shard needs a `Select Rust tests` step and a `Test` step"]
     out = []
-    if not names.index("Install cargo-nextest") < names.index("Select Rust tests") < names.index("Test"):
-        out.append("`Select Rust tests` must come after `Install cargo-nextest` and before `Test`")
+    if not names.index("Select Rust tests") < names.index("Install Rust toolchain") < names.index("Test"):
+        out.append("`Select Rust tests` must come before the toolchain install (an idle shard skips it) and `Test`")
     step = hg._step(job, "Select Rust tests")
     if hg._step_key(step, "id") != "select":
         out.append("the step must have `id: select`")
@@ -831,7 +831,7 @@ def check_test_step_takes_the_selection(job):
 
 class WiringTests(unittest.TestCase):
     def setUp(self):
-        self.job = hg._job(CI_YML.read_text(), "rust-test")
+        self.job = hg._job(CI_YML.read_text(), "rust-test-shard")
 
     def assert_bites(self, check, old, new):
         self.assertEqual(check(self.job), [])
@@ -918,7 +918,7 @@ class SelectStepRunTests(unittest.TestCase):
 
     def run_step(self, event="pull_request", stub=None):
         """The `args=` lines the step wrote."""
-        script = hg._run_script(hg._step(hg._job(CI_YML.read_text(), "rust-test"), "Select Rust tests"))
+        script = hg._run_script(hg._step(hg._job(CI_YML.read_text(), "rust-test-shard"), "Select Rust tests"))
         filter_path = self.repo / "scripts" / "ci_rust_test_filter.py"
         if stub is not None:
             original = filter_path.read_text() if filter_path.exists() else None

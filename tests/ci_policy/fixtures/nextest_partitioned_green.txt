@@ -1,0 +1,50 @@
+[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 1m 35s
+────────────
+[32;1m Nextest run[0m ID [1m0298c175-bb0e-4d00-9782-3d03e9375b24[0m with nextest profile: [1mdefault[0m
+[32;1m    Starting[0m [1m44[0m tests across [1m2[0m binaries ([1m129[0m tests [33;1mskipped[0m)
+[32;1m        PASS[0m [   0.004s] ( 1/44) [35;1mnostromo::graph_client[0m [34;1mretry_after_date_in_the_past_means_no_wait[0m
+[32;1m        PASS[0m [   0.005s] ( 2/44) [35;1mnostromo::graph_client[0m [34;1ma_genuinely_empty_collection_is_still_an_empty_success[0m
+[32;1m        PASS[0m [   0.008s] ( 3/44) [35;1mnostromo::graph_client[0m [34;1mget_json_fails_when_the_request_retried_after_a_401_refresh_is_throttled_or_refused[0m
+[32;1m        PASS[0m [   0.009s] ( 4/44) [35;1mnostromo::graph_client[0m [34;1mget_paged_fails_when_the_request_retried_after_a_401_refresh_is_throttled_or_refused[0m
+[32;1m        PASS[0m [   0.005s] ( 5/44) [35;1mnostromo::graph_client[0m [34;1mtest_delta_link_persistence[0m
+[32;1m        PASS[0m [   0.011s] ( 6/44) [35;1mnostromo::tracker_engine[0m [34;1ma_bad_status_string_is_invalid_status_with_the_failing_index[0m
+[32;1m        PASS[0m [   0.009s] ( 7/44) [35;1mnostromo::tracker_engine[0m [34;1ma_board_one_item_under_the_cap_still_accepts_its_last_item[0m
+[32;1m        PASS[0m [   0.002s] ( 8/44) [35;1mnostromo::tracker_engine[0m [34;1ma_reader_with_no_cursor_gets_the_whole_board[0m
+[32;1m        PASS[0m [   0.011s] ( 9/44) [35;1mnostromo::tracker_engine[0m [34;1ma_command_item_needs_a_command_so_a_fenced_note_never_turns_into_one[0m
+[32;1m        PASS[0m [   0.011s] (10/44) [35;1mnostromo::tracker_engine[0m [34;1ma_hand_appended_log_line_is_one_log_change[0m
+[32;1m        PASS[0m [   0.010s] (11/44) [35;1mnostromo::tracker_engine[0m [34;1ma_status_op_records_one_changed_status_and_stamps_the_item[0m
+[32;1m        PASS[0m [   0.011s] (12/44) [35;1mnostromo::tracker_engine[0m [34;1ma_title_of_exactly_eighty_characters_is_accepted[0m
+[32;1m        PASS[0m [   0.011s] (13/44) [35;1mnostromo::tracker_engine[0m [34;1man_empty_batch_on_a_fully_marked_board_changes_nothing[0m
+[32;1m        PASS[0m [   0.012s] (14/44) [35;1mnostromo::tracker_engine[0m [34;1man_unedited_file_diffs_to_nothing[0m
+[32;1m        PASS[0m [   0.029s] (15/44) [35;1mnostromo::tracker_engine[0m [34;1ma_new_item_lands_at_the_end_of_any_non_empty_section_without_disturbing_others[0m
+[32;1m        PASS[0m [   0.003s] (16/44) [35;1mnostromo::tracker_engine[0m [34;1mchange_arrays_keep_their_first_elements_and_one_marker_element[0m
+[32;1m        PASS[0m [   0.002s] (17/44) [35;1mnostromo::tracker_engine[0m [34;1mcommand_text_with_any_invisible_character_is_refused_with_its_offset_and_codepoint[0m
+[32;1m        PASS[0m [   0.004s] (18/44) [35;1mnostromo::tracker_engine[0m [34;1mcheckbox_and_tail_decide_status_owner_env_and_text[0m
+[32;1m        PASS[0m [   0.033s] (19/44) [35;1mnostromo::tracker_engine[0m [34;1ma_title_with_bidi_zero_width_or_line_separator_characters_is_invalid_args_naming_title[0m
+[32;1m        PASS[0m [   0.011s] (20/44) [35;1mnostromo::tracker_engine[0m [34;1mdeleting_an_items_lines_by_hand_is_one_removed_item[0m
+[32;1m        PASS[0m [   0.030s] (21/44) [35;1mnostromo::tracker_engine[0m [34;1marbitrary_markdown_is_not_malformed[0m
+[32;1m        PASS[0m [   0.033s] (22/44) [35;1mnostromo::tracker_engine[0m [34;1mcreating_an_item_with_only_a_title_works_and_its_id_is_generated_from_it[0m
+[32;1m        PASS[0m [   0.035s] (23/44) [35;1mnostromo::tracker_engine[0m [34;1mcompact_full_shows_only_the_last_ten_log_lines[0m
+[32;1m        PASS[0m [   0.003s] (24/44) [35;1mnostromo::tracker_engine[0m [34;1mhostile_fixture_decodes_to_the_documented_cases[0m
+[32;1m        PASS[0m [   0.011s] (25/44) [35;1mnostromo::tracker_engine[0m [34;1mlogging_into_a_file_without_a_final_newline_keeps_it_that_way[0m
+[32;1m        PASS[0m [   0.011s] (26/44) [35;1mnostromo::tracker_engine[0m [34;1mmerge_keeps_both_sides_when_they_edit_different_items[0m
+[32;1m        PASS[0m [   0.010s] (27/44) [35;1mnostromo::tracker_engine[0m [34;1mmerge_takes_the_title_from_the_file[0m
+[32;1m        PASS[0m [   0.054s] (28/44) [35;1mnostromo::tracker_engine[0m [34;1mevery_capped_field_accepts_exactly_the_limit_and_refuses_one_more_character[0m
+[32;1m        PASS[0m [   0.049s] (29/44) [35;1mnostromo::tracker_engine[0m [34;1mgrowing_writes_on_a_board_over_256_kib_are_refused_and_shrinking_ones_work[0m
+[32;1m        PASS[0m [   0.013s] (30/44) [35;1mnostromo::tracker_engine[0m [34;1mmoving_a_line_between_sections_by_hand_is_one_moved_item[0m
+[32;1m        PASS[0m [   0.002s] (31/44) [35;1mnostromo::tracker_engine[0m [34;1mordinary_international_text_is_not_mangled_by_quoting_or_command_validation[0m
+[32;1m        PASS[0m [   0.003s] (32/44) [35;1mnostromo::tracker_engine[0m [34;1mquoting_caps_each_field_at_500_characters[0m
+[32;1m        PASS[0m [   0.011s] (33/44) [35;1mnostromo::tracker_engine[0m [34;1mnote_and_body_together_are_invalid_args_not_both[0m
+[32;1m        PASS[0m [   0.004s] (34/44) [35;1mnostromo::tracker_engine[0m [34;1mquoting_shows_bidi_zero_width_and_bom_visibly[0m
+[32;1m        PASS[0m [   0.002s] (35/44) [35;1mnostromo::tracker_engine[0m [34;1mthe_fake_clock_moves_only_when_told[0m
+[32;1m        PASS[0m [   0.002s] (36/44) [35;1mnostromo::tracker_engine[0m [34;1mthe_tracker_changes_tag_is_neutralised_in_any_case[0m
+[32;1m        PASS[0m [   0.011s] (37/44) [35;1mnostromo::tracker_engine[0m [34;1mticking_a_checkbox_by_hand_is_one_changed_status[0m
+[32;1m        PASS[0m [   0.010s] (38/44) [35;1mnostromo::tracker_engine[0m [34;1mupdating_an_existing_item_is_capped_too[0m
+[32;1m        PASS[0m [   0.011s] (39/44) [35;1mnostromo::tracker_engine[0m [34;1mupsert_without_a_section_goes_to_the_first_section[0m
+[32;1m        PASS[0m [   0.033s] (40/44) [35;1mnostromo::tracker_engine[0m [34;1mview_items_carry_the_board_ids_in_file_order_and_prose_keys_are_unique[0m
+[32;1m        PASS[0m [   0.009s] (41/44) [35;1mnostromo::tracker_engine[0m [34;1mwritten_items_read_like_the_contract_example[0m
+[32;1m        PASS[0m [   0.104s] (42/44) [35;1mnostromo::tracker_engine[0m [34;1msingle_field_delta_entries_stay_within_seventy_tokens[0m
+[32;1m        PASS[0m [   0.391s] (43/44) [35;1mnostromo::tracker_engine[0m [34;1mdiffing_boards_with_huge_values_yields_bounded_changes[0m
+[32;1m        PASS[0m [   0.502s] (44/44) [35;1mnostromo::tracker_engine[0m [34;1mtwo_hundred_random_single_item_edits_never_touch_bytes_outside_the_item[0m
+────────────
+[32;1m     Summary[0m [   0.642s] [1m44[0m tests run: [1m44[0m [32;1mpassed[0m, [1m129[0m [33;1mskipped[0m
