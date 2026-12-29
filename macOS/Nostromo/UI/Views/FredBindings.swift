@@ -14,9 +14,8 @@ enum FredBindings {
             calendar: store.fredCalendar,
             isConnected: store.client.connected.value,
             needsYou: store.fredNeedsYou, sources: store.fredSources, slackState: store.slackState,
+            archiveCapability: store.fredArchiveCapability, archivePrompt: store.fredArchivePrompt,
             archiveRows: store.fredArchiveRows),
-            // The app's one archive store, so every window sees the same archived mail. AppKit calls this on main.
-            archive: MainActor.assumeIsolated { store.fredArchive },
             detail: detailActions(store),
             slack: slackActions(store),
             // The existing manual-refresh frame with `fred: true`: the daemon wakes
@@ -29,19 +28,28 @@ enum FredBindings {
             // Fred coming on screen asks for a fresh calendar (the surface rate-limits this).
             onOpened: {
                 store.client.send(.refresh(source: nil, fred: true, fredSource: .calendar, fredReason: .opened))
-            })
+            },
+            // The app's one archive store, so every window sees the same archived mail. AppKit calls this on main.
+            archive: MainActor.assumeIsolated { store.fredArchive },
+            archiveConsent: FredArchiveConsentActions(grant: { store.requestFredArchiveConsent() },
+                                                      turnOff: { store.turnOffFredArchive() }))
         // `@Published` publishes before the property changes, so combine the
         // emitted values rather than re-reading the store.
         Publishers.CombineLatest(
             Publishers.CombineLatest4(store.$fredMailbox, store.$fredCalendar, store.client.connected,
                                       store.$fredArchiveRows),
-            Publishers.CombineLatest4(store.$fredNeedsYou, store.$fredSources, store.$fredNeedsYouIsCurrent,
-                                      store.$slackState))
+            Publishers.CombineLatest(
+                Publishers.CombineLatest4(store.$fredNeedsYou, store.$fredSources, store.$fredNeedsYouIsCurrent,
+                                          store.$slackState),
+                Publishers.CombineLatest(store.$fredArchiveCapability, store.$fredArchivePrompt)))
             .receive(on: DispatchQueue.main)
-            .sink { [weak surface] base, needs in
+            .sink { [weak surface] base, rest in
+                let (needs, consent) = rest
                 surface?.model = FredSurfaceModel(mailbox: base.0, calendar: base.1, isConnected: base.2,
                                                   needsYou: needs.0, sources: needs.1, needsYouIsCurrent: needs.2,
-                                                  slackState: needs.3, archiveRows: base.3)
+                                                  slackState: needs.3,
+                                                  archiveCapability: consent.0, archivePrompt: consent.1,
+                                                  archiveRows: base.3)
             }
             .store(in: &surface.subscriptions)
         return surface
