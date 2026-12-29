@@ -60,11 +60,12 @@ REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 # end. This changes speed only: an entry that names no file is ignored.
 HEAVY_FIRST = (
     "tests/ci_policy/test_ci_changes.py",
-    "tests/fake_mother/test_fake_mother_broker.py",
-    "scripts/qa/tests/test_mother_crew.py",
-    "scripts/qa/tests/test_teri_fred_smoke.py",
-    "scripts/qa/tests/test_background_wake.py",
     "tests/ci_policy/test_testflight_script.py",
+    "scripts/qa/tests/test_background_wake.py",
+    "scripts/qa/tests/test_teri_fred_smoke.py",
+    "tests/fake_mother/test_fake_mother_broker.py",
+    "tests/ci_policy/test_python_test_select.py",
+    "scripts/qa/tests/test_mother_crew.py",
     "scripts/qa/tests/test_mother_hold.py",
 )
 UNIT_TIMEOUT_S = 600
