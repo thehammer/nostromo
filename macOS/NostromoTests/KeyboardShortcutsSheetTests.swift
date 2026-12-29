@@ -29,7 +29,7 @@ final class KeyboardShortcutsSheetTests: XCTestCase {
     private func toolsMenu() -> NSMenu {
         F.mainMenu([F.top(F.menu("Tools", [
             F.item("Hard Reload", "r", [.option, .command]),
-            F.item("Archive", "a", [.control, .command], enabled: false),
+            F.item("Archive", "y", [.control, .command], enabled: false),
         ]))])
     }
 
@@ -247,7 +247,7 @@ final class KeyboardShortcutsSheetTests: XCTestCase {
         let cell = try XCTUnwrap(view.rowView(at: archive.0) as? ShortcutRowView)
         let label = try XCTUnwrap(cell.accessibilityLabel())
         XCTAssertFalse(label.contains("unavailable"), label)
-        XCTAssertEqual(label, "Archive, Control Command A")
+        XCTAssertEqual(label, "Archive, Control Command Y")
         let reload = try XCTUnwrap(indexes(view).rows.first { $0.1.title == "Hard Reload" })
         let reloadCell = try XCTUnwrap(view.rowView(at: reload.0) as? ShortcutRowView)
         XCTAssertEqual(cell.titleLabel.textColor, reloadCell.titleLabel.textColor, "a disabled item reads like an enabled one")
