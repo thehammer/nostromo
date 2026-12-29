@@ -1552,3 +1552,304 @@ fn an_apple_tv_is_never_offered_an_allow_even_for_a_request_a_phone_may_allow() 
         assert_ne!(card_for(DeviceKind::AppleTv, &req).deny_only, None);
     }
 }
+
+// ═════════════════════════════════════════════════════════════════════════════
+// which requests a device may Allow: fixed, whatever reason is shown
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// A request and whether a phone may Allow it. The answers are written out by
+/// hand and are not derived from the rule: a change of the reason a card shows
+/// must not move any of them.
+struct Pinned {
+    name: String,
+    tool: &'static str,
+    input: Value,
+    cwd: Option<String>,
+    allowable: bool,
+}
+
+fn pinned_row(tool: &'static str, input: Value, cwd: Option<&str>, allowable: bool) -> Pinned {
+    Pinned {
+        name: format!("{tool} {input} (cwd {cwd:?})"),
+        tool,
+        input,
+        cwd: cwd.map(str::to_string),
+        allowable,
+    }
+}
+
+fn file_input(tool: &str, path: &str) -> Value {
+    file_tool(tool, path, CWD, "ask_rule").input
+}
+
+fn pinned_table() -> Vec<Pinned> {
+    let this_machine = crate::config::default_config_path()
+        .expect("a config path")
+        .to_string_lossy()
+        .into_owned();
+    let mut table = Vec::new();
+
+    // ── never allowable ──────────────────────────────────────────────────────
+    let protected_paths: &[(&str, Option<&str>)] = &[
+        ("~/.claude/settings.json", Some(CWD)),
+        ("~/.claude/settings.local.json", Some(CWD)),
+        ("/repo/.claude/hooks/x.sh", Some(CWD)),
+        (".claude/agents/a.md", Some(CWD)),
+        ("./.claude/commands/c.md", Some(CWD)),
+        ("/Users/x/repo/sub/../.claude/settings.json", Some(CWD)),
+        ("/Users/x/repo/.claude/../.claude/settings.json", Some(CWD)),
+        ("../.claude/settings.json", Some("/Users/x/repo/sub")),
+        ("~/.claude.json", Some(CWD)),
+        ("/repo/CLAUDE.md", Some(CWD)),
+        ("/repo/claude.md", Some(CWD)),
+        ("/repo/CLAUDE.local.md", Some(CWD)),
+        ("/repo/deep/dir/AGENTS.md", Some(CWD)),
+        ("/repo/.mcp.json", Some(CWD)),
+        ("~/.nostromo/anything", Some(CWD)),
+        (
+            "/Users/x/Library/Application Support/nostromo/config.toml",
+            Some(CWD),
+        ),
+        ("~/.config/nostromo/config.toml", Some(CWD)),
+        (".CLAUDE/settings.json", Some(CWD)),
+        ("$HOME/.claude/settings.json", Some(CWD)),
+        ("${HOME}/.claude/x", Some(CWD)),
+        (this_machine.as_str(), Some(CWD)),
+        ("~/.claude/settings.json", None),
+        ("/Users/x/repo/src/../../.claude/x", Some(CWD)),
+        // A relative path that leaves what is known.
+        ("../x", None),
+        ("a/../../x", None),
+    ];
+    for tool in FILE_TOOLS {
+        for (path, cwd) in protected_paths {
+            table.push(pinned_row(tool, file_input(tool, path), *cwd, false));
+        }
+    }
+    // A file tool with no readable path.
+    table.push(pinned_row(
+        "Write",
+        json!({ "content": "x" }),
+        Some(CWD),
+        false,
+    ));
+    table.push(pinned_row(
+        "NotebookEdit",
+        json!({ "new_source": "x" }),
+        Some(CWD),
+        false,
+    ));
+    // Any other tool carrying a protected path.
+    table.push(pinned_row(
+        "mcp__fs__write_file",
+        json!({ "path": "~/.claude/settings.json", "content": "{}" }),
+        Some(CWD),
+        false,
+    ));
+
+    for command in [
+        "git check-ignore -v .claude/plans/pool-watchdog-inert-fixup.md",
+        "echo '{}' > ~/.claude/settings.json",
+        "echo '{}' >> .claude/settings.local.json",
+        "tee .claude/settings.local.json",
+        "cp x ~/.claude/settings.json",
+        "mv a /repo/.claude/hooks/h",
+        "sed -i 's/a/b/' .claude/settings.json",
+        "install -m 600 x ~/.claude/y",
+        "ln -s a ~/.claude/b",
+        "cat ~/.claude.json",
+        "echo hi > CLAUDE.md",
+        "echo hi > ./AGENTS.md",
+        "cat .mcp.json",
+        "rm -rf ~/.nostromo",
+        "cp x .cla''ude/settings.json",
+        "echo '{}' > .cla\"\"ude/settings.json",
+        "cp x .cl\\aude/settings.json",
+        "cp x .cl*/settings.json",
+        "cp x .c[l]aude/settings.json",
+        "cp x .c?aude/settings.json",
+        "cat CLA*.md",
+        "cp x ~/.CLAUDE/settings.json",
+        "cat .claudeignore",
+        "cat .cl[a]ude/x",
+        "cat CLAUDE.m[d]",
+        "cat .c[l]aude/x",
+        "cat .[[:alpha:]]laude/x",
+        "cat [[:upper:]]LAUDE.md",
+        "cat .[!x]laude/x",
+        "cat .cl[]aude/x",
+        "cat .cl[aude/x",
+        "cat .cl{aude/x",
+        "cat {.claude,x}/settings.json",
+        "cat .cl{a,b}ude/x",
+        "cat {a,{.claude,b}}/x",
+        "echo x > ~/.claude/settings.json",
+    ] {
+        table.push(pinned_row(
+            "Bash",
+            json!({ "command": command }),
+            Some(CWD),
+            false,
+        ));
+    }
+    table.push(pinned_row(
+        "Bash",
+        json!({ "command": format!("echo x > ~/.claude/settings.json {}", "a".repeat(130)) }),
+        Some(CWD),
+        false,
+    ));
+    table.push(pinned_row(
+        "Bash",
+        json!({ "command": format!("echo {TOKEN} > ~/.claude/settings.json") }),
+        Some(CWD),
+        false,
+    ));
+    table.push(pinned_row(
+        "Bash",
+        json!({
+            "command": "echo x > ~/.claude/settings.json",
+            "dangerouslyDisableSandbox": true
+        }),
+        Some(CWD),
+        false,
+    ));
+    for cwd in [
+        "/repo/.claude",
+        "/Users/x/repo/.claude/hooks",
+        "/Users/x/.nostromo",
+    ] {
+        table.push(pinned_row(
+            "Bash",
+            json!({ "command": "ls" }),
+            Some(cwd),
+            false,
+        ));
+    }
+    // No readable command.
+    table.push(pinned_row(
+        "Bash",
+        json!({ "command": 5 }),
+        Some(CWD),
+        false,
+    ));
+    table.push(pinned_row("Bash", json!({}), Some(CWD), false));
+
+    // ── allowable today ──────────────────────────────────────────────────────
+    for command in [
+        "ls",
+        "ls -la",
+        "cargo test",
+        "cargo test --lib",
+        "git status",
+        "git status && ls -la",
+        "git status && ls -la | sort",
+        "git check-ignore -v docs/plans/pool-watchdog-inert-fixup.md",
+        "ls *",
+        "ls *.rs",
+        "ls src/*/mod.rs",
+        "cat [a-z]*.txt",
+        "cat [[:alpha:]]x",
+        "cat .[a-b]x",
+        "cat src/[a-c]*.rs",
+        "echo claude",
+        "echo 'the claude md file'",
+        "cat docs/claude-md-notes.md",
+        "cat config.toml",
+        "python3 script.py",
+        "python3 -m pytest",
+        "node build.js",
+        "echo hello | grep h",
+        "ls | sort",
+        "perl script.pl",
+        "base64 file",
+        "FOO=bar make test",
+        "echo $HOME",
+        "cat <<'EOF'\nhello\nEOF",
+    ] {
+        table.push(pinned_row(
+            "Bash",
+            json!({ "command": command }),
+            Some(CWD),
+            true,
+        ));
+    }
+    table.push(pinned_row(
+        "Bash",
+        json!({ "command": "sleep 1", "timeout": 120000, "run_in_background": true }),
+        Some(CWD),
+        true,
+    ));
+    table.push(pinned_row("Bash", json!({ "command": "ls" }), None, true));
+    for tool in FILE_TOOLS {
+        for path in [
+            "/Users/x/repo/src/main.rs",
+            "/Users/x/repo/claude_notes.txt",
+            "/Users/x/repo/docs/claude-md-notes.md",
+            "/Users/x/repo/.claudeignore",
+            "/Users/x/repo/config.toml",
+            "~/Documents/notes.md",
+            "src/lib.rs",
+            "/Users/x/repo/.claude/../src/a.rs",
+        ] {
+            table.push(pinned_row(tool, file_input(tool, path), Some(CWD), true));
+        }
+    }
+    table.push(pinned_row(
+        "mcp__fs__write_file",
+        json!({ "path": "/Users/x/repo/notes.txt", "content": "{}" }),
+        Some(CWD),
+        true,
+    ));
+    table.push(pinned_row(
+        "mcp__slack__send_message",
+        json!({ "channel": "#a", "text": "hi" }),
+        Some(CWD),
+        true,
+    ));
+    table.push(pinned_row(
+        "FancyTool",
+        json!({ "a": 1, "b": ["x"] }),
+        Some(CWD),
+        true,
+    ));
+    table
+}
+
+#[test]
+fn which_requests_a_device_may_allow_is_fixed() {
+    let (mut allowable, mut held) = (0, 0);
+    for row in pinned_table() {
+        // A request that is held is held whatever reason the CLI gave. An
+        // allowable one is asked about as an ordinary prompt: some reasons
+        // make any request Deny-only.
+        let reasons: &[&str] = if row.allowable {
+            &["ask_rule"]
+        } else {
+            &REASONS
+        };
+        for reason in reasons {
+            let req = request_in(row.tool, row.input.clone(), row.cwd.as_deref(), reason);
+            for kind in [DeviceKind::Iphone, DeviceKind::Ipad] {
+                assert_eq!(
+                    deny_only_for(kind, &req).is_none(),
+                    row.allowable,
+                    "{kind:?}, reason {reason}: {}",
+                    row.name
+                );
+            }
+            if !row.allowable {
+                assert!(
+                    deny_only_for(DeviceKind::Watch, &req).is_some(),
+                    "watch, reason {reason}: {}",
+                    row.name
+                );
+            }
+        }
+        if row.allowable {
+            allowable += 1;
+        } else {
+            held += 1;
+        }
+    }
+    assert!(allowable >= 50 && held >= 140, "{allowable} / {held}");
+}
