@@ -34,10 +34,15 @@ public final class PerriStartStore: ObservableObject {
     private struct Signed {
         let envelope: ActEnvelope
         let signedAt: ContinuousClock.Instant
-        /// When it last went onto the wire, nil when it never did.
+        /// When it last went onto the wire. nil: it never did, or the Mac said it never got it.
         var sentAt: ContinuousClock.Instant?
+        /// It went onto the wire more than once: what refuses the later copy says nothing of the first.
+        var wasSentAgain = false
     }
+    /// By Mac, until the Mac's own answer about it is known.
     private var signed: [String: Signed] = [:]
+    /// What the card said before the tap whose Face ID is up: a cancel puts it back.
+    private var previous: [String: PerriStartAttempt] = [:]
 
     private let transport: any DaemonTransport
     private let actClient: DeviceActClient
@@ -70,14 +75,14 @@ public final class PerriStartStore: ObservableObject {
     /// The operator tapped Start review on `host`'s card.
     public func start(host: String) {
         guard maySend(to: host), attempts[host]?.isInFlight != true else { return }
-        let before = attempts[host]
+        previous[host] = attempts[host]
         let tap = PerriStartAttempt(id: UUID().uuidString, phase: .authenticating)
         let tappedAt = clock.now()
         attempts[host] = tap
         session.perform(reason: ActCopy.perriStartReason(host: host), { [weak self] signer in
-            await self?.send(tap, before: before, host: host, tappedAt: tappedAt, signer: signer)
+            await self?.send(tap, host: host, tappedAt: tappedAt, signer: signer)
         }, onDrop: { [weak self] in
-            self?.putBack(before, for: tap, host: host)
+            self?.putBack(tap, host: host)
         })
     }
 
@@ -88,39 +93,48 @@ public final class PerriStartStore: ObservableObject {
     /// Whether this device can sign an action the primary will take.
     var holdsAct: Bool { actStore.canAct && actClient.primaryServesAct }
 
-    private func send(_ tap: PerriStartAttempt, before: PerriStartAttempt?, host: String,
-                      tappedAt: ContinuousClock.Instant, signer: any ActSigner) async {
+    private func send(_ tap: PerriStartAttempt, host: String, tappedAt: ContinuousClock.Instant,
+                      signer: any ActSigner) async {
         // The Face ID sheet leaves the app inactive until it is gone.
         let active = await session.waitUntilActive()
         // Wiped, or the start sent before answered, while the sheet was up: there is nothing left to send.
         guard isWaiting(tap, host: host) else { return }
-        guard active, session.isUnlocked else { return putBack(before, for: tap, host: host) }
+        guard active, session.isUnlocked else { return putBack(tap, host: host) }
         guard clock.isWithinWindow(since: tappedAt) else { return set(.refused(.expired), host: host) }
         // A link that went meanwhile is found by `transmit`, after signing: the next tap sends this same action.
-        guard !transport.connected || maySend(to: host) else { return putBack(before, for: tap, host: host) }
+        guard !transport.connected || maySend(to: host) else { return putBack(tap, host: host) }
 
-        if let kept = signed[host], before?.phase == .noAnswer || before?.phase == .notSent,
-           clock.isWithinWindow(since: kept.signedAt) {
-            // The same action again: the Mac runs it once however often it arrives.
+        guard let envelope = envelope(for: host, signer: signer) else { return putBack(tap, host: host) }
+        let wentBefore = signed[host]?.sentAt != nil
+        if actClient.transmit(envelope) == nil {
+            signed[host]?.sentAt = clock.now()
+            signed[host]?.wasSentAgain = wentBefore
+            set(.sending, host: host)
         } else {
-            guard let envelope = try? actClient.signPerriStart(host: host, signer: signer) else {
-                return putBack(before, for: tap, host: host)
-            }
-            signed[host] = Signed(envelope: envelope, signedAt: clock.now())
+            // The copy sent earlier may still be answered: "No connection" would deny it.
+            set(wentBefore ? .noAnswer : .notSent, host: host)
         }
-        guard let envelope = signed[host]?.envelope, actClient.transmit(envelope) == nil else {
-            set(.notSent, host: host)
-            return scheduleChecks()
-        }
-        signed[host]?.sentAt = clock.now()
-        set(.sending, host: host)
         scheduleChecks()
+    }
+
+    /// What this tap puts on the wire. After "no answer" or "not sent", and while its window lasts, the kept
+    /// envelope: the Mac runs an action once however often it arrives. Otherwise a newly signed one, which is
+    /// kept. nil when it could not be signed.
+    private func envelope(for host: String, signer: any ActSigner) -> ActEnvelope? {
+        let before = previous[host]?.phase
+        if let kept = signed[host], before == .noAnswer || before == .notSent,
+           clock.isWithinWindow(since: kept.signedAt) {
+            return kept.envelope
+        }
+        guard let envelope = try? actClient.signPerriStart(host: host, signer: signer) else { return nil }
+        signed[host] = Signed(envelope: envelope, signedAt: clock.now())
+        return envelope
     }
 
     private func isWaiting(_ tap: PerriStartAttempt, host: String) -> Bool { attempts[host] == tap }
 
-    private func putBack(_ before: PerriStartAttempt?, for tap: PerriStartAttempt, host: String) {
-        if isWaiting(tap, host: host) { attempts[host] = before }
+    private func putBack(_ tap: PerriStartAttempt, host: String) {
+        if isWaiting(tap, host: host) { attempts[host] = previous[host] }
     }
 
     private func set(_ phase: PerriStartAttempt.Phase, host: String) {
@@ -140,16 +154,28 @@ public final class PerriStartStore: ObservableObject {
             signed[host] = nil
             set(.started(runId: result.runId ?? "", atMs: Int64(clamping: atMs)), host: host)
         case .refused, .lost:
-            // A refusal is final for its action id: the next tap signs a new one.
-            signed[host] = nil
-            guard attempts[host]?.phase != .authenticating else { return }
-            set(.refused(result.state == .lost ? .mayHaveReached : result.reason), host: host)
+            let mayHaveReached = result.state == .lost || isAboutTheLaterCopyOnly(result.reason, host: host)
+            // The Mac's own refusal is final for its action id: the next tap signs a new one.
+            if !mayHaveReached || result.state == .lost { signed[host] = nil }
+            let phase = PerriStartAttempt.Phase.refused(mayHaveReached ? .mayHaveReached : result.reason)
+            if attempts[host]?.phase == .authenticating {
+                // About the start before this tap: what a cancelled Face ID puts back.
+                previous[host]?.phase = phase
+            } else {
+                set(phase, host: host)
+            }
         case .neverReceived:
             // Status only: the Mac never got it. It goes again only if the operator taps again.
+            signed[host]?.sentAt = nil
             if attempts[host]?.phase == .sending { set(.noAnswer, host: host) }
         default:
             break
         }
+    }
+
+    /// The primary turned a second copy away before it reached the Mac, which may hold the first.
+    private func isAboutTheLaterCopyOnly(_ reason: ActRefusalReason?, host: String) -> Bool {
+        signed[host]?.wasSentAgain == true && (reason == .hostUnreachable || reason == .rateLimited)
     }
 
     /// `host` sent a `perri_device_state`: once a review is under way there, why an earlier tap of this
@@ -173,19 +199,21 @@ public final class PerriStartStore: ObservableObject {
 
     /// The app is in the foreground again.
     public func didBecomeActive() {
-        checkTimeouts()
+        endWaits(asking: false)
         askAboutUnanswered()
     }
 
     /// Ends the waits that ran out. Runs every second by itself while a start waits; public so it can be
     /// driven by hand.
-    public func checkTimeouts() {
+    public func checkTimeouts() { endWaits(asking: true) }
+
+    private func endWaits(asking: Bool) {
         for (host, start) in signed {
             switch attempts[host]?.phase {
             case .sending:
                 guard let sentAt = start.sentAt, clock.now() - sentAt >= Self.answerWindow else { continue }
                 set(.noAnswer, host: host)
-                ask(about: start)
+                if asking { ask(about: start) }
             case .noAnswer, .notSent:
                 if !clock.isWithinWindow(since: start.signedAt) { set(.refused(.expired), host: host) }
             default:
@@ -194,14 +222,10 @@ public final class PerriStartStore: ObservableObject {
         }
     }
 
-    /// A read: where a sent start with no answer stands. It starts nothing.
+    /// A read: where a sent start with no answer stands, an expired one too, for the Mac may have run it.
+    /// It starts nothing.
     private func askAboutUnanswered() {
-        for (host, start) in signed where start.sentAt != nil {
-            switch attempts[host]?.phase {
-            case .sending, .noAnswer: ask(about: start)
-            default: continue
-            }
-        }
+        for start in signed.values where start.sentAt != nil { ask(about: start) }
     }
 
     private func ask(about start: Signed) {
@@ -235,6 +259,7 @@ public final class PerriStartStore: ObservableObject {
     func wipe() {
         attempts = [:]
         signed = [:]
+        previous = [:]
     }
 }
 #endif

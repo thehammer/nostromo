@@ -674,6 +674,101 @@ final class PerriStartClientTests: XCTestCase {
         }
     }
 
+    func testASentStartThatExpiredHereIsStillAskedAboutBecauseTheMacMayHaveRunIt() async throws {
+        let setup = await makeSetup()
+        let id = try await makeNoAnswer(setup)
+        setup.rig.time.advance(seconds: 80)
+        setup.starts.checkTimeouts()
+        XCTAssertEqual(phase(setup), Phase.refused(.expired))
+        let before = statusReads(setup).count
+
+        await setup.rig.setConnected(false)
+        await setup.rig.setConnected(true)
+        await actSettle()
+
+        XCTAssertEqual(statusReads(setup).count, before + 1)
+        XCTAssertEqual(statusReads(setup).last?["action_ids"] as? [String], [id])
+        XCTAssertEqual(frames(setup).count, 1, "a read, not another start")
+    }
+
+    func testAStartTheMacSaysItNeverGotIsNotAskedAboutAgain() async throws {
+        let setup = await makeSetup()
+        let id = try await makeNoAnswer(setup)
+        await result(setup, id, .neverReceived)
+        let before = statusReads(setup).count
+
+        setup.starts.didBecomeActive()
+        await actSettle()
+
+        XCTAssertEqual(statusReads(setup).count, before)
+    }
+
+    func testComingBackAfterThirtySecondsAsksOnceNotTwice() async throws {
+        let setup = await makeSetup()
+        try await startAndSend(setup)
+        setup.rig.time.advance(seconds: 31)
+
+        setup.starts.didBecomeActive()
+        await actSettle()
+
+        XCTAssertEqual(phase(setup), Phase.noAnswer)
+        XCTAssertEqual(statusReads(setup).count, 1)
+    }
+
+    func testASecondCopyThePrimaryTurnsAwayDoesNotDenyTheFirst() async throws {
+        for reason in [ActRefusalReason.hostUnreachable, .rateLimited] {
+            let setup = await makeSetup()
+            let id = try await makeNoAnswer(setup)
+            try await startAndSend(setup)
+
+            await result(setup, id, .refused, reason: reason)
+            XCTAssertEqual(phase(setup), Phase.refused(.mayHaveReached), "\(reason)")
+
+            await deliver(setup, try goldenResult("run_started", answering: id))
+            XCTAssertEqual(phase(setup), Phase.started(runId: Self.goldenRunId, atMs: Self.goldenAtMs), "\(reason)")
+        }
+    }
+
+    func testTheMacsOwnRefusalOfASecondCopyKeepsItsReason() async throws {
+        let setup = await makeSetup()
+        let id = try await makeNoAnswer(setup)
+        try await startAndSend(setup)
+
+        await result(setup, id, .refused, reason: .perriOff)
+
+        XCTAssertEqual(phase(setup), Phase.refused(.perriOff))
+    }
+
+    func testASecondCopyThatCannotGoOutLeavesNoAnswerRatherThanNoConnection() async throws {
+        let setup = await makeSetup()
+        try await makeNoAnswer(setup)
+        setup.rig.session.lock()
+        await holdAtFaceID(setup)
+
+        await setup.rig.setConnected(false)
+        passFaceID(setup)
+
+        await actEventually("the second tap ended") { self.phase(setup) == Phase.noAnswer }
+        XCTAssertEqual(frames(setup).count, 1)
+    }
+
+    func testARefusalThatArrivesWhileFaceIDIsUpIsWhatACancelPutsBack() async throws {
+        let setup = await makeSetup()
+        let id = try await makeNoAnswer(setup)
+        let firstTap = try XCTUnwrap(attempt(setup)).id
+        setup.rig.session.lock()
+        await holdAtFaceID(setup)
+
+        await result(setup, id, .refused, reason: .perriUnavailable)
+        XCTAssertEqual(phase(setup), Phase.authenticating, "the sheet is still up")
+        setup.rig.session.lock()        // drops the prompt, as a cancel does
+        passFaceID(setup)
+        await actSettle()
+
+        XCTAssertEqual(attempt(setup), PerriStartAttempt(id: firstTap, phase: .refused(.perriUnavailable)))
+        XCTAssertEqual(frames(setup).count, 1)
+    }
+
     func testALateAnswerToAnAttemptThatWasReplacedIsIgnored() async throws {
         let setup = await makeSetup()
         let first = try await makeNoAnswer(setup)
@@ -1021,6 +1116,36 @@ final class PerriStartClientTests: XCTestCase {
         await actSettle()
         XCTAssertEqual(rig.authenticator.callCount, 0)
         XCTAssertTrue(rig.starts.isEmpty)
+    }
+
+    func testDuringAQuietReconnectTheCardIsCurrentButStartCannotBeTapped() async throws {
+        let rig = try await makeStoreRig(cache: try makeCache().cache)
+        try await feedProjection(rig)
+
+        rig.transport.quietSubject.send(true)
+        await actPump()
+        rig.transport.connectedSubject.send(false)
+        await actPump()
+
+        let card = try storeCard(rig)
+        XCTAssertEqual(card.lines.map(\.kind), [.status], "no Last known for a link the app is remaking")
+        XCTAssertEqual(card.control, .start(isEnabled: false), "a tap now would do nothing")
+
+        rig.transport.connectedSubject.send(true)
+        rig.transport.quietSubject.send(false)
+        await actPump()
+        XCTAssertEqual(try storeCard(rig).control, .start(isEnabled: true))
+    }
+
+    func testAMacAsleepSinceBeforeLaunchIsStillAPersonalMac() async throws {
+        let rig = try await makeStoreRig(hosts: [])     // `hosts` names only the Macs connected now
+        try await feedQueueRows(rig, host: Self.host)
+        try await feedProjection(rig, run: "running")
+
+        XCTAssertEqual(rig.store.perriReviewCardHosts(primaryName: Self.primary), ["mac-b"])
+        XCTAssertEqual(try storeCard(rig).lines.first?.text, "mac-b went to sleep during the review")
+        rig.store.selectScope(.personal)
+        XCTAssertEqual(rig.store.perriReviewCardHosts(primaryName: Self.primary), ["mac-b"])
     }
 
     // MARK: Starting through the store

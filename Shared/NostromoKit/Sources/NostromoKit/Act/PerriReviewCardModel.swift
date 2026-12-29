@@ -50,6 +50,8 @@ public struct PerriReviewCardInput: Equatable {
     public var lastSeen: Date?
     /// This phone's own link is live, so what is shown is current.
     public var isCurrent: Bool
+    /// A start could go out now. False for the seconds of a quiet reconnect too, when the card is still current.
+    public var canSend: Bool
     public var projection: PerriDeviceState?
     /// This device holds Act, under its own key.
     public var holdsAct: Bool
@@ -62,14 +64,15 @@ public struct PerriReviewCardInput: Equatable {
     public var timeZone: TimeZone
 
     public init(host: String, egress: HostEgress, isAway: Bool = false, lastSeen: Date? = nil,
-                isCurrent: Bool = true, projection: PerriDeviceState?, holdsAct: Bool = true,
-                isAccepted: Bool = true, device: String, attempt: PerriStartAttempt? = nil,
+                isCurrent: Bool = true, canSend: Bool = true, projection: PerriDeviceState?,
+                holdsAct: Bool = true, isAccepted: Bool = true, device: String, attempt: PerriStartAttempt? = nil,
                 now: Date, timeZone: TimeZone = .current) {
         self.host = host
         self.egress = egress
         self.isAway = isAway
         self.lastSeen = lastSeen
         self.isCurrent = isCurrent
+        self.canSend = canSend
         self.projection = projection
         self.holdsAct = holdsAct
         self.isAccepted = isAccepted
@@ -227,7 +230,7 @@ public struct PerriReviewCardModel: Equatable {
             ActCopy.perriStartFailure($0.phase, host: input.host, device: input.device)
         }
         return (lines + (failure.map { [Line(.notStarted, $0)] } ?? []),
-                .start(isEnabled: input.isCurrent && input.attempt?.phase != .authenticating))
+                .start(isEnabled: input.isCurrent && input.canSend && input.attempt?.phase != .authenticating))
     }
 
     /// Why this card offers no Start, nil when it does.

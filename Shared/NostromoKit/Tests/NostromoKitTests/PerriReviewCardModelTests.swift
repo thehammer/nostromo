@@ -456,6 +456,14 @@ final class PerriReviewCardModelTests: XCTestCase {
         }
     }
 
+    func testWhileAStartCannotGoOutStartIsDisabledAndTheCardIsStillCurrent() {
+        for row in idleRows {
+            var reconnecting = input(row.projection)
+            reconnecting.canSend = false
+            assertCard(reconnecting, row.lines, disabled, row.name)
+        }
+    }
+
     func testLastKnownIsTheLastLineAfterWhyTheLastStartFailed() {
         assertCard(input(projection(), isCurrent: false, attempt: .notSent),
                    [status("Perri on kobe · 27 PRs waiting"), notStarted("Not started: No connection"), lastKnown],

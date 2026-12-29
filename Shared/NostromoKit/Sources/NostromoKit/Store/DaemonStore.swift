@@ -1503,10 +1503,17 @@ public final class DaemonStore: ObservableObject {
     public func perriReviewCardHosts(primaryName: String) -> [String] {
         let scope = displayScope(primaryName: primaryName)
         return HostScopeOptions.ordered(hostEntries(primaryName: primaryName)).filter { host in
-            guard !host.isPrimary, scope.matches(host: host.name, egress: host.egress) else { return false }
-            return host.egress == .personal ? hostedPerriDevice[host.name] != nil
-                                            : hostedPerri[host.name]?.allRows.isEmpty == false
+            let egress = perriEgress(of: host)
+            guard !host.isPrimary, scope.matches(host: host.name, egress: egress) else { return false }
+            return egress == .personal ? hostedPerriDevice[host.name] != nil
+                                       : hostedPerri[host.name]?.allRows.isEmpty == false
         }.map(\.name)
+    }
+
+    /// A Mac no `Hosts` frame has named since launch (it was asleep) reads as `work`, the strict default. One
+    /// that has a Perri projection is personal: the primary takes that frame from personal Macs only.
+    private func perriEgress(of host: HostEntry) -> HostEgress {
+        hostRoster.records[host.name] == nil && hostedPerriDevice[host.name] != nil ? .personal : host.egress
     }
 
     /// `host`'s review card as it reads now, or nil when it has none.
@@ -1514,10 +1521,10 @@ public final class DaemonStore: ObservableObject {
         guard let entry = hostEntries(primaryName: primaryName).first(where: { $0.name == host && !$0.isPrimary })
         else { return nil }
         return PerriReviewCardModel(PerriReviewCardInput(
-            host: host, egress: entry.egress,
+            host: host, egress: perriEgress(of: entry),
             // Not `entry.connected`, which is also false while this phone's own link is down.
             isAway: hostRoster.records[host]?.connected != true, lastSeen: entry.lastSeen,
-            isCurrent: (connected || isReconnectingQuietly) && !isStale,
+            isCurrent: (connected || isReconnectingQuietly) && !isStale, canSend: connected,
             projection: hostedPerriDevice[host], holdsAct: perriStartStore.holdsAct,
             isAccepted: deviceActStore.hostsAccepted.contains(host), device: deviceActStore.deviceName,
             attempt: perriStartStore.attempts[host], now: now()))
