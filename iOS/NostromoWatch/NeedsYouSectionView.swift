@@ -1,7 +1,8 @@
 // Nostromo watchOS — NeedsYouSectionView.swift
 //
-// One host's part of the list: its one line when it has nothing waiting or has not been heard from, then
-// its rows. Red is a filled red mark, amber an outlined orange one, so colour is never the only signal.
+// One host's part of the list: its one line when it has nothing waiting, has not been heard from or holds
+// an approval the list can't show, then its rows. Red is a filled red mark, amber an outlined orange one,
+// so colour is never the only signal.
 
 import SwiftUI
 import NostromoKit

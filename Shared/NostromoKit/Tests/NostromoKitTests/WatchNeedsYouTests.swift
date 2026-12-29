@@ -3,7 +3,9 @@
 // The Apple Watch's one list, "what needs you". What the operator must be able to rely on:
 //
 //   - The number is the phone's app-icon badge (`push_waiting.badge`), and it is unknown, never 0, when the
-//     snapshot has no `push_waiting`.
+//     snapshot has no `push_waiting`; the state is then "unknown", not "quiet", unless something makes it red.
+//   - An approval the phone's list leaves out (the watch holds no Act key) is still said: a host with a held
+//     count and no approval row is red and says to see the iPhone, without making a row or changing the count.
 //   - Grouped by host; red before amber, oldest first. Red is a waiting approval or a session with a problem;
 //     amber is anything else waiting. Red and amber differ in shape as well as colour.
 //   - A host with nothing waiting is one line; a host the primary has not heard from says so.
@@ -95,6 +97,10 @@ enum WatchFrames {
                                 prompt: String = "Which one?") -> [String: Any] {
         stamped(["type": "decision_request", "request_id": requestId, "tag": tag, "prompt": prompt,
                  "choices": [["id": "a", "label": "A"]]], host)
+    }
+
+    static func approvalPending(_ tag: String, count: Int, host: String? = nil) -> [String: Any] {
+        stamped(["type": "approval_pending", "tag": tag, "count": count], host)
     }
 
     static func jobs(_ jobs: [[String: Any]], host: String? = nil) -> [String: Any] {
@@ -248,7 +254,7 @@ final class WatchNeedsYouTests: XCTestCase {
 
         XCTAssertNil(list.count, "unknown, never 0")
         XCTAssertNil(list.countText)
-        XCTAssertEqual(list.state, .quiet)
+        XCTAssertEqual(list.state, .unknown)
         XCTAssertEqual(try section(list, "kobe").line, "kobe: waiting list not available")
         XCTAssertEqual(try section(list, "").line, "tokyo: waiting list not available")
         XCTAssertFalse(shownText(list).contains("nothing waiting"))
@@ -321,9 +327,19 @@ final class WatchNeedsYouTests: XCTestCase {
         let list = make([F.waiting([F.item("d", "decision", host: "tokyo")])], primaryName: "tokyo.example")
 
         XCTAssertEqual(list.sections.map(\.id), [""])
-        XCTAssertEqual(try section(list, "").host, "tokyo")
+        XCTAssertEqual(try section(list, "").host, "tokyo.example")
         XCTAssertEqual(try section(list, "").rows.count, 1)
         XCTAssertNil(try section(list, "").line)
+    }
+
+    func testAnItemFromASatelliteTheWatchNeverHeardOfDoesNotRenameThePrimary() throws {
+        let list = make([F.hosts([F.host("kobe")]), F.waiting([F.item("d", "decision", host: "osaka")])])
+
+        XCTAssertEqual(list.sections.map(\.id).sorted(), ["", "kobe"])
+        let primary = try section(list, "")
+        XCTAssertEqual(primary.host, "tokyo")
+        XCTAssertEqual(primary.rows.map(\.itemRefs), [["d"]])
+        XCTAssertNil(primary.line)
     }
 
     func testAPrimaryWithNothingWaitingIsListedUnderThePairingsName() throws {
@@ -662,6 +678,171 @@ final class WatchNeedsYouTests: XCTestCase {
 
         XCTAssertEqual(Set(rows(make(frames)).flatMap(\.itemRefs)),
                        Set((phone.answerHere + phone.needsMac).map(\.itemRef)))
+    }
+
+    // MARK: - An approval held but not on the phone's list
+
+    private func heldLine(_ host: String) -> String { "\(host): approval waiting, see iPhone" }
+
+    func testAHeldApprovalWithNoRowTurnsItsHostRedAndSaysToSeeTheIPhone() throws {
+        for host in [String?.none, "kobe"] {
+            let id = host ?? ""
+            let name = host ?? "tokyo"
+            let list = make([F.hosts([F.host("kobe")]), F.approvalPending("cody-1", count: 1, host: host),
+                             F.waiting([])])
+
+            let held = try section(list, id)
+            XCTAssertEqual(held.line, heldLine(name), name)
+            XCTAssertEqual(held.level, .red, name)
+            XCTAssertTrue(held.rows.isEmpty, "a count never makes a row")
+            XCTAssertEqual(list.state, .red, name)
+            XCTAssertEqual(list.count, 0, "the number stays the phone's badge")
+            XCTAssertNil(list.countText)
+            XCTAssertEqual(list.sections.first?.id, id, "red comes first")
+            XCTAssertFalse(shownText(list).contains("\(name): nothing waiting"), shownText(list))
+        }
+    }
+
+    func testAHeldApprovalIsSaidOverAHostsOtherAmberRows() throws {
+        let list = make([F.hosts([F.host("kobe")]),
+                         F.approvalPending("cody-1", count: 2, host: "kobe"),
+                         F.waiting([F.item("d", "decision", host: "kobe"),
+                                    F.item("r", "review", host: "kobe", ref: "PR #1")])])
+
+        let kobe = try section(list, "kobe")
+        XCTAssertEqual(kobe.line, heldLine("kobe"))
+        XCTAssertEqual(kobe.level, .red)
+        XCTAssertEqual(kobe.rows.map(\.level), [.amber, .amber], "the rows themselves are unchanged")
+        XCTAssertEqual(rows(list).flatMap(\.itemRefs).sorted(), ["d", "r"])
+        XCTAssertEqual(list.state, .red)
+        XCTAssertEqual(list.count, 2)
+        XCTAssertEqual(list.countText, "2")
+    }
+
+    func testAHeldApprovalIsSaidWhenTheWaitingListIsMissing() throws {
+        let list = make([F.hosts([F.host("kobe")]), F.approvalPending("cody-1", count: 1, host: "kobe")])
+
+        XCTAssertEqual(try section(list, "kobe").line, heldLine("kobe"))
+        XCTAssertEqual(try section(list, "kobe").level, .red)
+        XCTAssertEqual(list.state, .red)
+        XCTAssertNil(list.count)
+        XCTAssertNil(list.countText)
+    }
+
+    func testAHeldApprovalIsSaidOverASessionProblemWithNothingWaiting() throws {
+        let list = make([F.sessions([F.session("cody-9", problems: 1)]),
+                         F.approvalPending("cody-1", count: 1),
+                         F.waiting([])])
+
+        XCTAssertEqual(try section(list, "").line, heldLine("tokyo"))
+        XCTAssertEqual(try section(list, "").level, .red)
+        XCTAssertFalse(shownText(list).contains("nothing waiting"), shownText(list))
+    }
+
+    func testAHeldApprovalThatAlreadyHasItsRowIsNotSaidTwice() throws {
+        for host in [String?.none, "kobe"] {
+            let name = host ?? "tokyo"
+            let list = make([F.hosts([F.host("kobe")]),
+                             F.approvalPending("cody-1", count: 1, host: host),
+                             F.waiting([F.item("a", "approval", host: name, tag: "cody-1")])])
+
+            let held = try section(list, host ?? "")
+            XCTAssertNil(held.line, name)
+            XCTAssertEqual(held.level, .red, name)
+            XCTAssertEqual(held.rows.map(\.itemRefs), [["a"]], name)
+            XCTAssertFalse(shownText(list).contains("see iPhone"), shownText(list))
+        }
+    }
+
+    func testAHeldApprovalOnOneHostLeavesTheOthersAsTheyWere() throws {
+        let list = make([F.hosts([F.host("kobe"), F.host("osaka")]),
+                         F.approvalPending("cody-1", count: 0),
+                         F.approvalPending("cody-1", count: 1, host: "kobe"),
+                         F.waiting([])])
+
+        XCTAssertEqual(try section(list, "kobe").line, heldLine("kobe"))
+        for (id, name) in [("", "tokyo"), ("osaka", "osaka")] {
+            XCTAssertEqual(try section(list, id).line, "\(name): nothing waiting")
+            XCTAssertEqual(try section(list, id).level, .quiet, name)
+        }
+        XCTAssertEqual(list.sections.first?.id, "kobe")
+    }
+
+    func testAnotherHostsApprovalRowDoesNotStandInForAHeldOne() throws {
+        let list = make([F.hosts([F.host("kobe")]),
+                         F.approvalPending("cody-1", count: 1, host: "kobe"),
+                         F.waiting([F.item("a", "approval", host: "tokyo", tag: "cody-1")])])
+
+        XCTAssertEqual(try section(list, "kobe").line, heldLine("kobe"))
+        XCTAssertEqual(try section(list, "kobe").level, .red)
+    }
+
+    func testHeldCountsAreSummedAcrossAHostsFocuses() throws {
+        let list = make([F.approvalPending("cody-1", count: 0),
+                         F.approvalPending("cody-2", count: 3),
+                         F.waiting([])])
+
+        XCTAssertEqual(try section(list, "").line, heldLine("tokyo"))
+        XCTAssertEqual(list.state, .red)
+    }
+
+    func testAZeroHeldCountChangesNothing() throws {
+        let zero = [F.approvalPending("cody-1", count: 0), F.approvalPending("cody-1", count: 0, host: "kobe")]
+
+        let known = make([F.hosts([F.host("kobe")]), F.waiting([])] + zero)
+        XCTAssertEqual(known.state, .quiet)
+        XCTAssertEqual(try section(known, "").line, "tokyo: nothing waiting")
+        XCTAssertEqual(try section(known, "kobe").line, "kobe: nothing waiting")
+        XCTAssertEqual(known.sections.map(\.level), [.quiet, .quiet])
+
+        let unknown = make([F.hosts([F.host("kobe")])] + zero)
+        XCTAssertEqual(unknown.state, .unknown)
+        XCTAssertEqual(try section(unknown, "kobe").line, "kobe: waiting list not available")
+    }
+
+    func testALaterZeroForTheSameHostAndFocusClearsTheHeldApproval() throws {
+        for host in [String?.none, "kobe"] {
+            let name = host ?? "tokyo"
+            let list = make([F.hosts([F.host("kobe")]),
+                             F.approvalPending("cody-1", count: 2, host: host),
+                             F.approvalPending("cody-1", count: 0, host: host),
+                             F.waiting([])])
+
+            XCTAssertEqual(try section(list, host ?? "").line, "\(name): nothing waiting")
+            XCTAssertEqual(try section(list, host ?? "").level, .quiet, name)
+            XCTAssertEqual(list.state, .quiet, name)
+        }
+    }
+
+    func testAnUnheardHostWithAHeldApprovalStillSaysNotHeardFromButIsNotQuiet() throws {
+        let known = roster([HostInfoWire(name: "sendai", egress: .personal)])
+
+        let list = make([F.hosts([]), F.approvalPending("cody-1", count: 1, host: "sendai"), F.waiting([])],
+                        roster: known)
+
+        let sendai = try section(list, "sendai")
+        XCTAssertTrue(sendai.isUnheard)
+        XCTAssertEqual(sendai.line, "sendai: not heard from")
+        XCTAssertEqual(sendai.level, .red)
+        XCTAssertEqual(list.state, .red)
+    }
+
+    func testTheHeldApprovalLineNamesOnlyTheHostAndSurvivesRedaction() throws {
+        let frames: [[String: Any]] = [
+            F.hosts([F.host("kobe", "work")]),
+            F.focuses([F.focus("secret-1", agent: "secret-agent", label: "SECRET-LABEL")], host: "kobe"),
+            F.approvalPending("secret-1", count: 1, host: "kobe"),
+            F.waiting([]),
+        ]
+
+        for redacted in [false, true] {
+            let list = make(frames, redacted: redacted)
+
+            XCTAssertEqual(try section(list, "kobe").line, heldLine("kobe"), "redacted: \(redacted)")
+            XCTAssertEqual(try section(list, "kobe").level, .red)
+            XCTAssertEqual(list.state, .red)
+            XCTAssertFalse(shownText(list).uppercased().contains("SECRET"), shownText(list))
+        }
     }
 
     // MARK: - The summary rule

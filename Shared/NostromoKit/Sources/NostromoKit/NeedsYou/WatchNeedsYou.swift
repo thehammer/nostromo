@@ -11,11 +11,15 @@
 //   - A work host (or a satellite whose kind is unknown) gets the agent's fixed name, never a focus label.
 //   - A session the sharing rule withholds arrives with no label, so it reads as agent and host.
 //   - Red is a waiting approval or a session with a problem; amber is anything else waiting.
+//   - The primary lists an approval only to a watch that may answer it. An `approval_pending` count with no
+//     approval row for its host is still said, from the count alone, and is never quiet.
 
 import Foundation
 
 public enum NeedsYouState: String, Codable, Equatable, Sendable {
     case red, amber, quiet
+    /// No waiting list, and nothing else to go on: never to be shown as all clear.
+    case unknown
 }
 
 /// The one summary rule.
@@ -45,6 +49,8 @@ public struct WatchSnapshotContent {
     private(set) var decisionTags: [String: String] = [:]
     /// The satellites any frame is stamped with.
     private(set) var stampedHosts: Set<String> = []
+    /// `host|tag` -> approvals held for a human, from `approval_pending`.
+    private var approvalCounts: [String: Int] = [:]
 
     public init(frames: [HostedServerMsg]) {
         for frame in frames {
@@ -62,6 +68,8 @@ public struct WatchSnapshotContent {
                 focuses[host] = list
             case .motherJobs(let list):
                 jobs[host] = list
+            case .approvalPending(let tag, let count):
+                approvalCounts["\(host)|\(tag)"] = count
             case .decisionRequest(let tag, let requestId, _, _, _, _, _, _, _):
                 decisionTags["\(host)|\(requestId)"] = tag
             default:
@@ -70,8 +78,15 @@ public struct WatchSnapshotContent {
         }
     }
 
+    /// The hosts with an approval held (`""` is the primary).
+    var hostsHoldingApprovals: Set<String> {
+        Set(approvalCounts.filter { $0.value > 0 }.map { String($0.key.prefix { $0 != "|" }) })
+    }
+
     var state: NeedsYouState {
-        NeedsYouRule.state(waiting: waiting ?? [], sessions: sessions.values.flatMap { $0 })
+        if !hostsHoldingApprovals.isEmpty { return .red }
+        let state = NeedsYouRule.state(waiting: waiting ?? [], sessions: sessions.values.flatMap { $0 })
+        return state == .quiet && waiting == nil ? .unknown : state
     }
 }
 
@@ -140,16 +155,21 @@ public struct WatchNeedsYou: Equatable {
             waiting[satellites.contains(item.host) ? item.host : "", default: []].append(item)
         }
 
+        let held = Set(content.hostsHoldingApprovals.map { satellites.contains($0) ? $0 : "" })
         let builder = Builder(content: content, redacted: redacted)
 
         func section(id: String, name: String, isWork: Bool, isUnheard: Bool, lastKnown: String?) -> Section {
             let rows = builder.rows(waiting[id] ?? [], section: id, isWork: isWork)
             let troubled = (content.sessions[id] ?? []).contains(where: NeedsYouRule.hasProblem)
-            let level: NeedsYouState = troubled || rows.contains { $0.level == .red }
+            let hasApprovalRow = rows.contains { $0.level == .red }
+            let unlistedApproval = held.contains(id) && !hasApprovalRow
+            let level: NeedsYouState = troubled || hasApprovalRow || unlistedApproval
                 ? .red : (rows.isEmpty ? .quiet : .amber)
             let line: String?
             if isUnheard {
                 line = "\(name): not heard from"
+            } else if unlistedApproval {
+                line = "\(name): approval waiting, see iPhone"
             } else if !rows.isEmpty {
                 line = nil
             } else if content.waiting == nil {
@@ -163,7 +183,7 @@ public struct WatchNeedsYou: Equatable {
                            isUnheard: isUnheard, lastKnownLabel: isUnheard ? lastKnown : nil)
         }
 
-        var sections = [section(id: "", name: waiting[""]?.first?.host ?? primaryName, isWork: false,
+        var sections = [section(id: "", name: primaryName, isWork: false,
                                 isUnheard: false, lastKnown: nil)]
         // Without a `hosts` frame nothing says who is connected, so nobody is called unheard.
         let entries = roster.entries(primaryName: primaryName, hostsWithContent: satellites, linkLive: true)
@@ -189,7 +209,7 @@ public struct WatchNeedsYou: Equatable {
             switch s.level {
             case .red: return 0
             case .amber: return 1
-            case .quiet: return s.isUnheard ? 3 : 2
+            case .quiet, .unknown: return s.isUnheard ? 3 : 2
             }
         }
         if rank(a) != rank(b) { return rank(a) < rank(b) }

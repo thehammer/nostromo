@@ -91,7 +91,7 @@ private struct CountView: View {
     let needs: WatchNeedsYou
 
     var body: some View {
-        if needs.state != .quiet || needs.countText != nil {
+        if needs.state == .red || needs.state == .amber || needs.countText != nil {
             HStack(spacing: 6) {
                 NeedsYouMark(level: needs.state)
                 if let count = needs.countText {

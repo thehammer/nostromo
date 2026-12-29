@@ -6,7 +6,8 @@
 //     as current; an unreachable iPhone is said apart from an unreachable primary.
 //   - There is no list before a snapshot (never "nothing waiting" before one).
 //   - `summary.json` follows each successful refresh and no failed one, holds a count, a state and a time and
-//     nothing else, and goes away with the watch.
+//     nothing else, and goes away with the watch. It never says "quiet" when the waiting list is unknown or
+//     an approval is held.
 //   - A host the watch has heard of is remembered across launches, until the watch is cleared.
 //
 // The iPhone is a scripted fake; the clock and the directory are injected.
@@ -160,6 +161,11 @@ final class WatchListModelTests: XCTestCase {
         try Data(#"{"state":"quiet","as_of_ms":1733400001000}"#.utf8).write(to: summaryURL(directory))
         let unknown = try XCTUnwrap(WidgetSummary.read(from: directory))
         XCTAssertNil(unknown.count)
+
+        try Data(#"{"state":"unknown","as_of_ms":1733400001000}"#.utf8).write(to: summaryURL(directory))
+        let unheard = try XCTUnwrap(WidgetSummary.read(from: directory))
+        XCTAssertEqual(unheard.state, .unknown)
+        XCTAssertNil(unheard.count)
     }
 
     func testAMissingOrUnreadableSummaryReadsAsNothing() throws {
@@ -231,7 +237,63 @@ final class WatchListModelTests: XCTestCase {
 
         try await rig.refresh(body(asOfMs: asOfMs, [F.hosts([])]))
 
-        await assertSummary(directory, count: nil, state: .quiet, asOfMs: asOfMs)
+        await assertSummary(directory, count: nil, state: .unknown, asOfMs: asOfMs)
+        XCTAssertEqual(list(rig)?.state, NeedsYouState.unknown)
+        let written = try tvBodyObject(Data(contentsOf: summaryURL(directory)))
+        XCTAssertEqual(written["state"] as? String, "unknown")
+        XCTAssertNil(written["count"])
+    }
+
+    func testWithNoWaitingListAHeldApprovalOrASessionProblemIsStillRed() async throws {
+        let cases: [(name: String, frame: [String: Any])] = [
+            ("held approval", F.approvalPending("cody-1", count: 1, host: "kobe")),
+            ("session problem", F.sessions([F.session("cody-1", problems: 1)])),
+        ]
+        for c in cases {
+            let directory = try makeDirectory()
+            let rig = Rig(directory: directory)
+
+            try await rig.refresh(body(asOfMs: asOfMs, [F.hosts([F.host("kobe")]), c.frame]))
+
+            await assertSummary(directory, count: nil, state: .red, asOfMs: asOfMs)
+            XCTAssertEqual(list(rig)?.state, .red, c.name)
+        }
+    }
+
+    func testAHeldApprovalOffThePhonesListWritesARedSummaryNeverQuiet() async throws {
+        let directory = try makeDirectory()
+        let rig = Rig(directory: directory)
+
+        try await rig.refresh(heldSnapshot())
+
+        await assertSummary(directory, count: 0, state: .red, asOfMs: asOfMs)
+        XCTAssertEqual(list(rig)?.state, .red)
+        let written = try tvBodyObject(Data(contentsOf: summaryURL(directory)))
+        XCTAssertEqual(Set(written.keys), ["count", "state", "as_of_ms"], "no names on the face, ever")
+    }
+
+    func testAFailedRefreshAfterAHeldApprovalKeepsItAndWritesNothing() async throws {
+        let directory = try makeDirectory()
+        let rig = Rig(directory: directory)
+        try await rig.refresh(heldSnapshot())
+        await assertSummary(directory, count: 0, state: .red, asOfMs: asOfMs)
+        await observationWindow(0.2)
+        try FileManager.default.removeItem(at: summaryURL(directory))
+
+        await rig.fail(.tooLarge)
+        await rig.fail(.unreachable)
+        await rig.refresh(status: 500)
+        await observationWindow(0.2)
+
+        XCTAssertFalse(hasSummary(directory), "a failed refresh writes nothing")
+        XCTAssertEqual(list(rig)?.state, .red, "the last list is kept")
+        XCTAssertEqual(list(rig)?.sections.first { $0.id == "kobe" }?.line, "kobe: approval waiting, see iPhone")
+    }
+
+    private func heldSnapshot() throws -> Data {
+        try body(asOfMs: asOfMs, [F.hosts([F.host("kobe")]),
+                                  F.approvalPending("cody-1", count: 2, host: "kobe"),
+                                  F.waiting([])])
     }
 
     func testAFailedRefreshWritesNothingAndKeepsTheList() async throws {
