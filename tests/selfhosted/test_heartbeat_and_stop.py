@@ -19,11 +19,11 @@ VAR = "SELF_HOSTED_MACOS_HB_MINI1"
 
 
 class HeartbeatTests(fk.HarnessCase):
-    def test_the_heartbeat_is_the_epoch_and_the_slots_that_may_start_now(self):
+    def test_the_heartbeat_is_the_epoch_the_slots_the_running_jobs_and_the_queued_jobs(self):
         self.make_supervisor(SLOTS=2)
         self.sup.tick()
-        self.assertEqual(self.fg.variables[VAR], "%d 2" % int(self.clock()))
-        self.assertRegex(self.fg.variables[VAR], r"^[0-9]+ [0-9]+$")
+        self.assertEqual(self.fg.variables[VAR], "%d 2 0 0" % int(self.clock()))
+        self.assertRegex(self.fg.variables[VAR], r"^[0-9]+ [0-9]+ [0-9]+ [0-9]+$")
 
     def test_a_single_slot_host_reports_one_slot(self):
         self.make_supervisor(SLOTS=1)
@@ -41,7 +41,7 @@ class HeartbeatTests(fk.HarnessCase):
         self.sup.tick()
         later = self.fg.heartbeat_writes()[2:]
         self.assertEqual([r.method for r in later], ["PATCH"])
-        self.assertEqual(self.fg.variables[VAR], "%d 2" % int(self.clock()))
+        self.assertEqual(self.fg.variables[VAR], "%d 2 0 0" % int(self.clock()))
 
     def test_the_heartbeat_is_refreshed_about_once_a_minute_not_on_every_tick(self):
         self.make_supervisor(SLOTS=2)
@@ -50,7 +50,7 @@ class HeartbeatTests(fk.HarnessCase):
         self.assertEqual(stamps, 1, "four ticks inside 40 s should write the heartbeat once")
         self.clock.advance(30)
         self.sup.tick()
-        self.assertEqual(self.fg.variables[VAR], "%d 2" % int(self.clock()))
+        self.assertEqual(self.fg.variables[VAR], "%d 2 0 0" % int(self.clock()))
 
     def test_a_heartbeat_write_failure_does_not_crash_the_tick(self):
         self.make_supervisor(SLOTS=2)
@@ -78,7 +78,7 @@ class CapacityTests(fk.HarnessCase):
                 trip(self)
                 self.assertEqual(sup.capacity(), 0)
                 sup.tick()
-                self.assertTrue(re.match(r"^[0-9]+ 0$", self.fg.variables[VAR]) or self.fg.variables[VAR] == "0 0",
+                self.assertTrue(re.match(r"^[0-9]+ 0( [0-9]+ [0-9]+)?$", self.fg.variables[VAR]) or self.fg.variables[VAR] == "0 0",
                                 self.fg.variables[VAR])
 
     def test_runnerctl_pause_zeroes_capacity_and_the_heartbeat_until_resume(self):
@@ -89,13 +89,13 @@ class CapacityTests(fk.HarnessCase):
         self.assertEqual(sup.capacity(), 0)
         self.clock.advance(61)
         sup.tick()
-        self.assertEqual(self.fg.variables[VAR], "%d 0" % int(self.clock()))
+        self.assertEqual(self.fg.variables[VAR], "%d 0 0 0" % int(self.clock()))
         self.assertEqual(self.run_cli("resume"), 0)
         self.assertFalse(os.path.exists(self.paths.pause_flag))
         self.assertEqual(sup.capacity(), 2)
         self.clock.advance(61)
         sup.tick()
-        self.assertEqual(self.fg.variables[VAR], "%d 2" % int(self.clock()))
+        self.assertEqual(self.fg.variables[VAR], "%d 2 0 0" % int(self.clock()))
 
 
 class StopTests(fk.HarnessCase):

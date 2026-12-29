@@ -14,8 +14,9 @@ Apple's licence):
 5. When the VM exits, or after MAX_JOB_MINUTES, or after IDLE_TIMEOUT_MIN with no job: stop and
    delete the VM, delete the runner registration, remove the directory.
 6. Every 60 s, write the heartbeat variable `SELF_HOSTED_MACOS_HB_<HOST_ID>` =
-   `"<epoch> <slots that may start now>"`; the `changes` job routes to the pool only while it is
-   fresh and non-zero.
+   `"<epoch> <slots that may start now> <own VMs running a job> <jobs queued on the label>"`, without
+   the last two when the queue was not read in the last 120 s; the `changes` job routes to the pool
+   only while it is fresh and its slots are non-zero, and takes its busy count from the last two.
 
 The personal access token is read from the login Keychain and only ever goes into an HTTP
 Authorization header: never argv, a file, the environment or the log. Every external tool runs
@@ -53,6 +54,10 @@ POLL_EVERY_S = 15
 # Queued-job polling costs 2 + (active runs) API calls. The next poll is delayed so that cost stays
 # under this many calls an hour (GitHub allows 5,000; the heartbeat and runner-status polls use ~600).
 QUEUE_API_BUDGET_PER_HOUR = 3000
+# The heartbeat carries the queue's length only while the last successful poll is at most this old.
+QUEUE_FRESH_S = 120
+# What the heartbeat format holds (trust.py `_HEARTBEAT`); a longer number would invalidate it.
+MAX_QUEUED_REPORTED = 99999
 LOG_MAX_BYTES = 10 * 1024 * 1024
 TART_CACHE_MAX_AGE_DAYS = 7
 # Repo-level runner group "Default".
@@ -630,6 +635,8 @@ class Supervisor:
         self.last_prune = None
         self.last_capacity = None
         self.next_queue_poll = None
+        self.queued = 0
+        self.last_queue_poll = None  # the last successful one, which read `queued`
         self.exit_requested = False
 
     # -- capacity and heartbeat -------------------------------------------------------------------
@@ -640,7 +647,12 @@ class Supervisor:
     def heartbeat_value(self):
         if os.path.exists(self.paths.stop_flag):
             return STOPPED_HEARTBEAT
-        return "%d %d" % (int(self.clock()), self.capacity())
+        now = self.clock()
+        value = "%d %d" % (int(now), self.capacity())
+        if self.last_queue_poll is None or now - self.last_queue_poll > QUEUE_FRESH_S:
+            return value
+        running = sum(1 for vm in self.vms.values() if vm.busy_seen)
+        return "%s %d %d" % (value, running, min(self.queued, MAX_QUEUED_REPORTED))
 
     def heartbeat(self, value=None):
         value = self.heartbeat_value() if value is None else value
@@ -661,11 +673,31 @@ class Supervisor:
             self.prune()
         if stop is None:
             self._start_needed()
-        if self.last_heartbeat is None or self.clock() - self.last_heartbeat >= HEARTBEAT_EVERY_S:
+        if self._due(self.last_heartbeat):
+            if stop is None and self._due(self.last_queue_poll):
+                self._poll_queue()  # no slot was free, so `_start_needed` did not
             self.heartbeat()
         self._write_state()
         if stop is not None and not self.vms:
             self.exit_requested = True
+
+    def _due(self, last):
+        return last is None or self.clock() - last >= HEARTBEAT_EVERY_S
+
+    def _poll_queue(self):
+        """Read the pool-wide queue length into `queued`, unless the hourly budget says to wait.
+        True when it was read now."""
+        if self.next_queue_poll is not None and self.clock() < self.next_queue_poll:
+            return False
+        try:
+            self.queued = self.github.queued_jobs(LABEL)
+        except Exception as exc:  # noqa: BLE001
+            self.log("could not read queued jobs: %s" % exc)
+            return False
+        finally:
+            self.next_queue_poll = self.clock() + self.github.last_queue_calls * 3600.0 / QUEUE_API_BUDGET_PER_HOUR
+        self.last_queue_poll = self.clock()
+        return True
 
     def _stop_mode(self):
         if not os.path.exists(self.paths.stop_flag):
@@ -725,16 +757,10 @@ class Supervisor:
         if self.config.warm:
             wanted = len(free)
         else:
-            if self.next_queue_poll is not None and self.clock() < self.next_queue_poll:
+            if not self._poll_queue():
                 return
-            try:
-                queued = self.github.queued_jobs(LABEL)
-            except Exception as exc:  # noqa: BLE001
-                self.log("could not read queued jobs: %s" % exc)
-                return
-            self.next_queue_poll = self.clock() + self.github.last_queue_calls * 3600.0 / QUEUE_API_BUDGET_PER_HOUR
             idle = sum(1 for vm in self.vms.values() if not vm.busy_seen)
-            wanted = max(0, queued - idle)
+            wanted = max(0, self.queued - idle)
         for slot in free[:wanted]:
             if start_blocker(self.config, self.paths, self.host):
                 return

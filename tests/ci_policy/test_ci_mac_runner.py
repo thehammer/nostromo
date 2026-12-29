@@ -1112,6 +1112,265 @@ class LocalApiTests(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
+# Four-field heartbeats: `"<epoch> <slots> <running> <queued>"`
+#
+# A host that reports its own pool jobs lets the router skip the API. `running` is that host's own
+# count (summed over hosts); `queued` is what the host sees waiting on the label, the same queue for
+# every host (so the largest one, never the sum).
+# ---------------------------------------------------------------------------
+
+def beat4(host, running=0, queued=0, slots=2, age=10, now=NOW):
+    return {HB + host: "%d %d %d %d" % (now - age, slots, running, queued)}
+
+
+def merged(*parts):
+    out = {"SELF_HOSTED_MACOS": "all"}
+    for part in parts:
+        out.update(part)
+    return out
+
+
+def variables(*parts):
+    """toJSON(vars) holding the given heartbeats."""
+    return json.dumps(merged(*parts))
+
+
+# Capacity 10 (limit 20), every host four-field and idle.
+BIG_POOL4 = variables(*[beat4(h) for h in ("MACA", "MACB", "MACC", "MACD", "MACE")])
+
+
+def busy_of(*parts):
+    return trust.heartbeat_busy(variables(*parts), NOW)
+
+
+class FourFieldCapacityTests(unittest.TestCase):
+    def cap(self, *parts):
+        return trust.pool_capacity(variables(*parts), NOW)
+
+    def test_a_fresh_four_field_heartbeat_counts_its_slots(self):
+        self.assertEqual(self.cap(beat4("MACA", slots=1)), 1)
+        self.assertEqual(self.cap(beat4("MACA", running=2, queued=7, slots=2)), 2)
+
+    def test_the_counts_do_not_change_the_capacity_even_at_their_widest(self):
+        self.assertEqual(self.cap(beat4("MACA", running=999, queued=99999)), 2)
+
+    def test_two_field_and_four_field_hosts_add_up(self):
+        self.assertEqual(self.cap(beat4("MACA"), beat4("MACB", slots=1)), 3)
+        self.assertEqual(self.cap(beat4("MACA"), beat("MACB", 1)), 3)
+
+    def test_the_same_freshness_rule_applies(self):
+        for age, want in ((600, 2), (601, 0), (86400, 0), (-3600, 0)):
+            with self.subTest(age=age):
+                self.assertEqual(self.cap(beat4("MACA", age=age)), want)
+
+    def test_the_same_slot_rule_applies(self):
+        for slots in (0, 3, 999):
+            with self.subTest(slots=slots):
+                self.assertEqual(self.cap(beat4("MACA", slots=slots)), 0)
+
+    def test_a_stopped_host_still_says_0_0(self):
+        self.assertEqual(self.cap({HB + "MACA": "0 0"}), 0)
+        self.assertEqual(self.cap({HB + "MACA": "0 0"}, beat4("MACB")), 2)
+
+    def test_malformed_heartbeats_add_nothing(self):
+        stamp = NOW - 5
+        malformed = [
+            "%d 2 1" % stamp,  # three fields
+            "%d 2 1 0 0" % stamp,  # five fields
+            "%d 2 one 0" % stamp,  # a non-number
+            "%d 2 1 none" % stamp,
+            "%d 2 -1 0" % stamp,
+            "%d 2 1 1.5" % stamp,
+            "%d 2 1 100000" % stamp,  # 6-digit queued
+            "%d 2 1000 0" % stamp,  # 4-digit running
+            "%d 2 1 0 " % stamp,  # trailing space
+            "%d 2 " % stamp,
+            "%d 2  1 0" % stamp,  # double space
+            "%d 2 1  0" % stamp,
+            " %d 2 1 0" % stamp,
+            "%d\t2\t1\t0" % stamp,
+        ]
+        for value in malformed:
+            with self.subTest(value=value):
+                self.assertEqual(self.cap({HB + "MACA": value}), 0)
+                self.assertEqual(self.cap({HB + "MACA": value}, beat4("MACB")), 2)
+
+    def test_heartbeats_keeps_its_four_part_shape(self):
+        parts = merged(beat4("MACA", running=1, queued=3, slots=1), beat4("MACB", age=700), {HB + "MACC": "junk"})
+        self.assertEqual(
+            trust.heartbeats(json.dumps(parts), NOW),
+            [("MACA", 1, 10, True), ("MACB", 0, 700, False), ("MACC", 0, None, False)],
+        )
+
+
+class HeartbeatBusyTests(unittest.TestCase):
+    def test_one_host_is_its_running_plus_its_queued(self):
+        self.assertEqual(busy_of(beat4("MACA", running=1, queued=3)), 4)
+
+    def test_running_is_summed_and_queued_is_the_largest_seen(self):
+        self.assertEqual(busy_of(beat4("MACA", running=2, queued=5), beat4("MACB", running=1, queued=3)), 8)
+        self.assertEqual(busy_of(beat4("MACA", running=1, queued=3), beat4("MACB", running=2, queued=5)), 8)
+
+    def test_an_idle_pool_is_zero_busy_not_unknown(self):
+        got = busy_of(beat4("MACA"), beat4("MACB"))
+        self.assertIsNotNone(got)
+        self.assertEqual(got, 0)
+
+    def test_no_fresh_host_is_unknown(self):
+        for label, vars_json in (
+            ("no heartbeat", "{}"),
+            ("garbage", "not json"),
+            ("stale", variables(beat4("MACA", age=601))),
+            ("zero slots", variables(beat4("MACA", slots=0))),
+            ("too many slots", variables(beat4("MACA", slots=3))),
+            ("stopped", variables({HB + "MACA": "0 0"})),
+            ("malformed", variables({HB + "MACA": "%d 2 1" % (NOW - 5)})),
+        ):
+            with self.subTest(label):
+                self.assertIsNone(trust.heartbeat_busy(vars_json, NOW))
+
+    def test_any_fresh_two_field_host_makes_it_unknown(self):
+        self.assertIsNone(busy_of(beat("MACA", 2)))
+        self.assertIsNone(busy_of(beat4("MACA", running=1), beat("MACB", 2)))
+        self.assertIsNone(busy_of(beat("MACA", 1), beat4("MACB", running=1)))
+
+    def test_hosts_that_give_no_capacity_are_ignored(self):
+        live = beat4("MACA", running=1, queued=2)
+        ignored = {
+            "stale two-field": beat("MACB", 2, age=700),
+            "stale four-field": beat4("MACB", running=50, queued=50, age=700),
+            "zero-slot two-field": beat("MACB", 0),
+            "zero-slot four-field": beat4("MACB", running=50, queued=50, slots=0),
+            "stopped": {HB + "MACB": "0 0"},
+            "too many slots": beat4("MACB", running=50, queued=50, slots=3),
+            "malformed": {HB + "MACB": "%d 2 50" % (NOW - 5)},
+            "bad host id": beat4("macb", running=50, queued=50),
+        }
+        for label, other in ignored.items():
+            with self.subTest(label):
+                self.assertEqual(busy_of(live, other), 3)
+
+
+class NoCalls:
+    """A transport that records (and refuses) every call. `decide` turns a transport error into
+    "hosted", so the tests assert on `calls` as well as on the outputs."""
+
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, method, url, headers, timeout):
+        self.calls.append((method, url))
+        raise AssertionError("the API must not be called: %s %s" % (method, url))
+
+
+def busy_lines(err):
+    return [line for line in err.splitlines() if line.startswith("busy pool jobs:")]
+
+
+FROM_API = "busy pool jobs: from the API (a host has a two-field heartbeat)"
+
+
+def only_pymac(tier="pilot", **over):
+    """The step's environment for a run that plans exactly one job (python-tooling-macos)."""
+    return env(tier, MAC="false", KIT="false", IOS="false", RSMAC="false", BUNDLE="false", **over)
+
+
+PYMAC_POOL = "sh_pymac=true\nsh_mac=false\nsh_rest=false\n"
+
+
+class MainHeartbeatBusyTests(unittest.TestCase):
+    def test_four_field_heartbeats_decide_without_any_api_call(self):
+        transport = NoCalls()
+        code, out, err = call_main(env(vars_json=BIG_POOL4), transport)
+        self.assertEqual(transport.calls, [])
+        self.assertEqual((code, out), (0, ALL_POOL), err)
+
+    def test_the_log_says_the_count_came_from_the_heartbeats(self):
+        vars_json = variables(
+            beat4("MACA", running=1, queued=1), beat4("MACB", running=1, queued=0), beat4("MACC", running=9, age=700)
+        )
+        _, _, err = call_main(only_pymac(vars_json=vars_json), NoCalls())
+        self.assertEqual(busy_lines(err), ["busy pool jobs: 3 (from 2 heartbeats)"], err)
+
+    def test_one_heartbeat_is_singular(self):
+        _, _, err = call_main(only_pymac(vars_json=variables(beat4("MACA", queued=3))), NoCalls())
+        self.assertEqual(busy_lines(err), ["busy pool jobs: 3 (from 1 heartbeat)"], err)
+
+    def test_exactly_twice_the_capacity_is_self_hosted_and_one_over_is_hosted(self):
+        # Two 2-slot hosts: limit 8. This run plans 1. Queued is the same queue seen twice.
+        for running_b, want in ((0, PYMAC_POOL), (1, ALL_HOSTED)):
+            with self.subTest(busy=7 + running_b):
+                vars_json = variables(
+                    beat4("MACA", running=2, queued=5), beat4("MACB", running=running_b, queued=5)
+                )
+                transport = NoCalls()
+                code, out, err = call_main(only_pymac(vars_json=vars_json), transport)
+                self.assertEqual(transport.calls, [])
+                self.assertEqual((code, out), (0, want), err)
+                self.assertEqual(busy_lines(err), ["busy pool jobs: %d (from 2 heartbeats)" % (7 + running_b)])
+
+    def test_one_two_field_host_means_the_api_is_asked_as_before(self):
+        # The four-field host's own numbers would say "saturated"; the API says idle, and the API wins.
+        vars_json = variables(beat4("MACA", running=50, queued=50), beat("MACB", 2))
+        fake = FakeGitHub(runs=[run(7)], jobs={7: [job("queued")]})
+        code, out, err = call_main(only_pymac(vars_json=vars_json), fake)
+        self.assertEqual((code, out), (0, PYMAC_POOL), err)
+        self.assertEqual(len(fake.calls), 2)
+        self.assertEqual(busy_lines(err), [FROM_API], err)
+
+    def test_one_two_field_host_means_a_saturated_api_answer_is_hosted(self):
+        vars_json = variables(beat4("MACA"), beat("MACB", 2))  # limit 8, heartbeats alone say idle
+        fake = FakeGitHub(runs=[run(7)], jobs={7: [job("queued")] * 8})
+        code, out, err = call_main(only_pymac(vars_json=vars_json), fake)
+        self.assertEqual((code, out), (0, ALL_HOSTED), err)
+        self.assertTrue(fake.calls)
+
+    def test_a_stale_two_field_host_does_not_bring_the_api_back(self):
+        vars_json = variables(beat4("MACA"), beat("MACB", 2, age=700))
+        transport = NoCalls()
+        code, out, err = call_main(only_pymac(vars_json=vars_json), transport)
+        self.assertEqual(transport.calls, [])
+        self.assertEqual((code, out), (0, PYMAC_POOL), err)
+
+    def test_many_active_runs_do_not_matter_when_the_heartbeats_answer(self):
+        four = [beat4(h) for h in ("MACA", "MACB", "MACC", "MACD", "MACE")]
+        two = [beat(h) for h in ("MACA", "MACB", "MACC", "MACD", "MACE")]
+        for label, parts, want in (("four-field", four, ALL_POOL), ("two-field", two, ALL_HOSTED)):
+            with self.subTest(label):
+                fake = FakeGitHub(runs=[run(i) for i in range(1, 21)], jobs={})
+                code, out, err = call_main(env(vars_json=variables(*parts)), fake)
+                self.assertEqual((code, out), (0, want), err)
+                if label == "four-field":
+                    self.assertEqual(fake.calls, [])
+                else:
+                    self.assertTrue(fake.calls)
+                    self.assertEqual(busy_lines(err), [FROM_API], err)
+
+    def test_an_untrusted_trigger_is_still_hosted(self):
+        for name, event in MainRoutingTableTests.UNTRUSTED:
+            with self.subTest(name):
+                transport = NoCalls()
+                code, out, _ = call_main(env("all", event, vars_json=BIG_POOL4), transport)
+                self.assertEqual((code, out), (0, ALL_HOSTED))
+                self.assertEqual(transport.calls, [])
+
+    def test_tier_off_is_still_hosted(self):
+        transport = NoCalls()
+        code, out, _ = call_main(env("off", vars_json=BIG_POOL4), transport)
+        self.assertEqual((code, out), (0, ALL_HOSTED))
+        self.assertEqual(transport.calls, [])
+
+    def test_the_real_command_line_routes_to_an_idle_four_field_pool_without_a_reachable_api(self):
+        stamp = int(time.time()) - 5
+        done = run_cli({
+            "TIER": "pilot", "EVENT_NAME": "push", "REF": "refs/heads/main", "REPO": "o/r", "ACTOR": "alice",
+            "VARS_JSON": json.dumps({HB + "MACA": "%d 2 0 0" % stamp}), "PYMAC": "true", "GH_TOKEN": "t",
+            "GITHUB_RUN_ID": "1", "GITHUB_API_URL": "http://127.0.0.1:1",  # nothing listens here
+        })
+        self.assertEqual((done.returncode, done.stdout), (0, PYMAC_POOL), done.stderr)
+
+
+# ---------------------------------------------------------------------------
 # Never skips
 # ---------------------------------------------------------------------------
 

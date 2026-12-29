@@ -51,7 +51,8 @@ GROUP_NAMES = {
 
 _REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _HOST_ID = re.compile(r"^[A-Z0-9_]{1,32}$")
-_HEARTBEAT = re.compile(r"^([0-9]{1,12}) ([0-9]{1,3})$")
+# "<epoch> <slots>", or "<epoch> <slots> <running> <queued>" when the host has just read the queue.
+_HEARTBEAT = re.compile(r"^([0-9]{1,12}) ([0-9]{1,3})(?: ([0-9]{1,3}) ([0-9]{1,5}))?$")
 
 
 # ---------------------------------------------------------------------------
@@ -109,9 +110,8 @@ def _vars(vars_json):
     return data if isinstance(data, dict) else {}
 
 
-def heartbeats(vars_json, now):
-    """[(host_id, slots, age_s, fresh)] for every heartbeat variable, valid or not
-    (an invalid one is listed with slots 0 and fresh False)."""
+def _heartbeats(vars_json, now):
+    """[(host_id, slots, age_s, fresh, counts)]; `counts` is (running, queued), or None without them."""
     out = []
     for name, value in sorted(_vars(vars_json).items()):
         if not isinstance(name, str) or not name.startswith(HEARTBEAT_PREFIX):
@@ -119,18 +119,35 @@ def heartbeats(vars_json, now):
         host = name[len(HEARTBEAT_PREFIX):]
         m = _HEARTBEAT.match(value) if isinstance(value, str) else None
         if not _HOST_ID.match(host) or m is None:
-            out.append((host, 0, None, False))
+            out.append((host, 0, None, False, None))
             continue
         stamp, slots = int(m.group(1)), int(m.group(2))
         age = now - stamp
         fresh = -HEARTBEAT_MAX_SKEW_S <= age <= HEARTBEAT_MAX_AGE_S and 0 < slots <= MAX_SLOTS_PER_HOST
-        out.append((host, slots if fresh else 0, age, fresh))
+        counts = None if m.group(3) is None else (int(m.group(3)), int(m.group(4)))
+        out.append((host, slots if fresh else 0, age, fresh, counts))
     return out
 
 
+def heartbeats(vars_json, now):
+    """[(host_id, slots, age_s, fresh)] for every heartbeat variable, valid or not
+    (an invalid one is listed with slots 0 and fresh False)."""
+    return [beat[:4] for beat in _heartbeats(vars_json, now)]
+
+
+def heartbeat_busy(vars_json, now):
+    """Queued or running pool jobs according to the fresh heartbeats, or None when they cannot say
+    (no fresh host, or one without counts). `running` is each host's own, so it adds up; `queued` is
+    the whole pool's queue as each host saw it, so the largest one counts."""
+    counts = [c for _host, _slots, _age, fresh, c in _heartbeats(vars_json, now) if fresh]
+    if not counts or None in counts:
+        return None
+    return sum(running for running, _queued in counts) + max(queued for _running, queued in counts)
+
+
 def pool_capacity(vars_json, now):
-    """Sum of the slots of every fresh heartbeat (`"<epoch seconds> <slots>"`, at most 600 s
-    old, 1-2 slots). A missing, stale, zero or malformed heartbeat adds nothing."""
+    """Sum of the slots of every fresh heartbeat (at most 600 s old, 1-2 slots). A missing, stale,
+    zero or malformed heartbeat adds nothing."""
     return sum(slots for _host, slots, _age, fresh in heartbeats(vars_json, now) if fresh)
 
 
