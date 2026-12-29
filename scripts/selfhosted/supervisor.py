@@ -374,6 +374,7 @@ class GitHub:
         self.transport = transport
         self.base = base
         self.last_queue_calls = 0
+        self.queue_complete = True
 
     def call(self, method, path, body=None, ok=(200, 201, 204)):
         headers = {
@@ -432,14 +433,18 @@ class GitHub:
             self.call("POST", self._r("/actions/variables"), body={"name": name, "value": value})
 
     def queued_jobs(self, label=LABEL):
-        """Queued jobs on `label` across queued and in-progress runs (latest attempt)."""
+        """Queued jobs on `label` across queued and in-progress runs (latest attempt). `queue_complete`
+        says whether that was every such run: GitHub lists the newest 50 of each kind."""
         count = 0
         seen = set()
         self.last_queue_calls = 0
+        complete = True
         for status in ("queued", "in_progress"):
             self.last_queue_calls += 1
             _s, data = self.call("GET", self._r("/actions/runs?status=%s&per_page=50" % status))
-            for run in (data or {}).get("workflow_runs") or []:
+            runs = (data or {}).get("workflow_runs") or []
+            complete = complete and int((data or {}).get("total_count") or 0) <= len(runs)
+            for run in runs:
                 run_id = int(run["id"])
                 if run_id in seen:
                     continue
@@ -448,6 +453,7 @@ class GitHub:
                 _s, jobs = self.call("GET", self._r("/actions/runs/%d/jobs?filter=latest&per_page=100" % run_id))
                 count += sum(1 for j in (jobs or {}).get("jobs") or []
                              if j.get("status") == "queued" and label in (j.get("labels") or ()))
+        self.queue_complete = complete
         return count
 
 
@@ -666,6 +672,8 @@ class Supervisor:
         now = self.clock()
         value = "%d %d" % (int(now), self.capacity())
         if self.last_queue_poll is None or now - self.last_queue_poll > QUEUE_FRESH_S:
+            return value
+        if not self.github.queue_complete:  # an undercount would hide a saturated pool
             return value
         running = sum(1 for vm in self.vms.values() if vm.busy_seen)
         return "%s %d %d" % (value, running, min(self.queued, MAX_QUEUED_REPORTED))

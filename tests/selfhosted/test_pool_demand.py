@@ -143,6 +143,16 @@ class StartDelayTests(DemandCase):
         self.tick_after(15)
         self.assertEqual(self.clones(), 1)
 
+    def test_demand_seen_before_a_pause_does_not_count_after_it(self):
+        self.queued_since_now(60)
+        self.touch(self.paths.pause_flag, "paused\n")
+        self.tick_after(45)
+        self.run_cli("resume")
+        self.tick_after(30)
+        self.assertEqual(self.clones(), 0, "75 s after the demand first appeared, but it was paused")
+        self.tick_after(60)
+        self.assertEqual(self.clones(), 1)
+
     def test_an_idle_runner_elsewhere_ends_the_demand_and_restarts_the_delay(self):
         self.queued_since_now(60)
         rid = self.fg.add_runner(OTHER, "online", False)

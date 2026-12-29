@@ -1234,6 +1234,12 @@ class HeartbeatBusyTests(unittest.TestCase):
         self.assertIsNone(busy_of(beat4("MACA", running=1), beat("MACB", 2)))
         self.assertIsNone(busy_of(beat("MACA", 1), beat4("MACB", running=1)))
 
+    def test_counts_older_than_180_seconds_are_unknown(self):
+        """A host that died just after saying "idle" must not switch the saturation limit off."""
+        self.assertEqual(busy_of(beat4("MACA", running=1, queued=2, age=180)), 3)
+        self.assertIsNone(busy_of(beat4("MACA", running=1, queued=2, age=181)))
+        self.assertIsNone(busy_of(beat4("MACA"), beat4("MACB", age=600)))
+
     def test_hosts_that_give_no_capacity_are_ignored(self):
         live = beat4("MACA", running=1, queued=2)
         ignored = {
@@ -1249,6 +1255,33 @@ class HeartbeatBusyTests(unittest.TestCase):
         for label, other in ignored.items():
             with self.subTest(label):
                 self.assertEqual(busy_of(live, other), 3)
+
+
+class PoolWorkingTests(unittest.TestCase):
+    """Is some host running a job right now, free slots or not? (Read by the watchdog.)"""
+
+    def working(self, *parts):
+        return trust.pool_working(variables(*parts), NOW)
+
+    def test_a_recent_host_with_a_running_job_is_working_even_with_no_slots(self):
+        self.assertIs(self.working(beat4("MACA", running=1, slots=0)), True)
+        self.assertIs(self.working(beat4("MACA", slots=0), beat4("MACB", running=2, slots=0, age=600)), True)
+
+    def test_everything_else_is_not_working(self):
+        rows = {
+            "nothing": {},
+            "no running job": beat4("MACA", running=0, queued=9, slots=0),
+            "stale": beat4("MACA", running=2, slots=0, age=601),
+            "from the future": beat4("MACA", running=2, slots=0, age=-3600),
+            "no counts": beat("MACA", 0),
+            "stopped": {HB + "MACA": "0 0"},
+            "too many slots": beat4("MACA", running=2, slots=3),
+            "bad host id": beat4("maca", running=2),
+            "malformed": {HB + "MACA": "%d 0 1" % (NOW - 5)},
+        }
+        for name, part in rows.items():
+            with self.subTest(name):
+                self.assertIs(self.working(part), False)
 
 
 class NoCalls:
@@ -1267,7 +1300,7 @@ def busy_lines(err):
     return [line for line in err.splitlines() if line.startswith("busy pool jobs:")]
 
 
-FROM_API = "busy pool jobs: from the API (a host has a two-field heartbeat)"
+FROM_API = "busy pool jobs: from the API (a heartbeat has no recent counts)"
 
 
 def only_pymac(tier="pilot", **over):
@@ -1331,6 +1364,12 @@ class MainHeartbeatBusyTests(unittest.TestCase):
         code, out, err = call_main(only_pymac(vars_json=vars_json), transport)
         self.assertEqual(transport.calls, [])
         self.assertEqual((code, out), (0, PYMAC_POOL), err)
+
+    def test_old_counts_bring_the_api_back(self):
+        fake = FakeGitHub(runs=[run(7)], jobs={7: [job("queued")] * 4})
+        code, out, err = call_main(only_pymac(vars_json=variables(beat4("MACA", age=570))), fake)
+        self.assertEqual((code, out), (0, ALL_HOSTED), err)
+        self.assertEqual(busy_lines(err), [FROM_API], err)
 
     def test_many_active_runs_do_not_matter_when_the_heartbeats_answer(self):
         four = [beat4(h) for h in ("MACA", "MACB", "MACC", "MACD", "MACE")]

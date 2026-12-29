@@ -28,6 +28,9 @@ MAIN_REF = "refs/heads/main"
 WORKFLOW_FILE = ".github/workflows/ci.yml"
 HEARTBEAT_PREFIX = "SELF_HOSTED_MACOS_HB_"
 HEARTBEAT_MAX_AGE_S = 600
+# Its job counts are trusted for less long (it is written every 60 s): a host that died right after
+# saying "idle" would otherwise switch the saturation limit off for ten minutes.
+COUNTS_MAX_AGE_S = 180
 # A heartbeat stamped further ahead than this is a broken clock, not a fresh host.
 HEARTBEAT_MAX_SKEW_S = 120
 # Apple's macOS licence: two extra macOS copies in VMs per Mac.
@@ -111,7 +114,8 @@ def _vars(vars_json):
 
 
 def _heartbeats(vars_json, now):
-    """[(host_id, slots, age_s, fresh, counts)]; `counts` is (running, queued), or None without them."""
+    """[(host_id, slots, age_s, fresh, counts)]; `counts` is (running, queued), or None without them
+    or when the heartbeat is not recent (whatever its slots)."""
     out = []
     for name, value in sorted(_vars(vars_json).items()):
         if not isinstance(name, str) or not name.startswith(HEARTBEAT_PREFIX):
@@ -123,8 +127,9 @@ def _heartbeats(vars_json, now):
             continue
         stamp, slots = int(m.group(1)), int(m.group(2))
         age = now - stamp
-        fresh = -HEARTBEAT_MAX_SKEW_S <= age <= HEARTBEAT_MAX_AGE_S and 0 < slots <= MAX_SLOTS_PER_HOST
-        counts = None if m.group(3) is None else (int(m.group(3)), int(m.group(4)))
+        recent = -HEARTBEAT_MAX_SKEW_S <= age <= HEARTBEAT_MAX_AGE_S and slots <= MAX_SLOTS_PER_HOST
+        fresh = recent and slots > 0
+        counts = (int(m.group(3)), int(m.group(4))) if recent and m.group(3) is not None else None
         out.append((host, slots if fresh else 0, age, fresh, counts))
     return out
 
@@ -137,12 +142,20 @@ def heartbeats(vars_json, now):
 
 def heartbeat_busy(vars_json, now):
     """Queued or running pool jobs according to the fresh heartbeats, or None when they cannot say
-    (no fresh host, or one without counts). `running` is each host's own, so it adds up; `queued` is
-    the whole pool's queue as each host saw it, so the largest one counts."""
-    counts = [c for _host, _slots, _age, fresh, c in _heartbeats(vars_json, now) if fresh]
+    (no fresh host, or one without counts or with counts over COUNTS_MAX_AGE_S old). `running` is each
+    host's own, so it adds up; `queued` is the whole pool's queue as each host saw it, so the largest
+    one counts."""
+    counts = [c if age <= COUNTS_MAX_AGE_S else None
+              for _host, _slots, age, fresh, c in _heartbeats(vars_json, now) if fresh]
     if not counts or None in counts:
         return None
     return sum(running for running, _queued in counts) + max(queued for _running, queued in counts)
+
+
+def pool_working(vars_json, now):
+    """Whether some host is running a job now, even one that offers no slots at the moment (paused, or
+    over a guard's limit, which its own VMs can cause)."""
+    return any(c is not None and c[0] > 0 for _host, _slots, _age, _fresh, c in _heartbeats(vars_json, now))
 
 
 def pool_capacity(vars_json, now):

@@ -244,6 +244,19 @@ class ShutdownsAreNotFailuresTests(AutoPauseCase):
         self.run_until_third_vm(lambda: signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None))
         self.assert_shut_down_without_pausing()
 
+    def test_sigterm_in_the_middle_of_a_start_is_not_a_failed_start(self):
+        def clone(_argv):
+            if len(self.fc.tart_calls("clone")) == 3:
+                signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
+            return CLONE_FAILS
+
+        self.make_supervisor(SLOTS=1)
+        self.fg.set_queued(10)
+        self.fc.respond(("tart", "clone"), clone)
+        self.assertEqual(self.sup.run(), 0)
+        self.assertEqual(len(self.fc.tart_calls("clone")), 3)
+        self.assert_not_paused()
+
     def test_the_supervisor_exiting_is_not_a_failed_start(self):
         self.run_until_third_vm(lambda: setattr(self.sup, "exit_requested", True))
         self.assert_shut_down_without_pausing()

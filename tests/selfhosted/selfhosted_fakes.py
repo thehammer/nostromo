@@ -333,6 +333,7 @@ class FakeGitHub(object):
         self.unreachable = False
         self.runner_list_status = None   # force only GET /actions/runners (the list) to this status
         self.queue_down = False          # fail only the GET /actions/runs listing
+        self.unlisted_runs = 0           # active runs beyond the one page GET /actions/runs returns
         self.failing_jobs = set()        # run ids whose jobs listing fails
         self.runs = {"queued": [], "in_progress": []}
         self.jobs = {}
@@ -388,7 +389,8 @@ class FakeGitHub(object):
             if self.queue_down:
                 return self._reply(500, {"message": "forced"})
             status = (query.get("status") or ["queued"])[0]
-            return self._reply(200, {"workflow_runs": list(self.runs.get(status, []))})
+            runs = list(self.runs.get(status, []))
+            return self._reply(200, {"total_count": len(runs) + self.unlisted_runs, "workflow_runs": runs})
         m = re.match(r"^/actions/runs/([0-9]+)/jobs$", route)
         if m and method == "GET":
             if int(m.group(1)) in self.failing_jobs:

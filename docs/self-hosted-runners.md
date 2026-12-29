@@ -65,7 +65,8 @@ even after multiple attempts". On such a day the pool is most of the macOS capac
 5. **Heartbeat.** Every 60 s the supervisor writes the repo variable `SELF_HOSTED_MACOS_HB_<HOST_ID>` =
    `"<epoch seconds> <slots> <running> <queued>"`: the slots that may start now (0 while paused or guarded),
    this host's VMs that are running a job, and the jobs queued on the label across the whole pool. When its
-   last good look at the queue is more than 120 s old it leaves the last two out (`"<epoch seconds> <slots>"`).
+   last good look at the queue is more than 120 s old, or GitHub listed only part of the active runs (over 50
+   of a kind), it leaves the last two out (`"<epoch seconds> <slots>"`).
    A stopped host writes `0 0`. Routing ignores a heartbeat older than 600 s, so a dead host stops receiving
    new runs within 10 minutes.
 
@@ -152,7 +153,8 @@ A run goes self-hosted only if all of these hold, else every job is hosted (all 
 - **the pool is not saturated:** busy + planned ≤ 2 × capacity. "Busy" is the sum of `running` over the fresh
   hosts plus the largest `queued` among them (every host reports the same pool-wide queue, so it is not
   added up). That takes no API call, so a day with many active runs does not route hosted by itself. If
-  any fresh heartbeat has only two fields, busy is counted through the API instead: the jobs on the label
+  any fresh heartbeat has only two fields, or counts written more than 180 s ago (its host may have
+  just died), busy is counted through the API instead: the jobs on the label
   that are queued or in progress across active `CI` runs (read with the run's own token, `actions: read`;
   at most 16 calls in 15 s, and more active runs than that is an error). "Planned" is this run's tier jobs whose path gate is `true`. `Distributed app bundle` has its own
   gate, `bundle`, and is not counted on the shards' `mac`.
@@ -161,10 +163,10 @@ Any error (API failure, timeout, bad JSON, the call cap) means hosted, and the s
 its outputs are written `false` before the script runs. The step logs one line per group, for example
 `python-tooling-macos: self-hosted (pull request from a branch of <owner>/<repo>; 1 busy + 1 planned <= 2 x 2 slots)`.
 A line before them says where busy came from: `busy pool jobs: 3 (from 2 heartbeats)` or `busy pool jobs: from
-the API (a host has a two-field heartbeat)`.
-Two runs deciding at the same moment can overshoot by one run's jobs; those jobs wait for a slot. The
-heartbeat's counts can be up to about 3 minutes old (a queue read at most 120 s old, written every 60 s) while
-the host is alive, which allows the same kind of overshoot.
+the API (a heartbeat has no recent counts)`.
+Two runs deciding at the same moment can overshoot by one run's jobs; those jobs wait for a slot. With the
+heartbeat's counts, "the same moment" is the time between two heartbeats, about a minute (3 minutes if its
+last queue read failed): every run that decides in it sees the same count, so several runs can overshoot.
 A pull request branch from before the four-field heartbeat reads it as invalid and stays hosted.
 
 ## 5. Resource limits and controls
@@ -316,13 +318,15 @@ commit).
 
 **Runs already queued on the label are rescued automatically.** `.github/workflows/ci-pool-watchdog.yml` (every 10
 minutes, `scripts/ci_pool_watchdog.py`) looks for `CI` runs with a job queued on the label for 20 minutes or
-more while the pool cannot take it: the tier is off, or no host has a fresh heartbeat with free slots (down,
-stopped, paused or guarded). It cancels such a run, waits until it has ended and requests **Re-run all jobs**,
-so `changes` routes again, now hosted. To save the wait, do the same by hand (never "Re-run failed jobs").
+more while the pool cannot take it: the tier is off, or no host has a fresh heartbeat that offers slots or
+shows a running job (all are down, stopped, or paused or guarded with nothing left running). It cancels such
+a run (force-cancels it after 90 s, because GitHub otherwise gives a dead host's job 5 minutes), waits until it
+has ended and requests **Re-run all jobs**, so `changes` routes again, now hosted. To save the wait, do the same by hand (never "Re-run failed jobs").
 
-- It never changes `SELF_HOSTED_MACOS`, and it does nothing while the tier is on and the pool has slots: **a
-  slow but alive pool is still a person's call.**
-- Cancelling a run also ends its jobs that are running. A pause or a guard that lasts means 0 slots too.
+- It never changes `SELF_HOSTED_MACOS`, and it does nothing while the tier is on and the pool has slots or
+  is running a job: **a slow but alive pool is still a person's call.**
+- Cancelling a run also ends its jobs that are running. With the tier `off` that includes jobs still running
+  on the pool, if another job of the same run has waited 20 minutes.
 - It leaves alone: attempt 3 or later (so it acts on a run at most twice), runs from forks, and a person's
   dispatch on `main` (re-run by the workflow token it would pass for the scheduled full run).
 - A run that a newer push to the same pull request or to `main` has replaced is cancelled but not re-run: the
@@ -347,8 +351,9 @@ same reason: re-running failed jobs reuses the run's stale routing and could que
   the selftest passes at once.
 - **A run was cancelled and re-run by the watchdog.** The run shows "canceled by github-actions[bot]" and a
   new attempt. The log and summary of the `CI self-hosted pool watchdog` run at that time has one line
-  per run it looked at, with the reason. A line `cancelled but not re-run; use Re-run all jobs` means the
-  run took more than 4 minutes to end, or GitHub refused the re-run: open the run and do that by hand.
+  per run it looked at, with the reason. If the watchdog's own run is red with `cancelled but not re-run; use
+  Re-run all jobs`, the run took more than 4 minutes to end or GitHub refused the re-run, and no later tick
+  will find it: open the run and do that by hand.
 - **The hook refused a job.** The job's "Set up job" log has one `nostromo-ci: refusing this job: <reason>`
   line, then the runner loses contact (the VM powered off). A legitimate run refused means the image's
   repo or the trust rules disagree with routing: roll back to `off` and compare `trust.py` in the image
@@ -490,5 +495,5 @@ fake clock. Check each item during stage 1 (`runnerctl selftest`, the first pilo
 - **`START_DELAY_S`** lets the other host win in practice: its runner must be online before the delay ends, so
   a boot slower than the delay still gives two VMs (raise the delay then).
 - **The watchdog's re-run starts jobs.** It uses the run's `GITHUB_TOKEN`; the only evidence is that
-  `ci-rerun-lost-runners.yml` re-runs failed jobs with it. Also unverified: how long a cancelled run with
-  `always()` jobs takes to end (the watchdog waits 4 minutes).
+  `ci-rerun-lost-runners.yml` re-runs failed jobs with it. Also unverified: that `force-cancel` ends a run
+  whose runner is dead within the 4 minutes the watchdog waits.

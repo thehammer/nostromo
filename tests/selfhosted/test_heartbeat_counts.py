@@ -65,6 +65,24 @@ class CountTests(HeartbeatCase):
         self.tick_after(61)
         self.assertEqual(self.heartbeat(), "%d 2 1 0" % self.now())
 
+    def test_a_queue_that_was_only_partly_read_is_left_out_instead_of_undercounted(self):
+        self.make_supervisor(SLOTS=1)
+        self.fg.set_queued(3)
+        self.fg.unlisted_runs = 1
+        self.sup.tick()
+        self.assertEqual(self.heartbeat(), "%d 1" % self.now())
+        self.assertEqual(len(self.fc.spawned), 1, "the jobs it did see still get a VM")
+        self.fg.unlisted_runs = 0
+        self.tick_after(61)
+        self.assertEqual(self.heartbeat(), "%d 1 0 3" % self.now())
+
+    def test_a_huge_queue_still_fits_the_heartbeats_five_digits(self):
+        self.make_supervisor(SLOTS=1)
+        self.touch(self.paths.pause_flag, "paused\n")
+        self.fg.set_queued(100001)
+        self.sup.tick()
+        self.assertEqual(self.heartbeat(), "%d 0 0 99999" % self.now())
+
     def test_a_warm_pool_reports_the_counts_too(self):
         self.make_supervisor(SLOTS=2, WARM=1)
         self.fg.set_queued(3)

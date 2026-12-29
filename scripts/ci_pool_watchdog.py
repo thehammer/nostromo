@@ -13,18 +13,18 @@ to GitHub's 24-hour limit. This script cancels such a run, waits until it has en
     VARS_JSON       toJSON(vars): the pool's heartbeat variables
 
 A run is stranded when one of its jobs has been queued on the label for STRANDED_MIN minutes while the
-pool cannot take it: the tier is off, or no host has a fresh heartbeat with free slots. While the tier is
-on and the pool has slots nothing is read or done: a slow but alive pool is a person's call. It never
-changes the tier (the token cannot write variables).
+pool cannot take it: the tier is off, or no host has a fresh heartbeat that offers slots or shows a running
+job. While the tier is on and some host does, nothing is read or done: a slow but alive pool is a person's
+call. It never changes the tier (the token cannot write variables).
 
 Left alone: attempt MAX_ATTEMPT or later; runs from forks (routing never sends them to the pool); a
 person's dispatch on `main` (re-run with the workflow token it would pass for the scheduled full run,
 scripts/ci_main_runs.py). Cancelled but not re-run: a run that a newer push replaced, because the re-run
 would cancel the newer run's jobs (pull requests) or replace it in the queue (`main`).
 
-An API error never fails the job; the next tick tries again. A run already cancelled is no longer
+An API error does not fail the job; the next tick tries again. A run already cancelled is no longer
 active, so no later tick would find it: from then on every step is retried until COMPLETE_WITHIN_S, and
-what is left is reported with `::error::`. Standard library only; Python 3.9+.
+a run still left is reported with `::error::` and exit code 1. Standard library only; Python 3.9+.
 """
 
 import argparse
@@ -51,8 +51,13 @@ MAX_ATTEMPT = 3
 # calls an hour between them, so the rescue (polls included) is bounded too, by MAX_RESCUES.
 MAX_CALLS = 40
 MAX_RESCUES = 10
+# The workflow kills the job after 600 s, and dying between a cancel and its re-run would strand the run
+# for good. So: nothing is cancelled later than CANCEL_BY_S into the tick, and the wait is bounded.
+CANCEL_BY_S = 180
 POLL_EVERY_S = 10
 COMPLETE_WITHIN_S = 240
+# A plain cancel lets jobs run on for up to 5 minutes, which a dead host's job always takes.
+FORCE_AFTER_S = 90
 _REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
 
@@ -156,10 +161,15 @@ class Watchdog:
         self.sleep = sleep
         self.dry_run = dry_run
         self.lines = []
+        self.started = clock()
+        self.left_cancelled = False
 
     def say(self, line):
         print(line, flush=True)
         self.lines.append(line)
+
+    def _elapsed(self):
+        return self.clock() - self.started
 
     def _run_path(self, run, suffix=""):
         return "/repos/%s/actions/runs/%d%s" % (self.repo, run["id"], suffix)
@@ -186,7 +196,7 @@ class Watchdog:
             if why:
                 self.say("run %d: %s" % (run["id"], why))
                 continue
-            if calls >= MAX_CALLS:
+            if calls >= MAX_CALLS or self._elapsed() >= CANCEL_BY_S / 2:
                 skipped += 1
                 continue
             calls += 1
@@ -195,16 +205,18 @@ class Watchdog:
             except Exception as exc:  # noqa: BLE001 - the next tick reads it again
                 self.say("run %d: could not read its jobs (%s)" % (run["id"], exc))
         if skipped:
-            self.say("stopped at %d API calls: %d newer run(s) not inspected" % (MAX_CALLS, skipped))
+            self.say("stopped after %d API calls: %d newer run(s) not inspected, left for the next tick" % (calls, skipped))
         return found
 
     # -- rescuing ------------------------------------------------------------------------------
     def rescue(self, runs):
-        """Cancel every run, then re-run each one as soon as it has ended. One deadline for all of
-        them, well inside the job's own time limit: being killed in between would strand a run for good."""
+        """Cancel every run, then re-run each one as soon as it has ended, with one deadline for all."""
         pending = []
         unconfirmed = set()
         for run in runs:
+            if self._elapsed() >= CANCEL_BY_S:
+                self.say("run %d: too little time left, the next tick takes it" % run["id"])
+                continue
             try:
                 self.api("POST", self._run_path(run, "/cancel"))
                 self.say("run %d: cancelled" % run["id"])
@@ -216,22 +228,34 @@ class Watchdog:
                 self.say("run %d: the cancel got no clear answer (%s)" % (run["id"], exc))
                 unconfirmed.add(run["id"])
             pending.append(run)
-        deadline = self.clock() + COMPLETE_WITHIN_S
-        while pending and self.clock() < deadline:
+        cancelled_at = self.clock()
+        forced = set()
+        while pending and self.clock() - cancelled_at < COMPLETE_WITHIN_S:
             self.sleep(POLL_EVERY_S)
-            pending = [run for run in pending if not self._finish(run)]
+            for run in list(pending):
+                waited = self.clock() - cancelled_at
+                if waited > COMPLETE_WITHIN_S:
+                    break
+                if self._finish(run, waited >= FORCE_AFTER_S, forced):
+                    pending.remove(run)
         for run in pending:
+            self.left_cancelled = True
             what = "maybe cancelled" if run["id"] in unconfirmed else "cancelled"
             self.say("::error::run %d: %s but not re-run; use Re-run all jobs: %s" % (run["id"], what, run.get("html_url")))
 
-    def _finish(self, run):
-        """True once nothing is left to do for a cancelled run."""
+    def _finish(self, run, force, forced):
+        """True once nothing is left to do for a cancelled run. With `force`, a run that has not ended is
+        force-cancelled, once (`forced` holds the ids)."""
         try:
             state = self.api("GET", self._run_path(run))
             if (state.get("run_attempt") or 0) > (run.get("run_attempt") or 0):
                 self.say("run %d: attempt %d has started" % (run["id"], state["run_attempt"]))
                 return True
             if state.get("status") != "completed":
+                if force and run["id"] not in forced:
+                    self.api("POST", self._run_path(run, "/force-cancel"))
+                    forced.add(run["id"])
+                    self.say("run %d: still not ended, force-cancelled" % run["id"])
                 return False
             if state.get("conclusion") == "success":
                 self.say("run %d: succeeded before the cancel took effect" % run["id"])
@@ -261,6 +285,9 @@ class Watchdog:
         capacity = trust.pool_capacity(vars_json, now)
         if pool_can_take_jobs(tier, capacity):
             self.say("tier %s with %d slot(s): the pool can take its jobs, nothing to rescue" % (tier, capacity))
+            return
+        if trust.tier_groups(tier) and trust.pool_working(vars_json, now):
+            self.say("tier %s, no free slots, but a host is running jobs: the pool is alive, nothing to rescue" % tier)
             return
         self.say("the pool cannot take jobs (tier %s, %d slot(s))" % (tier or "unset", capacity))
         stranded = []
@@ -298,7 +325,7 @@ def main(argv=None, env=None, api=None, clock=time.time, sleep=time.sleep):
     if env.get("GITHUB_STEP_SUMMARY"):
         with open(env["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
             f.write("### Self-hosted pool watchdog\n\n" + "".join("- %s\n" % line for line in dog.lines))
-    return 0
+    return 1 if dog.left_cancelled else 0
 
 
 if __name__ == "__main__":

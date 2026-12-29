@@ -125,7 +125,8 @@ class ConstantsTests(unittest.TestCase):
     def test_the_limits(self):
         mod = wd()
         for name, value in (("STRANDED_MIN", 20), ("MAX_CALLS", 40), ("MAX_RESCUES", 10), ("POLL_EVERY_S", 10),
-                            ("COMPLETE_WITHIN_S", 240), ("MAX_ATTEMPT", 3)):
+                            ("COMPLETE_WITHIN_S", 240), ("MAX_ATTEMPT", 3), ("FORCE_AFTER_S", 90),
+                            ("CANCEL_BY_S", 180)):
             with self.subTest(name):
                 self.assertEqual(getattr(mod, name), value)
 
@@ -277,13 +278,15 @@ class FakeRun:
         self.settles_after, self.conclusion = settles_after, conclusion
         self.rerun_by_person_after = rerun_by_person_after
         self.cancelled_at = None
+        self.needs_force = False
 
 
 class FakeGitHub:
     """`api(method, path)`. A cancelled run turns `completed` `settles_after` seconds later (None: never).
 
     Failures are injected with `fail(kind, run_id, make_exception, times)`; kinds: list (run_id is the
-    status), jobs, cancel, poll, query (run_id None), rerun.
+    status), jobs, cancel, force, poll, query (run_id None), rerun. A run with `needs_force` ignores the
+    plain cancel and ends 5 s after a force-cancel. Every call takes `call_s` seconds.
     """
 
     def __init__(self):
@@ -295,6 +298,7 @@ class FakeGitHub:
         self.premature_reruns = []
         self.rerun_ok = []
         self.failures = {}
+        self.call_s = 0
 
     def add(self, run_id, jobs=None, settles_after=5, conclusion="cancelled", listed="queued",
             rerun_by_person_after=None, **run_over):
@@ -325,6 +329,7 @@ class FakeGitHub:
         return data
 
     def _record(self, method, path, kind, run_id):
+        self.clock.t += self.call_s
         self.calls.append((self.clock.t, method, path, kind, run_id))
         if len(self.calls) > 1000:
             raise Runaway("main() never stops calling the API")
@@ -350,7 +355,7 @@ class FakeGitHub:
             found = [copy.deepcopy(r) for r in everything if r["event"] == event and r["head_branch"] == branch]
             found.sort(key=lambda r: -r["id"])
             return {"total_count": len(found), "workflow_runs": found}
-        m = re.fullmatch(re.escape(BASE) + r"/actions/runs/(\d+)(/jobs|/cancel|/rerun)?", parts.path)
+        m = re.fullmatch(re.escape(BASE) + r"/actions/runs/(\d+)(/jobs|/cancel|/force-cancel|/rerun)?", parts.path)
         if m and int(m.group(1)) in self.runs:
             run_id, tail = int(m.group(1)), m.group(2)
             run = self.runs[run_id]
@@ -365,7 +370,14 @@ class FakeGitHub:
             if method == "POST" and tail == "/cancel":
                 self._record(method, path, "cancel", run_id)
                 self._maybe_fail("cancel", run_id)
-                run.cancelled_at = self.clock.t
+                if not run.needs_force:
+                    run.cancelled_at = self.clock.t
+                return None
+            if method == "POST" and tail == "/force-cancel":
+                self._record(method, path, "force", run_id)
+                self._maybe_fail("force", run_id)
+                if run.needs_force:
+                    run.cancelled_at = self.clock.t
                 return None
             if method == "POST" and tail == "/rerun":
                 self._record(method, path, "rerun", run_id)
@@ -415,9 +427,10 @@ class WatchdogCase(unittest.TestCase):
         return code, stream.getvalue()
 
     def go(self, *extra, **kwargs):
-        """One tick. Every tick exits 0, makes no call that is not specified and never shows the token."""
+        """One tick. It makes no call that is not specified and never shows the token. It exits 0, or
+        1 exactly when it left a run cancelled without a re-run (nothing else would tell anyone)."""
         code, out = self.invoke(["--repo", "o/r"] + list(extra), **kwargs)
-        self.assertEqual(code, 0, out)
+        self.assertEqual(code, 1 if "::error::" in out else 0, out)
         self.assertEqual(self.gh.unexpected, [], out)
         self.assertNotIn(TOKEN, out)
         self.assertNotIn(TOKEN, Path(self.summary).read_text())
@@ -480,6 +493,22 @@ class PoolCanTakeItTests(WatchdogCase):
                 self.gh.add(5001)
                 self.go(tier=tier, vars_json=vars_json)
                 self.assertEqual(self.gh.rerun_ok, [5001])
+
+    def test_a_host_that_is_running_jobs_is_alive_even_while_a_guard_or_a_pause_offers_no_slots(self):
+        self.gh.add(5001, jobs=[job(), job(status="in_progress")])
+        out = self.go(tier="shards", vars_json=beat(0, fields=" 2 1"))
+        self.assertEqual(self.gh.calls, [])
+        self.assertRegex(out, r"(?i)running")
+
+    def test_a_host_with_no_slots_and_nothing_running_cannot_take_the_job(self):
+        self.gh.add(5001)
+        self.go(tier="shards", vars_json=beat(0, fields=" 0 1"))
+        self.assertEqual(self.gh.rerun_ok, [5001])
+
+    def test_a_switched_off_pool_is_not_kept_waiting_by_a_running_job(self):
+        self.gh.add(5001)
+        self.go(tier="off", vars_json=beat(2, fields=" 2 1"))
+        self.assertEqual(self.gh.rerun_ok, [5001])
 
     def test_a_pool_that_is_on_with_unreadable_variables_does_nothing_and_says_so(self):
         for vars_json in ("not json", "[]", "null", "42", '"x"', "", None):
@@ -756,6 +785,68 @@ class NewerRunTests(WatchdogCase):
         self.go()
         self.assertEqual(self.gh.ids("query"), [])
         self.assertEqual(self.gh.rerun_ok, [5001])
+
+
+class ForceCancelTests(WatchdogCase):
+    """GitHub lets a cancelled job run on for 5 minutes, longer than the watchdog can wait: the job of a
+    dead host never answers, and `always()` jobs still start."""
+
+    def test_a_run_that_ignores_the_cancel_is_force_cancelled_once_and_then_rerun(self):
+        self.gh.add(5001).needs_force = True
+        out = self.go()
+        self.assertEqual(self.gh.ids("force"), [5001])
+        forced_at = [c[0] for c in self.gh.calls if c[3] == "force"][0]
+        self.assertTrue(90 <= forced_at - NOW <= 100, forced_at - NOW)
+        self.assertEqual(self.gh.rerun_ok, [5001])
+        self.assert_no_error_line(out)
+
+    def test_a_run_that_ends_by_itself_is_not_force_cancelled(self):
+        self.gh.add(5001, settles_after=60)
+        self.go()
+        self.assertEqual(self.gh.ids("force"), [])
+
+    def test_a_force_cancel_that_fails_is_tried_again(self):
+        self.gh.add(5001).needs_force = True
+        self.gh.fail("force", 5001, http_error(502), 1)
+        self.go()
+        self.assertEqual(self.gh.ids("force"), [5001, 5001])
+        self.assertEqual(self.gh.rerun_ok, [5001])
+
+
+class SlowApiTests(WatchdogCase):
+    """The job is killed after 600 s; being killed between a cancel and its re-run strands a run for good."""
+
+    def test_a_tick_with_a_slow_api_ends_in_time_and_accounts_for_every_run_it_cancelled(self):
+        for call_s in (3, 5, 8, 15):
+            with self.subTest(call_s=call_s):
+                self.gh = FakeGitHub()
+                self.gh.call_s = call_s
+                for n in range(38):
+                    self.gh.add(5000 + n, jobs=stranded() if n < 10 else [])
+                out = self.go()
+                self.assertLess(self.gh.clock.t - NOW, 570)
+                for run_id in self.gh.ids("cancel"):
+                    if run_id not in self.gh.rerun_ok:
+                        self.assert_error_line(out, run_id)
+
+    def test_a_slow_cancel_leaves_the_other_runs_for_the_next_tick(self):
+        def slow_refusal():
+            self.gh.clock.t += 200
+            return http_error(409)()
+
+        self.gh.add(5001)
+        self.gh.add(5002)
+        self.gh.fail("cancel", 5001, slow_refusal, 1)
+        out = self.go()
+        self.assertEqual(self.gh.ids("cancel"), [5001])
+        self.assertTrue(any("next" in line for line in self.lines_with(out, 5002)), out)
+
+    def test_nothing_is_inspected_or_cancelled_when_the_lists_alone_took_too_long(self):
+        self.gh.call_s = 90  # two lists: 180 s gone
+        self.gh.add(5001)
+        out = self.go()
+        self.assertEqual(self.gh.posts(), [])
+        self.assertRegex(out, r"(?i)\bnext\b")
 
 
 class WaitingAndRetryTests(WatchdogCase):
