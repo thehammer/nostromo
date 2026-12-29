@@ -11,12 +11,19 @@ script misbehaves. The step's `run:` block is extracted from the real `ci.yml` a
 
 What must hold:
 
-  * a pull request skips a group only when the classifier says so: `mac`, `kit`, `ios`, `code` and `pymac`
-    each come from their own exact `<name>=false` line (an old-format `swift=false` line, or the
-    four-line format that has no `pymac=` line, skips nothing it does not name);
-  * everything else runs both groups: pushes, dispatches, a checkout that is not a merge commit, an empty
-    diff, a classifier that exits non-zero, crashes, is missing or prints anything unexpected;
-  * the diff is `HEAD^1..HEAD` with `--no-renames` (both sides of a rename), NUL-separated.
+  * a pull request skips a group only when the classifier says so: `mac`, `kit`, `ios`, `code`, `pymac`,
+    `rsmac`, `bundle` and `archive` each come from their own exact `<name>=false` line (an old-format
+    `swift=false` line, or an older format that has no `pymac=` line, skips nothing it does not name);
+  * a push is classified over `base..HEAD`, where `base` comes only from a single exact `base=<40 hex>`
+    line of `scripts/ci_push_base.py` (exit 0) and is an ancestor of `HEAD`; anything else, including a
+    repo with no such script, runs everything;
+  * everything else runs everything: dispatches, unknown events, a checkout that is not a merge commit, an
+    empty diff, a classifier that exits non-zero, crashes, is missing or prints anything unexpected;
+  * the pull request diff is `HEAD^1..HEAD` with `--no-renames` (both sides of a rename), NUL-separated;
+  * a pull request without the `run-macos` label (`RUN_MACOS` is not exactly `true`) takes no macOS work:
+    every macOS output is `false` and a ninth output, `deferred`, is `true` when something was dropped.
+    `code` is never touched, and pushes and dispatches ignore `RUN_MACOS`. Rows that are about the
+    classification itself run with `RUN_MACOS=true`.
 
 Needs only git, bash and python3. The repo is built with an isolated git configuration (no global or
 system config, a throwaway HOME) so it never reads or writes the user's.
@@ -51,7 +58,13 @@ BASE_FILES = {
     "Shared/k.swift": "base\n",
 }
 
-OUTPUT_NAMES = ("mac", "kit", "ios", "code", "pymac")
+# Every output of the step, in the classifier's line order.
+OUTPUT_NAMES = ("mac", "kit", "ios", "code", "pymac", "rsmac", "bundle", "archive")
+# The five older gates that `v()` and `Run.verdicts` speak about.
+GATE_NAMES = OUTPUT_NAMES[:5]
+ALL_TRUE_LINES = ["%s=true" % n for n in OUTPUT_NAMES] + ["deferred=false"]
+# The outputs a pull request without the `run-macos` label loses: everything but `code`.
+MACOS_OUTPUTS = tuple(n for n in OUTPUT_NAMES if n != "code")
 
 
 def expand(swift_):
@@ -95,7 +108,7 @@ class Run:
 
     @property
     def verdicts(self):
-        return tuple(self.outputs.get(name) for name in OUTPUT_NAMES)
+        return tuple(self.outputs.get(name) for name in GATE_NAMES)
 
     @property
     def rsmac(self):
@@ -267,9 +280,10 @@ class Scenario:
     def __exit__(self, *exc):
         self._tmp.cleanup()
 
-    def run(self, event="pull_request", *, classifier=None, shell=("bash", "-e"), script=None):
+    def run(self, event="pull_request", *, classifier=None, shell=("bash", "-e"), script=None, run_macos="true"):
         """Run the step. `classifier` is the source to install as scripts/ci_changes.py (default:
-        the real one; `False` installs none). `script` overrides the extracted step (for mutation proofs)."""
+        the real one; `False` installs none). `script` overrides the extracted step (for mutation proofs).
+        `run_macos` is the `RUN_MACOS` variable (`None` leaves it unset)."""
         script = step_script() if script is None else script
         target = self.repo / "scripts" / "ci_changes.py"
         if target.exists():
@@ -278,10 +292,13 @@ class Scenario:
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(CLASSIFIER.read_text() if classifier is None else classifier)
         self.out_file.write_text("")
+        env = {**self.env, "EVENT_NAME": event, "GITHUB_OUTPUT": str(self.out_file)}
+        if run_macos is not None:
+            env["RUN_MACOS"] = run_macos
         completed = subprocess.run(
             [*shell, "-c", script],
             cwd=self.repo,
-            env={**self.env, "EVENT_NAME": event, "GITHUB_OUTPUT": str(self.out_file)},
+            env=env,
             capture_output=True,
             text=True,
             timeout=120,
@@ -289,10 +306,10 @@ class Scenario:
         return Run(completed, self.out_file.read_text())
 
 
-def run_step(event, ops=(), *, classifier=None, shell=("bash", "-e"), script=None, **scenario):
+def run_step(event, ops=(), *, classifier=None, shell=("bash", "-e"), script=None, run_macos="true", **scenario):
     """Build a repo for one run and run the step in it once."""
     with Scenario(ops, **scenario) as s:
-        return s.run(event, classifier=classifier, shell=shell, script=script)
+        return s.run(event, classifier=classifier, shell=shell, script=script, run_macos=run_macos)
 
 
 def pr(ops, **kwargs):
@@ -312,7 +329,8 @@ def swift():
 
 
 def assert_step_ok(test, run, swift_, code, pymac=None, rsmac=None):
-    """The step exited 0, wrote exactly `mac=`, `kit=`, `ios=`, `code=`, `pymac=`, `rsmac=` and logged them.
+    """The step exited 0, wrote exactly the eight `<name>=` lines in `OUTPUT_NAMES` order, then
+    `deferred=false` (nothing is deferred in these rows: they run with `RUN_MACOS=true`), and logged them.
     `pymac` defaults to `code`; `rsmac` is asserted only when given (the rows of this file are about the
     five older gates; the `rsmac` rows are in `ClassifyStepRustMacosTests`)."""
     mac, kit, ios = expand(swift_)
@@ -321,7 +339,9 @@ def assert_step_ok(test, run, swift_, code, pymac=None, rsmac=None):
     test.assertEqual(run.verdicts, (mac, kit, ios, code, pymac), run.stdout + run.stderr)
     test.assertEqual(
         run.output_lines[:5], ["mac=" + mac, "kit=" + kit, "ios=" + ios, "code=" + code, "pymac=" + pymac])
-    test.assertEqual(len(run.output_lines), 6, run.output_lines)
+    test.assertEqual(
+        [l.split("=", 1)[0] for l in run.output_lines], list(OUTPUT_NAMES) + ["deferred"], run.output_lines)
+    test.assertEqual(run.outputs.get("deferred"), "false", run.stdout + run.stderr)
     test.assertIn(run.rsmac, ("true", "false"))
     if rsmac is not None:
         test.assertEqual(run.rsmac, rsmac, run.stdout + run.stderr)
@@ -520,7 +540,7 @@ class ClassifyStepRustMacosTests(unittest.TestCase):
         ops = [("write", ".github/workflows/ci.yml", "x\n")]
         self.assertEqual(pr(ops).rsmac, "true")
 
-    def test_pushes_and_dispatches_always_run_it(self):
+    def test_a_push_with_no_base_script_and_a_dispatch_run_it(self):
         with Scenario(plain_rs()) as s:
             for event in ("push", "workflow_dispatch"):
                 self.assertEqual(s.run(event).rsmac, "true", event)
@@ -651,7 +671,7 @@ class ClassifyStepFailSafeTests(unittest.TestCase):
     def test_a_non_zero_exit_runs_every_group_even_after_printing_false(self):
         self.assert_verdicts(self.run_with(EXITS_NON_ZERO), "true", "true")
 
-    def test_a_classifier_failure_leaves_all_six_outputs_true(self):
+    def test_a_classifier_failure_leaves_all_eight_outputs_true(self):
         for classifier in (EXITS_NON_ZERO, CRASHES_AFTER_PRINTING, CRASHES_BEFORE_PRINTING, PRINTS_SYNTAX_ERROR,
                            PRINTS_GARBAGE, PRINTS_NOTHING, False):
             with self.subTest(classifier=str(classifier)[:40]):
@@ -659,8 +679,7 @@ class ClassifyStepFailSafeTests(unittest.TestCase):
                 self.assertEqual(run.returncode, 0, run.stderr)
                 self.assertEqual(run.verdicts, ("true",) * 5)
                 self.assertEqual(run.rsmac, "true")
-                self.assertEqual(
-                    run.output_lines, ["%s=true" % n for n in OUTPUT_NAMES + ("rsmac",)])
+                self.assertEqual(run.output_lines, ALL_TRUE_LINES)
 
     def test_a_crash_runs_both_groups(self):
         self.assert_verdicts(self.run_with(CRASHES_AFTER_PRINTING), "true", "true")
@@ -693,7 +712,8 @@ class ClassifyStepFailSafeTests(unittest.TestCase):
                 run = self.run_with(printed)
                 self.assertEqual(run.returncode, 0, run.stderr)
                 self.assertEqual(
-                    run.verdicts, tuple("false" if n == name else "true" for n in OUTPUT_NAMES))
+                    run.output_lines,
+                    ["%s=%s" % (n, "false" if n == name else "true") for n in OUTPUT_NAMES] + ["deferred=false"])
 
     def test_a_classifier_that_prints_mac_false_and_then_exits_1_runs_everything(self):
         source = "import sys\nprint('mac=false')\nsys.exit(1)\n"
@@ -747,6 +767,177 @@ class ClassifyStepFailSafeTests(unittest.TestCase):
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertIn("SEEN:docs/a.md,docs/y.swift,iOS/y.swift,src/lib.rs\n", run.stderr)
         self.assert_verdicts(run, "true", "true")
+
+
+def bundle_archive(run):
+    return (run.outputs.get("bundle"), run.outputs.get("archive"))
+
+
+class ClassifyStepBundleAndArchiveTests(unittest.TestCase):
+    """`bundle` and `archive` through the real step and the real classifier."""
+
+    def assert_pr(self, ops, bundle, archive):
+        run = pr(ops)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(bundle_archive(run), (bundle, archive), run.stdout + run.stderr)
+        self.assertIn("Distributed app bundle needed: " + bundle, run.stdout)
+        self.assertIn("iOS archive check needed: " + archive, run.stdout)
+
+    def test_a_docs_only_pull_request_skips_both(self):
+        self.assert_pr(doc(), "false", "false")
+
+    def test_a_mac_view_change_skips_both(self):
+        self.assert_pr([("write", "macOS/Nostromo/UI/X.swift", "x\n")], "false", "false")
+
+    def test_a_cargo_lock_change_runs_the_bundle_only(self):
+        self.assert_pr([("write", "Cargo.lock", "new\n")], "true", "false")
+
+    def test_an_ios_info_plist_change_runs_the_archive_only(self):
+        self.assert_pr([("write", "iOS/Nostromo/Info.plist", "x\n")], "false", "true")
+
+    def test_a_workflow_change_runs_both(self):
+        self.assert_pr([("write", ".github/workflows/ci.yml", "x\n")], "true", "true")
+
+    def test_an_older_classifier_without_the_lines_leaves_both_true(self):
+        run = pr(doc(), classifier=FIVE_FALSE + "print('rsmac=false')\n")
+        self.assertEqual(bundle_archive(run), ("true", "true"))
+
+
+# ---------------------------------------------------------------------------
+# Pushes: classified over `base..HEAD`, `base` from scripts/ci_push_base.py
+# ---------------------------------------------------------------------------
+
+def _rev(repo, env, ref):
+    return subprocess.run(
+        ["git", "rev-parse", ref], cwd=repo, env=env, check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+
+def stub_printing(text, status=0):
+    """A stand-in for scripts/ci_push_base.py that writes exactly `text` to stdout and exits `status`."""
+    return "import sys\nsys.stdout.write(%r)\nsys.exit(%d)\n" % (text, status)
+
+
+class PushRepo:
+    """`base` -> `A` (a Mac view change) -> `B` (a Rust-only change, HEAD), and `side`: a commit on top
+    of `A` that is not an ancestor of HEAD. The stub and the classifier live only in the working tree."""
+
+    def __enter__(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        tmp = Path(self._tmp.name)
+        (tmp / "home").mkdir()
+        self.repo = tmp / "repo"
+        self.repo.mkdir()
+        self.env = _git_env(str(tmp / "home"))
+        self.out_file = tmp / "github_output"
+        _git(self.repo, self.env, "init", "-q")
+        self.base = self._commit("base", [("write", p, t) for p, t in BASE_FILES.items()])
+        self.a = self._commit("A", [("write", "macOS/x.swift", "A\n")])
+        _git(self.repo, self.env, "checkout", "-q", "-b", "side")
+        self.side = self._commit("side", [("write", "docs/side.md", "side\n")])
+        _git(self.repo, self.env, "checkout", "-q", "main")
+        self.b = self._commit("B", [("write", "src/lib.rs", "B\n")])
+        return self
+
+    def __exit__(self, *exc):
+        self._tmp.cleanup()
+
+    def _commit(self, message, ops):
+        _apply_on_disk(self.repo, self.env, ops)
+        _git(self.repo, self.env, "commit", "-q", "-m", message)
+        return _rev(self.repo, self.env, "HEAD")
+
+    def run(self, stub, event="push", classifier=None, run_macos="false"):
+        scripts = self.repo / "scripts"
+        scripts.mkdir(exist_ok=True)
+        (scripts / "ci_changes.py").write_text(CLASSIFIER.read_text() if classifier is None else classifier)
+        (scripts / "ci_push_base.py").write_text(stub)
+        self.out_file.write_text("")
+        env = dict(self.env, EVENT_NAME=event, GITHUB_OUTPUT=str(self.out_file), REPO="o/r",
+                   GH_TOKEN="x", HEAD_SHA=self.b, BEFORE=self.a, FORCED="false")
+        if run_macos is not None:
+            env["RUN_MACOS"] = run_macos
+        completed = subprocess.run(
+            ["bash", "-e", "-c", step_script()], cwd=self.repo, env=env, capture_output=True, text=True,
+            timeout=120,
+        )
+        return Run(completed, self.out_file.read_text())
+
+
+class ClassifyStepOnPushesTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.repo = PushRepo().__enter__()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.repo.__exit__(None, None, None)
+
+    def outputs_for(self, stub, **kwargs):
+        run = self.repo.run(stub, **kwargs)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        return run
+
+    def base_line(self, sha):
+        return stub_printing("base=%s\n" % sha)
+
+    def test_a_push_is_classified_from_the_base_so_earlier_commits_stay_in_range(self):
+        run = self.outputs_for(self.base_line(self.repo.base))
+        self.assertEqual(run.outputs.get("mac"), "true", run.stdout + run.stderr)
+        self.assertEqual(run.outputs.get("code"), "true")
+        self.assertEqual(run.outputs.get("kit"), "false")
+        self.assertIn(self.repo.base, run.stdout)
+        self.assertIn("macOS/x.swift", run.stdout)
+
+    def test_a_base_right_before_a_rust_only_commit_skips_the_apple_work(self):
+        run = self.outputs_for(self.base_line(self.repo.a))
+        want = {"mac": "false", "kit": "false", "ios": "false", "code": "true", "pymac": "false",
+                "rsmac": "false", "bundle": "false", "archive": "false", "deferred": "false"}
+        self.assertEqual(run.outputs, want, run.stdout + run.stderr)
+        self.assertIn("src/lib.rs", run.stdout)
+        self.assertNotIn("macOS/x.swift", run.stdout)
+
+    def assert_everything(self, stub, **kwargs):
+        run = self.outputs_for(stub, **kwargs)
+        self.assertEqual(run.output_lines, ALL_TRUE_LINES, run.stdout + run.stderr)
+
+    def test_anything_but_one_exact_base_line_from_a_clean_exit_runs_everything(self):
+        a = self.repo.a
+        for label, stub in (
+            ("prints nothing", stub_printing("")),
+            ("exits 1", stub_printing("", 1)),
+            ("exits 1 after a good line", stub_printing("base=%s\n" % a, 1)),
+            ("crashes after a good line", "print('base=%s', flush=True)\nraise RuntimeError('x')\n" % a),
+            ("is not Python", "def broken(:\n"),
+            ("garbage", stub_printing("hello\n")),
+            ("two good lines", stub_printing("base=%s\nbase=%s\n" % (a, a))),
+            ("a note before the line", stub_printing("note\nbase=%s\n" % a)),
+            ("39 hex digits", stub_printing("base=%s\n" % a[:39])),
+            ("41 hex digits", stub_printing("base=%s0\n" % a)),
+            ("upper case hex", stub_printing("base=%s\n" % a.upper())),
+            ("a leading space", stub_printing(" base=%s\n" % a)),
+            ("trailing text", stub_printing("base=%s x\n" % a)),
+            ("a ref name", stub_printing("base=HEAD~1\n")),
+            ("no prefix", stub_printing(a + "\n")),
+        ):
+            with self.subTest(label):
+                self.assert_everything(stub)
+
+    def test_a_base_that_is_not_an_ancestor_of_head_runs_everything(self):
+        # `side..HEAD` holds only docs and src paths: a step that trusted it would skip the Mac shards.
+        self.assert_everything(self.base_line(self.repo.side))
+
+    def test_a_base_that_is_not_in_the_repository_runs_everything(self):
+        self.assert_everything(self.base_line("0123456789" * 4))
+
+    def test_a_classifier_that_crashes_runs_everything(self):
+        self.assert_everything(self.base_line(self.repo.a), classifier=CRASHES_AFTER_PRINTING)
+        self.assert_everything(self.base_line(self.repo.a), classifier=EXITS_NON_ZERO)
+
+    def test_a_dispatch_or_unknown_event_runs_everything_whatever_the_base_script_says(self):
+        for event in ("workflow_dispatch", "schedule", ""):
+            with self.subTest(event=event):
+                self.assert_everything(self.base_line(self.repo.a), event=event)
 
 
 PROBE = (
@@ -807,6 +998,105 @@ class RealGitMergeTests(unittest.TestCase):
         self.assertIn("names=docs/a.md,docs/x.swift,macOS/x.swift,src/lib.rs", probes[0])
 
 
+# ---------------------------------------------------------------------------
+# Pull requests take no macOS runner unless labelled `run-macos`
+# ---------------------------------------------------------------------------
+
+# Changes that need macOS work today.
+MACOS_CHANGES = (
+    ("macOS source", swift()),
+    ("iOS source", [("write", "iOS/y.swift", "changed\n")]),
+    ("Shared source", [("write", "Shared/k.swift", "changed\n")]),
+    ("platform .rs file", platform_rs()),
+    ("Cargo.lock", [("write", "Cargo.lock", "new\n")]),
+    ("ci.yml", [("write", ".github/workflows/ci.yml", "x\n")]),
+)
+NOT_OPTED_IN = ("false", "", "True", "TRUE", "1", " true", "true ", None)
+
+
+class ClassifyStepMacosDeferralTests(unittest.TestCase):
+    def assert_deferred(self, run, code, deferred="true"):
+        """Every macOS output is `false`, `code` is `code` and `deferred` is the ninth, last line."""
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(
+            {n: run.outputs.get(n) for n in MACOS_OUTPUTS}, {n: "false" for n in MACOS_OUTPUTS},
+            run.stdout + run.stderr)
+        self.assertEqual(run.outputs.get("code"), code, run.stdout + run.stderr)
+        self.assertEqual(
+            [l.split("=", 1)[0] for l in run.output_lines], list(OUTPUT_NAMES) + ["deferred"], run.output_lines)
+        self.assertEqual(run.outputs.get("deferred"), deferred, run.stdout + run.stderr)
+
+    def test_pmm1_an_unlabelled_pull_request_defers_every_macos_output_and_keeps_code(self):
+        for name, ops in MACOS_CHANGES:
+            with self.subTest(change=name), Scenario(ops) as s:
+                today = s.run(run_macos="true")
+                self.assertIn("true", [today.outputs[n] for n in MACOS_OUTPUTS], "control: macOS work today")
+                self.assert_deferred(s.run(run_macos="false"), today.outputs["code"])
+
+    def test_pmm1_the_log_reports_what_the_jobs_will_actually_do(self):
+        run = pr(swift(), run_macos="false")
+        self.assertIn("Mac shards needed: false", run.stdout)
+        self.assertNotIn("Mac shards needed: true", run.stdout)
+
+    def test_pmm2_an_unlabelled_docs_only_pull_request_defers_nothing(self):
+        self.assert_deferred(pr(doc(), run_macos="false"), "false", deferred="false")
+
+    def test_pmm2_an_unlabelled_pull_request_with_no_macos_work_defers_nothing(self):
+        self.assert_deferred(pr(plain_rs(), run_macos="false"), "true", deferred="false")
+
+    def test_pmm2_a_crashing_or_missing_classifier_still_takes_no_macos_runner_and_runs_code(self):
+        with Scenario(doc()) as s:
+            for name, classifier in (("crashes", CRASHES_AFTER_PRINTING), ("exits 1", EXITS_NON_ZERO),
+                                     ("is missing", False)):
+                with self.subTest(classifier=name):
+                    self.assert_deferred(s.run(classifier=classifier, run_macos="false"), "true")
+
+    def test_an_unlabelled_pull_request_that_is_not_a_merge_checkout_defers_too(self):
+        self.assert_deferred(pr(doc(), merge=False, run_macos="false"), "true")
+
+    def test_pmm3_the_label_gives_the_outputs_of_today(self):
+        expected = {
+            "macOS source": ("true", "false", "false", "true"),
+            "iOS source": ("false", "false", "true", "true"),
+            "Shared source": ("true", "true", "true", "true"),
+            "ci.yml": ("true", "true", "true", "true"),
+        }
+        for name, ops in MACOS_CHANGES:
+            with self.subTest(change=name):
+                run = pr(ops, run_macos="true")
+                self.assertEqual(run.outputs.get("deferred"), "false", run.stdout + run.stderr)
+                self.assertIn("true", [run.outputs[n] for n in MACOS_OUTPUTS], run.output_lines)
+                if name in expected:
+                    self.assertEqual(run.verdicts[:4], expected[name], run.stdout + run.stderr)
+
+    def test_pmm3_only_the_exact_string_true_opts_in(self):
+        with Scenario(swift()) as s:
+            for value in NOT_OPTED_IN:
+                with self.subTest(run_macos=value):
+                    self.assert_deferred(s.run(run_macos=value), "true")
+
+    def test_pmm4_a_push_ignores_run_macos(self):
+        with PushRepo() as repo:
+            for label, stub in (("classified", stub_printing("base=%s\n" % repo.base)),
+                                ("unclassified", stub_printing(""))):
+                today = repo.run(stub, run_macos="true")
+                self.assertEqual(today.outputs.get("mac"), "true", today.stdout + today.stderr)
+                for value in ("false", "", "True", None):
+                    with self.subTest(label, run_macos=value):
+                        run = repo.run(stub, run_macos=value)
+                        self.assertEqual(run.returncode, 0, run.stderr)
+                        self.assertEqual(run.output_lines, today.output_lines)
+                        self.assertEqual(run.outputs.get("deferred"), "false")
+
+    def test_pmm4_a_dispatch_ignores_run_macos(self):
+        with Scenario(doc()) as s:
+            for value in ("true", "false", "", None):
+                with self.subTest(run_macos=value):
+                    run = s.run("workflow_dispatch", run_macos=value)
+                    self.assertEqual(run.returncode, 0, run.stderr)
+                    self.assertEqual(run.output_lines, ALL_TRUE_LINES, run.stdout + run.stderr)
+
+
 class ClassifyStepScriptShapeTests(unittest.TestCase):
     """Cheap guards that the extraction found the right step, so the behavioural tests are not vacuous."""
 
@@ -819,6 +1109,25 @@ class ClassifyStepScriptShapeTests(unittest.TestCase):
             self.assertIn('echo "%s=$%s" >> "$GITHUB_OUTPUT"' % (name, name), script)
             self.assertIn("grep -qx '%s=false'" % name, script)
         self.assertNotIn("swift=", script)
+
+    def test_the_step_takes_its_inputs_through_env_only(self):
+        step = hg._step(hg._job(CI_YML.read_text(), "changes"), "Classify changed paths")
+        for name, want in (
+            ("EVENT_NAME", "${{ github.event_name }}"),
+            ("REPO", "${{ github.repository }}"),
+            ("GH_TOKEN", "${{ github.token }}"),
+            ("HEAD_SHA", "${{ github.sha }}"),
+            ("BEFORE", "${{ github.event.before }}"),
+            ("FORCED", "${{ github.event.forced }}"),
+        ):
+            with self.subTest(name=name):
+                self.assertIn("\n          %s: %s\n" % (name, want), step)
+        self.assertNotIn("${{", step_script())
+
+    def test_the_step_logs_the_bundle_and_archive_verdicts(self):
+        script = step_script()
+        self.assertIn('echo "Distributed app bundle needed: $bundle"', script)
+        self.assertIn('echo "iOS archive check needed: $archive"', script)
 
     def test_the_step_defaults_every_output_to_true_before_any_decision(self):
         script = step_script()

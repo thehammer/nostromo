@@ -42,6 +42,12 @@ without success also settles the group, since every gated job then skips.
 skipped selected job as failed on a `pull_request` run and as fine on a
 `workflow_dispatch` run (falling back to `workflow_dispatch` if it is missing).
 
+A `pull_request` run without the `run-macos` label does no macOS work (the checks run on `main`
+after merge), yet its jobs report success. When `Detect changed paths` ran the step
+`macOS checks deferred to main`, `ONLY=swift|mac|kit|ios|tv` exits 3 instead of 0 and prints the
+`DISPATCH=1` command that runs them now (never dispatched automatically); `all`, `rust` and
+`python` keep their verdict and say the macOS parts were deferred. A real failure still exits 1.
+
 Prints one `FAILED <job>: <test or error>` line per failure, so a background
 job can iterate against the PR checks instead of running xcodebuild locally.
 See docs/ci.md.
@@ -51,8 +57,8 @@ failed, was cancelled or timed out; 2 could not start (gh missing or
 unauthenticated, branch not pushed, branch predates the dispatch trigger,
 PR conflicts with main, bad arguments); 3 gave up waiting, could not find
 the run, the PR run was cancelled or is missing, the run did not include the
-selected jobs, or the run was cancelled because the branch moved on
-(superseded; nothing failed). A run of the current head is never cancelled
+selected jobs or deferred the selected macOS jobs to `main`, or the run was
+cancelled because the branch moved on (superseded; nothing failed). A run of the current head is never cancelled
 by this script; on a timeout or Ctrl-C it prints how to reattach.
 
 Standard library only; Python 3.9+.
@@ -76,6 +82,10 @@ BAD_RUN_CONCLUSIONS = ("failure", "cancelled", "timed_out", "startup_failure")
 SELECT_SLACK = datetime.timedelta(seconds=10)
 OPEN_STATUSES = ("queued", "in_progress", "waiting", "pending", "requested")
 CHANGES_JOB = "Detect changed paths"
+# The `changes` step that runs only when a pull request's macOS work was deferred (ci.yml).
+DEFERRED_STEP = "macOS checks deferred to main"
+# The `ONLY=` groups made of macOS jobs: a deferred run verifies nothing in them.
+MACOS_ONLY_CHOICES = ("swift", "mac", "kit", "ios", "tv")
 _DISPATCH_SUFFIX = " (dispatch)"
 _GROUP_JOBS = {
     "rust": ("Rust format", "Rust clippy", "Rust tests", "Rust macOS (platform code)", "Build & Lint"),
@@ -204,6 +214,19 @@ def group_settled(run_json, only):
     return all(
         name in jobs and jobs[name].get("status") == "completed"
         for name in expected_group_jobs(only)
+    )
+
+
+def macos_deferred(run_json, event):
+    """Did this pull_request run leave its macOS work to `main`? True only when `Detect changed paths`
+    ran the marker step (a skipped step means it did not defer)."""
+    return event == "pull_request" and any(
+        _strip_dispatch(job["name"]) == CHANGES_JOB
+        and any(
+            step.get("name") == DEFERRED_STEP and step.get("conclusion") == "success"
+            for step in job.get("steps") or ()
+        )
+        for job in run_json.get("jobs", [])
     )
 
 
@@ -613,6 +636,13 @@ def main(argv=None):
              "make ci-remote DISPATCH=1 ONLY=%s" % (run_id, args.only, args.only), sys.stderr)
     elif code != 0:
         _report_failures(run_id, selected)
+    if macos_deferred(final, event):
+        if args.only not in MACOS_ONLY_CHOICES:
+            _say("The macOS parts of this run were deferred to main (no run-macos label on the PR).")
+        elif code == 0:
+            _say("The macOS jobs of run %s were deferred to main: nothing was verified for ONLY=%s. "
+                 "Run them now with: make ci-remote ONLY=%s DISPATCH=1" % (run_id, args.only, args.only))
+            return 3
     return code
 
 

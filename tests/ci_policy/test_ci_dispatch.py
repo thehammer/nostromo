@@ -138,7 +138,8 @@ FMT_NOT_FAILED = "needs.rust-fmt.result != 'failure'"
 # instead of `macos-26` (docs/self-hosted-runners.md). With the pool output unset or `false` the switch
 # yields exactly `macos-26` or `ubuntu-24.04` under the same conditions as before; the path gate and
 # the `rust-fmt` guard stay in front of both macOS labels (test_self_hosted_runners.py owns the rest).
-POOL_OUTPUT = {"pymac": "sh_pymac", "mac": "sh_mac", "kit": "sh_rest", "ios": "sh_rest", "rsmac": "sh_rest"}
+POOL_OUTPUT = {"pymac": "sh_pymac", "mac": "sh_mac", "kit": "sh_rest", "ios": "sh_rest", "rsmac": "sh_rest",
+               "bundle": "sh_rest"}
 POOL_OUTPUTS = ("sh_pymac", "sh_mac", "sh_rest")
 SELF_HOSTED_LABEL = "nostromo-macos-vm"
 
@@ -175,7 +176,23 @@ RUNS_ON = {key: macos_runs_on(out) for key, out in OWN_OUTPUT.items() if key != 
 GATE = {key: "needs.changes.outputs.%s == 'true'" % out for key, out in OWN_OUTPUT.items()}
 # Generic bites tests that do not care which Swift job they mutate use Kit's.
 KIT_GATE = GATE["swift-tests-kit"]
-CHANGES_OUTPUTS = ("mac", "kit", "ios", "code", "pymac", "rsmac")
+CHANGES_OUTPUTS = ("mac", "kit", "ios", "code", "pymac", "rsmac", "bundle", "archive")
+# The distributed-app bundle check is gated on `bundle`, not on the Mac shards' `mac`.
+BUNDLE_GATE = "needs.changes.outputs.bundle == 'true'"
+BUNDLE_NAME = ("${{ github.event_name == 'workflow_dispatch' && 'Distributed app bundle (dispatch)' "
+               "|| 'Distributed app bundle' }}")
+BUNDLE_IF = ("${{ !cancelled() && needs.changes.result == 'success' && (github.event_name != "
+             "'workflow_dispatch' || contains(fromJSON('[\"all\",\"swift\",\"mac\"]'), inputs.only)) }}")
+BUNDLE_GROUP = BUNDLE_CHECK + "-${{ github.event_name }}-${{ github.ref }}"
+# The one step that carries a second path gate: the iOS job's archive check (no other step may).
+ARCHIVE_STEP = "Archive for TestFlight (unsigned) and check it"
+ARCHIVE_GATE = "needs.changes.outputs.ios == 'true' && needs.changes.outputs.archive == 'true'"
+# The workflow-level block: one group for pushes, so a newer push replaces the pending push run (never the
+# running one); every other event gets a group of its own, so it is never touched.
+WORKFLOW_GROUP = (
+    "${{ github.event_name == 'push' && format('ci-{0}-{1}', github.event_name, github.ref) || "
+    "format('ci-{0}-{1}', github.event_name, github.run_id) }}"
+)
 # The Rust parts and the Linux Python part are gated the same way on the classifier's `code` output;
 # the macOS Python part on `pymac`, which implies `code`.
 CODE_GATE = "needs.changes.outputs.code == 'true'"
@@ -543,6 +560,8 @@ def check_swift_jobs_wait_for_the_path_classifier(text):
             m = re.search(r"(?m)^        if:[ \t]*(.*?)[ \t]*$", step)
             cond = m.group(1) if m else ""
             allowed = [GATE[key], GATE[key] + " && failure()"]
+            if key == "ios-simulator-build" and _step_name(step) == ARCHIVE_STEP:
+                allowed = [ARCHIVE_GATE]
             if key == SHARD_JOB:
                 allowed += [GATE[key] + suffix for suffix in SHARD_STEP_SUFFIXES]
             if cond not in allowed:
@@ -888,9 +907,10 @@ def check_macos_job_ifs_keep_the_classifier_verdict(text):
 
 
 def check_concurrency_is_per_event_and_cancels_only_prs(text):
+    """The per-job groups (six-space indent). The workflow-level block has its own check below."""
     clean = _strip_comments(text)
-    groups = re.findall(r"(?m)^\s*group:[ \t]*(.*?)[ \t]*$", clean)
-    cancels = re.findall(r"(?m)^\s*cancel-in-progress:[ \t]*(.*?)[ \t]*$", clean)
+    groups = re.findall(r"(?m)^      group:[ \t]*(.*?)[ \t]*$", clean)
+    cancels = re.findall(r"(?m)^      cancel-in-progress:[ \t]*(.*?)[ \t]*$", clean)
     violations = []
     if len(groups) < 3:
         violations.append("expected at least 3 concurrency groups (the swift jobs), found %d" % len(groups))
@@ -907,6 +927,52 @@ def check_concurrency_is_per_event_and_cancels_only_prs(text):
             violations.append(
                 "`cancel-in-progress: %s` must be exactly `%s`" % (c, CANCEL_EXPECTED)
             )
+    return violations
+
+
+def check_workflow_concurrency_serialises_main_pushes(text):
+    """The workflow-level `concurrency:` is exactly: one group shared by the pushes to a ref, a group per
+    run for every other event, and nothing running is ever cancelled."""
+    body = _top_level_block(text, "concurrency")
+    if body is None:
+        return ["no workflow-level `concurrency:` block"]
+    got = [l.strip() for l in body]
+    want = ["group: %s" % WORKFLOW_GROUP, "cancel-in-progress: false"]
+    if got != want:
+        return ["workflow `concurrency:` is %r, expected exactly %r" % (got, want)]
+    return []
+
+
+def check_bundle_job_is_gated_on_bundle(text):
+    """`mac-bundle-check` takes a macOS runner and runs its steps only when `bundle` is true, keeps its
+    name and job-level `if:`, and has its own concurrency group that cancels only superseded PR runs."""
+    block = _job_blocks(text).get(BUNDLE_CHECK)
+    if block is None:
+        return ["job `%s` is missing" % BUNDLE_CHECK]
+    violations = []
+    for key, want in (("name", BUNDLE_NAME), ("if", BUNDLE_IF), ("runs-on", macos_runs_on("bundle"))):
+        got = _job_level(block, key)
+        if got != want:
+            violations.append("job `%s` `%s:` is %r, expected %r" % (BUNDLE_CHECK, key, got, want))
+    if sorted(_needs_of(block) or []) != sorted(["changes", FMT_JOB]):
+        violations.append("job `%s` needs %r" % (BUNDLE_CHECK, _needs_of(block)))
+    gated = 0
+    for step in _steps_of(block):
+        if "actions/checkout" in step.splitlines()[0] or _is_stop_step(step):
+            continue
+        m = re.search(r"(?m)^        if:[ \t]*(.*?)[ \t]*$", step)
+        gated += 1
+        if m is None or m.group(1) != BUNDLE_GATE:
+            violations.append("job `%s` step %r is not gated on exactly `%s`"
+                              % (BUNDLE_CHECK, step.splitlines()[0].strip(), BUNDLE_GATE))
+    if not gated:
+        violations.append("job `%s` has no gated step" % BUNDLE_CHECK)
+    group = re.search(r"(?m)^      group:[ \t]*(.*?)[ \t]*$", block)
+    cancel = re.search(r"(?m)^      cancel-in-progress:[ \t]*(.*?)[ \t]*$", block)
+    if group is None or group.group(1) != BUNDLE_GROUP:
+        violations.append("job `%s` concurrency group must be exactly `%s`" % (BUNDLE_CHECK, BUNDLE_GROUP))
+    if cancel is None or _unquote(cancel.group(1)) != CANCEL_EXPECTED:
+        violations.append("job `%s` must set `cancel-in-progress: %s`" % (BUNDLE_CHECK, CANCEL_EXPECTED))
     return violations
 
 
@@ -990,6 +1056,8 @@ def good_workflow(
     extra_job_lines="",
     only_type="choice",
     only_default="all",
+    workflow_group=WORKFLOW_GROUP,
+    workflow_cancel="false",
 ):
     names = names or {}
     ifs = ifs or {}
@@ -1016,6 +1084,10 @@ def good_workflow(
         "permissions:",
         perms,
         "",
+        "concurrency:",
+        "  group: %s" % workflow_group,
+        "  cancel-in-progress: %s" % workflow_cancel,
+        "",
         "jobs:",
     ]
     out.append("  %s:" % CHANGES_JOB[0])
@@ -1023,7 +1095,25 @@ def good_workflow(
         "    name: ${{ github.event_name == 'workflow_dispatch' && '%s (dispatch)' || '%s' }}"
         % (CHANGES_JOB[1], CHANGES_JOB[1])
     )
-    out += ["    runs-on: ubuntu-24.04", "    steps:", "      - uses: actions/checkout@v4", ""]
+    out += ["    runs-on: ubuntu-24.04", "    outputs:"]
+    out += ["      %s: ${{ steps.%s.outputs.%s }}" % (o, "pool" if o.startswith("sh_") else "classify", o)
+            for o in CHANGES_OUTPUTS + POOL_OUTPUTS]
+    out += ["    steps:", "      - uses: actions/checkout@v4", ""]
+    out += ["  %s:" % BUNDLE_CHECK,
+            "    needs: [changes, %s]" % FMT_JOB,
+            "    if: %s" % BUNDLE_IF,
+            "    name: %s" % BUNDLE_NAME,
+            "    runs-on: %s" % macos_runs_on("bundle"),
+            "    concurrency:",
+            "      group: %s-%s" % (BUNDLE_CHECK, group_suffix),
+            "      cancel-in-progress: %s" % cancel,
+            "    steps:"]
+    out += STOP_STEP_LINES
+    out += ["      - uses: actions/checkout@v4",
+            "      - name: Build the app with the daemon bundled and verify it",
+            "        if: %s" % BUNDLE_GATE,
+            "        run: make mac-bundle-check",
+            ""]
     for key, (original, selectors, wrapper) in list(JOBS.items()) + [SHARD_ENTRY]:
         if key == SHARD_JOB:
             default_name = (
@@ -1106,6 +1196,8 @@ def good_workflow(
                 "        if: %s && failure()" % GATE[key],
                 "        run: true",
             ]
+        if key == "ios-simulator-build":
+            out += ["      - name: %s" % ARCHIVE_STEP, "        if: %s" % ARCHIVE_GATE, "        run: true"]
         if key == "build":
             out += [
                 "      - name: Every Rust part must have succeeded",
@@ -1198,6 +1290,8 @@ class SyntheticBaselineTests(unittest.TestCase):
             check_job_names_carry_dispatch_suffix,
             check_job_if_selects_by_only_input,
             check_concurrency_is_per_event_and_cancels_only_prs,
+            check_workflow_concurrency_serialises_main_pushes,
+            check_bundle_job_is_gated_on_bundle,
             check_permissions_are_read_only,
             check_no_path_filters,
             check_required_check_is_the_aggregate_of_the_rust_parts,
@@ -1217,7 +1311,7 @@ class SyntheticBaselineTests(unittest.TestCase):
             self.assertEqual(check(text), [], check.__name__)
 
     def test_job_block_splitter_finds_every_job(self):
-        self.assertEqual(sorted(_job_blocks(good_workflow())), sorted(list(JOBS) + [SHARD_JOB, CHANGES_JOB[0]]))
+        self.assertEqual(sorted(_job_blocks(good_workflow())), sorted(list(JOBS) + [SHARD_JOB, CHANGES_JOB[0], BUNDLE_CHECK]))
 
 
 # ---------------------------------------------------------------------------
@@ -1346,8 +1440,70 @@ class ConcurrencyTests(unittest.TestCase):
             kept.append(l)
         self.assertTrue(check_concurrency_is_per_event_and_cancels_only_prs("\n".join(kept)))
 
+    def test_the_workflow_level_block_is_not_held_to_the_per_job_rule(self):
+        # It shares a group across pushes and cancels nothing; only job-level groups are scanned here.
+        self.assertIn("cancel-in-progress: false", good_workflow())
+        self.assertEqual(check_concurrency_is_per_event_and_cancels_only_prs(good_workflow()), [])
+
     def test_real_ci_yml_concurrency(self):
         self.assertEqual(check_concurrency_is_per_event_and_cancels_only_prs(_real_ci_yml()), [])
+
+
+class WorkflowConcurrencyTests(unittest.TestCase):
+    def assert_bites(self, text):
+        self.assertTrue(check_workflow_concurrency_serialises_main_pushes(text))
+
+    def test_the_good_workflow_passes(self):
+        self.assertEqual(check_workflow_concurrency_serialises_main_pushes(good_workflow()), [])
+
+    def test_bites_when_a_running_run_would_be_cancelled(self):
+        self.assert_bites(good_workflow(workflow_cancel="true"))
+        self.assert_bites(good_workflow(workflow_cancel=CANCEL_EXPECTED))
+
+    def test_bites_when_other_events_do_not_get_a_group_per_run(self):
+        self.assert_bites(good_workflow(workflow_group=WORKFLOW_GROUP.replace("github.run_id", "github.ref")))
+
+    def test_bites_when_pushes_and_pull_requests_share_a_group(self):
+        self.assert_bites(good_workflow(workflow_group="ci-${{ github.ref }}"))
+        self.assert_bites(good_workflow(workflow_group=WORKFLOW_GROUP.replace(
+            "github.event_name == 'push' &&", "(github.event_name == 'push' || github.event_name == 'pull_request') &&")))
+
+    def test_bites_when_the_block_is_missing(self):
+        text = good_workflow()
+        stripped = re.sub(r"(?m)^concurrency:\n(?:  .*\n)+", "", text)
+        self.assertNotEqual(text, stripped)
+        self.assert_bites(stripped)
+
+    def test_real_ci_yml_serialises_main_pushes(self):
+        self.assertEqual(check_workflow_concurrency_serialises_main_pushes(_real_ci_yml()), [])
+
+
+class BundleJobGateTests(unittest.TestCase):
+    def bites(self, old, new):
+        self.assertTrue(check_bundle_job_is_gated_on_bundle(_in_job(good_workflow(), BUNDLE_CHECK, old, new)))
+
+    def test_the_good_workflow_passes(self):
+        self.assertEqual(check_bundle_job_is_gated_on_bundle(good_workflow()), [])
+
+    def test_bites_when_the_runner_switch_stays_on_mac(self):
+        self.bites(macos_runs_on("bundle"), macos_runs_on("mac"))
+
+    def test_bites_when_a_step_stays_on_mac_or_is_ungated(self):
+        self.bites("if: %s" % BUNDLE_GATE, "if: needs.changes.outputs.mac == 'true'")
+        self.bites("        if: %s\n" % BUNDLE_GATE, "")
+
+    def test_bites_without_its_concurrency_group_or_when_it_cancels_more_than_prs(self):
+        self.bites("group: %s" % BUNDLE_CHECK, "group: swift-tests")
+        self.bites("cancel-in-progress: %s" % CANCEL_EXPECTED, "cancel-in-progress: true")
+        self.bites("    concurrency:\n      group: %s-${{ github.event_name }}-${{ github.ref }}\n"
+                   "      cancel-in-progress: %s\n" % (BUNDLE_CHECK, CANCEL_EXPECTED), "")
+
+    def test_bites_when_the_name_or_job_level_if_changes(self):
+        self.bites("|| 'Distributed app bundle' }}", "|| 'Bundle' }}")
+        self.bites("needs.changes.result == 'success' && ", "needs.changes.outputs.bundle == 'true' && ")
+
+    def test_real_ci_yml_bundle_job_is_gated_on_bundle(self):
+        self.assertEqual(check_bundle_job_is_gated_on_bundle(_real_ci_yml()), [])
 
 
 class GroupOutputsTests(unittest.TestCase):
@@ -1356,7 +1512,9 @@ class GroupOutputsTests(unittest.TestCase):
         block = _job_blocks(text)["changes"]
         lines = "".join("      %s: ${{ steps.%s.outputs.%s }}\n" % (o, "pool" if o.startswith("sh_") else "classify", o)
                         for o in outputs)
-        return text.replace(block, block.replace("    runs-on: ubuntu-24.04\n", "    runs-on: ubuntu-24.04\n    outputs:\n" + lines, 1), 1)
+        mutated, count = re.subn(r"(?m)^    outputs:\n(?:      .*\n)+", lambda _m: "    outputs:\n" + lines, block, count=1)
+        assert count == 1
+        return text.replace(block, mutated, 1)
 
     def test_passes_with_the_path_and_pool_outputs_in_order(self):
         self.assertEqual(
@@ -1381,6 +1539,8 @@ class GroupOutputsTests(unittest.TestCase):
             ("mac", "kit", "code", "pymac"),
             ("mac", "kit", "ios", "code"),  # the four-output classifier: pymac is missing
             ("mac", "kit", "ios", "code", "pymac"),  # the five-output classifier: rsmac is missing
+            ("mac", "kit", "ios", "code", "pymac", "rsmac"),  # the six-output classifier: bundle and archive
+            ("mac", "kit", "ios", "code", "pymac", "rsmac", "archive", "bundle"),
             ("mac", "kit", "ios", "pymac", "code"),  # order matters: it is the CLI's line order
         ):
             with self.subTest(outputs=outputs):
@@ -1651,6 +1811,31 @@ class SwiftJobsPathGateTests(unittest.TestCase):
                        "    if: %s\n    runs-on: ubuntu-24.04\n" % CODE_GATE)
         self.assertTrue(check_swift_jobs_wait_for_the_path_classifier(text))
 
+    def test_the_archive_gate_is_the_one_extra_gate_and_only_on_the_archive_step(self):
+        self.assertEqual(check_swift_jobs_wait_for_the_path_classifier(good_workflow()), [])
+        other = "      - name: Select Xcode\n        if: %s\n"
+        for key in SWIFT_JOBS:
+            with self.subTest("another step carries it", job=key):
+                text = _in_job(good_workflow(), key, other % GATE[key], other % ARCHIVE_GATE)
+                self.assertTrue(check_swift_jobs_wait_for_the_path_classifier(text))
+
+    def test_bites_when_the_archive_step_has_only_the_ios_gate_or_another_one(self):
+        for bad in (
+            GATE["ios-simulator-build"],
+            "needs.changes.outputs.archive == 'true'",
+            "needs.changes.outputs.ios == 'true' || needs.changes.outputs.archive == 'true'",
+            ARCHIVE_GATE + " && failure()",
+        ):
+            with self.subTest(bad):
+                text = _in_job(good_workflow(), "ios-simulator-build", "if: %s\n" % ARCHIVE_GATE, "if: %s\n" % bad)
+                self.assertTrue(check_swift_jobs_wait_for_the_path_classifier(text))
+
+    def test_bites_when_another_job_carries_the_archive_step_and_gate(self):
+        step = "      - name: %s\n        if: %s\n        run: true\n" % (ARCHIVE_STEP, ARCHIVE_GATE)
+        text = _in_job(good_workflow(), "swift-tests-kit", "      - name: Select Xcode\n",
+                       step + "      - name: Select Xcode\n")
+        self.assertTrue(check_swift_jobs_wait_for_the_path_classifier(text))
+
     def test_real_ci_yml_swift_jobs_wait_for_the_classifier(self):
         self.assertEqual(check_swift_jobs_wait_for_the_path_classifier(_real_ci_yml()), [])
 
@@ -1861,7 +2046,7 @@ class CodeJobsPathGateTests(unittest.TestCase):
         self.assertNotIn("needs.changes", blocks[PY_AGGREGATE])
         self.assertNotIn("outputs.code", blocks[PY_MACOS])
 
-    def test_real_ci_yml_classify_step_exports_the_five_outputs(self):
+    def test_real_ci_yml_classify_step_exports_every_output(self):
         changes = _job_blocks(_real_ci_yml())["changes"]
         for name in CHANGES_OUTPUTS:
             self.assertIn("%s: ${{ steps.classify.outputs.%s }}" % (name, name), changes)

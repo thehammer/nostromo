@@ -9,7 +9,7 @@ Every input comes from the environment (the step passes them through `env:`):
     EVENT_NAME REF REPO HEAD_REPO ACTOR PR_AUTHOR   the trigger (scripts/selfhosted/trust.py)
     TIER                                            vars.SELF_HOSTED_MACOS: off|pilot|shards|all
     VARS_JSON                                       toJSON(vars): the pool's heartbeat variables
-    MAC KIT IOS PYMAC RSMAC                         the path gates from the `classify` step
+    MAC KIT IOS PYMAC RSMAC BUNDLE                  the path gates from the `classify` step
     GH_TOKEN                                        the run's own token (actions: read)
     GITHUB_RUN_ID GITHUB_API_URL                    set by the runner
 
@@ -141,7 +141,7 @@ def decide_from_env(env, transport=urllib_transport, clock=time.monotonic, now=N
         "actor": env.get("ACTOR", ""),
         "pr_author": env.get("PR_AUTHOR", ""),
     }
-    gates = {k: _gate(env, k.upper()) for k in ("mac", "kit", "ios", "pymac", "rsmac")}
+    gates = {k: _gate(env, k.upper()) for k in ("mac", "kit", "ios", "pymac", "rsmac", "bundle")}
     vars_json = env.get("VARS_JSON", "")
     hosts = trust.heartbeats(vars_json, now)
     err.write("heartbeat variables seen: %d (%s)\n" % (

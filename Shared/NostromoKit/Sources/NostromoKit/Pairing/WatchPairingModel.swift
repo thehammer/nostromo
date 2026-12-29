@@ -172,7 +172,10 @@ public final class WatchPairingModel: ObservableObject {
 
     /// `POST /v1/watch/pair` with `{"code", "name"}`: no token, no kind (the primary forces `watch`).
     public static func pairRequest(code: String) -> WatchRelayRequest {
-        let body = (try? JSONEncoder().encode(PairBody(code: code, name: deviceName))) ?? Data()
+        // Sorted keys: the same code always gives the same bytes (`WatchRelayRequest` equality compares them).
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let body = (try? encoder.encode(PairBody(code: code, name: deviceName))) ?? Data()
         return WatchRelayRequest(method: "POST", path: WatchRelay.pairPath,
                                  headers: ["Content-Type": "application/json", "Accept": "application/json"],
                                  body: body)

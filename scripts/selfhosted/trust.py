@@ -137,12 +137,12 @@ def pool_capacity(vars_json, now):
 def planned_jobs(groups, gates):
     """How many self-hosted jobs this run would create for `groups`, given the path gates
     (`gates[name]` true when that group's steps will run; a false gate runs on Linux)."""
-    g = {k: bool(gates.get(k)) for k in ("mac", "kit", "ios", "pymac", "rsmac")}
+    g = {k: bool(gates.get(k)) for k in ("mac", "kit", "ios", "pymac", "rsmac", "bundle")}
     per_group = {
         "pymac": 1 if g["pymac"] else 0,
         "mac": 3 if g["mac"] else 0,  # three shards
-        # mac-bundle-check (mac), swift-tests-kit (kit), iOS and tvOS (ios), rust-macos (rsmac)
-        "rest": int(g["mac"]) + int(g["kit"]) + 2 * int(g["ios"]) + int(g["rsmac"]),
+        # mac-bundle-check (bundle), swift-tests-kit (kit), iOS and tvOS (ios), rust-macos (rsmac)
+        "rest": int(g["bundle"]) + int(g["kit"]) + 2 * int(g["ios"]) + int(g["rsmac"]),
     }
     return sum(per_group[x] for x in groups)
 

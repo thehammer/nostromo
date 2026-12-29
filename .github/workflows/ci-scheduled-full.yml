@@ -1,0 +1,57 @@
+name: CI scheduled full run
+
+# Dispatches `ci.yml` on `main` with `only=all`, so that everything is verified regularly: a push to
+# `main` runs only the job groups that changed since the last green run (docs/ci.md, "main: push runs,
+# the scheduled full run and the red-main issue"). scripts/ci_scheduled_full.py decides:
+#   * every 4 hours, at minute 23 UTC: only if `main` moved since the last finished full run;
+#   * nightly, 10:13 UTC (4:13 am CT in winter, 5:13 am in summer): always;
+#   * neither while a full run is queued or running;
+#   * by hand, `gh workflow run ci-scheduled-full.yml -f force=true`: always. Without `force`, as every
+#     4 hours. GitHub offers this dispatch only once the file is on `main`.
+#
+# Why a dispatcher and not a `schedule:` trigger on `ci.yml`: the self-hosted macOS pool refuses a
+# `schedule` event (scripts/selfhosted/trust.py, also built into the VM image), and a policy test keeps
+# that trigger out of `ci.yml`. A dispatch is already trusted, so pool routing works unchanged.
+# `GITHUB_TOKEN` may start a `workflow_dispatch` run, GitHub's exception to "a token's events start
+# nothing". This workflow runs only a script from `main` and writes nothing but that one dispatch.
+
+on:
+  schedule:
+    # Equal to EVERY_4H_CRON and NIGHTLY_CRON in the script (tests/ci_policy/test_ci_scheduled_full.py).
+    - cron: "23 */4 * * *"
+    - cron: "13 10 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Dispatch a full run even if main has not moved or one is already running
+        type: boolean
+        default: false
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  dispatch:
+    name: Dispatch the full run
+    # Pinned, not ubuntu-latest: a moving image broke the PTY tests on 2026-11-16; bump on purpose, after the tests tolerate it.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: main
+          persist-credentials: false
+          sparse-checkout: |
+            scripts/ci_scheduled_full.py
+            scripts/ci_main_runs.py
+          sparse-checkout-cone-mode: false
+
+      - name: Dispatch a full run if one is due
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          SCHEDULE: ${{ github.event.schedule }}
+          FORCE: ${{ inputs.force }}
+        run: python3 -I scripts/ci_scheduled_full.py --repo "$GITHUB_REPOSITORY"
