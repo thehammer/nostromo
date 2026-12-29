@@ -169,6 +169,7 @@ fn pr() -> AuthoredPr {
         conflicts_checked_at: None,
         attention_key: "attention-1".into(),
         base_name: String::new(),
+        ready: None,
     }
 }
 
@@ -272,6 +273,7 @@ async fn env_with(board: bool, actions: bool) -> Env {
     let handle = AuthoredPrsSource::spawn(Deps {
         state_root: None,
         exclude_orgs: Default::default(),
+        ready_notice: false,
         api_base: "http://127.0.0.1:1".into(),
         github: None,
         token_resolver: None,

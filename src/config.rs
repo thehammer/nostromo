@@ -766,7 +766,9 @@ pub struct Config {
     /// queued the job is told as one more change to the job; for a PR a focus
     /// opened itself (linked to it, or the one focus on its branch), that
     /// focus is told in a PR notice. A PR with several possible owners, or
-    /// none, stays with "Tell <focus>". See `docs/authored-prs.md`.
+    /// none, stays with "Tell <focus>". The same flag tells the owner, once
+    /// per head commit, when a PR is ready to merge; it merges nothing. See
+    /// `docs/authored-prs.md`.
     pub authored_prs_auto_tell: bool,
     /// Wake the built-in Perri focus when a review is requested of the user
     /// (default: `false`). `perri_review_wake = true` in `config.toml` tells

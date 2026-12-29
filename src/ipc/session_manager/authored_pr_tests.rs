@@ -120,6 +120,7 @@ fn failing_pr() -> AuthoredPr {
         conflicts_checked_at: None,
         attention_key: "attention-1".into(),
         base_name: String::new(),
+        ready: None,
     }
 }
 

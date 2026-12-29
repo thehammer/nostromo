@@ -259,8 +259,14 @@ pub fn render_element(item: &NoticeItem) -> String {
     if let Some(cost) = item.cost_usd.filter(|c| c.is_finite() && *c >= 0.0) {
         out.push_str(&format!(" cost_usd=\"{cost:.2}\""));
     }
-    if item.states.len() > 1 {
-        let earlier = &item.states[..item.states.len() - 1];
+    let mut earlier = item.states.clone();
+    earlier.pop();
+    // The engine takes a ready notice back before it says the PR needs
+    // attention; one element never says both.
+    if item.state() == Some(JobEvent::PrNeedsAttention) {
+        earlier.retain(|s| *s != JobEvent::PrReady);
+    }
+    if !earlier.is_empty() {
         let left_out = earlier.len().saturating_sub(SINCE_MAX);
         let since: Vec<&str> = earlier[left_out..].iter().map(|s| s.as_str()).collect();
         out.push_str(&format!(" since=\"{}\"", since.join(",")));
