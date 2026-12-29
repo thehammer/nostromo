@@ -295,6 +295,8 @@ class AppStore: ObservableObject {
     /// Fred's Needs you list and per-source states; nil / empty from an older daemon.
     @Published private(set) var fredNeedsYou: FredNeedsYouSnapshot? = nil
     @Published private(set) var fredSources: [FredSourceStatus] = []
+    /// The daemon's per-message archive states, from the last `fred_state`.
+    @Published private(set) var fredArchiveRows: [FredArchiveRow] = []
     /// True only between a `fred_state` frame and the next disconnect. The list is kept across a drop
     /// (dimmed), but it is not a current read until a fresh frame arrives, so nothing shows it as clear.
     @Published private(set) var fredNeedsYouIsCurrent = false
@@ -1851,6 +1853,7 @@ class AppStore: ObservableObject {
         fredArchiveGrant = FredArchiveGrantTracker()
         publishFredArchive()
         fredMailbox = nil
+        fredArchiveRows = []
     }
 
     private func publishFredArchive() {
@@ -2199,13 +2202,14 @@ class AppStore: ObservableObject {
         case .perriQueueHistoryResp(let response):
             perriQueueRequests.deliver(response)
 
-        case .fredState(let mailbox, let calendar, let needsYou, let sources):
+        case .fredState(let mailbox, let calendar, let needsYou, let sources, let archive):
             // Before `fredMailbox`, so a surface it redraws already sees the matching availability.
             publishFredArchiveAvailability(mailbox: mailbox)
             fredMailbox  = mailbox
             fredCalendar = calendar
             fredNeedsYou = needsYou
             fredSources  = sources ?? []
+            if fredArchiveRows != archive { fredArchiveRows = archive }
             fredNeedsYouIsCurrent = true
             fredArchiveGrant.frame(mailbox.archive)
             publishFredArchive()
