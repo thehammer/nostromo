@@ -1290,6 +1290,130 @@ class CliStaleDispatchTests(CliHarness):
 
 
 # ---------------------------------------------------------------------------
+# A pull_request run whose macOS checks were deferred to main
+# ---------------------------------------------------------------------------
+
+MARKER = "macOS checks deferred to main"
+
+
+def deferred_view(jobs=None, marker="success", event="pull_request", status="completed",
+                  conclusion="success", marker_job=CHANGES):
+    """A run whose `marker_job` carries the marker step with conclusion `marker` (None: no such step)."""
+    payload = view(status, conclusion, jobs or SWIFT_OK, url="https://x/runs/777", event=event)
+    for job in payload["jobs"]:
+        steps = [{"name": "Set up job", "conclusion": "success", "status": "completed"},
+                 {"name": "Classify changed paths", "conclusion": "success", "status": "completed"}]
+        if marker is not None and job["name"] == marker_job:
+            steps.append({"name": MARKER, "conclusion": marker, "status": "completed"})
+        job["steps"] = steps
+    return payload
+
+
+class DeferredMacosChecksTests(CliHarness):
+    MACOS_GROUPS = ("swift", "mac", "kit", "ios", "tv")
+
+    def run_pr(self, only, payload):
+        self.config["pr_runs"] = [pr_run(777)]
+        self.config["views"] = [payload]
+        return self.run_cli("--branch", "feature/x", "--only", only, *self.FAST)
+
+    def deferred_lines(self):
+        return [ln for ln in self.proc.stdout.splitlines() + self.proc.stderr.splitlines()
+                if "deferred" in ln.lower()]
+
+    def fresh(self):
+        """A new fake gh/git directory for the next row of a table."""
+        self.doCleanups()
+        self.setUp()
+
+    def assert_nothing_verified(self, only):
+        self.assertEqual(self.proc.returncode, 3, self.combined)
+        self.assertIn("deferred", self.combined)
+        self.assertIn("nothing was verified", self.combined.lower())
+        self.assertIn("make ci-remote ONLY=%s DISPATCH=1" % only, self.combined)
+        self.assertNotIn("did not include", self.combined)
+        self.assertEqual(self.calls_matching("gh", "workflow", "run"), [], "never dispatches by itself")
+
+    def test_the_marker_is_a_module_constant(self):
+        self.assertEqual(getattr(load_module(), "DEFERRED_STEP", None), MARKER)
+
+    def test_pmm7_a_green_deferred_run_is_not_a_pass_for_a_macos_group(self):
+        for only in self.MACOS_GROUPS:
+            with self.subTest(only=only):
+                self.fresh()
+                self.run_pr(only, deferred_view())
+                self.assert_nothing_verified(only)
+
+    def test_pmm7_run_id_of_a_deferred_run_exits_3_too(self):
+        for only in self.MACOS_GROUPS:
+            with self.subTest(only=only):
+                self.fresh()
+                self.config["views"] = [deferred_view()]
+                self.run_cli("--run-id", "777", "--only", only, *self.FAST)
+                self.assert_nothing_verified(only)
+
+    def test_pmm7_an_early_stop_while_the_run_is_still_going_detects_the_deferral(self):
+        jobs = SWIFT_OK + [("Rust tests", "queued", None)]
+        self.run_pr("swift", deferred_view(jobs, status="in_progress", conclusion=None))
+        self.assertIn("Stopped waiting", self.combined)
+        self.assert_nothing_verified("swift")
+
+    def test_pmm7_a_failed_selected_job_of_a_deferred_run_still_exits_1(self):
+        jobs = [(n, st, "failure" if n == "iOS simulator build" else c) for n, st, c in SWIFT_OK]
+        self.run_pr("swift", deferred_view(jobs, conclusion="failure"))
+        self.assertEqual(self.proc.returncode, 1, self.combined)
+        self.assertIn("FAILED iOS simulator build: failure", self.proc.stdout)
+
+    def test_pmm7_other_groups_keep_their_verdict_and_say_the_macos_parts_were_deferred(self):
+        jobs = SWIFT_OK + [(n, "completed", "success") for n in RUST_JOBS + PYTHON_JOBS]
+        for only in ("all", "rust", "python"):
+            with self.subTest(only=only, verdict="green"):
+                self.fresh()
+                self.run_pr(only, deferred_view(jobs))
+                self.assertEqual(self.proc.returncode, 0, self.combined)
+                self.assertEqual(len(self.deferred_lines()), 1, self.combined)
+                self.assertIn("macOS", self.deferred_lines()[0])
+        for only, bad in (("all", "Rust tests"), ("rust", "Rust tests"), ("python", "Python tooling tests")):
+            with self.subTest(only=only, verdict="red"):
+                self.fresh()
+                red = [(n, st, "failure" if n == bad else c) for n, st, c in jobs]
+                self.run_pr(only, deferred_view(red, conclusion="failure"))
+                self.assertEqual(self.proc.returncode, 1, self.combined)
+                self.assertEqual(len(self.deferred_lines()), 1, self.combined)
+
+    def assert_judged_as_before(self):
+        self.assertEqual(self.proc.returncode, 0, self.combined)
+        self.assertEqual(self.deferred_lines(), [], self.combined)
+
+    def test_pmm7_a_run_without_the_marker_behaves_as_before(self):
+        rows = {
+            "no such step": deferred_view(marker=None),
+            "marker step skipped": deferred_view(marker="skipped"),
+            "marker on another job": deferred_view(marker_job="Swift tests (NostromoKit)"),
+            "payload without steps": view("completed", "success", SWIFT_OK, event="pull_request"),
+        }
+        for name, payload in rows.items():
+            for only in ("swift", "all"):
+                with self.subTest(name, only=only):
+                    self.fresh()
+                    self.run_pr(only, payload)
+                    self.assert_judged_as_before()
+
+    def test_pmm7_a_dispatch_or_push_run_is_never_deferred(self):
+        for event in ("workflow_dispatch", "push"):
+            with self.subTest(event=event):
+                self.fresh()
+                self.config["views"] = [deferred_view(event=event)]
+                self.run_cli("--run-id", "777", "--only", "swift", *self.FAST)
+                self.assert_judged_as_before()
+
+    def test_pmm7_a_forced_dispatch_is_never_deferred(self):
+        self.config["views"] = [deferred_view(event="workflow_dispatch")]
+        self.run_cli("--branch", "feature/x", "--only", "swift", "--dispatch", *self.FAST)
+        self.assert_judged_as_before()
+
+
+# ---------------------------------------------------------------------------
 # Belt and braces: this suite itself must never skip.
 # ---------------------------------------------------------------------------
 
