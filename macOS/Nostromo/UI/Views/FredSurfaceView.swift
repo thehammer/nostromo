@@ -21,10 +21,17 @@ struct FredSurfaceModel {
     var needsYouIsCurrent: Bool
     /// The daemon's Slack state and conversation list (nil from an older daemon, or before the first frame).
     var slackState: SlackState?
+    /// Whether the daemon can archive mail, and may.
+    var archiveCapability: FredArchiveCapability
+    /// The device-code prompt of an archive grant in progress. Shown in the consent sheet only, never in a pane.
+    var archivePrompt: DeviceFlowPrompt?
 
     init(mailbox: MailboxSnapshot? = nil, calendar: CalendarSnapshot? = nil, isConnected: Bool = true,
          needsYou: FredNeedsYouSnapshot? = nil, sources: [FredSourceStatus] = [],
-         needsYouIsCurrent: Bool = true, slackState: SlackState? = nil) {
+         needsYouIsCurrent: Bool = true, slackState: SlackState? = nil,
+         archiveCapability: FredArchiveCapability = .unsupported, archivePrompt: DeviceFlowPrompt? = nil) {
+        self.archiveCapability = archiveCapability
+        self.archivePrompt = archivePrompt
         self.slackState = slackState
         self.mailbox = mailbox
         self.calendar = calendar
@@ -38,6 +45,12 @@ struct FredSurfaceModel {
     var usesNeedsYouLayout: Bool { needsYou != nil || !sources.isEmpty }
 
     func status(of kind: FredSourceKind) -> FredSourceStatus? { sources.first { $0.source == kind } }
+}
+
+/// What the archive consent sheet asks the daemon to do.
+struct FredArchiveConsentActions {
+    var grant: () -> Void
+    var turnOff: () -> Void
 }
 
 /// The views Fred's selector offers.
@@ -378,6 +391,11 @@ final class FredSurfaceView: NSView {
     /// The notice whose row has already been scrolled into view.
     private var scrolledNotice: FredArchiveNotice?
 
+    private let archiveConsent: FredArchiveConsentActions?
+    private let archiveGate: PersonGate
+    /// The open consent sheet, nil when there is none.
+    private(set) var archiveConsentController: FredArchiveConsentController?
+
     private static let refreshInterval: TimeInterval = 30
     private static let bannerLifetime: TimeInterval = 8
     /// A pressed Retry stays disabled this long (the daemon also debounces per source).
@@ -398,9 +416,13 @@ final class FredSurfaceView: NSView {
          onRetrySource: ((FredSourceKind) -> Void)? = nil,
          onOpened: (() -> Void)? = nil,
          archive: FredArchiveStore? = nil,
+         archiveConsent: FredArchiveConsentActions? = nil,
+         archiveGate: PersonGate = PersonGate(),
          undoPermit: ((NSEvent?, NSView) -> HumanGestureVerdict)? = nil) {
         self.model = model
         self.archive = archive
+        self.archiveConsent = archiveConsent
+        self.archiveGate = archiveGate
         self.undoPermit = undoPermit ?? { HumanGesture.permit($0, control: $1) }
         self.detailActions = detail
         self.onRetry = onRetry
@@ -458,6 +480,7 @@ final class FredSurfaceView: NSView {
         super.viewDidMoveToWindow()
         clockJob = nil
         keyMonitorToken = nil
+        if let sheet = archiveConsentController, sheet.window.sheetParent !== window { endArchiveConsent() }
         if window != nil {
             keyMonitorToken = keyMonitor.install { [weak self] event in
                 guard let self else { return event }
@@ -519,6 +542,37 @@ final class FredSurfaceView: NSView {
     /// Start the 30 s repeating refresh (replacing any running one).
     func startClock() {
         clockJob = scheduler.every(Self.refreshInterval) { [weak self] in self?.refreshClock() }
+    }
+
+    // MARK: - Archive consent
+
+    var fredArchiveAvailability: NostromoKit.FredArchiveAvailability {
+        .derive(capability: model.archiveCapability, isConnected: model.isConnected)
+    }
+
+    /// Open the sheet that asks for permission to archive. Does nothing unless permission is what is missing, or
+    /// when a sheet is already open. Never archives anything.
+    func presentArchiveConsent() {
+        guard fredArchiveAvailability == .needsPermission, let actions = archiveConsent,
+              archiveConsentController == nil, let window else { return }
+        let sheet = FredArchiveConsentController(capability: model.archiveCapability, actions: actions,
+                                                 gate: archiveGate, timeZone: timeZone)
+        sheet.onCopy = { [weak self] code in self?.copy(code) }
+        sheet.onClose = { [weak self] in self?.endArchiveConsent() }
+        archiveConsentController = sheet
+        updateArchiveConsent()
+        window.beginSheet(sheet.window)
+    }
+
+    private func updateArchiveConsent() {
+        archiveConsentController?.update(capability: model.archiveCapability, isConnected: model.isConnected,
+                                         prompt: model.archivePrompt, now: clock())
+    }
+
+    private func endArchiveConsent() {
+        guard let sheet = archiveConsentController else { return }
+        archiveConsentController = nil
+        sheet.window.sheetParent?.endSheet(sheet.window)
     }
 
     // MARK: - Layout
@@ -1160,6 +1214,7 @@ final class FredSurfaceView: NSView {
         if let inbox, let removal = inbox.removal { advanceSelection(past: removal, from: inbox.previousIds) }
         updateArchiveNotice()
         updateDetailArchiveAvailability()
+        updateArchiveConsent()
     }
 
     /// Renders the Inbox, returning the rows that were archived away and the ids they index into.
@@ -1506,6 +1561,7 @@ final class FredSignInView: NSView {
     private var url: URL?
     private var code = ""
     private var isBrowser = false
+    private var usesFixedColors = false
     private let permit: GesturePermit
     private let opener: (URL) -> Void
 
@@ -1577,6 +1633,20 @@ final class FredSignInView: NSView {
         expiryLabel.setAccessibilityIdentifier("\(prefix).expiry")
     }
 
+    /// For a sheet: no system bezel (it dims in a window that isn't key) and no link styling (it takes the
+    /// system's link colour). Call before `show`.
+    func useFixedColors(buttonFill: NSColor, buttonInk: NSColor) {
+        usesFixedColors = true
+        copyButton.isBordered = false
+        copyButton.wantsLayer = true
+        copyButton.layer?.backgroundColor = buttonFill.cgColor
+        copyButton.layer?.cornerRadius = 5
+        copyButton.attributedTitle = NSAttributedString(string: "  Copy code  ", attributes: [
+            .font: NSFont.systemFont(ofSize: 11, weight: .semibold),
+            .foregroundColor: buttonInk,
+        ])
+    }
+
     /// Every field is set on each call, so switching between the two kinds leaves nothing behind.
     func show(prompt: DeviceFlowPrompt, now: Date, zone: TimeZone) {
         isBrowser = prompt.isBrowserSignIn
@@ -1587,7 +1657,7 @@ final class FredSignInView: NSView {
             .foregroundColor: Theme.cornflower,
             .underlineStyle: NSUnderlineStyle.single.rawValue,
         ]
-        if let url, !isBrowser { attributes[.link] = url }
+        if let url, !isBrowser, !usesFixedColors { attributes[.link] = url }
         let when = FredPresentation.clockText(prompt.expiresAt, in: zone)
         let live = prompt.expiresAt > now
         if isBrowser {
@@ -1622,6 +1692,231 @@ final class FredSignInView: NSView {
     @objc private func copyPressed() {
         onCopy?(code)
     }
+}
+
+// MARK: - Archive consent sheet
+
+/// The sheet that asks for permission to archive. What it shows comes from `FredArchiveConsentModel`, its words
+/// from `FredArchiveWording`. The colours are fixed, so it reads the same in a window that isn't key.
+final class FredArchiveConsentController: NSObject {
+
+    let window: NSWindow
+    let grantButton = PersonPressButton(title: "", target: nil, action: nil)
+    let notNowButton = NSButton(title: "", target: nil, action: nil)
+    let cancelButton = NSButton(title: "", target: nil, action: nil)
+    let closeButton = NSButton(title: "", target: nil, action: nil)
+
+    var onCopy: ((String) -> Void)?
+    /// Close was pressed, or permission was granted: the presenter ends the sheet.
+    var onClose: (() -> Void)?
+
+    private static let width: CGFloat = 480
+    private static let inset: CGFloat = 20
+    private static let spacing: CGFloat = 12
+    private static let buttonHeight: CGFloat = 26
+    private static let signInHeight: CGFloat = 104
+    private static let ink = NSColor(srgbRed: 0.96, green: 0.95, blue: 0.93, alpha: 1)
+    private static let muted = NSColor(srgbRed: 0.72, green: 0.72, blue: 0.74, alpha: 1)
+    private static let fill = NSColor(srgbRed: 0.12, green: 0.12, blue: 0.13, alpha: 1)
+    private static let primaryFill = NSColor(srgbRed: 0.14, green: 0.32, blue: 0.62, alpha: 1)
+    private static let secondaryFill = NSColor(srgbRed: 0.26, green: 0.26, blue: 0.29, alpha: 1)
+
+    private let content = FredArchiveConsentContentView(frame: .zero)
+    private let textLabel = NSTextField(wrappingLabelWithString: FredArchiveWording.whatChanges)
+    private let revokeLabel = NSTextField(wrappingLabelWithString: FredArchiveWording.revokeHelp)
+    private let messageLabel = NSTextField(wrappingLabelWithString: "")
+    private let disconnectedLabel = NSTextField(
+        wrappingLabelWithString: NostromoKit.FredArchiveAvailability.disconnected.tooltip ?? "")
+    private let spinner = NSProgressIndicator()
+    private let signIn = FredSignInView()
+
+    private var model: FredArchiveConsentModel
+    private var isConnected = true
+    private var prompt: DeviceFlowPrompt?
+    private var now = Date()
+    private let actions: FredArchiveConsentActions
+    private let gate: PersonGate
+    private let timeZone: TimeZone
+
+    init(capability: FredArchiveCapability, actions: FredArchiveConsentActions, gate: PersonGate,
+         timeZone: TimeZone) {
+        model = FredArchiveConsentModel(capability: capability)
+        self.actions = actions
+        self.gate = gate
+        self.timeZone = timeZone
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: Self.width, height: 300),
+                          styleMask: [.titled], backing: .buffered, defer: true)
+        super.init()
+        window.isReleasedWhenClosed = false
+        window.isRestorable = false
+        buildContent()
+    }
+
+    func update(capability: FredArchiveCapability, isConnected: Bool, prompt: DeviceFlowPrompt?, now: Date) {
+        self.isConnected = isConnected
+        self.prompt = prompt
+        self.now = now
+        model.update(capability: capability)
+        if model.phase == .granted {
+            onClose?()
+        } else {
+            refresh()
+        }
+    }
+
+    // MARK: Actions
+
+    @objc private func grantPressed() {
+        // Only a person grants: app-control, synthetic and programmatic presses do nothing.
+        guard gate.permit(button: grantButton) != nil, model.canGrant(isConnected: isConnected) else { return }
+        model.grantPressed(isConnected: isConnected)
+        refresh()
+        actions.grant()
+    }
+
+    @objc private func notNowPressed() {
+        model.notNowPressed()
+        refresh()
+    }
+
+    @objc private func cancelPressed() {
+        guard model.phase == .waiting else { return }
+        model.cancelPressed()
+        actions.turnOff()
+        refresh()
+    }
+
+    @objc private func closePressed() { onClose?() }
+
+    // MARK: View
+
+    private func buildContent() {
+        content.wantsLayer = true
+        content.layer?.backgroundColor = Self.fill.cgColor
+
+        let labels: [(NSTextField, String, CGFloat, NSColor)] = [
+            (textLabel, "text", 12, Self.ink),
+            (revokeLabel, "revoke-help", 11, Self.muted),
+            (messageLabel, "message", 12, Self.ink),
+            (disconnectedLabel, "disconnected", 12, Self.ink),
+        ]
+        for (label, id, size, color) in labels {
+            label.font = .systemFont(ofSize: size)
+            label.textColor = color
+            label.isSelectable = false
+            label.setAccessibilityIdentifier("fred.archive.sheet.\(id)")
+            content.addSubview(label)
+        }
+
+        spinner.style = .spinning
+        spinner.controlSize = .small
+        spinner.isIndeterminate = true
+        spinner.appearance = NSAppearance(named: .darkAqua)
+        spinner.setAccessibilityIdentifier("fred.archive.sheet.spinner")
+        content.addSubview(spinner)
+
+        signIn.useFixedColors(buttonFill: Self.secondaryFill, buttonInk: Self.ink)
+        signIn.setIdentifierPrefix("fred.archive.sheet.signin")
+        signIn.onCopy = { [weak self] code in self?.onCopy?(code) }
+        content.addSubview(signIn)
+
+        let buttons: [(NSButton, String, String, NSColor, Selector)] = [
+            (grantButton, FredArchiveWording.grantPermission, "grant", Self.primaryFill, #selector(grantPressed)),
+            (notNowButton, FredArchiveWording.notNow, "not-now", Self.secondaryFill, #selector(notNowPressed)),
+            (cancelButton, FredArchiveWording.cancel, "cancel", Self.secondaryFill, #selector(cancelPressed)),
+            (closeButton, FredArchiveWording.close, "close", Self.secondaryFill, #selector(closePressed)),
+        ]
+        for (button, title, id, fill, action) in buttons {
+            button.isBordered = false   // a system bezel follows the accent and dims in a window that isn't key
+            button.wantsLayer = true
+            button.layer?.backgroundColor = fill.cgColor
+            button.layer?.cornerRadius = 5
+            button.attributedTitle = NSAttributedString(string: title, attributes: [
+                .font: NSFont.systemFont(ofSize: 12, weight: .semibold),
+                .foregroundColor: Self.ink,
+            ])
+            button.target = self
+            button.action = action
+            button.setAccessibilityIdentifier("fred.archive.sheet.\(id)")
+            content.addSubview(button)
+        }
+        window.contentView = content
+    }
+
+    private func refresh() {
+        let phase = model.phase
+        let asking = phase == .asking
+        let waiting = phase == .waiting
+        let words: String?
+        switch phase {
+        case .staysOff: words = FredArchiveWording.staysOff
+        case .needsAdmin: words = FredArchiveWording.needsAdmin
+        case .asking, .waiting, .granted: words = nil
+        }
+
+        textLabel.isHidden = !asking
+        revokeLabel.isHidden = !asking
+        messageLabel.stringValue = words ?? ""
+        messageLabel.isHidden = words == nil
+        disconnectedLabel.isHidden = isConnected
+
+        if waiting, let prompt {
+            signIn.show(prompt: prompt, now: now, zone: timeZone)
+            signIn.isHidden = false
+        } else {
+            signIn.isHidden = true
+        }
+        spinner.isHidden = !(waiting && prompt == nil)
+        if spinner.isHidden { spinner.stopAnimation(nil) } else { spinner.startAnimation(nil) }
+
+        grantButton.isHidden = !asking
+        grantButton.isEnabled = model.canGrant(isConnected: isConnected)
+        notNowButton.isHidden = !asking
+        cancelButton.isHidden = !waiting
+        closeButton.isHidden = words == nil
+        // Esc presses whichever way out is showing.
+        for button in [notNowButton, cancelButton, closeButton] {
+            button.keyEquivalent = button.isHidden ? "" : "\u{1b}"
+        }
+        arrange()
+    }
+
+    /// Stack what is showing, top down, and size the sheet to it.
+    private func arrange() {
+        let width = Self.width - 2 * Self.inset
+        var y = Self.inset
+        func place(_ view: NSView, height: CGFloat) {
+            guard !view.isHidden else { return }
+            view.frame = NSRect(x: Self.inset, y: y, width: width, height: height)
+            y += height + Self.spacing
+        }
+        func textHeight(_ label: NSTextField) -> CGFloat {
+            let size = NSSize(width: width, height: .greatestFiniteMagnitude)
+            return (label.cell?.cellSize(forBounds: NSRect(origin: .zero, size: size)).height ?? 0).rounded(.up)
+        }
+        for label in [textLabel, revokeLabel, messageLabel] { place(label, height: textHeight(label)) }
+        if !spinner.isHidden {
+            spinner.frame = NSRect(x: Self.inset, y: y, width: 16, height: 16)
+            y += 16 + Self.spacing
+        }
+        place(signIn, height: Self.signInHeight)
+        place(disconnectedLabel, height: textHeight(disconnectedLabel))
+
+        var right = Self.width - Self.inset
+        let buttons: [NSButton] = [grantButton, notNowButton, cancelButton, closeButton]
+        for button in buttons where !button.isHidden {
+            let buttonWidth = button.attributedTitle.size().width.rounded(.up) + 24
+            button.frame = NSRect(x: right - buttonWidth, y: y, width: buttonWidth, height: Self.buttonHeight)
+            right -= buttonWidth + 8
+        }
+        window.setContentSize(NSSize(width: Self.width, height: y + Self.buttonHeight + Self.inset))
+    }
+}
+
+/// The sheet's fill. A `TerminalPixelSource`: the one-time code must not leave the app as pixels.
+private final class FredArchiveConsentContentView: NSView, TerminalPixelSource {
+    var pixelAreaLabel: String { "Fred hidden from app-control" }
+    override var isFlipped: Bool { true }
 }
 
 // MARK: - Archive notice
