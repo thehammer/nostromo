@@ -595,7 +595,7 @@ jobs:
 
       - name: TEMPORARY measurement
         if: needs.changes.outputs.code == 'true'
-        run: scripts/ptp_measure.sh 4 6 8
+        run: scripts/ptp_measure.sh 4 4 4 4 4
 
   python-tooling-macos:
     needs: [changes, rust-fmt]
