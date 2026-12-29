@@ -446,6 +446,23 @@ def check_no_job_is_gated_on_the_wrong_output(text):
     return out
 
 
+def check_python_linux_is_bounded_and_parallel(text):
+    """`python-tooling-linux` has a job-level `timeout-minutes` from 5 to 20 (a hung unit must end the job
+    long before the 360 minute default) and passes `PY_JOBS=<positive integer>` to its make target."""
+    block = d._job_blocks(text).get(PY_LINUX)
+    if block is None:
+        return ["job `%s` is missing" % PY_LINUX]
+    out = []
+    timeout = d._job_level(block, "timeout-minutes")
+    if timeout is None or not re.fullmatch(r"\d+", timeout) or not 5 <= int(timeout) <= 20:
+        out.append("%s job-level timeout-minutes is %r, expected 5 to 20" % (PY_LINUX, timeout))
+    target = r"make %s(?![\w-])" % re.escape(PY_TARGET[PY_LINUX])
+    calls = [l for st in d._steps_of(block) for l in st.splitlines() if re.search(target, l)]
+    if len(calls) != 1 or not re.search(target + r"[^|;&]*?[ \t]PY_JOBS=[1-9]\d*(?=\s|$)", calls[0]):
+        out.append("%s must pass PY_JOBS=<positive integer> to its one make call: %r" % (PY_LINUX, calls))
+    return out
+
+
 CHECKS = (
     check_runs_on_follows_the_classifier,
     check_no_job_level_if_on_the_classifier,
@@ -462,6 +479,7 @@ CHECKS = (
     check_python_jobs_are_selected_by_the_python_group,
     check_rust_parts_stay_on_ubuntu,
     check_no_job_is_gated_on_the_wrong_output,
+    check_python_linux_is_bounded_and_parallel,
 )
 
 
@@ -884,6 +902,39 @@ class PythonToolingBitesTests(unittest.TestCase):
             with self.subTest(job=key):
                 self.bite(check_python_parts_run_their_target_then_the_skip_check, key, "          set -o pipefail\n", "")
                 self.bite(check_python_parts_run_their_target_then_the_skip_check, key, " 2>&1 | tee /tmp/pytests.txt", "")
+
+    # -- time limit and parallelism of the Linux part ----------------------------------------------
+    def limit_bite(self, pattern, new):
+        """Regex-replace inside the Linux job; the check must pass before and fail after."""
+        check = check_python_linux_is_bounded_and_parallel
+        self.assertEqual(check(self.text), [], "the real workflow must pass %s first" % check.__name__)
+        mutated = mutate_job(self.text, PY_LINUX, lambda b: re.sub(pattern, lambda _: new, b))
+        self.assertTrue(check(mutated), "%s did not notice %r -> %r" % (check.__name__, pattern, new))
+
+    def test_linux_without_a_bounded_job_timeout_fails(self):
+        line = r"(?m)^    timeout-minutes:.*\n"
+        for bad in ("", "    timeout-minutes: 360\n", "    timeout-minutes: 21\n", "    timeout-minutes: 4\n",
+                    "    timeout-minutes: 1\n", "    timeout-minutes: ${{ vars.LIMIT }}\n"):
+            with self.subTest(line=bad):
+                self.limit_bite(line, bad)
+
+    def test_a_step_timeout_is_not_a_job_timeout(self):
+        self.limit_bite(r"(?m)^    timeout-minutes:", "        timeout-minutes:")
+
+    def test_linux_without_a_positive_py_jobs_fails(self):
+        for bad in ("", " PY_JOBS=0", " PY_JOBS=", " PY_JOBS=$(nproc)"):
+            with self.subTest(argument=bad):
+                self.limit_bite(r" PY_JOBS=\d+", bad)
+
+    def test_any_positive_job_count_and_a_timeout_at_either_bound_pass(self):
+        for jobs, minutes in ((1, 5), (12, 20)):
+            with self.subTest(jobs=jobs, minutes=minutes):
+                def change(block):
+                    block = re.sub(r"PY_JOBS=\d+", "PY_JOBS=%d" % jobs, block)
+                    return re.sub(r"(?m)^    timeout-minutes: \d+", "    timeout-minutes: %d" % minutes, block)
+                m = re.search(r"(?ms)^  %s:\n.*?(?=^  [A-Za-z0-9_-]+:\n|\Z)" % PY_LINUX, self.text)
+                changed = self.text[:m.start()] + change(m.group(0)) + self.text[m.end():]
+                self.assertEqual(check_python_linux_is_bounded_and_parallel(changed), [])
 
     # -- dispatch selection ------------------------------------------------------------------------
     def test_every_python_job_is_selected_by_exactly_all_and_python(self):

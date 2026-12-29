@@ -254,6 +254,20 @@ struct FredScheduler {
         })
 }
 
+// MARK: - Key monitor
+
+/// The local key-down monitor, injectable so tests deliver events by hand. Releasing the token removes it.
+struct FredKeyMonitor {
+    var install: (_ handler: @escaping (NSEvent) -> NSEvent?) -> AnyCancellable
+
+    static let live = FredKeyMonitor { handler in
+        let monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown, handler: handler)
+        return AnyCancellable {
+            if let monitor { NSEvent.removeMonitor(monitor) }
+        }
+    }
+}
+
 // MARK: - Surface
 
 /// Fred's information surface: Inbox and Today side by side, rendered from the
@@ -299,6 +313,10 @@ final class FredSurfaceView: NSView {
     private let timeZone: TimeZone
     private let detailActions: FredDetailActions?
     private let scheduler: FredScheduler
+    private let keyMonitor: FredKeyMonitor
+    private var keyMonitorToken: AnyCancellable?
+    /// The pending look for the end of a revealed row action, while the Inbox is held.
+    private var heldInboxJob: AnyCancellable?
     private var selectedItemId: String?
     private var isReloading = false
     private var clockJob: AnyCancellable?
@@ -366,12 +384,14 @@ final class FredSurfaceView: NSView {
     static let retryCooldownInterval: TimeInterval = 2
     /// The "opened" calendar refresh goes out at most this often.
     static let openedInterval: TimeInterval = 30
+    private static let heldInboxInterval: TimeInterval = 0.25
 
     init(model: FredSurfaceModel,
          clock: @escaping () -> Date = { Date() },
          pasteboard: NSPasteboard = .general,
          timeZone: TimeZone = .current,
          scheduler: FredScheduler = .live,
+         keyMonitor: FredKeyMonitor = .live,
          detail: FredDetailActions? = nil,
          slack: FredSlackActions? = nil,
          onRetry: (() -> Void)? = nil,
@@ -387,6 +407,7 @@ final class FredSurfaceView: NSView {
         self.onRetrySource = onRetrySource
         self.onOpened = onOpened
         self.scheduler = scheduler
+        self.keyMonitor = keyMonitor
         self.clock = clock
         self.pasteboard = pasteboard
         self.timeZone = timeZone
@@ -436,10 +457,24 @@ final class FredSurfaceView: NSView {
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         clockJob = nil
+        keyMonitorToken = nil
         if window != nil {
+            keyMonitorToken = keyMonitor.install { [weak self] event in
+                guard let self else { return event }
+                return self.handleEscape(event)
+            }
             startClock()
             noteOpened()
         }
+    }
+
+    /// Esc closes a revealed Inbox row action. A swipe doesn't move keyboard focus, so the table alone
+    /// would not hear it. Every other event passes through.
+    private func handleEscape(_ event: NSEvent) -> NSEvent? {
+        guard event.keyCode == 53, let window, event.window === window,
+              inboxPane.table.showsRowActions else { return event }
+        inboxPane.table.closeRowActions()
+        return nil
     }
 
     /// Fred came back on screen (shown again after another focus).
@@ -646,10 +681,12 @@ final class FredSurfaceView: NSView {
         undoToastView.isHidden = toast == nil || isArchiveNoticeShown
     }
 
-    /// Undo this window's archive, for a person's gesture only.
-    func requestUndo(_ event: NSEvent?) {
-        guard undoToast != nil, case .human = undoPermit(event, undoToastView.button) else { return }
+    /// Undo this window's archive, for a person's gesture only. True when the undo was asked for.
+    @discardableResult
+    func requestUndo(_ event: NSEvent?) -> Bool {
+        guard undoToast != nil, case .human = undoPermit(event, undoToastView.button) else { return false }
         archive?.undo()
+        return true
     }
 
     /// Put the notice under its row, or at the bottom of the left pane area, and size that row to match.
@@ -746,6 +783,12 @@ final class FredSurfaceView: NSView {
             item.toolTip = "Not connected to nostromd"
         }
         menu.addItem(item)
+    }
+
+    /// A click on the revealed Archive button, and a full swipe.
+    private func archiveFromSwipe(messageId: String, table: NSTableView) {
+        requestArchive(messageId: messageId, origin: .swipe, event: NSApp.currentEvent, control: table)
+        inboxPane.table.closeRowActions()
     }
 
     @objc private func archiveFromMenu(_ sender: NSMenuItem) {
@@ -851,13 +894,19 @@ final class FredSurfaceView: NSView {
         }
     }
 
-    /// ⌘⇧M in the Slack tab marks the conversation (or thread) on screen read; ⌃⌘A archives the message
-    /// in focus. Both act for a person's key press only.
+    /// ⌘⇧M in the Slack tab marks the conversation (or thread) on screen read; ⌘Z undoes the archive while
+    /// its toast is on screen; ⌃⌘A archives the message in focus. All act for a person's key press only.
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask).subtracting([.capsLock, .numericPad, .function])
         if event.type == .keyDown, flags == [.command, .shift], event.charactersIgnoringModifiers?.lowercased() == "m",
            selectedTab == .slack, !slackTab.isHiddenOrHasHiddenAncestor, window?.isKeyWindow == true,
            event.window === window, slackTab.handleMarkReadKey(event) {
+            return true
+        }
+        // Otherwise ⌘Z stays the Edit menu's Undo.
+        if event.type == .keyDown, flags == .command, event.charactersIgnoringModifiers?.lowercased() == "z",
+           !undoToastView.isHiddenOrHasHiddenAncestor, window?.isKeyWindow == true,
+           event.window === window, requestUndo(event) {
             return true
         }
         // A held key must not archive message after message.
@@ -992,6 +1041,10 @@ final class FredSurfaceView: NSView {
 
         inboxPane.table.dataSource = inboxRows
         inboxPane.table.delegate = inboxRows
+        inboxRows.availability = { [weak self] item in self?.archiveAvailability(for: item) ?? .notOffered }
+        inboxRows.onSwipeArchive = { [weak self] messageId, table in
+            self?.archiveFromSwipe(messageId: messageId, table: table)
+        }
         let inboxMenu = NSMenu()
         inboxMenu.autoenablesItems = false   // or AppKit re-enables Archive while disconnected
         inboxMenu.delegate = self
@@ -1058,22 +1111,15 @@ final class FredSurfaceView: NSView {
             renderSlack()
         }
 
-        // Inbox
-        let mailStatus = newLayout ? model.status(of: .mail) : nil
-        let items = FredPresentation.inboxItems(mailbox)
-        inboxRows.set(items, now: now)
-        inboxPane.render(
-            header: FredPresentation.inboxHeader(mailbox, mailStatus: mailStatus),
-            trailing: nil,
-            state: mailbox?.state,
-            updatedAt: mailbox?.updatedAt,
-            reason: mailbox?.error,
-            retryAt: mailbox?.retryAt,
-            prompt: mailbox?.state == .unauthenticated ? mailbox?.authPrompt : nil,
-            hasRows: !items.isEmpty,
-            showsEmptyMessage: mailbox.map { FredPresentation.showsData($0) && items.isEmpty } ?? false,
-            status: paneStatus(mailStatus),
-            now: now, zone: timeZone)
+        // Inbox. Reloading would close a revealed row action, so the data and the table both wait for it.
+        if !model.isConnected { inboxPane.table.closeRowActions() }
+        var inbox: (removal: IndexSet?, previousIds: [String])?
+        if inboxPane.table.showsRowActions {
+            waitForRowActionToClose()
+        } else {
+            heldInboxJob = nil
+            inbox = renderInbox(now: now)
+        }
 
         // Today
         let calendarStatus = newLayout ? model.status(of: .calendar) : nil
@@ -1111,8 +1157,76 @@ final class FredSurfaceView: NSView {
                 now: now, zone: timeZone)
         }
         restoreSelection()
+        if let inbox, let removal = inbox.removal { advanceSelection(past: removal, from: inbox.previousIds) }
         updateArchiveNotice()
         updateDetailArchiveAvailability()
+    }
+
+    /// Renders the Inbox, returning the rows that were archived away and the ids they index into.
+    private func renderInbox(now: Date) -> (removal: IndexSet?, previousIds: [String]) {
+        let mailbox = model.mailbox
+        let mailStatus = model.usesNeedsYouLayout ? model.status(of: .mail) : nil
+        let items = FredPresentation.inboxItems(mailbox)
+        let previousIds = inboxRows.items.map(\.id)
+        inboxRows.set(items, now: now)
+        let removal = archivedRemoval(from: previousIds)
+        inboxPane.render(
+            header: FredPresentation.inboxHeader(mailbox, mailStatus: mailStatus),
+            trailing: nil,
+            state: mailbox?.state,
+            updatedAt: mailbox?.updatedAt,
+            reason: mailbox?.error,
+            retryAt: mailbox?.retryAt,
+            prompt: mailbox?.state == .unauthenticated ? mailbox?.authPrompt : nil,
+            hasRows: !items.isEmpty,
+            showsEmptyMessage: mailbox.map { FredPresentation.showsData($0) && items.isEmpty } ?? false,
+            status: paneStatus(mailStatus),
+            now: now, zone: timeZone,
+            updateRows: removal.map { removal in { [inboxRows] table in inboxRows.apply(removal, to: table) } })
+        return (removal, previousIds)
+    }
+
+    /// Look again shortly, one look pending at a time, and render once the action has closed.
+    private func waitForRowActionToClose() {
+        guard heldInboxJob == nil else { return }
+        heldInboxJob = scheduler.after(Self.heldInboxInterval) { [weak self] in
+            guard let self else { return }
+            self.heldInboxJob = nil
+            if self.inboxPane.table.showsRowActions {
+                self.waitForRowActionToClose()
+            } else {
+                self.render()
+            }
+        }
+    }
+
+    /// The rows (indexes into `previousIds`) to take out of the Inbox table without reloading it: nil when the
+    /// list changed in any other way, empty when it didn't change at all. Always nil without an archive store.
+    private func archivedRemoval(from previousIds: [String]) -> IndexSet? {
+        guard let archive, model.mailbox.map(FredPresentation.showsData) == true else { return nil }
+        let ids = inboxRows.items.map(\.id)
+        let remaining = Set(ids)
+        let removed = IndexSet(previousIds.indices.filter { !remaining.contains(previousIds[$0]) })
+        guard removed.allSatisfy({ archive.wasArchived(previousIds[$0]) }),
+              previousIds.filter(remaining.contains) == ids else { return nil }
+        return removed
+    }
+
+    /// Move on from an archived row: select the row now in its place (the one above if it was last) and show
+    /// its detail. The window that archived it always moves; another only if it had that message selected.
+    private func advanceSelection(past removed: IndexSet, from previousIds: [String]) {
+        let selected = removed.first { "mail:\(previousIds[$0])" == selectedItemId }
+        let archivedHere = removed.first { archive?.archivingWindow(of: previousIds[$0]) == archiveWindowId }
+        guard let gone = selected ?? archivedHere else { return }
+        guard !inboxRows.items.isEmpty else {
+            detailView?.removeFromSuperview()
+            detailView = nil
+            selectedItemId = nil
+            needsLayout = true
+            return
+        }
+        let row = gone - removed.count(in: 0..<gone)
+        selectInboxRow(min(row, inboxRows.items.count - 1))
     }
 
     private func renderNeedsYou(now: Date) {
@@ -1165,6 +1279,15 @@ final class FredTable: NSTableView {
     var clickedRowOverride: Int?
     /// The row a context menu is for, or -1.
     var menuRow: Int { clickedRowOverride ?? clickedRow }
+    /// Stands in for `rowActionsVisible`, which only a trackpad swipe can make true, in tests.
+    var rowActionsVisibleOverride: Bool?
+    /// Whether a swiped row's action is revealed.
+    var showsRowActions: Bool { rowActionsVisibleOverride ?? rowActionsVisible }
+
+    func closeRowActions() {
+        rowActionsVisible = false
+        if rowActionsVisibleOverride != nil { rowActionsVisibleOverride = false }
+    }
 
     override func keyDown(with event: NSEvent) {
         if event.keyCode == 36 || event.keyCode == 76, selectedRow >= 0 {
@@ -1328,7 +1451,8 @@ private final class FredPane: NSView {
     // swiftlint:disable:next function_parameter_count
     func render(header: String, trailing: String?, state: SourceState?, updatedAt: Date?, reason: String?, retryAt: Date?,
                 prompt: DeviceFlowPrompt?, hasRows: Bool, showsEmptyMessage: Bool, usesBanner: Bool = true,
-                status: FredPaneStatus? = nil, now: Date, zone: TimeZone) {
+                status: FredPaneStatus? = nil, now: Date, zone: TimeZone,
+                updateRows: ((NSTableView) -> Void)? = nil) {
         headerLabel.stringValue = header
         trailingLabel.stringValue = trailing ?? ""
         trailingLabel.isHidden = !showsCountdown
@@ -1356,7 +1480,7 @@ private final class FredPane: NSView {
 
         emptyLabel.isHidden = !showsEmptyMessage
         scroll.isHidden = !hasRows
-        table.reloadData()
+        if let updateRows { updateRows(table) } else { table.reloadData() }
         needsLayout = true
     }
 }
@@ -1698,6 +1822,32 @@ private final class FredInboxRows: NSObject, NSTableViewDataSource, NSTableViewD
     var offersArchive: (MailboxItem) -> Bool = { _ in false }
     var onArchive: (String, NSView) -> Void = { _, _ in }
 
+    var availability: ((MailboxItem) -> FredArchiveAvailability)?
+    var onSwipeArchive: ((String, NSTableView) -> Void)?
+
+    // Fixed sRGB, at least 4.5:1 against the white title AppKit draws.
+    private static let archiveFill = NSColor(srgbRed: 0.11, green: 0.45, blue: 0.25, alpha: 1)
+    private static let needsConsentFill = NSColor(srgbRed: 0.40, green: 0.40, blue: 0.40, alpha: 1)
+
+    func tableView(_ tableView: NSTableView, rowActionsForRow row: Int,
+                   edge: NSTableView.RowActionEdge) -> [NSTableViewRowAction] {
+        guard edge == .trailing, items.indices.contains(row) else { return [] }
+        let item = items[row]
+        let fill: NSColor
+        switch availability?(item) ?? .notOffered {
+        case .available: fill = Self.archiveFill
+        case .needsConsent: fill = Self.needsConsentFill
+        case .disconnected, .notOffered: return []
+        }
+        let messageId = item.id   // not the row: the list can change under a revealed action
+        let action = NSTableViewRowAction(style: .regular, title: "Archive") { [weak self, weak tableView] _, _ in
+            guard let tableView else { return }
+            self?.onSwipeArchive?(messageId, tableView)
+        }
+        action.backgroundColor = fill
+        return [action]
+    }
+
     func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
         guard let notice, items.indices.contains(row), items[row].id == notice.messageId else { return Self.rowHeight }
         return Self.rowHeight + notice.height
@@ -1709,6 +1859,24 @@ private final class FredInboxRows: NSObject, NSTableViewDataSource, NSTableViewD
     }
 
     func numberOfRows(in tableView: NSTableView) -> Int { items.count }
+
+    private static let removalDuration: TimeInterval = 0.2
+
+    /// Bring `table` up to date after `set` without reloading it: slide out the `removed` rows (indexes into the
+    /// previous items) and refresh the rest in place, so a removal still animating isn't cut short.
+    func apply(_ removed: IndexSet, to table: NSTableView) {
+        if !removed.isEmpty {
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = Self.removalDuration
+                table.removeRows(at: removed, withAnimation: [.slideLeft, .effectFade])
+            }
+        }
+        table.enumerateAvailableRowViews { rowView, row in
+            guard self.items.indices.contains(row),
+                  let cell = rowView.view(atColumn: 0) as? FredInboxCell else { return }
+            cell.configure(self.items[row], now: self.now)
+        }
+    }
 
     func tableViewSelectionDidChange(_ notification: Notification) {
         if let table = notification.object as? FredTable { table.onSelectionChange?(table) }

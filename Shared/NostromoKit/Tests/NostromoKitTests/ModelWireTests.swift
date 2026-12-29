@@ -85,6 +85,64 @@ final class ModelWireTests: XCTestCase {
         XCTAssertNil(fetchedAt)
     }
 
+    // MARK: - model_catalog: newer versions
+    //
+    // `ServerMsg.modelCatalog` here does not carry `newer`, so these decode the frame body.
+
+    private func frame(_ json: String) throws -> ModelCatalogFrame {
+        try JSONDecoder().decode(ModelCatalogFrame.self, from: Data(json.utf8))
+    }
+
+    func testACatalogueWithoutANewerKeyHasNoNewerVersions() throws {
+        XCTAssertEqual(try frame(catalogJSON).newer, [])
+    }
+
+    func testNewerVersionsDecodeInTheOrderSent() throws {
+        let json = """
+        {"type":"model_catalog","stale":false,"families":[
+          {"alias":"sonnet","display_name":"Sonnet","resolved":"claude-sonnet-5-5","efforts":["low"],"rank":2}],
+         "newer":[
+          {"alias":"claude-sonnet-5-10","display_name":"Sonnet 5.10","resolved":"claude-sonnet-5-10","efforts":["low","ultra"],"rank":2},
+          {"alias":"claude-sonnet-5-9","display_name":"Sonnet 5.9","resolved":"claude-sonnet-5-9","efforts":[],"rank":2}]}
+        """
+        let f = try frame(json)
+        XCTAssertEqual(f.newer, [
+            ModelFamilyWire(alias: "claude-sonnet-5-10", displayName: "Sonnet 5.10",
+                            resolved: "claude-sonnet-5-10", efforts: ["low", "ultra"], rank: 2),
+            ModelFamilyWire(alias: "claude-sonnet-5-9", displayName: "Sonnet 5.9",
+                            resolved: "claude-sonnet-5-9", efforts: [], rank: 2),
+        ])
+        XCTAssertEqual(f.families.map(\.alias), ["sonnet"], "newer versions are not mixed into the families")
+    }
+
+    func testAMalformedNewerRowIsSkippedAndTheGoodOnesSurvive() throws {
+        let json = """
+        {"type":"model_catalog","stale":false,"families":[
+          {"alias":"opus","display_name":"Opus","efforts":["low"],"rank":3}],
+         "newer":[
+          {"alias":"claude-sonnet-5-6","display_name":"Sonnet 5.6","resolved":"claude-sonnet-5-6","efforts":["low"],"rank":2},
+          {"display_name":"No alias","efforts":["low"],"rank":2},
+          "not an object",
+          null,
+          {"alias":"claude-opus-5-6","display_name":"Opus 5.6","resolved":"claude-opus-5-6","efforts":["high"],"rank":3}]}
+        """
+        let f = try frame(json)
+        XCTAssertEqual(f.newer.map(\.alias), ["claude-sonnet-5-6", "claude-opus-5-6"])
+        XCTAssertEqual(f.families.map(\.alias), ["opus"])
+    }
+
+    func testACatalogueFromAnOlderDaemonStillDecodes() throws {
+        let json = """
+        {"families":[{"alias":"opus","display_name":"Opus","efforts":["low"],"rank":3}],
+         "stale":true,"fetched_at":"2026-10-12T19:40:00Z"}
+        """
+        let f = try frame(json)
+        XCTAssertEqual(f.families.map(\.alias), ["opus"])
+        XCTAssertTrue(f.stale)
+        XCTAssertEqual(f.fetchedAt, "2026-10-12T19:40:00Z")
+        XCTAssertEqual(f.newer, [])
+    }
+
     // MARK: - session_model_state
 
     func testFullSessionModelStateDecodesEveryField() throws {

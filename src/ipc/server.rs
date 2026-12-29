@@ -9829,6 +9829,7 @@ mod tests {
             families: vec![],
             stale: false,
             fetched_at: None,
+            newer: vec![],
         };
         assert!(message_matches_topics(&catalog, &[Topic::Model]));
         assert!(

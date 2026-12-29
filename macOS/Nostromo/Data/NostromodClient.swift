@@ -234,6 +234,8 @@ enum ServerMsg {
     case slackState(SlackState)
     case slackConversation(SlackConversationFrame)
     case slackResult(SlackResult)
+    /// The answer to a Fred archive or undo request (matched by `request_id`).
+    case fredArchiveResult(FredArchiveResult)
     // ── agent-authored pane layout (Phase 1) ───────────────────────────────
     /// Structural layout broadcast — the full pane tree for a focus, sent
     /// whenever the tree changes and replayed on `session_attach` so a
@@ -294,7 +296,7 @@ enum ServerMsg {
     // ── model switching (delivered only to a client subscribed to the `model` topic,
     // except for the targeted replies to its own requests) ─────────────────────
     /// The model families the installed CLI offers, cheapest first.
-    case modelCatalog(families: [ModelFamilyWire], stale: Bool, fetchedAt: String?)
+    case modelCatalog(families: [ModelFamilyWire], stale: Bool, fetchedAt: String?, newer: [ModelFamilyWire] = [])
     /// One focus's model: recorded, reported, any switch in progress. Retained per
     /// tag by the daemon and replayed on subscribe.
     case sessionModelState(SessionModelStateWire)
@@ -2816,6 +2818,9 @@ class NostromodClient {
         case "slack_result":
             if let m = try? decoder.decode(SlackResult.self, from: raw) { return .slackResult(m) }
 
+        case "fred_archive_result":
+            if let m = try? decoder.decode(FredArchiveResult.self, from: raw) { return .fredArchiveResult(m) }
+
         case "teri_state":
             if let m = try? decoder.decode(TeriStateResp.self, from: raw) {
                 return .teriState(m.todos)
@@ -2934,7 +2939,7 @@ class NostromodClient {
         // ── model switching ──────────────────────────────────────────────────
         case "model_catalog":
             if let m = try? decoder.decode(ModelCatalogFrame.self, from: raw) {
-                return .modelCatalog(families: m.families, stale: m.stale, fetchedAt: m.fetchedAt)
+                return .modelCatalog(families: m.families, stale: m.stale, fetchedAt: m.fetchedAt, newer: m.newer)
             }
 
         case "session_model_state":

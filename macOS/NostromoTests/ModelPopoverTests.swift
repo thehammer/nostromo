@@ -39,8 +39,9 @@ final class ModelPopoverTests: XCTestCase {
 
     private static let allLevels = ["low", "medium", "high", "xhigh", "max"]
 
-    private func family(_ alias: String, rank: Int, efforts: [String], resolved: String) -> ModelFamilyWire {
-        ModelFamilyWire(alias: alias, displayName: alias.capitalized, resolved: resolved, efforts: efforts, rank: rank)
+    private func family(_ alias: String, rank: Int, efforts: [String], resolved: String,
+                        named: String? = nil) -> ModelFamilyWire {
+        ModelFamilyWire(alias: alias, displayName: named ?? alias.capitalized, resolved: resolved, efforts: efforts, rank: rank)
     }
 
     /// Haiku takes no effort; Sonnet takes low..high; Opus and Fable take everything.
@@ -64,9 +65,10 @@ final class ModelPopoverTests: XCTestCase {
     @discardableResult
     private func openPopup(state: SessionModelStateWire? = nil,
                            families: [ModelFamilyWire]? = nil,
-                           stale: Bool = false) -> ModelPopoverViewController {
+                           stale: Bool = false,
+                           newer: [ModelFamilyWire] = []) -> ModelPopoverViewController {
         store.connectionChanged(true)
-        store.ingest(.modelCatalog(families: families ?? standardFamilies(), stale: stale, fetchedAt: nil))
+        store.ingest(.modelCatalog(families: families ?? standardFamilies(), stale: stale, fetchedAt: nil, newer: newer))
         store.ingest(.sessionModelState(state ?? runningState()))
         let vc = ModelPopoverViewController(tag: tag, agentName: "claudia", store: store) { [unowned self] in self.closes += 1 }
         _ = vc.view
@@ -394,6 +396,65 @@ final class ModelPopoverTests: XCTestCase {
         XCTAssertEqual(vc.effortRowViews.map(\.showsCheckmark), [false, false, true, false, false, false])
         tab(vc)
         XCTAssertEqual(vc.focusedRowIndex, 2, "Tab lands on the effort in force")
+    }
+
+    // MARK: Versions newer than the family's default
+
+    private func newerRows(sonnetEfforts: [String] = ["low", "medium", "high"]) -> [ModelFamilyWire] {
+        [
+            family("claude-sonnet-5-6", rank: 2, efforts: sonnetEfforts, resolved: "claude-sonnet-5-6", named: "Sonnet 5.6"),
+            family("claude-opus-5-6", rank: 3, efforts: Self.allLevels, resolved: "claude-opus-5-6", named: "Opus 5.6"),
+        ]
+    }
+
+    private func runningOnNewerSonnet() -> SessionModelStateWire {
+        SessionModelStateWire(tag: tag, recorded: RecordedModelWire(model: "claude-sonnet-5-6", source: .focus),
+                              reported: ReportedModelWire(model: "claude-sonnet-5-6", family: "sonnet"), running: true)
+    }
+
+    func testTheNewerVersionsAreRowsUnderTheirFamilies() {
+        let vc = openPopup(newer: newerRows())
+        XCTAssertEqual(vc.modelRowViews.map(\.titleText), ["Haiku", "Sonnet", "Sonnet 5.6", "Opus", "Opus 5.6", "Fable"])
+        XCTAssertEqual(vc.modelRowViews.map(\.showsCheckmark), [false, true, false, false, false, false])
+    }
+
+    func testChoosingANewerVersionAsksForItByItsFullName() {
+        let vc = openPopup(state: runningState(model: "sonnet"), newer: newerRows())
+        down(vc)        // Sonnet -> Sonnet 5.6
+        returnKey(vc)
+        XCTAssertEqual(sender.sets, [set(model: "claude-sonnet-5-6", effort: nil)])
+        XCTAssertEqual(closes, 1)
+    }
+
+    func testAFocusOnANewerVersionOpensOnThatRowAndChoosingItAgainSendsNothing() {
+        let vc = openPopup(state: runningOnNewerSonnet(), newer: newerRows())
+        XCTAssertEqual(vc.modelRowViews.map(\.showsCheckmark), [false, false, true, false, false, false])
+        XCTAssertEqual(vc.focusedRowIndex, 2)
+        returnKey(vc)
+        XCTAssertEqual(sender.sets, [])
+        XCTAssertEqual(closes, 1)
+    }
+
+    func testAFocusOnANewerVersionCanGoBackToTheFamilyDefault() {
+        let vc = openPopup(state: runningOnNewerSonnet(), newer: newerRows())
+        up(vc)          // Sonnet 5.6 -> Sonnet
+        returnKey(vc)
+        XCTAssertEqual(sender.sets, [set(model: "sonnet", effort: nil)])
+    }
+
+    func testANewerVersionThatLacksTheCurrentExplicitEffortResetsItToDefault() {
+        let vc = openPopup(state: runningState(model: "opus", effort: "max"), newer: newerRows())
+        up(vc)          // Opus -> Sonnet 5.6, which stops at high
+        returnKey(vc)
+        XCTAssertEqual(sender.sets, [set(model: "claude-sonnet-5-6", effort: "default")])
+    }
+
+    func testANewerVersionThatSupportsTheCurrentEffortKeepsItEvenWhenTheFamilyDefaultDoesNot() {
+        let vc = openPopup(state: runningState(model: "opus", effort: "max"),
+                           newer: newerRows(sonnetEfforts: Self.allLevels))
+        up(vc)          // Opus -> Sonnet 5.6
+        returnKey(vc)
+        XCTAssertEqual(sender.sets, [set(model: "claude-sonnet-5-6", effort: nil)])
     }
 
     // MARK: Effort levels from the catalogue

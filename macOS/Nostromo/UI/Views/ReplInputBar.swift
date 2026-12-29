@@ -442,10 +442,11 @@ class ReplInputBar: NSView, NSTextViewDelegate, NSMenuItemValidation, ModelShort
         modelTag = tag
         modelAgentName = agentName
         modelStore = store
-        modelBinding = Publishers.CombineLatest(store.$states.map { $0[tag] }.removeDuplicates(),
-                                                store.$isConnected.removeDuplicates())
-            .sink { [weak self] state, connected in
-                self?.showModel(ModelPresentation.chip(state: state, isConnected: connected))
+        modelBinding = Publishers.CombineLatest3(store.$states.map { $0[tag] }.removeDuplicates(),
+                                                 store.$isConnected.removeDuplicates(),
+                                                 store.$catalog.removeDuplicates())
+            .sink { [weak self] state, connected, catalog in
+                self?.showModel(ModelPresentation.chip(state: state, isConnected: connected, catalog: catalog))
             }
         // A failure already held when the bar binds is old news; only a new one is shown.
         modelNoticeBinding = store.$failures.map { $0[tag] }.removeDuplicates().dropFirst().compactMap { $0 }

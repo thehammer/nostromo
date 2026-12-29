@@ -6,8 +6,9 @@
 
 Fails (exit 1) unless the Mac test shards verifiably ran and passed:
 
-* `--mac false` (the path classifier proved nothing the Mac shards read changed): success as long as no
-  shard job failed or was cancelled, as the single job did before the split.
+* `--mac false` (the Mac shards had nothing to do here: the path classifier proved nothing they read
+  changed, or a pull request deferred them to `main`): success as long as no shard job failed or was
+  cancelled, as the single job did before the split.
 * anything else: every shard job must have `success` (failure, cancelled and skipped
   all fail; a skipped required check counts as passing on GitHub, so it must be turned
   into a failure here), each shard must have reported at least one executed test with
@@ -34,7 +35,10 @@ def decide(mac, shards_result, reports, expected_min_executed):
         # anyway (checkout, runner setup) must still fail this check, as the single job did.
         if shards_result not in ("success", "skipped"):
             return False, ["mac=false but the shard jobs result is %r" % shards_result]
-        return True, ["mac=false: no Mac-relevant paths changed, nothing to aggregate"]
+        return True, [
+            "mac=false: the Mac shards had nothing to do here (no Mac-relevant change, or deferred to main: "
+            "see `Detect changed paths`), nothing to aggregate"
+        ]
     problems = []
     if mac != "true":
         problems.append("path classifier output is %r, expected 'true' or 'false'" % mac)

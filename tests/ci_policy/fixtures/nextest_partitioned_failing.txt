@@ -1,0 +1,39 @@
+[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 0.09s
+────────────
+[32;1m Nextest run[0m ID [1m2cbeb606-e6b2-4d14-b3e6-d6420849f87d[0m with nextest profile: [1mdefault[0m
+[32;1m    Starting[0m [1m6[0m tests across [1m2[0m binaries ([1m20[0m tests [33;1mskipped[0m)
+[32;1m        PASS[0m [   0.003s] (1/6) [35;1mnostromo::graph_client[0m [34;1mretry_after_that_is_neither_seconds_nor_a_date_is_ignored[0m
+[32;1m        PASS[0m [   0.003s] (2/6) [35;1mnostromo::graph_client[0m [34;1mretry_after_as_an_http_date_is_measured_from_now[0m
+[32;1m        PASS[0m [   0.004s] (3/6) [35;1mnostromo::graph_client[0m [34;1mdelta_treats_a_200_error_object_without_value_as_an_error_and_saves_no_link[0m
+[31;1m        FAIL[0m [   0.002s] (4/6) [35;1mnostromo::zz_fixture[0m [34;1man_exiting_test[0m
+[31;1m [0m [31;1mstdout[0m [31;1m───[0m
+
+    running 1 test[0m
+
+    (test [31;1mfailed[0m with exit code [1m3[0m)
+
+[31;1m        FAIL[0m [   0.003s] (5/6) [35;1mnostromo::zz_fixture[0m [34;1ma_failing_test[0m
+[31;1m [0m [31;1mstdout[0m [31;1m───[0m
+
+    running 1 test
+    test a_failing_test ... FAILED
+
+    failures:
+
+    failures:
+        a_failing_test
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.00s
+    [0m
+[31;1m [0m [31;1mstderr[0m [31;1m───[0m
+
+    [0m[31;1mthread 'a_failing_test' (4389) panicked at tests/zz_fixture.rs:1:31:[0m
+    [31;1mboom[0m
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace[0m
+
+[32;1m        PASS[0m [   0.006s] (6/6) [35;1mnostromo::graph_client[0m [34;1mget_paged_does_not_return_the_first_page_as_complete_when_a_later_page_fails_after_a_refresh[0m
+────────────
+[31;1m     Summary[0m [   0.006s] [1m6[0m tests run: [1m4[0m [32;1mpassed[0m, [1m2[0m [31;1mfailed[0m, [1m20[0m [33;1mskipped[0m
+[31;1m        FAIL[0m [   0.002s] (4/6) [35;1mnostromo::zz_fixture[0m [34;1man_exiting_test[0m
+[31;1m        FAIL[0m [   0.003s] (5/6) [35;1mnostromo::zz_fixture[0m [34;1ma_failing_test[0m
+[31;1merror[0m: test run failed

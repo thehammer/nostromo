@@ -19,11 +19,11 @@ VAR = "SELF_HOSTED_MACOS_HB_MINI1"
 
 
 class HeartbeatTests(fk.HarnessCase):
-    def test_the_heartbeat_is_the_epoch_and_the_slots_that_may_start_now(self):
+    def test_the_heartbeat_is_the_epoch_the_slots_the_running_jobs_and_the_queued_jobs(self):
         self.make_supervisor(SLOTS=2)
         self.sup.tick()
-        self.assertEqual(self.fg.variables[VAR], "%d 2" % int(self.clock()))
-        self.assertRegex(self.fg.variables[VAR], r"^[0-9]+ [0-9]+$")
+        self.assertEqual(self.fg.variables[VAR], "%d 2 0 0" % int(self.clock()))
+        self.assertRegex(self.fg.variables[VAR], r"^[0-9]+ [0-9]+ [0-9]+ [0-9]+$")
 
     def test_a_single_slot_host_reports_one_slot(self):
         self.make_supervisor(SLOTS=1)
@@ -41,7 +41,7 @@ class HeartbeatTests(fk.HarnessCase):
         self.sup.tick()
         later = self.fg.heartbeat_writes()[2:]
         self.assertEqual([r.method for r in later], ["PATCH"])
-        self.assertEqual(self.fg.variables[VAR], "%d 2" % int(self.clock()))
+        self.assertEqual(self.fg.variables[VAR], "%d 2 0 0" % int(self.clock()))
 
     def test_the_heartbeat_is_refreshed_about_once_a_minute_not_on_every_tick(self):
         self.make_supervisor(SLOTS=2)
@@ -50,7 +50,7 @@ class HeartbeatTests(fk.HarnessCase):
         self.assertEqual(stamps, 1, "four ticks inside 40 s should write the heartbeat once")
         self.clock.advance(30)
         self.sup.tick()
-        self.assertEqual(self.fg.variables[VAR], "%d 2" % int(self.clock()))
+        self.assertEqual(self.fg.variables[VAR], "%d 2 0 0" % int(self.clock()))
 
     def test_a_heartbeat_write_failure_does_not_crash_the_tick(self):
         self.make_supervisor(SLOTS=2)
@@ -78,7 +78,7 @@ class CapacityTests(fk.HarnessCase):
                 trip(self)
                 self.assertEqual(sup.capacity(), 0)
                 sup.tick()
-                self.assertTrue(re.match(r"^[0-9]+ 0$", self.fg.variables[VAR]) or self.fg.variables[VAR] == "0 0",
+                self.assertTrue(re.match(r"^[0-9]+ 0( [0-9]+ [0-9]+)?$", self.fg.variables[VAR]) or self.fg.variables[VAR] == "0 0",
                                 self.fg.variables[VAR])
 
     def test_runnerctl_pause_zeroes_capacity_and_the_heartbeat_until_resume(self):
@@ -89,13 +89,62 @@ class CapacityTests(fk.HarnessCase):
         self.assertEqual(sup.capacity(), 0)
         self.clock.advance(61)
         sup.tick()
-        self.assertEqual(self.fg.variables[VAR], "%d 0" % int(self.clock()))
+        self.assertEqual(self.fg.variables[VAR], "%d 0 0 0" % int(self.clock()))
         self.assertEqual(self.run_cli("resume"), 0)
         self.assertFalse(os.path.exists(self.paths.pause_flag))
         self.assertEqual(sup.capacity(), 2)
         self.clock.advance(61)
         sup.tick()
-        self.assertEqual(self.fg.variables[VAR], "%d 2" % int(self.clock()))
+        self.assertEqual(self.fg.variables[VAR], "%d 2 0 0" % int(self.clock()))
+
+
+class PauseKeepsTheRunningCountTests(fk.HarnessCase):
+    """`runnerctl pause` writes the heartbeat itself. While the supervisor's last state is recent it
+    keeps the number of running jobs, so a paused host that is finishing one does not look dead."""
+
+    def busy_host(self):
+        self.make_supervisor(SLOTS=1)
+        self.fg.set_queued(1)
+        self.sup.tick()
+        for rid in self.fg.runners:
+            self.fg.set_runner(rid, status="online", busy=True)
+        self.fg.set_queued(0)
+        self.clock.advance(61)
+        self.sup.tick()
+        self.assertEqual(self.fg.variables[VAR], "%d 1 1 0" % int(self.clock()))
+
+    def pause_after(self, seconds):
+        self.clock.advance(seconds)
+        self.assertEqual(self.run_cli("pause"), 0, self.last_err_text)
+        return self.fg.variables[VAR]
+
+    def test_pausing_a_busy_host_keeps_the_running_count(self):
+        for age in (0, 30, 120):
+            with self.subTest(state_age=age):
+                self.build_world()
+                self.busy_host()
+                value = self.pause_after(age)
+                self.assertEqual(value, "%d 0 1" % int(self.clock()))
+
+    def test_pausing_without_a_state_file_claims_no_count(self):
+        self.busy_host()
+        os.remove(self.paths.state)
+        self.assertEqual(self.pause_after(0), "%d 0" % int(self.clock()))
+
+    def test_pausing_with_a_state_older_than_120_seconds_claims_no_count(self):
+        self.busy_host()
+        value = self.pause_after(121)
+        self.assertEqual(value, "%d 0" % int(self.clock()))
+
+    def test_pausing_with_a_state_that_has_no_usable_count_claims_none(self):
+        now = int(fk.EPOCH)
+        for name, text in (("not json", "{"), ("not an object", "[]"), ("no count", '{"updated": %d}' % now),
+                           ("a string count", '{"updated": %d, "running": "1"}' % now)):
+            with self.subTest(name):
+                self.build_world()
+                self.make_supervisor(SLOTS=1)
+                self.touch(self.paths.state, text)
+                self.assertEqual(self.pause_after(0), "%d 0" % int(self.clock()))
 
 
 class StopTests(fk.HarnessCase):

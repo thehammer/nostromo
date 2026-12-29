@@ -331,6 +331,10 @@ class FakeGitHub(object):
         self.jit_failures = 0            # fail this many generate-jitconfig calls with a 500
         self.delete_runner_status = None  # force every runner DELETE to this status
         self.unreachable = False
+        self.runner_list_status = None   # force only GET /actions/runners (the list) to this status
+        self.queue_down = False          # fail only the GET /actions/runs listing
+        self.unlisted_runs = 0           # active runs beyond the one page GET /actions/runs returns
+        self.failing_jobs = set()        # run ids whose jobs listing fails
         self.runs = {"queued": [], "in_progress": []}
         self.jobs = {}
         self._ids = itertools.count(5000)
@@ -351,6 +355,8 @@ class FakeGitHub(object):
         m = None
 
         if route == "/actions/runners" and method == "GET":
+            if self.runner_list_status is not None:
+                return self._reply(self.runner_list_status, {"message": "forced"})
             return self._reply(200, {"total_count": len(self.runners), "runners": list(self.runners.values())})
         if route == "/actions/runners/generate-jitconfig" and method == "POST":
             return self._generate_jit(req)
@@ -380,10 +386,15 @@ class FakeGitHub(object):
             self.variables[req.json["name"]] = req.json["value"]
             return self._reply(201, None)
         if route == "/actions/runs" and method == "GET":
+            if self.queue_down:
+                return self._reply(500, {"message": "forced"})
             status = (query.get("status") or ["queued"])[0]
-            return self._reply(200, {"workflow_runs": list(self.runs.get(status, []))})
+            runs = list(self.runs.get(status, []))
+            return self._reply(200, {"total_count": len(runs) + self.unlisted_runs, "workflow_runs": runs})
         m = re.match(r"^/actions/runs/([0-9]+)/jobs$", route)
         if m and method == "GET":
+            if int(m.group(1)) in self.failing_jobs:
+                return self._reply(500, {"message": "forced"})
             return self._reply(200, {"jobs": list(self.jobs.get(int(m.group(1)), []))})
         return self._reply(404, {"message": "Not Found (unmodelled %s %s)" % (method, route)})
 
@@ -424,6 +435,10 @@ class FakeGitHub(object):
         if jobs:
             self.runs[run_status].append({"id": run_id, "status": run_status})
         self.jobs[run_id] = list(jobs)
+
+    def queue_polls(self):
+        """How many times the queue was polled (each poll starts by listing the queued runs)."""
+        return len([r for r in self.requests_to("GET", r"/actions/runs$") if "status=queued" in r.query])
 
     def requests_to(self, method, pattern):
         return [r for r in self.requests if r.method == method and re.search(pattern, r.path)]
