@@ -219,6 +219,7 @@ pub fn server_msg_host(msg: &ServerMsg) -> Option<Option<&str>> {
         | ServerMsg::ApprovalPending { host, .. }
         | ServerMsg::TrackerSummary { host, .. }
         | ServerMsg::PerriDeviceState { host, .. }
+        | ServerMsg::PerriAutoStatus { host, .. }
         | ServerMsg::PerriReviewText { host, .. } => host.as_deref(),
         ServerMsg::MotherStatusline(status) => status.host.as_deref(),
         ServerMsg::Activity(event) => event.host.as_deref(),
@@ -421,6 +422,10 @@ pub fn server_msg_tag(msg: &ServerMsg) -> MsgTag<'_> {
         | ServerMsg::PerriRunStartResult { .. }
         | ServerMsg::PerriRunState { .. }
         | ServerMsg::DevicePerriState { .. }
+        | ServerMsg::PerriAutoState { .. }
+        | ServerMsg::PerriAutoLogRows { .. }
+        // A Mac's auto-mode status card names no focus and holds no text.
+        | ServerMsg::PerriAutoStatus { .. }
         // Perri's device projection and a drafted review's text name no focus:
         // the satellite withholds both when its `perri` tag is sensitive.
         | ServerMsg::PerriDeviceState { .. }
@@ -1213,7 +1218,8 @@ impl Router {
     }
 
     /// Send a device's action to connected host `name`. A `work` host is sent
-    /// a `device_act_decide` and nothing else (`EgressMetadata`); an absent
+    /// a `device_act_decide` or a `device_perri_auto_off` and nothing else
+    /// (`EgressMetadata`); an absent
     /// host is `NotConnected`.
     pub fn send_act(
         &self,
@@ -1240,8 +1246,14 @@ impl Router {
             .hosts
             .get(name)
             .ok_or(HostUnavailableReason::NotConnected)?;
-        // The one verb a work host is sent: a decision's answer.
-        if up.egress != Egress::Personal && !matches!(msg, ClientMsg::DeviceActDecide { .. }) {
+        // The two verbs a work host is sent: a decision's answer, and the
+        // unsigned auto-mode off.
+        if up.egress != Egress::Personal
+            && !matches!(
+                msg,
+                ClientMsg::DeviceActDecide { .. } | ClientMsg::DevicePerriAutoOff { .. }
+            )
+        {
             return Err(HostUnavailableReason::EgressMetadata);
         }
         up.tx

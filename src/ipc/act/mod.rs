@@ -20,6 +20,8 @@ mod executor_approve_tests;
 #[cfg(test)]
 mod executor_decide_tests;
 #[cfg(test)]
+mod executor_perri_auto_tests;
+#[cfg(test)]
 mod executor_perri_queue_tests;
 #[cfg(test)]
 mod executor_perri_tests;
@@ -311,8 +313,18 @@ pub enum ActRefusal {
     /// The PR of a Perri decision moved or left the queue.
     DecisionStale,
     /// No such open Perri decision (unknown, left, posting or ended, and not
-    /// answered by someone else).
+    /// answered by someone else); a keep-on of an auto mode that is not on.
     NotOpen,
+    /// Auto mode cannot be turned on at that Mac now (GitHub has not said who
+    /// its token is, or the permission could not be saved).
+    AutoUnavailable,
+    /// The device rendered other auto-mode rules than that Mac has.
+    ScopeChanged,
+    /// Auto mode's current rules were never turned on at that Mac: the first
+    /// time is there.
+    NotConfiguredAtMac,
+    /// This kind of device may not turn auto mode on or off.
+    KindNotAllowed,
     #[serde(other)]
     Unknown,
 }
@@ -354,6 +366,10 @@ impl ActRefusal {
             ActRefusal::DecisionChanged => "decision_changed",
             ActRefusal::DecisionStale => "decision_stale",
             ActRefusal::NotOpen => "not_open",
+            ActRefusal::AutoUnavailable => "auto_unavailable",
+            ActRefusal::ScopeChanged => "scope_changed",
+            ActRefusal::NotConfiguredAtMac => "not_configured_at_mac",
+            ActRefusal::KindNotAllowed => "kind_not_allowed",
             ActRefusal::Unknown => "unknown",
         }
     }
@@ -381,6 +397,9 @@ pub enum ActKind {
     PerriStart,
     /// Answer one of Perri's decisions on a personal satellite.
     PerriDecide,
+    /// Turn Perri's auto mode on, or keep it on, on a personal satellite. The
+    /// unsigned off (`device_perri_auto_off`) is tracked under it too.
+    PerriAuto,
 }
 
 impl ActKind {
@@ -394,6 +413,7 @@ impl ActKind {
             ActKind::PerriQueue => "perri_queue",
             ActKind::PerriStart => "perri_start",
             ActKind::PerriDecide => "perri_decide",
+            ActKind::PerriAuto => "perri_auto",
         }
     }
 }
@@ -428,6 +448,20 @@ pub enum ActivityKind {
     RequestedChanges,
     /// A device left Perri's decision for this Mac.
     LeftReview,
+    /// Perri's auto mode was turned on (at the Mac, or by a device).
+    AutoModeOn,
+    /// It was kept on for another week.
+    AutoModeReconfirmed,
+    /// Someone turned it off.
+    AutoModeOff,
+    /// It turned itself off (GitHub refused, or a post's outcome is unknown).
+    AutoModeTripped,
+    /// It ended because nobody kept it on, or the account or rules changed.
+    AutoModeLapsed,
+    /// Auto mode posted a review. `focus_label` is `"<repo name> #<n>"`.
+    AutoPosted,
+    /// Auto mode left a PR alone because the operator wrote it.
+    AutoSkippedOwnPr,
 }
 
 /// One line of a Mac's Device activity log (`device-activity.jsonl`). Never

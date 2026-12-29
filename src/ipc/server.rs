@@ -504,11 +504,19 @@ impl Server {
             }));
         hub.act_router()
             .install_local_decisions(super::act::primary::LocalDecisions {
-                host,
+                host: host.clone(),
                 registry: Arc::clone(decisions),
                 gate,
                 perri_queue: Some(primary_perri_queue_apply(Arc::clone(session_mgr))),
             });
+        if let Some(auto) = session_mgr.lock().unwrap().perri_auto() {
+            super::perri_auto_verbs::install_on_primary(
+                auto,
+                host,
+                hub.act_router(),
+                self.tx.clone(),
+            );
+        }
     }
 
     /// Start the push engine (W13), on a primary that serves device pairing:
@@ -708,6 +716,9 @@ impl Server {
         relay.use_perri_tags(session_mgr.lock().unwrap().sensitive_tags());
         if let Some(runner) = session_mgr.lock().unwrap().perri_run() {
             relay.use_perri_runner(runner);
+        }
+        if let Some(auto) = session_mgr.lock().unwrap().perri_auto() {
+            relay.use_perri_auto(auto);
         }
         // Every satellite takes acceptances: a work one only ever acts on a
         // decide (`act::executor`), but a device must be accepted on it first.
@@ -1581,6 +1592,8 @@ where
             }
             if trust.is_network() {
                 *host = Some(name.to_string());
+                // It relays each Mac's auto-mode card and the off.
+                features.push(super::protocol::FEATURE_PERRI_AUTO_STATUS.to_string());
             }
         }
         // TLS is served on the device listener (a hint: never a pin).
@@ -1598,6 +1611,10 @@ where
             // Perri's review decisions, when this daemon holds them.
             if session_mgr.lock().unwrap().perri_decisions().is_some() {
                 features.push(super::protocol::FEATURE_PERRI_DECISIONS.to_string());
+            }
+            // Perri's auto mode, when this daemon holds it.
+            if session_mgr.lock().unwrap().perri_auto().is_some() {
+                features.push(super::protocol::FEATURE_PERRI_AUTO.to_string());
             }
             // Perri's headless run, when this daemon holds it.
             if session_mgr.lock().unwrap().perri_run().is_some() {
@@ -2721,6 +2738,8 @@ where
                             | ClientMsg::DevicePerriSet { operator_nonce: sent, .. }
                             | ClientMsg::PerriDecisionAnswer { operator_nonce: sent, .. }
                             | ClientMsg::PerriRunStart { operator_nonce: sent, .. }
+                            // Turning it off needs no nonce and waits for no check.
+                            | ClientMsg::PerriAutoSet { enabled: true, operator_nonce: sent, .. }
                             | ClientMsg::DeviceSharingGet { operator_nonce: sent }
                             | ClientMsg::DeviceSharingSet { operator_nonce: sent, .. }
                             | ClientMsg::SessionSharingSet { operator_nonce: sent, .. }
@@ -2837,6 +2856,17 @@ where
                             continue;
                         }
                         if let Some(reply) = perri_decisions_reply(
+                            &msg,
+                            trust,
+                            answer_check.clone(),
+                            &session_mgr,
+                            &conn_key,
+                            &targeted_tx,
+                        ) {
+                            let _ = targeted_tx.send(reply);
+                            continue;
+                        }
+                        if let Some(reply) = super::perri_auto_verbs::reply(
                             &msg,
                             trust,
                             answer_check.clone(),
@@ -5954,6 +5984,9 @@ fn handle_client_msg(
         | ClientMsg::PerriRunStart { .. }
         | ClientMsg::PerriRunStop { .. }
         | ClientMsg::PerriRunGet { .. }
+        | ClientMsg::PerriAutoGet { .. }
+        | ClientMsg::PerriAutoSet { .. }
+        | ClientMsg::PerriAutoLog { .. }
         | ClientMsg::DeviceSharingGet { .. }
         | ClientMsg::DeviceSharingSet { .. }
         | ClientMsg::SessionSharingSet { .. }
@@ -5985,6 +6018,8 @@ fn handle_client_msg(
         | ClientMsg::DeviceActPerriQueue { .. }
         | ClientMsg::DeviceActPerriStart { .. }
         | ClientMsg::DeviceActPerriDecide { .. }
+        | ClientMsg::DeviceActPerriAuto { .. }
+        | ClientMsg::DevicePerriAutoOff { .. }
         | ClientMsg::PerriReviewRead { .. }
         | ClientMsg::DeviceActPairWatch { .. }
         | ClientMsg::DeviceActStatus { .. } => {
@@ -7324,6 +7359,12 @@ fn for_device_kind(msg: ServerMsg, trust: PeerTrust, viewer: Viewer<'_>) -> Opti
         .hub
         .zip(viewer.device)
         .and_then(|(hub, device)| hub.registry().kind_of(device));
+    // The auto-mode card is for the kinds that can turn it off.
+    if matches!(msg, ServerMsg::PerriAutoStatus { .. })
+        && !kind.is_some_and(|k| k.rules().may_stop_standing_permission)
+    {
+        return None;
+    }
     crate::ipc::visual_relay::for_device_kind(msg, kind)
 }
 
@@ -8519,6 +8560,9 @@ fn retain_key(msg: &ServerMsg) -> Option<String> {
         ServerMsg::PerriDeviceState { host, .. } => {
             return tagged(PERRI_DEVICE_RETAIN_KIND, host, None)
         }
+        // Dropped with the host's link (`purge_host_retained`): a card of a Mac
+        // that is away would say auto mode is on when nobody can tell.
+        ServerMsg::PerriAutoStatus { host, .. } => return tagged("perri_auto", host, None),
         _ => {}
     }
     match msg {
@@ -9027,6 +9071,8 @@ pub(super) fn message_matches_topics(msg: &ServerMsg, topics: &[Topic]) -> bool 
         | ServerMsg::PerriDecisionAnswerResult { .. }
         | ServerMsg::PerriRunStartResult { .. }
         | ServerMsg::PerriRunState { .. }
+        | ServerMsg::PerriAutoState { .. }
+        | ServerMsg::PerriAutoLogRows { .. }
         | ServerMsg::PairOffer { .. }
         | ServerMsg::Paired { .. }
         | ServerMsg::PairRefused { .. }

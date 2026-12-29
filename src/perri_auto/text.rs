@@ -1,0 +1,113 @@
+//! The injection text rule: may auto mode post this text with nobody looking?
+//!
+//! PR text can steer the model that wrote the draft, so a review posted without
+//! a person must not be able to ping people, link anywhere, load an image or
+//! hide HTML. The rule is about the raw characters and knows nothing of
+//! Markdown: a code span holding `Vec<String>` fails too, and the decision then
+//! waits for a person. That is the intended side to be wrong on.
+
+use crate::data::perri_decisions::PostedReview;
+
+/// False when `text` holds any of: `@` before an ASCII letter or digit (a
+/// mention, an e-mail address), `://`, `www.` or `mailto:` in any case, `![`,
+/// `](`, `]:`, or `<` before an ASCII letter, `/`, `!` or `?` (a tag, a comment,
+/// an autolink).
+pub fn auto_text_ok(text: &str) -> bool {
+    const FORBIDDEN: [&str; 6] = ["://", "www.", "mailto:", "![", "](", "]:"];
+    let lower = text.to_ascii_lowercase();
+    if FORBIDDEN.iter().any(|f| lower.contains(f)) {
+        return false;
+    }
+    !lower.as_bytes().windows(2).any(|w| match w[0] {
+        b'@' => w[1].is_ascii_alphanumeric(),
+        b'<' => w[1].is_ascii_alphabetic() || matches!(w[1], b'/' | b'!' | b'?'),
+        _ => false,
+    })
+}
+
+/// [`auto_text_ok`] on everything `review` would post: its body and every
+/// inline comment. A bare approval has no text, so it passes.
+pub fn review_text_ok(review: &PostedReview) -> bool {
+    auto_text_ok(&review.body) && review.comments.iter().all(|c| auto_text_ok(&c.body))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::data::perri_decisions::{InlineComment, ReviewEvent, Side};
+
+    const UNSAFE: &[&str] = &[
+        "thanks @someone",
+        "cc @org/team",
+        "@9lives",
+        "mail a@example.com",
+        "see https://example.com",
+        "ftp://x",
+        "WWW.example.com",
+        "www.example.com",
+        "MailTo:x",
+        "[x](y)",
+        "![x](y)",
+        "![x][y]",
+        "[x]: y",
+        "<img src=x>",
+        "<details>",
+        "</details>",
+        "<!-- hidden -->",
+        "<?php",
+        "Vec<String>",
+        "`Vec<String>` in a code span",
+        "```\n@decorator\n```",
+    ];
+
+    const SAFE: &[&str] = &[
+        "",
+        "Looks good. Two small things:\n- name\n- order",
+        "a < b and b > a, x <= y, i<3",
+        "an @ alone, and @ me",
+        "arr[0] (then) [ok] : fine",
+        "http and www without a dot",
+        "50% <- that arrow",
+        "ünïcode ✓",
+        "ends with @",
+        "ends with <",
+    ];
+
+    #[test]
+    fn each_pattern_alone_is_refused_and_clean_text_passes() {
+        for t in UNSAFE {
+            assert!(!auto_text_ok(t), "{t:?} must be refused");
+        }
+        for t in SAFE {
+            assert!(auto_text_ok(t), "{t:?} must pass");
+        }
+    }
+
+    #[test]
+    fn a_review_is_judged_on_its_body_and_on_every_comment() {
+        let review = |body: &str, comment: &str| PostedReview {
+            event: ReviewEvent::Approve,
+            body: body.into(),
+            comments: vec![
+                InlineComment {
+                    path: "a.rs".into(),
+                    line: 1,
+                    side: Side::Right,
+                    body: "fine".into(),
+                },
+                InlineComment {
+                    path: "b.rs".into(),
+                    line: 1,
+                    side: Side::Right,
+                    body: comment.into(),
+                },
+            ],
+        };
+        assert!(review_text_ok(&review("ok", "ok")));
+        assert!(review_text_ok(&PostedReview::bare_approval()));
+        for t in UNSAFE {
+            assert!(!review_text_ok(&review(t, "ok")), "body {t:?}");
+            assert!(!review_text_ok(&review("ok", t)), "comment {t:?}");
+        }
+    }
+}

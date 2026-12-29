@@ -2062,6 +2062,8 @@ impl DeviceHub {
                 | ClientMsg::DeviceActPerriQueue { .. }
                 | ClientMsg::DeviceActPerriStart { .. }
                 | ClientMsg::DeviceActPerriDecide { .. }
+                | ClientMsg::DeviceActPerriAuto { .. }
+                | ClientMsg::DevicePerriAutoOff { .. }
                 | ClientMsg::DeviceActStatus { .. }
         ) {
             self.act.handle(&**self, device_id, msg);

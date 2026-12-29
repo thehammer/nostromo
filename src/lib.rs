@@ -21,6 +21,7 @@ pub mod mcp;
 pub mod mdns;
 pub mod model;
 pub mod mother;
+pub mod perri_auto;
 pub mod perri_cli;
 pub mod perri_run;
 pub mod push;

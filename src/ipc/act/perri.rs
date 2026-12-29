@@ -1,17 +1,20 @@
-//! Perri from devices: the pure parts of the two signed verbs
+//! Perri from devices: the pure parts of the signed verbs
 //! (`docs/perri-from-devices.md`).
 //!
 //! `perri_start` starts Perri's standard review on a personal satellite; its
 //! body is the fixed word `"perri_start"` (the verb names nothing else: no PR,
 //! agent, prompt or merge). `perri_decide` answers one open decision; its body
-//! is `"{decision_id}\n{card_digest}\n{review_digest}\n{answer}\n{nonce}"`. Both
-//! are signed with tag `"perri"`.
+//! is `"{decision_id}\n{card_digest}\n{review_digest}\n{answer}\n{nonce}"`.
+//! `perri_auto` turns Perri's auto mode on or keeps it on
+//! (`docs/perri-auto-mode.md`); its body is `"{op}\n{scope_digest}"`. All are
+//! signed with tag `"perri"`.
 //!
 //! The gate both verbs, the review read and the projection's `gate` share is
 //! `uplink::device_perri_gate`; its answer is [`PerriGate`].
 
 use crate::approvals::device::is_b64url;
 use crate::data::perri_decisions::{valid_id, Answer};
+use crate::perri_auto::AutoOp;
 
 /// The `tag` both Perri verbs are signed for: they are about no session.
 pub const PERRI_TAG: &str = "perri";
@@ -53,6 +56,27 @@ pub fn perri_decide_shape_ok(b: &PerriDecideBody<'_>) -> bool {
         && is_b64url(b.card_digest, 43)
         && is_b64url(b.review_digest, 43)
         && b.answer != Answer::Unknown
+}
+
+/// What a `DeviceActPerriAuto` names.
+#[derive(Debug, Clone, Copy)]
+pub struct PerriAutoBody<'a> {
+    pub op: AutoOp,
+    pub scope_digest: &'a str,
+    /// The frame held a field this verb does not have: `malformed`, since the
+    /// signature does not cover it.
+    pub has_extra: bool,
+}
+
+/// The bytes a `perri_auto`'s body hash covers; `None` for an op this build does
+/// not know.
+pub fn perri_auto_body(b: &PerriAutoBody<'_>) -> Option<String> {
+    (b.op != AutoOp::Unknown).then(|| format!("{}\n{}", b.op.as_str(), b.scope_digest))
+}
+
+/// A known op, a 43-character digest and nothing else.
+pub fn perri_auto_shape_ok(b: &PerriAutoBody<'_>) -> bool {
+    b.op != AutoOp::Unknown && is_b64url(b.scope_digest, 43) && !b.has_extra
 }
 
 /// Where a device stands with this Mac's Perri, in the order

@@ -521,7 +521,28 @@ async fn main() -> Result<()> {
             Some(config.perri_state_dir()),
         );
         engine_config.phi_repos = perri_decisions_phi_repos(&config);
+        // ── Perri's auto mode (docs/perri-auto-mode.md) ─────────────────────
+        // Off unless a person turned it on at this Mac (or, on a personal Mac,
+        // from an accepted phone after that). It is the engine's gate for an
+        // auto post: without it nothing is ever posted without an answer.
+        let auto = nostromo::perri_auto::PerriAuto::open(nostromo::perri_auto::PerriAutoDeps {
+            state_root: state_root.clone(),
+            host: host.clone(),
+            egress: nostromo::perri_auto::HostEgress::of_uplink(
+                config
+                    .uplink
+                    .as_ref()
+                    .filter(|_| config.resolved_mode() == nostromo::config::DaemonMode::Satellite)
+                    .map(|u| u.egress),
+            ),
+            perri_enabled: enabled_agents.perri,
+            clock: Arc::new(nostromo::perri_auto::SystemClock),
+        });
+        engine_config.gate = Arc::clone(&auto) as _;
         let engine = nostromo::data::perri_decisions::Engine::new(store, engine_config);
+        // Before the reconcile, so what it finds of an auto post is recorded.
+        auto.attach_engine(&engine);
+        auto.attach_queue(perri_run_queue_rx.clone());
         engine
             .reconcile_on_start(std::time::Duration::from_secs(10))
             .await;
@@ -529,6 +550,7 @@ async fn main() -> Result<()> {
             .lock()
             .unwrap()
             .configure_perri_decisions(Arc::clone(&engine));
+        session_mgr.lock().unwrap().configure_perri_auto(auto);
 
         // ── Perri's headless queue review ("Runs") ──────────────────────────
         // Built before the server takes a connection: a run an earlier daemon
@@ -587,6 +609,13 @@ async fn main() -> Result<()> {
         Arc::clone(&terminals),
     )
     .with_context(|| format!("binding IPC socket at {}", socket_path.display()))?;
+
+    // Auto mode starts once the engine reconciled (above): it considers only the
+    // decisions proposed from here on.
+    if let Some(auto) = session_mgr.lock().unwrap().perri_auto() {
+        auto.attach_device_switch(server.device_perri().subscribe());
+        auto.spawn();
+    }
 
     // ── Device sharing ────────────────────────────────────────────────────────
     // Read once from this file. The setting ships off; the app can change it

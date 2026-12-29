@@ -51,6 +51,7 @@ pub mod pane_content_store;
 pub mod pane_registry;
 pub mod peer;
 pub mod peer_verify;
+pub(crate) mod perri_auto_verbs;
 pub mod perri_state;
 pub mod protocol;
 pub mod router;

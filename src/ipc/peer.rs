@@ -1188,6 +1188,15 @@ pub fn classify_server_msg(msg: &ServerMsg) -> ServerClass<'_> {
         // Perri's capped projection for devices: closed facts, capped and
         // redacted titles and reasoning, never a draft (`device_card`).
         ServerMsg::PerriDeviceState { .. } => ServerClass::PerriDevice,
+        // Perri's auto mode in full (the GitHub account) and its audit
+        // (repositories, PRs): this Mac's own peers.
+        ServerMsg::PerriAutoState { .. } | ServerMsg::PerriAutoLogRows { .. } => {
+            ServerClass::LocalOnly
+        }
+        // Its status card: closed words, times and a count, for the paired
+        // iPhones and iPads that can turn it off. Not `Open`, which would also
+        // send it to an unauthenticated TCP peer.
+        ServerMsg::PerriAutoStatus { .. } => ServerClass::PerriDevice,
         // A drafted review's text for the one Act device that asked.
         ServerMsg::PerriReviewText { .. } => ServerClass::ActText,
         // Client diagnostics: the result goes to the one paired phone that
@@ -2123,6 +2132,16 @@ pub fn network_policy(msg: &ClientMsg) -> NetworkPolicy {
         | ClientMsg::DeviceActPerriStart { .. }
         | ClientMsg::DeviceActPerriDecide { .. }
         | ClientMsg::PerriReviewRead { .. }
+        // Auto mode from a device, by the same hook: a signed arm or keep-on
+        // (an accepted Act iPhone or iPad, a personal Mac), and the unsigned
+        // off (any paired iPhone or iPad, any Mac), the one unsigned device verb
+        // that changes a satellite, and it can only stop auto mode.
+        | ClientMsg::DeviceActPerriAuto { .. }
+        | ClientMsg::DevicePerriAutoOff { .. }
+        // Auto mode's own verbs: this Mac's local peers.
+        | ClientMsg::PerriAutoGet { .. }
+        | ClientMsg::PerriAutoSet { .. }
+        | ClientMsg::PerriAutoLog { .. }
         // The "Perri from devices" switch: the operator app's alone.
         | ClientMsg::DevicePerriSet { .. }
         | ClientMsg::DevicePerriGet { .. }
@@ -2256,6 +2275,11 @@ pub fn targets_sensitive_session(msg: &ClientMsg, tags: &SensitiveTags) -> bool 
         | ClientMsg::DeviceActPerriStart { .. }
         | ClientMsg::DeviceActPerriDecide { .. }
         | ClientMsg::PerriReviewRead { .. }
+        | ClientMsg::DeviceActPerriAuto { .. }
+        | ClientMsg::DevicePerriAutoOff { .. }
+        | ClientMsg::PerriAutoGet { .. }
+        | ClientMsg::PerriAutoSet { .. }
+        | ClientMsg::PerriAutoLog { .. }
         | ClientMsg::DevicePerriSet { .. }
         | ClientMsg::DevicePerriGet { .. }
         | ClientMsg::DeviceActPairWatch { .. }
@@ -4727,6 +4751,37 @@ mod tests {
                 host: "h".into(),
                 decision_id: "d".repeat(22),
             },
+            ClientMsg::DeviceActPerriAuto {
+                host: "h".into(),
+                op: crate::perri_auto::AutoOp::Arm,
+                scope_digest: "s".repeat(43),
+                proof: crate::ipc::act::ActProof {
+                    action_id: "a".into(),
+                    created_at_ms: 0,
+                    sig: "s".into(),
+                },
+                extra: Default::default(),
+            },
+            ClientMsg::DevicePerriAutoOff {
+                host: "h".into(),
+                action_id: "a".into(),
+                device_name: None,
+            },
+            ClientMsg::PerriAutoGet {
+                request_id: "r".into(),
+            },
+            ClientMsg::PerriAutoSet {
+                request_id: "r".into(),
+                enabled: false,
+                reconfirm: false,
+                scope_digest: None,
+                operator_nonce: None,
+            },
+            ClientMsg::PerriAutoLog {
+                request_id: "r".into(),
+                since_ms: None,
+                limit: 50,
+            },
             ClientMsg::DevicePerriSet {
                 request_id: "r".into(),
                 enabled: true,
@@ -5098,7 +5153,7 @@ mod tests {
     /// number, bump this, and add a fixture to `every_client_msg()`; the test below fails
     /// otherwise, so a verb can't be added to the Allowed arm of `network_policy` without the
     /// fixture list (and so the exactness test) covering it.
-    const CLIENT_MSG_VARIANTS: usize = 178;
+    const CLIENT_MSG_VARIANTS: usize = 183;
 
     /// Wildcard-free: a new `ClientMsg` variant does not compile until it gets an ordinal.
     fn ordinal(msg: &ClientMsg) -> usize {
@@ -5284,6 +5339,11 @@ mod tests {
             ClientMsg::FredArchive { .. } => 175,
             ClientMsg::FredUndoArchive { .. } => 176,
             ClientMsg::FredArchiveConsent { .. } => 177,
+            ClientMsg::DeviceActPerriAuto { .. } => 178,
+            ClientMsg::DevicePerriAutoOff { .. } => 179,
+            ClientMsg::PerriAutoGet { .. } => 180,
+            ClientMsg::PerriAutoSet { .. } => 181,
+            ClientMsg::PerriAutoLog { .. } => 182,
         }
     }
 
@@ -5361,8 +5421,10 @@ mod tests {
         // alone) and the switch's two verbs (the verified operator app's alone).
         // 177 with Fred's archive and undo verbs (the verified operator app's alone).
         // 178 with `FredArchiveConsent` (the verified operator app's alone).
-        assert_eq!(CLIENT_MSG_VARIANTS, 178);
-        assert_eq!(every_client_msg().len(), 178);
+        // 183 with Perri's auto mode: the signed arm and the unsigned off (the Act hook's
+        // alone) and the three local verbs.
+        assert_eq!(CLIENT_MSG_VARIANTS, 183);
+        assert_eq!(every_client_msg().len(), 183);
     }
 
     #[test]
@@ -5669,6 +5731,9 @@ mod tests {
     /// `OutboundPolicy.actDeviceTypes` and moves them to [`ACT_DEVICE_VERBS`]
     /// (`tests/ios_policy/test_ios_backplane_policy.py` holds both halves).
     const ACT_DEVICE_VERBS_NO_PHONE_SENDS_YET: &[&str] = &[
+        // Perri's auto mode: job 7b adds both to the phone.
+        "DeviceActPerriAuto",
+        "DevicePerriAutoOff",
         "DeviceActPerriDecide",
         "DeviceActPerriStart",
         "PerriReviewRead",
