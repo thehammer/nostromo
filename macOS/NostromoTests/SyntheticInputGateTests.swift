@@ -352,13 +352,21 @@ extension SyntheticInputGateTests {
     /// The middle of `view` in window coordinates, checked to be what a click there would hit.
     private func clickPoint(_ view: NSView, in rig: ArchiveRig,
                             file: StaticString = #filePath, line: UInt = #line) throws -> NSPoint {
-        try acceptFirstMouse(view)
         let point = view.convert(NSPoint(x: view.bounds.midX, y: view.bounds.midY), to: nil)
-        let content = try XCTUnwrap(rig.window.contentView, file: file, line: line)
-        let hit = content.hitTest(content.superview?.convert(point, from: nil) ?? point)
-        XCTAssertTrue(hit?.isDescendant(of: view) == true,
-                      "a click there hits \(String(describing: hit))", file: file, line: line)
+        let hit = try acceptFirstMouse(at: point, in: rig, file: file, line: line)
+        XCTAssertTrue(hit.isDescendant(of: view), "a click there hits \(hit)", file: file, line: line)
         return point
+    }
+
+    /// Lets the view a mouse-down at `point` would hit take it in this never-activated process.
+    @discardableResult
+    private func acceptFirstMouse(at point: NSPoint, in rig: ArchiveRig,
+                                  file: StaticString = #filePath, line: UInt = #line) throws -> NSView {
+        let content = try XCTUnwrap(rig.window.contentView, file: file, line: line)
+        let hit = try XCTUnwrap(content.hitTest(content.superview?.convert(point, from: nil) ?? point),
+                                "nothing at \(point)", file: file, line: line)
+        try acceptFirstMouse(hit)
+        return hit
     }
 
     // MARK: As app-control
@@ -508,6 +516,7 @@ extension SyntheticInputGateTests {
             let row = table.rect(ofRow: 0)
             let from = table.convert(NSPoint(x: row.minX + row.width * start, y: row.midY), to: nil)
             let to = table.convert(NSPoint(x: row.minX + row.width * end, y: row.midY), to: nil)
+            try acceptFirstMouse(at: from, in: rig)
 
             try asAppControl {
                 try guarded(rig.window, at: to) {
@@ -545,6 +554,7 @@ extension SyntheticInputGateTests {
         let table: NSTableView = try require("fred.inbox.table", in: rig)
         let row = table.rect(ofRow: 0)
         let point = table.convert(NSPoint(x: row.midX, y: row.midY), to: nil)
+        try acceptFirstMouse(at: point, in: rig)
         try asAppControl { try click(rig.window, at: point) }
         XCTAssertEqual(table.selectedRow, 0, "harness: the click reached the row")
     }
