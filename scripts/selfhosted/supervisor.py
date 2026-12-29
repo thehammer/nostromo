@@ -5,8 +5,9 @@ security model: docs/self-hosted-runners.md. In short, for each slot (at most tw
 Apple's licence):
 
 1. Start nothing while paused, stopped, under memory pressure, over LOAD_MAX or below
-   MIN_FREE_GB; otherwise, when GitHub shows a queued job on the label (or WARM=1), clone IMAGE
-   (APFS copy-on-write) and size it with `tart set`.
+   MIN_FREE_GB; otherwise, when GitHub has shown more queued jobs on the label than idle pool
+   runners (this host's and the others') for START_DELAY_S (or WARM=1), clone IMAGE (APFS
+   copy-on-write) and size it with `tart set`.
 2. Ask GitHub for a single-use just-in-time runner config and write it to a 0600 file in a 0700
    directory under $TMPDIR. Nothing else that registers a runner ever reaches the VM.
 3. `tart run --no-graphics [--net-softnet] --dir=jit:<dir>:ro <vm>`.
@@ -77,6 +78,7 @@ DEFAULTS = {
     "MAX_JOB_MINUTES": "90",
     "LOAD_MAX": "8",
     "MIN_FREE_GB": "40",
+    "START_DELAY_S": "0",
     "KEYCHAIN_SERVICE": "nostromo-ci-runner",
 }
 
@@ -86,6 +88,8 @@ _IMAGE = re.compile(r"^%s[A-Za-z0-9._-]+$" % re.escape(IMAGE_PREFIX))
 _DISPLAY = re.compile(r"^[0-9]{3,5}x[0-9]{3,5}$")
 _SERVICE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 _IMAGE_DATE = re.compile(r"-([0-9]{8})$")
+# "<HOST_ID>-s<slot>-<8 hex>": the runner name `start_vm` gives every VM of every host in the pool.
+_RUNNER_NAME = re.compile(r"^[A-Z0-9_]{1,32}-s[12]-[0-9a-f]{8}$")
 
 
 # ---------------------------------------------------------------------------
@@ -156,6 +160,7 @@ class Config:
         self.max_job_s = 60 * _int(merged, "MAX_JOB_MINUTES", 5, 1440)
         self.load_max = _int(merged, "LOAD_MAX", 1, 1000)
         self.min_free_gb = _int(merged, "MIN_FREE_GB", 1, 100000)
+        self.start_delay_s = _int(merged, "START_DELAY_S", 0, 600)
         self.keychain_service = merged["KEYCHAIN_SERVICE"]
         if not _SERVICE.match(self.keychain_service):
             raise ConfigError("KEYCHAIN_SERVICE=%r is not a plain name" % self.keychain_service)
@@ -637,6 +642,7 @@ class Supervisor:
         self.next_queue_poll = None
         self.queued = 0
         self.last_queue_poll = None  # the last successful one, which read `queued`
+        self.wanted_since = None  # since when queued jobs have been without a runner to take them
         self.exit_requested = False
 
     # -- capacity and heartbeat -------------------------------------------------------------------
@@ -747,20 +753,38 @@ class Supervisor:
     def _free_slots(self):
         return [s for s in range(1, self.config.slots + 1) if s not in self.vms]
 
+    def _idle_elsewhere(self):
+        """How many online, idle pool runners are not this supervisor's: each takes one queued job."""
+        own = {vm.runner_name for vm in self.vms.values()}
+        return sum(1 for r in self.github.list_runners()
+                   if r.get("status") == "online" and not r.get("busy")
+                   and _RUNNER_NAME.match(str(r.get("name") or "")) and r.get("name") not in own)
+
+    def _unserved_jobs(self):
+        """How many queued jobs no idle pool runner will take, once there have been some for
+        START_DELAY_S; 0 before that, and whenever GitHub was not or could not be asked."""
+        if not self._poll_queue():
+            return 0
+        wanted = self.queued - sum(1 for vm in self.vms.values() if not vm.busy_seen)
+        if wanted > 0:
+            try:
+                wanted -= self._idle_elsewhere()
+            except Exception as exc:  # noqa: BLE001 - another host may have the job covered
+                self.log("could not list the pool's runners, starting nothing: %s" % exc)
+                return 0
+        if wanted <= 0:
+            self.wanted_since = None
+            return 0
+        if self.wanted_since is None:
+            self.wanted_since = self.clock()
+        return wanted if self.clock() - self.wanted_since >= self.config.start_delay_s else 0
+
     def _start_needed(self):
         free = self._free_slots()
-        if not free:
+        if not free or start_blocker(self.config, self.paths, self.host):
+            self.wanted_since = None
             return
-        blocker = start_blocker(self.config, self.paths, self.host)
-        if blocker:
-            return
-        if self.config.warm:
-            wanted = len(free)
-        else:
-            if not self._poll_queue():
-                return
-            idle = sum(1 for vm in self.vms.values() if not vm.busy_seen)
-            wanted = max(0, self.queued - idle)
+        wanted = len(free) if self.config.warm else self._unserved_jobs()
         for slot in free[:wanted]:
             if start_blocker(self.config, self.paths, self.host):
                 return

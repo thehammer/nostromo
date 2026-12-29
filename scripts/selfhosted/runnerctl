@@ -191,8 +191,8 @@ def cmd_doctor(ctx, _args):
         line(False, "config", str(exc))
         _say(ctx, "%d check(s) failed" % failures)
         return 1
-    line(True, "config %s (%s, %d slot(s) of %d vCPU / %d MB)" % (
-        ctx.paths.config, config.host_id, config.slots, config.vm_cpu, config.vm_memory_mb))
+    line(True, "config %s (%s, %d slot(s) of %d vCPU / %d MB, START_DELAY_S=%d)" % (
+        ctx.paths.config, config.host_id, config.slots, config.vm_cpu, config.vm_memory_mb, config.start_delay_s))
     if config.net == "softnet":
         line(bool(ctx.commands.which("softnet")), "softnet", "brew install cirruslabs/cli/softnet; make it setuid")
     else:
