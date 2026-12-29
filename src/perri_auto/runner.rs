@@ -17,7 +17,7 @@ use tokio::sync::{broadcast, watch};
 use super::audit::{AuditEvent, AuditLog, AuditRow};
 use super::card::{card_of, device_arm, AutoCard, DeviceArmFacts};
 use super::github::pr_facts;
-use super::policy::{consider, in_scope, Consider, HostFacts};
+use super::policy::{consider, in_scope, is_own, Consider, HostFacts, PrFacts};
 use super::store::{AutoStore, Ending, Outcome, StoreError};
 use super::{
     scope_digest, AutoSetError, AutoState, AutoStatus, By, ByKind, Clock, HostEgress, Lapse, Trip,
@@ -433,10 +433,11 @@ impl PerriAuto {
         });
     }
 
-    fn skip(&self, engine: &Engine, d: &PerriDecision, why: AutoSkip) {
-        // Someone may have answered it meanwhile: then there is nothing to say.
+    /// Say on the card and in the audit why `d` is left to a person. `false`
+    /// when someone answered it meanwhile: then there is nothing to say.
+    fn skip(&self, engine: &Engine, d: &PerriDecision, why: AutoSkip) -> bool {
         if engine.store().set_auto_skip(&d.id, why).is_err() {
-            return;
+            return false;
         }
         let now = self.now();
         let rows: Vec<AuditRow> = d
@@ -448,8 +449,13 @@ impl PerriAuto {
             })
             .collect();
         self.record(&rows);
-        if why == AutoSkip::OwnPr {
-            for pr in &d.prs {
+        true
+    }
+
+    /// The "authored by you" line, for the PRs of `d` that are `me`'s only.
+    fn log_own_prs(&self, me: &str, d: &PerriDecision, facts: &[PrFacts]) {
+        for (i, pr) in d.prs.iter().enumerate() {
+            if is_own(me, pr, facts.get(i)) {
                 self.write_activity(
                     ActivityKind::AutoSkippedOwnPr,
                     "",
@@ -750,7 +756,11 @@ impl Runner {
         // Read again: it may have been turned off while GitHub answered.
         match consider(&auto.store.permission(), &host, d, &facts) {
             Consider::Ignore => {}
-            Consider::Skip(why) => auto.skip(&self.engine, d, why),
+            Consider::Skip(why) => {
+                if auto.skip(&self.engine, d, why) && why == AutoSkip::OwnPr {
+                    auto.log_own_prs(host.login.as_deref().unwrap_or_default(), d, &facts);
+                }
+            }
             Consider::Lapse(why) => {
                 auto.skip(&self.engine, d, AutoSkip::IdentityChanged);
                 auto.lapse(why);

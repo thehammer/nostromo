@@ -9,7 +9,9 @@
 
 use super::text::review_text_ok;
 use super::{AutoStatus, HostEgress, Lapse};
-use crate::data::perri_decisions::{auto_answer, review_for, Answer, AutoSkip, PerriDecision};
+use crate::data::perri_decisions::{
+    auto_answer, review_for, Answer, AutoSkip, DecisionPr, PerriDecision,
+};
 
 /// The standing permission as the rules read it: the store's own view, with the
 /// grant and the login no wire ever carries.
@@ -73,6 +75,14 @@ pub fn author_trusted(a: &AuthorFacts) -> bool {
         || (a.login == "dependabot[bot]" && a.user_type == "Bot")
 }
 
+/// Is this PR `me`'s own, by the decision's record or by the live read?
+pub fn is_own(me: &str, pr: &DecisionPr, live: Option<&PrFacts>) -> bool {
+    pr.author.eq_ignore_ascii_case(me)
+        || live
+            .and_then(|f| f.author.as_ref())
+            .is_some_and(|a| a.login.eq_ignore_ascii_case(me))
+}
+
 /// The rules, in order; the first that decides wins.
 pub fn consider(p: &Permission, host: &HostFacts, d: &PerriDecision, prs: &[PrFacts]) -> Consider {
     // 1. On, and proposed since (never retroactive).
@@ -88,12 +98,7 @@ pub fn consider(p: &Permission, host: &HostFacts, d: &PerriDecision, prs: &[PrFa
         _ => return Consider::Lapse(Lapse::IdentityChanged),
     };
     // 3. Never the operator's own PR, by the record and by the live read.
-    let own = |login: &str| login.eq_ignore_ascii_case(me);
-    if d.prs.iter().any(|pr| own(&pr.author))
-        || prs
-            .iter()
-            .any(|f| f.author.as_ref().is_some_and(|a| own(&a.login)))
-    {
+    if (d.prs.iter().enumerate()).any(|(i, pr)| is_own(me, pr, prs.get(i))) {
         return Consider::Skip(AutoSkip::OwnPr);
     }
     // 4. The decision's own rules.
@@ -125,8 +130,7 @@ pub fn consider(p: &Permission, host: &HostFacts, d: &PerriDecision, prs: &[PrFa
 mod tests {
     use super::*;
     use crate::data::perri_decisions::{
-        Confidence, DecisionKind, DecisionPr, DecisionState, Recommendation, ReviewDraft,
-        ReviewEvent,
+        Confidence, DecisionKind, DecisionState, Recommendation, ReviewDraft, ReviewEvent,
     };
     use chrono::{DateTime, Utc};
 

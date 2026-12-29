@@ -296,6 +296,13 @@ struct Seen {
     perri: Option<PerriFacts>,
 }
 
+impl Seen {
+    /// The remembered result of an auto-mode off (an arm's choice is never that).
+    fn is_auto_off(&self) -> bool {
+        self.kind == ActKind::PerriAuto && self.choice.as_deref() == Some("off")
+    }
+}
+
 /// What a Perri verb's lines and answers carry beyond the common fields.
 #[derive(Debug, Clone, Default)]
 struct PerriFacts {
@@ -1005,8 +1012,10 @@ impl ActExecutor {
     /// The unsigned off (personal and work hosts alike). It needs no proof, no
     /// acceptance and no allowance, because all it can do is stop auto mode;
     /// so its only checks are that it names this Mac and an action id. The
-    /// device's name is the primary's word. The same id again is told what the
-    /// first came to, so a late copy cannot turn off a permission given since.
+    /// device's name is the primary's word. The same off again is told what the
+    /// first came to, so a late copy cannot turn off a permission given since. An
+    /// id another action used is no copy: that off is applied, never answered
+    /// from the other action's record.
     fn auto_off(&self, device_id: &str, host: &str, action_id: &str, name: Option<&str>) {
         if !proof::is_action_id(action_id) || host != self.host {
             warn!("an auto-mode off that names no action here was refused");
@@ -1027,24 +1036,21 @@ impl ActExecutor {
             choice: Some("off".to_string()),
             ..Extra::default()
         };
-        let before = self
-            .state
-            .lock()
-            .unwrap()
-            .seen
-            .get(&key)
-            .map(|s| (s.state, s.reason, s.at_ms, s.device_name.clone()));
-        if let Some((state, reason, at_ms, by)) = before {
-            let extra = match state {
-                ActState::Answered => extra(by),
-                _ => Extra::default(),
-            };
-            return self.answer_with(action_id, state, reason, at_ms, extra);
+        let before = {
+            let st = self.state.lock().unwrap();
+            let seen = st.seen.get(&key);
+            seen.map(|s| (s.is_auto_off(), s.at_ms, s.device_name.clone()))
+        };
+        if let Some((true, at_ms, by)) = before {
+            return self.answer_with(action_id, ActState::Answered, None, at_ms, extra(by));
         }
         let at_ms = self.clock.wall_ms();
         match self.target.perri_auto_off(&name) {
             Ok(was_on) => {
-                self.remember_off(key, &name, at_ms);
+                // Another action's record under this id stays that action's.
+                if before.is_none() {
+                    self.remember_off(key, &name, at_ms);
+                }
                 // One line when it did something: a flood of offs writes none.
                 if was_on {
                     self.log.append(&self.entry(
@@ -1070,14 +1076,14 @@ impl ActExecutor {
     fn remember_off(&self, key: (String, String), name: &str, at_ms: u64) {
         let now = self.clock.mono();
         let mut st = self.state.lock().unwrap();
-        let is_off = |s: &Seen| s.kind == ActKind::PerriAuto && s.perri.is_none();
-        st.seen
-            .retain(|_, s| !is_off(s) || now.saturating_duration_since(s.changed) < ACT_DEDUPE_TTL);
-        if st.seen.values().filter(|s| is_off(s)).count() >= MAX_OFFS_REMEMBERED {
+        st.seen.retain(|_, s| {
+            !s.is_auto_off() || now.saturating_duration_since(s.changed) < ACT_DEDUPE_TTL
+        });
+        if st.seen.values().filter(|s| s.is_auto_off()).count() >= MAX_OFFS_REMEMBERED {
             let oldest = st
                 .seen
                 .iter()
-                .filter(|(_, s)| is_off(s))
+                .filter(|(_, s)| s.is_auto_off())
                 .min_by_key(|(_, s)| s.changed)
                 .map(|(k, _)| k.clone());
             if let Some(k) = oldest {
