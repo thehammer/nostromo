@@ -142,7 +142,7 @@ enum FredPresentation {
         if !item.isRead { parts.append("Unread") }
         if item.vip { parts.append("VIP") }
         if item.isInvite { parts.append("Invite") }
-        if movingBack { parts.append(FredArchiveStrings.movingBack) }
+        if movingBack { parts.append(FredArchiveWording.movingBack) }
         parts.append(senderName(item.from))
         parts.append(item.subject)
         let when = relativeTime(item.receivedAt, now: now)
@@ -2336,7 +2336,7 @@ private final class FredInboxCell: NSTableCellView {
     private let time = NSTextField(labelWithString: "")
     private let vip = NSTextField(labelWithString: "VIP")
     private let invite = NSTextField(labelWithString: "Invite")
-    private let movingBackMarker = NSTextField(labelWithString: FredArchiveStrings.movingBack)
+    private let movingBackMarker = NSTextField(labelWithString: FredArchiveWording.movingBack)
     /// The message the cell shows now; cells are reused.
     private var item: MailboxItem?
     var offersArchive: (MailboxItem) -> Bool = { _ in false }
