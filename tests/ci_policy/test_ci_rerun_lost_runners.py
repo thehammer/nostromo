@@ -135,7 +135,7 @@ def recent(run_id, head_sha="aaa111", workflow_id=7, event="pull_request"):
 
 
 def healthy_linux():
-    return [J("Rust tests", "success", LIN), J("Python tooling tests (Linux)", "success", LIN)]
+    return [J("Rust tests shard 1/4", "success", LIN), J("Python tooling tests (Linux)", "success", LIN)]
 
 
 def lost_shard(n, note=NOT_ACQUIRED):
@@ -186,7 +186,7 @@ ROWS = [
         "REQUIRED: a real Rust failure on Linux plus a cancelled Mac shard stays red",
         False,
         {},
-        [J("Rust tests", "failure", LIN, steps_failed("Test"), [EXIT2]), lost_shard(1), failed_aggregate()],
+        [J("Rust tests shard 1/4", "failure", LIN, steps_failed("Test"), [EXIT2]), lost_shard(1), failed_aggregate()],
         (),
     ),
     (
@@ -432,7 +432,7 @@ ROWS = [
         "a Linux job that was cancelled is not an infra loss we recover",
         False,
         {},
-        [J("Rust tests", "cancelled", LIN, []), lost_shard(1)],
+        [J("Rust tests shard 1/4", "cancelled", LIN, []), lost_shard(1)],
         (),
     ),
     (
@@ -624,7 +624,7 @@ class DecideTableTests(unittest.TestCase):
     def test_a_linux_veto_names_the_job_that_kept_the_run_red(self):
         _, reasons = decide(
             run_dict(),
-            [J("Rust tests", "failure", LIN, steps_failed("Test"), [EXIT2]), lost_shard(1)],
+            [J("Rust tests shard 1/4", "failure", LIN, steps_failed("Test"), [EXIT2]), lost_shard(1)],
         )
         self.assertTrue(any("Rust tests" in r for r in reasons), reasons)
 
@@ -666,7 +666,7 @@ class DecideTableTests(unittest.TestCase):
     def test_the_advisory_and_aggregate_sets_are_the_ones_the_workflow_relies_on(self):
         mod = rc()
         self.assertIn("Launch smoke (advisory)", mod.ADVISORY_JOBS)
-        self.assertEqual(set(mod.AGGREGATE_JOBS), {"Build & Lint", "Swift tests (Mac app)", "Python tooling tests"})
+        self.assertEqual(set(mod.AGGREGATE_JOBS), {"Build & Lint", "Rust tests", "Swift tests (Mac app)", "Python tooling tests"})
 
 
 class ScheduledFullRunTests(unittest.TestCase):
@@ -875,7 +875,7 @@ class MainTests(unittest.TestCase):
         self.assertEqual(api.posts(), [RERUN_PATH])
 
     def test_a_run_with_a_real_failure_posts_nothing_and_still_exits_zero(self):
-        api = FakeApi(specs=[J("Rust tests", "failure", LIN, steps_failed("Test"), [EXIT2]), lost_shard(1)])
+        api = FakeApi(specs=[J("Rust tests shard 1/4", "failure", LIN, steps_failed("Test"), [EXIT2]), lost_shard(1)])
         code, _, _ = run_main(self.ARGV, api)
         self.assertEqual(code, 0)
         self.assertEqual(api.posts(), [])
@@ -891,7 +891,7 @@ class MainTests(unittest.TestCase):
         specs = [
             J("Mac tests shard 1/3", "cancelled", MAC, [], [NOT_ACQUIRED]),  # 1001: fetched
             J("Mac tests shard 2/3", "success", MAC),  # 1002: passed, not fetched
-            J("Rust tests", "failure", LIN, steps_failed("Test")),  # 1003: Linux, not fetched
+            J("Rust tests shard 1/4", "failure", LIN, steps_failed("Test")),  # 1003: Linux, not fetched
             J("Swift tests (NostromoKit)", "skipped", MAC),  # 1004: skipped, not fetched
             J("iOS simulator build", "neutral", MAC),  # 1005: neutral, not fetched
             J("Mac tests shard 3/3", "failure", MAC, steps_failed("make mac-test (shard)"), [EXIT2]),  # 1006: fetched

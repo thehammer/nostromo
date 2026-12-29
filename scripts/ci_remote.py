@@ -117,7 +117,7 @@ _SWIFT_TESTING = re.compile(
 _CARGO_TEST = re.compile(r"^test (\S+) \.\.\. FAILED")
 # A final status of cargo-nextest, printed as `FAIL [   0.002s] (4/6) <binary> <test>`.
 _NEXTEST = re.compile(
-    r"^ *(?:FAIL|TIMEOUT|LEAK-FAIL|XFAIL|ABORT|SIG[A-Z0-9 ]+?) +\[[^\]]*\] +(?:\([^)]*\) +)?(\S+ \S+)\s*$"
+    r"^ *(?:FAIL(?: \+ LEAK)?|TIMEOUT|LEAK-FAIL|XFAIL|ABORT|(?:ABORT )?SIG[A-Z0-9 ]+?) +\[[^\]]*\] +(?:\([^)]*\) +)?(\S+ \S+)\s*$"
 )
 _RUSTC_ERROR = re.compile(r"^error(?:\[\w+\])?: (.+)$")
 _RUSTC_ARROW = re.compile(r"^\s*--> (\S+?):(\d+):\d+")

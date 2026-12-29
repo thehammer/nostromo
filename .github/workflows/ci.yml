@@ -447,9 +447,11 @@ jobs:
           LC_ALL=C sed "s/${esc}\[[0-9;]*[A-Za-z]//g" "$RUNNER_TEMP/nextest.log" > "$log"
           # SLOW lines carry a placeholder counter `(───────)`, finished lines a real one
           # `(103/103)`: drop the counter from both before comparing.
-          strip() { sed -E 's/^ *[A-Z]+ +\[[^]]*\] +(\([^)]*\) +)?//'; }
-          grep -a -E '^ *SLOW \[' "$log" | strip | sort -u > "$RUNNER_TEMP/slow.txt"
-          grep -a -E '^ *[A-Z]+ +\[' "$log" | grep -a -v -E '^ *SLOW \[' | strip | sort -u > "$RUNNER_TEMP/finished.txt"
+          # A status can be several words (`FAIL + LEAK`). `|| true`: a grep that finds nothing is
+          # not an error here, but pipefail would end the step before it named anything.
+          strip() { sed -E 's|^ *[A-Z][A-Z0-9 +-]* +\[[^]]*\] +(\([^)]*\) +)?||'; }
+          { grep -a -E '^ *SLOW \[' "$log" || true; } | strip | sort -u > "$RUNNER_TEMP/slow.txt"
+          { grep -a -E '^ *[A-Z][A-Z0-9 +-]* +\[' "$log" | grep -a -v -E '^ *(SLOW|TERMINATING) \[' || true; } | strip | sort -u > "$RUNNER_TEMP/finished.txt"
           comm -23 "$RUNNER_TEMP/slow.txt" "$RUNNER_TEMP/finished.txt" \
             | while IFS= read -r name; do echo "::error::still running when the step ended: $name"; done
 

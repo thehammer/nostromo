@@ -36,7 +36,7 @@ def _names_reported(script, log_text):
         with open(os.path.join(tmp, "nextest.log"), "w") as f:
             f.write(log_text)
         out = subprocess.run(
-            ["bash", "-c", script], env={**os.environ, "RUNNER_TEMP": tmp},
+            ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script], env={**os.environ, "RUNNER_TEMP": tmp},
             capture_output=True, text=True, check=True,
         ).stdout
     prefix = "::error::still running when the step ended: "
@@ -175,6 +175,29 @@ class RustTestHangGuardTests(unittest.TestCase):
         line = self._pass_line(log, "the_result_frame_of_a_one_mebibyte_read_stays_under_the_f")
         failed = log.replace(line, line.replace("PASS", "FAIL", 1))
         self.assertEqual(_names_reported(self._script(), failed), [])
+
+    def test_a_status_of_several_words_counts_as_finished(self):
+        log = self._fixture()
+        line = self._pass_line(log, "the_result_frame_of_a_one_mebibyte_read_stays_under_the_f")
+        for status in ("FAIL + LEAK", "LEAK-FAIL", "SIGABRT", "ABORT SIG 42"):
+            with self.subTest(status):
+                failed = log.replace(line, line.replace("PASS", status, 1))
+                self.assertEqual(_names_reported(self._script(), failed), [])
+
+    def test_a_test_being_terminated_is_still_running(self):
+        log = self._fixture()
+        line = self._pass_line(log, "the_result_frame_of_a_one_mebibyte_read_stays_under_the_f")
+        names = _names_reported(self._script(), log.replace(line, line.replace("PASS", "TERMINATING", 1)))
+        self.assertEqual(len(names), 1)
+
+    def test_the_step_succeeds_quietly_when_no_test_was_slow(self):
+        log = "".join(l for l in self._fixture().splitlines(True) if "SLOW" not in l)
+        self.assertEqual(_names_reported(self._script(), log), [])
+        self.assertEqual(_names_reported(self._script(), "error: could not compile `nostromo`\n"), [])
+
+    def test_the_step_names_a_hung_test_when_no_test_finished(self):
+        slow = next(l for l in self._fixture().splitlines(True) if l.lstrip().startswith("SLOW"))
+        self.assertEqual(len(_names_reported(self._script(), slow)), 1)
 
     def test_the_step_names_the_hung_test_in_a_coloured_log(self):
         with open(HUNG_FIXTURE, encoding="utf-8") as f:

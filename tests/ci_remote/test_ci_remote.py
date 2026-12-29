@@ -285,11 +285,13 @@ class ParseNextestLogTests(ModuleTestCase):
 
         lines = [slow, status("PASS", "passed"), status("LEAK", "leaked"),
                  status("FAIL", "failed"), status("SIGSEGV", "segfaulted"), status("TIMEOUT", "timed_out"),
-                 status("LEAK-FAIL", "leak_failed"),
+                 status("LEAK-FAIL", "leak_failed"), status("FAIL + LEAK", "failed_and_leaked"),
+                 status("ABORT SIG 42", "aborted"),
                  "        FAIL [  12.002s] (  4/103) nostromo ipc::a::tests::uncoloured_and_padded"]
         self.assertEqual(self.mod.parse_failed_log(as_log(lines)), {SHARD_JOB: [
             "nostromo::zz_fixture failed", "nostromo::zz_fixture segfaulted", "nostromo::zz_fixture timed_out",
-            "nostromo::zz_fixture leak_failed", "nostromo ipc::a::tests::uncoloured_and_padded",
+            "nostromo::zz_fixture leak_failed", "nostromo::zz_fixture failed_and_leaked",
+            "nostromo::zz_fixture aborted", "nostromo ipc::a::tests::uncoloured_and_padded",
         ]})
 
 
