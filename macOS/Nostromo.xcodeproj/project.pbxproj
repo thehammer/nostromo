@@ -1220,6 +1220,7 @@
 		PD3000000000000000000400 /* PerriDecisionsWireTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = PD3000000000000000000150 /* PerriDecisionsWireTests.swift */; };
 		PD3000000000000000000401 /* PerriCardModelsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = PD3000000000000000000151 /* PerriCardModelsTests.swift */; };
 		PD3000000000000000000402 /* PerriCardGateTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = PD3000000000000000000152 /* PerriCardGateTests.swift */; };
+		PD3000000000000000000403 /* PerriDecisionsPaneHostingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = PD3000000000000000000153 /* PerriDecisionsPaneHostingTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -2064,6 +2065,7 @@
 		PD3000000000000000000150 /* PerriDecisionsWireTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PerriDecisionsWireTests.swift; sourceTree = "<group>"; };
 		PD3000000000000000000151 /* PerriCardModelsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PerriCardModelsTests.swift; sourceTree = "<group>"; };
 		PD3000000000000000000152 /* PerriCardGateTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PerriCardGateTests.swift; sourceTree = "<group>"; };
+		PD3000000000000000000153 /* PerriDecisionsPaneHostingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PerriDecisionsPaneHostingTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXCopyFilesBuildPhase section */
@@ -2710,6 +2712,7 @@
 				PD3000000000000000000150 /* PerriDecisionsWireTests.swift */,
 				PD3000000000000000000151 /* PerriCardModelsTests.swift */,
 				PD3000000000000000000152 /* PerriCardGateTests.swift */,
+				PD3000000000000000000153 /* PerriDecisionsPaneHostingTests.swift */,
 				Q40000000000000000000018 /* PerriQueueActionSheetTests.swift */,
 				Q40000000000000000000020 /* PerriQueueWordingMacTests.swift */,
 				RT000000000000000000064 /* GitHubSignedOut404HintTests.swift */,
@@ -4158,6 +4161,7 @@
 				PD3000000000000000000400 /* PerriDecisionsWireTests.swift in Sources */,
 				PD3000000000000000000401 /* PerriCardModelsTests.swift in Sources */,
 				PD3000000000000000000402 /* PerriCardGateTests.swift in Sources */,
+				PD3000000000000000000403 /* PerriDecisionsPaneHostingTests.swift in Sources */,
 				Q40000000000000000000019 /* PerriQueueActionSheetTests.swift in Sources */,
 				Q40000000000000000000021 /* PerriQueueWordingMacTests.swift in Sources */,
 				RT000000000000000000065 /* GitHubSignedOut404HintTests.swift in Sources */,
