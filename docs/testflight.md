@@ -42,6 +42,29 @@ iOS app unless it says [tvOS](#tvos).
    * Profiles expire after a year and need re-downloading when capabilities change; `make testflight-check`
      says whether the certificate and both profiles are present and unexpired.
 
+## The watch app
+
+**The watch app is not in the iOS upload yet.** The iOS app embeds it in every other build (Xcode, the simulator,
+dev installs, pull request checks), but an upload needs App Store profiles for it. Until you set them up,
+`scripts/testflight.sh` archives a temporary copy of HEAD (under the output directory, removed afterwards) in which
+the iOS app neither depends on nor embeds `NostromoWatch`, so the watch app and everything inside it is not built,
+signed or shipped. The committed project is not changed. The script prints a `watch app:` line saying which shape
+this build is, and stops if the exported app does not match it.
+
+To include it:
+
+1. At developer.apple.com, create two App IDs: `com.hammer.nostromo.ios.watchkitapp` (the watch app) and
+   `com.hammer.nostromo.ios.watchkitapp.widgets` (its widgets; only needed once the project has a
+   `NostromoWatchWidgets` target). Give each the App Groups capability with the shared app group
+   `group.com.hammer.nostromo.ios`.
+2. Create an **App Store Connect** provisioning profile for each, with the same Apple Distribution certificate.
+   Download them and double-click each to install it.
+3. In your shell profile: `export NOSTROMO_PROFILE_WATCH="<the watch app profile's name>"` and
+   `export NOSTROMO_PROFILE_WATCH_WIDGETS="<the widgets profile's name>"`. Set both or neither: with only one, the
+   script stops and names the missing one. While the project has no widgets target, the first is enough.
+4. **App icon (not done yet).** The watch app has no app icon, so App Store Connect is likely to reject an upload
+   that includes it. Add one before turning it on.
+
 ## Each release
 
 ```
@@ -52,8 +75,9 @@ make testflight                      # archive, verify, export, upload
 
 `make testflight-check` is `scripts/testflight.sh --check`: HEAD is `origin/main` and up to date, no tracked
 edits, `ASC_KEY_ID`, `ASC_ISSUER_ID` and `ASC_KEY_PATH` set, the key file present with mode 0600 under its
-Apple filename, an upload tool present, the three signing variables set, the distribution certificate in the keychain,
-both profiles installed and unexpired, and at least 10 GB of free disk (an archive needs several GB). It
+Apple filename, an upload tool present, the signing variables set (and, for the watch app, both of its variables or
+neither), the distribution certificate in the keychain,
+each profile installed and unexpired, and at least 10 GB of free disk (an archive needs several GB). It
 prints no value. If it lists tracked edits, set them aside with `git stash` (then `git stash pop`); do not discard them.
 
 Other forms: `scripts/testflight.sh --dry-run` (what it would do, touches nothing) and
@@ -70,6 +94,7 @@ What it checks before it lets anything go:
 
 * the archive's `NostromoBuildCommit` is HEAD and `NostromoBuildDirty` is `0`, so the build reports a clean commit;
 * the app and the extension have the same version and build number;
+* the watch app is absent when it was left out, and present when it was included;
 * both `PrivacyInfo.xcprivacy` files and the encryption declaration are inside the archive;
 * the exported app is signed with `aps-environment = production`.
 
@@ -184,7 +209,8 @@ Builds expire after 90 days, as on iOS.
 
 The `iOS simulator build` job also runs an unsigned Release archive (`CODE_SIGNING_ALLOWED=NO`) and checks
 it with `scripts/ios_archive_check.py`: manifests in the archive, matching versions, the encryption
-declaration, the entitlements file. No signing, no upload, no Apple. It runs on pull requests that touch a packaging path
+declaration, the entitlements file. A second unsigned archive, from the copy without the watch app
+(`scripts/ios_without_watch.py`), checks that it succeeds and holds no `Watch/` directory. No signing, no upload, no Apple. It runs on pull requests that touch a packaging path
 (the iOS project, version, `Info.plist`, entitlements, privacy manifests, the archive scripts; [ci.md](ci.md), "The `bundle`
 and `archive` gates") and on every scheduled full run of `main`. A pull request that changes only `scripts/testflight.sh` or
 `scripts/ExportOptions.plist` does not run it, because the iOS job itself is skipped then.

@@ -83,6 +83,54 @@ final class TeriFredWiringTests: XCTestCase {
                       "Fred coming on screen asks for a calendar refresh with reason opened")
     }
 
+    /// Every window's surface is given the app's one archive store; without it the surface offers no archive.
+    /// `FredBindings` needs the app's live store, so this is a source-as-text pin.
+    func testFredBindingsGiveEverySurfaceTheSharedArchiveStore() throws {
+        let fred = try Self.source("UI/Views/FredBindings.swift")
+        XCTAssertTrue(fred.contains("archive: MainActor.assumeIsolated { store.fredArchive }"),
+                      "the Fred surface must be given the app's archive store")
+        XCTAssertFalse(fred.contains("FredArchiveStore("), "a per-window store would split the archive record")
+    }
+
+    /// The archive consent state (what the daemon may do, and a sign-in prompt in progress) reaches the surface
+    /// on first build. `FredBindings` needs the app's live store, so this and the two below are source-as-text pins.
+    func testFredBindingsBuildTheSurfaceWithTheStoresArchiveConsentState() throws {
+        let initial = try Self.fredBindingsParts().initial
+        for (label, property) in [("archiveCapability", "fredArchiveCapability"), ("archivePrompt", "fredArchivePrompt")] {
+            XCTAssertNotNil(initial.range(of: "\\b\(label):\\s*store\\.\(property)\\b", options: .regularExpression),
+                            "the first model must take \(label) from store.\(property)")
+        }
+    }
+
+    /// A change to either one rebuilds the model. `@Published` publishes before the property changes, so the
+    /// rebuild must use the emitted values: reading the store there would show the previous state.
+    func testFredBindingsRebuildTheModelFromTheEmittedArchiveConsentState() throws {
+        let parts = try Self.fredBindingsParts()
+        for property in ["fredArchiveCapability", "fredArchivePrompt"] {
+            XCTAssertNotNil(parts.publishers.range(of: "store\\.\\$\(property)\\b", options: .regularExpression),
+                            "the surface must observe store.$\(property)")
+        }
+        XCTAssertNil(parts.rebuild.range(of: #"\bstore\s*\.|\bAppStore\b"#, options: .regularExpression),
+                     "the rebuild must use the emitted values, not re-read the store")
+        for label in ["archiveCapability", "archivePrompt"] {
+            // An emitted value: present, and neither a default nor carried over from the old model.
+            let emitted = "\\b\(label):\\s*(?!nil\\b|surface\\b)[A-Za-z_$]"
+            XCTAssertNotNil(parts.rebuild.range(of: emitted, options: .regularExpression),
+                            "the rebuilt model must include the emitted \(label)")
+        }
+    }
+
+    /// Without these actions the surface offers no way to enable or turn off archive.
+    func testFredBindingsWireArchiveConsentActionsToTheStore() throws {
+        let fred = try Self.source("UI/Views/FredBindings.swift")
+        XCTAssertNotNil(try Self.fredBindingsParts().initial.range(of: #"\barchiveConsent:"#, options: .regularExpression),
+                        "the surface must be given the consent actions")
+        for (label, call) in [("grant", "requestFredArchiveConsent"), ("turnOff", "turnOffFredArchive")] {
+            let wired = "\\b\(label):\\s*\\{[^{}]*?\\bstore\\.\(call)\\(\\)\\s*\\}"
+            XCTAssertNotNil(fred.range(of: wired, options: .regularExpression), "\(label) must call store.\(call)()")
+        }
+    }
+
     // MARK: - Fred archive: availability
 
     @MainActor
@@ -531,6 +579,18 @@ final class TeriFredWiringTests: XCTestCase {
     }
 
     // MARK: - Helpers
+
+    /// `FredBindings.swift` split into the first build of the surface, the publishers it observes, and the
+    /// closure that rebuilds the model when one of them emits.
+    private static func fredBindingsParts() throws -> (initial: String, publishers: String, rebuild: String) {
+        let fred = try source("UI/Views/FredBindings.swift")
+        let observed = try XCTUnwrap(fred.range(of: "Publishers."), "the surface must observe the store")
+        let sink = try XCTUnwrap(fred.range(of: ".sink", range: observed.upperBound..<fred.endIndex))
+        let end = try XCTUnwrap(fred.range(of: ".store(in:", range: sink.upperBound..<fred.endIndex))
+        return (String(fred[..<observed.lowerBound]),
+                String(fred[observed.lowerBound..<sink.lowerBound]),
+                String(fred[sink.upperBound..<end.lowerBound]))
+    }
 
     private static func source(_ relative: String) throws -> String {
         let root = URL(fileURLWithPath: #filePath)   // …/macOS/NostromoTests/TeriFredWiringTests.swift

@@ -1084,7 +1084,7 @@ final class NostromodClientHandshakeTests: XCTestCase {
             }
         }.store(in: &recorder.bag)
         c.messages.sink { [unowned recorder] msg in
-            if case .fredState(let mailbox, _, _, _) = msg { recorder.unreadCounts.append(mailbox.unreadCount) }
+            if case .fredState(let mailbox, _, _, _, _) = msg { recorder.unreadCounts.append(mailbox.unreadCount) }
         }.store(in: &recorder.bag)
         c.start()
         return recorder
