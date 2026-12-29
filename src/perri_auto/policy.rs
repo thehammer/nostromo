@@ -120,3 +120,280 @@ pub fn consider(p: &Permission, host: &HostFacts, d: &PerriDecision, prs: &[PrFa
     // 8.
     Consider::Post { answer, grant_id }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::data::perri_decisions::{
+        Confidence, DecisionKind, DecisionPr, DecisionState, Recommendation, ReviewDraft,
+        ReviewEvent,
+    };
+    use chrono::{DateTime, Utc};
+
+    const ARMED: i64 = 1_700_000_000_000;
+
+    fn pr(number: u64) -> DecisionPr {
+        DecisionPr {
+            repo: "owner/repo".into(),
+            number,
+            head_sha: "a".repeat(40),
+            title: "t".into(),
+            author: "someone".into(),
+            changed_lines: None,
+            ci: Default::default(),
+            protected: false,
+        }
+    }
+
+    fn decision() -> PerriDecision {
+        PerriDecision {
+            id: "d".repeat(22),
+            nonce: "n".repeat(22),
+            offered_at_ms: ARMED,
+            created_at: DateTime::<Utc>::from_timestamp_millis(ARMED).unwrap(),
+            run_id: None,
+            kind: DecisionKind::Single,
+            prs: vec![pr(1)],
+            recommendation: Recommendation::Approve,
+            confidence: Confidence::High,
+            checks_incomplete: false,
+            denied_commands: 0,
+            draft_secret: false,
+            auto_skip: None,
+            counts: Default::default(),
+            reasoning: String::new(),
+            reasoning_redacted: false,
+            draft: Some(ReviewDraft {
+                event: ReviewEvent::Approve,
+                body: "Looks good.".into(),
+                comments: Vec::new(),
+            }),
+            batch_label: None,
+            state: DecisionState::Open,
+            stale_reason: None,
+            answered: None,
+            outcome: None,
+            ended_at: None,
+        }
+    }
+
+    fn author(association: &str, login: &str, user_type: &str) -> AuthorFacts {
+        AuthorFacts {
+            login: login.into(),
+            association: association.into(),
+            user_type: user_type.into(),
+        }
+    }
+
+    /// Everything `consider` reads, all of it good.
+    struct Case {
+        p: Permission,
+        host: HostFacts,
+        d: PerriDecision,
+        prs: Vec<PrFacts>,
+    }
+
+    fn good() -> Case {
+        Case {
+            p: Permission {
+                status: AutoStatus::On,
+                armed_at_ms: Some(ARMED),
+                login: Some("operator".into()),
+                grant_id: Some("g".repeat(22)),
+            },
+            host: HostFacts {
+                egress: HostEgress::Work,
+                login: Some("Operator".into()),
+                rules_version: 1,
+            },
+            d: decision(),
+            prs: vec![PrFacts {
+                author: Some(author("MEMBER", "someone", "User")),
+                reviewed_by_me: false,
+            }],
+        }
+    }
+
+    fn verdict(change: impl FnOnce(&mut Case)) -> Consider {
+        let mut c = good();
+        change(&mut c);
+        consider(&c.p, &c.host, &c.d, &c.prs)
+    }
+
+    fn post() -> Consider {
+        Consider::Post {
+            answer: Answer::Approve,
+            grant_id: "g".repeat(22),
+        }
+    }
+
+    #[test]
+    fn everything_good_posts_the_recommendation_on_any_mac_and_when_reconfirm_is_due() {
+        assert_eq!(verdict(|_| {}), post());
+        assert_eq!(verdict(|c| c.p.status = AutoStatus::ReconfirmDue), post());
+        for egress in [HostEgress::Personal, HostEgress::Standalone] {
+            assert_eq!(verdict(|c| c.host.egress = egress), post());
+        }
+        assert_eq!(verdict(|c| c.d.prs[0].repo = "another/one".into()), post());
+    }
+
+    #[test]
+    fn step_1_ignores_what_is_not_on_and_what_was_proposed_before() {
+        for status in AutoStatus::ALL.iter().filter(|s| !s.is_armed()) {
+            assert_eq!(verdict(|c| c.p.status = *status), Consider::Ignore);
+        }
+        assert_eq!(
+            verdict(|c| c.p.armed_at_ms = Some(ARMED + 1)),
+            Consider::Ignore,
+            "never retroactive"
+        );
+        assert_eq!(verdict(|c| c.p.armed_at_ms = None), Consider::Ignore);
+        assert_eq!(verdict(|c| c.p.grant_id = None), Consider::Ignore);
+    }
+
+    #[test]
+    fn step_2_lapses_when_the_account_changed_or_is_not_known() {
+        let lapse = Consider::Lapse(Lapse::IdentityChanged);
+        assert_eq!(verdict(|c| c.host.login = Some("other".into())), lapse);
+        assert_eq!(verdict(|c| c.host.login = None), lapse);
+        assert_eq!(verdict(|c| c.p.login = None), lapse);
+    }
+
+    #[test]
+    fn step_3_never_posts_on_the_operators_own_pr() {
+        let own = Consider::Skip(AutoSkip::OwnPr);
+        assert_eq!(verdict(|c| c.d.prs[0].author = "OPERATOR".into()), own);
+        assert_eq!(
+            verdict(|c| c.prs[0].author = Some(author("OWNER", "operator", "User"))),
+            own
+        );
+    }
+
+    #[test]
+    fn step_4_gives_the_decisions_own_reason() {
+        type Change = fn(&mut Case);
+        let table: [(Change, AutoSkip); 6] = [
+            (
+                |c| c.d.confidence = Confidence::Medium,
+                AutoSkip::LowConfidence,
+            ),
+            (
+                |c| c.d.confidence = Confidence::Low,
+                AutoSkip::LowConfidence,
+            ),
+            (
+                |c| c.d.recommendation = Recommendation::Discuss,
+                AutoSkip::Recommendation,
+            ),
+            (|c| c.d.checks_incomplete = true, AutoSkip::ChecksIncomplete),
+            (|c| c.d.denied_commands = 1, AutoSkip::CommandsDenied),
+            (|c| c.d.draft_secret = true, AutoSkip::SecretInDraft),
+        ];
+        for (change, want) in table {
+            assert_eq!(verdict(change), Consider::Skip(want));
+        }
+    }
+
+    #[test]
+    fn step_5_judges_exactly_what_would_be_posted() {
+        let body = |c: &mut Case| c.d.draft.as_mut().unwrap().body = "cc @someone".into();
+        assert_eq!(verdict(body), Consider::Skip(AutoSkip::UnsafeText));
+        // Her reasoning is never posted, so it is not judged.
+        assert_eq!(verdict(|c| c.d.reasoning = "cc @someone".into()), post());
+    }
+
+    #[test]
+    fn step_6_trusts_members_and_dependabot_itself_and_skips_a_batch_whole() {
+        for a in ["OWNER", "MEMBER", "COLLABORATOR"] {
+            assert!(author_trusted(&author(a, "x", "User")), "{a}");
+        }
+        for a in [
+            "CONTRIBUTOR",
+            "FIRST_TIME_CONTRIBUTOR",
+            "FIRST_TIMER",
+            "MANNEQUIN",
+            "NONE",
+            "member",
+            "",
+        ] {
+            assert!(!author_trusted(&author(a, "x", "User")), "{a}");
+        }
+        assert!(author_trusted(&author("NONE", "dependabot[bot]", "Bot")));
+        assert!(!author_trusted(&author("NONE", "dependabot[bot]", "User")));
+        assert!(!author_trusted(&author("NONE", "dependabot", "Bot")));
+
+        let no = Consider::Skip(AutoSkip::AuthorNotTrusted);
+        assert_eq!(verdict(|c| c.prs[0].author = None), no, "a failed read");
+        assert_eq!(verdict(|c| c.prs.clear()), no, "facts for every PR");
+        let batch = |second: &'static str| {
+            move |c: &mut Case| {
+                c.d.kind = DecisionKind::Batch;
+                c.d.draft = None;
+                c.d.prs.push(pr(2));
+                c.prs.push(PrFacts {
+                    author: Some(author(second, "y", "User")),
+                    reviewed_by_me: false,
+                });
+            }
+        };
+        assert_eq!(verdict(batch("COLLABORATOR")), post());
+        assert_eq!(verdict(batch("CONTRIBUTOR")), no);
+    }
+
+    #[test]
+    fn step_7_leaves_a_head_the_operator_reviewed() {
+        assert_eq!(
+            verdict(|c| c.prs[0].reviewed_by_me = true),
+            Consider::Skip(AutoSkip::AlreadyReviewed)
+        );
+    }
+
+    /// Each case breaks its own step and every later one: the earliest decides.
+    #[test]
+    fn the_first_step_that_fails_decides() {
+        type Break = fn(&mut Case);
+        let steps: [(Break, Consider); 7] = [
+            (|c| c.p.status = AutoStatus::Off, Consider::Ignore),
+            (
+                |c| c.p.login = Some("other".into()),
+                Consider::Lapse(Lapse::IdentityChanged),
+            ),
+            (
+                |c| c.d.prs[0].author = "operator".into(),
+                Consider::Skip(AutoSkip::OwnPr),
+            ),
+            (
+                |c| c.d.checks_incomplete = true,
+                Consider::Skip(AutoSkip::ChecksIncomplete),
+            ),
+            (
+                |c| c.d.draft.as_mut().unwrap().body = "https://x".into(),
+                Consider::Skip(AutoSkip::UnsafeText),
+            ),
+            (
+                |c| c.prs[0].author = None,
+                Consider::Skip(AutoSkip::AuthorNotTrusted),
+            ),
+            (
+                |c| c.prs[0].reviewed_by_me = true,
+                Consider::Skip(AutoSkip::AlreadyReviewed),
+            ),
+        ];
+        for (first, (_, want)) in steps.iter().enumerate() {
+            let got = verdict(|c| steps[first..].iter().for_each(|(b, _)| b(c)));
+            assert_eq!(&got, want, "step {}", first + 1);
+        }
+    }
+
+    /// The three words kept for older readers are produced nowhere here.
+    #[test]
+    fn the_retired_skip_words_are_never_produced() {
+        let rules = include_str!("policy.rs");
+        let rules = rules.split("#[cfg(test)]").next().unwrap();
+        for (name, code) in [("policy", rules), ("runner", include_str!("runner.rs"))] {
+            for word in ["RepoNotAllowed", "AutoSkip::RateLimit", "WorkHost"] {
+                assert!(!code.contains(word), "{name} produces {word}");
+            }
+        }
+    }
+}

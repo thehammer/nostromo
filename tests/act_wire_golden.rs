@@ -991,6 +991,18 @@ const PERRI_DEVICE_FIXTURES: &[&str] = &[
     "server-device-act-result-perri.json",
 ];
 
+/// The auto-mode fixtures `tests/perri_auto_golden.rs` commits here (its
+/// `ACT_NAMES`).
+const PERRI_AUTO_FIXTURES: &[&str] = &[
+    "perri-auto-scope-digest-v1.json",
+    "perri-auto-scope-digest-v2.json",
+    "perri-auto-signed-bytes.json",
+    "client-device-act-perri-auto.json",
+    "client-device-perri-auto-off.json",
+    "server-perri-auto-status.json",
+    "server-device-act-result-perri-auto.json",
+];
+
 #[tokio::test]
 async fn the_fixture_directory_holds_exactly_the_files_built_here() {
     let f = fixtures().await;
@@ -1011,6 +1023,8 @@ async fn the_fixture_directory_holds_exactly_the_files_built_here() {
         .chain(DECIDE_FIXTURES.iter().map(|s| s.to_string()))
         // Built by `tests/act_perri_golden.rs`.
         .chain(PERRI_DEVICE_FIXTURES.iter().map(|s| s.to_string()))
+        // Built by `tests/perri_auto_golden.rs`.
+        .chain(PERRI_AUTO_FIXTURES.iter().map(|s| s.to_string()))
         // Built by `images_golden`.
         .chain(images_golden::NAMES.iter().map(|s| s.to_string()))
         // Built by `perri_queue_golden`.
@@ -2569,6 +2583,10 @@ fn the_device_activity_vocabulary_matches_the_committed_file() {
         ActRefusal::DecisionChanged,
         ActRefusal::DecisionStale,
         ActRefusal::NotOpen,
+        ActRefusal::AutoUnavailable,
+        ActRefusal::ScopeChanged,
+        ActRefusal::NotConfiguredAtMac,
+        ActRefusal::KindNotAllowed,
         ActRefusal::Unknown,
     ];
     // The names the daemon writes are serde's, not the ones above: check they agree.
@@ -2593,6 +2611,13 @@ fn the_device_activity_vocabulary_matches_the_committed_file() {
         nostromo::ipc::act::ActivityKind::ApprovedPr,
         nostromo::ipc::act::ActivityKind::RequestedChanges,
         nostromo::ipc::act::ActivityKind::LeftReview,
+        nostromo::ipc::act::ActivityKind::AutoModeOn,
+        nostromo::ipc::act::ActivityKind::AutoModeReconfirmed,
+        nostromo::ipc::act::ActivityKind::AutoModeOff,
+        nostromo::ipc::act::ActivityKind::AutoModeTripped,
+        nostromo::ipc::act::ActivityKind::AutoModeLapsed,
+        nostromo::ipc::act::ActivityKind::AutoPosted,
+        nostromo::ipc::act::ActivityKind::AutoSkippedOwnPr,
     ]
     .iter()
     .map(|k| serde_json::to_value(k).unwrap())

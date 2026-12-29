@@ -1,0 +1,380 @@
+{
+  "error_not_operator_app": {
+    "error": "not_operator_app",
+    "request_id": "req-2",
+    "type": "perri_auto_state"
+  },
+  "error_save_failed": {
+    "auto": {
+      "account": "octocat",
+      "configured_at_mac": false,
+      "device_arm": "not_configured_at_mac",
+      "host_egress": "personal",
+      "posts_since_armed": 0,
+      "rules_version": 1,
+      "scope_digest": "k5nVUsVTtgA7Q3sFJnhrx8mGjVkMF2wyDbI9jXzH8_M",
+      "state": "off"
+    },
+    "error": "save_failed",
+    "request_id": "req-2",
+    "type": "perri_auto_state"
+  },
+  "error_scope_changed": {
+    "auto": {
+      "account": "octocat",
+      "configured_at_mac": false,
+      "device_arm": "not_configured_at_mac",
+      "host_egress": "personal",
+      "posts_since_armed": 0,
+      "rules_version": 1,
+      "scope_digest": "k5nVUsVTtgA7Q3sFJnhrx8mGjVkMF2wyDbI9jXzH8_M",
+      "state": "off"
+    },
+    "error": "scope_changed",
+    "request_id": "req-2",
+    "type": "perri_auto_state"
+  },
+  "error_unavailable": {
+    "auto": {
+      "account": "octocat",
+      "configured_at_mac": false,
+      "device_arm": "not_configured_at_mac",
+      "host_egress": "personal",
+      "posts_since_armed": 0,
+      "rules_version": 1,
+      "scope_digest": "k5nVUsVTtgA7Q3sFJnhrx8mGjVkMF2wyDbI9jXzH8_M",
+      "state": "off"
+    },
+    "error": "unavailable",
+    "request_id": "req-2",
+    "type": "perri_auto_state"
+  },
+  "lapsed_identity_changed": {
+    "auto": {
+      "account": "octocat",
+      "armed_at_ms": 1795000000123,
+      "armed_by": {
+        "kind": "mac",
+        "name": "mac-b"
+      },
+      "configured_at_mac": true,
+      "confirmed_at_ms": 1795000000123,
+      "device_arm": "at_mac_only",
+      "ended_at_ms": 1795086400123,
+      "ended_by": {
+        "kind": "lapse",
+        "name": ""
+      },
+      "host_egress": "work",
+      "lapse": "identity_changed",
+      "last_post_at_ms": 1795003600123,
+      "posts_since_armed": 3,
+      "rules_version": 1,
+      "scope_digest": "k5nVUsVTtgA7Q3sFJnhrx8mGjVkMF2wyDbI9jXzH8_M",
+      "state": "lapsed"
+    },
+    "type": "perri_auto_state"
+  },
+  "lapsed_not_reconfirmed": {
+    "auto": {
+      "account": "octocat",
+      "armed_at_ms": 1795000000123,
+      "armed_by": {
+        "kind": "mac",
+        "name": "mac-b"
+      },
+      "configured_at_mac": true,
+      "confirmed_at_ms": 1795000000123,
+      "device_arm": "at_mac_only",
+      "ended_at_ms": 1795086400123,
+      "ended_by": {
+        "kind": "lapse",
+        "name": ""
+      },
+      "host_egress": "work",
+      "lapse": "not_reconfirmed",
+      "last_post_at_ms": 1795003600123,
+      "posts_since_armed": 3,
+      "rules_version": 1,
+      "scope_digest": "k5nVUsVTtgA7Q3sFJnhrx8mGjVkMF2wyDbI9jXzH8_M",
+      "state": "lapsed"
+    },
+    "type": "perri_auto_state"
+  },
+  "lapsed_rules_changed": {
+    "auto": {
+      "account": "octocat",
+      "armed_at_ms": 1795000000123,
+      "armed_by": {
+        "kind": "mac",
+        "name": "mac-b"
+      },
+      "configured_at_mac": true,
+      "confirmed_at_ms": 1795000000123,
+      "device_arm": "at_mac_only",
+      "ended_at_ms": 1795086400123,
+      "ended_by": {
+        "kind": "lapse",
+        "name": ""
+      },
+      "host_egress": "work",
+      "lapse": "rules_changed",
+      "last_post_at_ms": 1795003600123,
+      "posts_since_armed": 3,
+      "rules_version": 1,
+      "scope_digest": "k5nVUsVTtgA7Q3sFJnhrx8mGjVkMF2wyDbI9jXzH8_M",
+      "state": "lapsed"
+    },
+    "type": "perri_auto_state"
+  },
+  "off": {
+    "auto": {
+      "account": "octocat",
+      "configured_at_mac": false,
+      "device_arm": "at_mac_only",
+      "host_egress": "work",
+      "posts_since_armed": 0,
+      "rules_version": 1,
+      "scope_digest": "k5nVUsVTtgA7Q3sFJnhrx8mGjVkMF2wyDbI9jXzH8_M",
+      "state": "off"
+    },
+    "type": "perri_auto_state"
+  },
+  "off_by_device": {
+    "auto": {
+      "account": "octocat",
+      "armed_at_ms": 1795000000123,
+      "armed_by": {
+        "kind": "mac",
+        "name": "mac-b"
+      },
+      "configured_at_mac": true,
+      "confirmed_at_ms": 1795000000123,
+      "device_arm": "at_mac_only",
+      "ended_at_ms": 1795086400123,
+      "ended_by": {
+        "kind": "device",
+        "name": "Sample iPhone"
+      },
+      "host_egress": "work",
+      "last_post_at_ms": 1795003600123,
+      "posts_since_armed": 3,
+      "rules_version": 1,
+      "scope_digest": "k5nVUsVTtgA7Q3sFJnhrx8mGjVkMF2wyDbI9jXzH8_M",
+      "state": "off"
+    },
+    "type": "perri_auto_state"
+  },
+  "on": {
+    "auto": {
+      "account": "octocat",
+      "armed_at_ms": 1795000000123,
+      "armed_by": {
+        "kind": "mac",
+        "name": "mac-b"
+      },
+      "configured_at_mac": true,
+      "confirmed_at_ms": 1795000000123,
+      "device_arm": "at_mac_only",
+      "host_egress": "work",
+      "lapses_at_ms": 1795864000123,
+      "last_post_at_ms": 1795003600123,
+      "posts_since_armed": 3,
+      "reconfirm_due_at_ms": 1795604800123,
+      "rules_version": 1,
+      "scope_digest": "k5nVUsVTtgA7Q3sFJnhrx8mGjVkMF2wyDbI9jXzH8_M",
+      "state": "on"
+    },
+    "type": "perri_auto_state"
+  },
+  "reconfirm_due": {
+    "auto": {
+      "account": "octocat",
+      "armed_at_ms": 1795000000123,
+      "armed_by": {
+        "kind": "mac",
+        "name": "mac-b"
+      },
+      "configured_at_mac": true,
+      "confirmed_at_ms": 1795000000123,
+      "device_arm": "at_mac_only",
+      "host_egress": "work",
+      "lapses_at_ms": 1795864000123,
+      "last_post_at_ms": 1795003600123,
+      "posts_since_armed": 3,
+      "reconfirm_due_at_ms": 1795604800123,
+      "rules_version": 1,
+      "scope_digest": "k5nVUsVTtgA7Q3sFJnhrx8mGjVkMF2wyDbI9jXzH8_M",
+      "state": "reconfirm_due"
+    },
+    "type": "perri_auto_state"
+  },
+  "reply": {
+    "auto": {
+      "account": "octocat",
+      "armed_at_ms": 1795000000123,
+      "armed_by": {
+        "kind": "mac",
+        "name": "mac-b"
+      },
+      "configured_at_mac": true,
+      "confirmed_at_ms": 1795000000123,
+      "device_arm": "allowed",
+      "host_egress": "personal",
+      "lapses_at_ms": 1795864000123,
+      "last_post_at_ms": 1795003600123,
+      "posts_since_armed": 3,
+      "reconfirm_due_at_ms": 1795604800123,
+      "rules_version": 1,
+      "scope_digest": "k5nVUsVTtgA7Q3sFJnhrx8mGjVkMF2wyDbI9jXzH8_M",
+      "state": "on"
+    },
+    "request_id": "req-1",
+    "type": "perri_auto_state"
+  },
+  "standalone": {
+    "auto": {
+      "account": "octocat",
+      "configured_at_mac": false,
+      "device_arm": "at_mac_only",
+      "host_egress": "standalone",
+      "posts_since_armed": 0,
+      "rules_version": 1,
+      "scope_digest": "k5nVUsVTtgA7Q3sFJnhrx8mGjVkMF2wyDbI9jXzH8_M",
+      "state": "off"
+    },
+    "type": "perri_auto_state"
+  },
+  "tripped_github_rate_limited": {
+    "auto": {
+      "account": "octocat",
+      "armed_at_ms": 1795000000123,
+      "armed_by": {
+        "kind": "mac",
+        "name": "mac-b"
+      },
+      "configured_at_mac": true,
+      "confirmed_at_ms": 1795000000123,
+      "device_arm": "at_mac_only",
+      "ended_at_ms": 1795086400123,
+      "ended_by": {
+        "kind": "trip",
+        "name": ""
+      },
+      "host_egress": "work",
+      "last_post_at_ms": 1795003600123,
+      "posts_since_armed": 3,
+      "rules_version": 1,
+      "scope_digest": "k5nVUsVTtgA7Q3sFJnhrx8mGjVkMF2wyDbI9jXzH8_M",
+      "state": "tripped",
+      "trip": "github_rate_limited"
+    },
+    "type": "perri_auto_state"
+  },
+  "tripped_github_refused": {
+    "auto": {
+      "account": "octocat",
+      "armed_at_ms": 1795000000123,
+      "armed_by": {
+        "kind": "mac",
+        "name": "mac-b"
+      },
+      "configured_at_mac": true,
+      "confirmed_at_ms": 1795000000123,
+      "device_arm": "at_mac_only",
+      "ended_at_ms": 1795086400123,
+      "ended_by": {
+        "kind": "trip",
+        "name": ""
+      },
+      "host_egress": "work",
+      "last_post_at_ms": 1795003600123,
+      "posts_since_armed": 3,
+      "rules_version": 1,
+      "scope_digest": "k5nVUsVTtgA7Q3sFJnhrx8mGjVkMF2wyDbI9jXzH8_M",
+      "state": "tripped",
+      "trip": "github_refused"
+    },
+    "type": "perri_auto_state"
+  },
+  "tripped_outcome_unknown": {
+    "auto": {
+      "account": "octocat",
+      "armed_at_ms": 1795000000123,
+      "armed_by": {
+        "kind": "mac",
+        "name": "mac-b"
+      },
+      "configured_at_mac": true,
+      "confirmed_at_ms": 1795000000123,
+      "device_arm": "at_mac_only",
+      "ended_at_ms": 1795086400123,
+      "ended_by": {
+        "kind": "trip",
+        "name": ""
+      },
+      "host_egress": "work",
+      "last_post_at_ms": 1795003600123,
+      "posts_since_armed": 3,
+      "rules_version": 1,
+      "scope_digest": "k5nVUsVTtgA7Q3sFJnhrx8mGjVkMF2wyDbI9jXzH8_M",
+      "state": "tripped",
+      "trip": "outcome_unknown"
+    },
+    "type": "perri_auto_state"
+  },
+  "tripped_repeated_failures": {
+    "auto": {
+      "account": "octocat",
+      "armed_at_ms": 1795000000123,
+      "armed_by": {
+        "kind": "mac",
+        "name": "mac-b"
+      },
+      "configured_at_mac": true,
+      "confirmed_at_ms": 1795000000123,
+      "device_arm": "at_mac_only",
+      "ended_at_ms": 1795086400123,
+      "ended_by": {
+        "kind": "trip",
+        "name": ""
+      },
+      "host_egress": "work",
+      "last_post_at_ms": 1795003600123,
+      "posts_since_armed": 3,
+      "rules_version": 1,
+      "scope_digest": "k5nVUsVTtgA7Q3sFJnhrx8mGjVkMF2wyDbI9jXzH8_M",
+      "state": "tripped",
+      "trip": "repeated_failures"
+    },
+    "type": "perri_auto_state"
+  },
+  "unavailable_no_login": {
+    "auto": {
+      "account": "octocat",
+      "configured_at_mac": false,
+      "device_arm": "at_mac_only",
+      "host_egress": "work",
+      "posts_since_armed": 0,
+      "rules_version": 1,
+      "scope_digest": "k5nVUsVTtgA7Q3sFJnhrx8mGjVkMF2wyDbI9jXzH8_M",
+      "state": "unavailable",
+      "why_unavailable": "no_login"
+    },
+    "type": "perri_auto_state"
+  },
+  "unavailable_perri_disabled": {
+    "auto": {
+      "account": "octocat",
+      "configured_at_mac": false,
+      "device_arm": "at_mac_only",
+      "host_egress": "work",
+      "posts_since_armed": 0,
+      "rules_version": 1,
+      "scope_digest": "k5nVUsVTtgA7Q3sFJnhrx8mGjVkMF2wyDbI9jXzH8_M",
+      "state": "unavailable",
+      "why_unavailable": "perri_disabled"
+    },
+    "type": "perri_auto_state"
+  }
+}

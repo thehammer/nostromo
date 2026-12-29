@@ -2317,6 +2317,10 @@ class AppStore: ObservableObject {
         case .perriDecisions, .perriDecisionAnswerResult, .perriRunState, .perriRunStartResult:
             perriDecisions.handle(msg)
 
+        // Decoded; nothing on the Mac shows auto mode yet.
+        case .perriAutoState, .perriAutoLogRows, .perriAutoStatus:
+            break
+
         case .authoredPrs(let snapshot):
             if snapshot != authoredPrs { authoredPrs = snapshot }
             if authoredPrsConnection != .connected { authoredPrsConnection = .connected }

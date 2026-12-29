@@ -15,6 +15,7 @@
 
 pub mod audit;
 pub mod card;
+pub mod cli;
 pub mod github;
 pub mod policy;
 pub mod runner;

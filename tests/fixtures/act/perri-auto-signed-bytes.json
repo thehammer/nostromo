@@ -1,0 +1,24 @@
+{
+  "arm": {
+    "action_id": "5a1d9e3c-2b7f-4c60-9a8e-1f0b3d5c7e92",
+    "body": "arm\nk5nVUsVTtgA7Q3sFJnhrx8mGjVkMF2wyDbI9jXzH8_M",
+    "body_sha256": "8JtEE7OY4HInkLfVtLu7j3z3omiIo1DA_xgQRNvxnYA",
+    "bytes_b64": "bm9zdHJvbW8tYWN0LzEKcGVycmlfYXV0bwpkZXYtZ29sZGVuCm1hYy1iCnBlcnJpCjVhMWQ5ZTNjLTJiN2YtNGM2MC05YThlLTFmMGIzZDVjN2U5MgoxNzk1MDAwMDAwMDAwCjhKdEVFN09ZNEhJbmtMZlZ0THU3ajN6M29taUlvMURBX3hnUVJOdnhuWUE",
+    "created_at_ms": 1795000000000,
+    "device_id": "dev-golden",
+    "host": "mac-b",
+    "kind": "perri_auto",
+    "tag": "perri"
+  },
+  "reconfirm": {
+    "action_id": "6b2eaf4d-3c80-4d71-8b9f-2a1c4e6d8fa3",
+    "body": "reconfirm\nk5nVUsVTtgA7Q3sFJnhrx8mGjVkMF2wyDbI9jXzH8_M",
+    "body_sha256": "ScDDNHmpu9QJLeBHlEZUgpuiE4toT3ij1O_8sFfo-mc",
+    "bytes_b64": "bm9zdHJvbW8tYWN0LzEKcGVycmlfYXV0bwpkZXYtZ29sZGVuCm1hYy1iCnBlcnJpCjZiMmVhZjRkLTNjODAtNGQ3MS04YjlmLTJhMWM0ZTZkOGZhMwoxNzk1MDAwMDAwMDAwClNjREROSG1wdTlRSkxlQkhsRVpVZ3B1aUU0dG9UM2lqMU9fOHNGZm8tbWM",
+    "created_at_ms": 1795000000000,
+    "device_id": "dev-golden",
+    "host": "mac-b",
+    "kind": "perri_auto",
+    "tag": "perri"
+  }
+}

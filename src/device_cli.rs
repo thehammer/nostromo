@@ -392,7 +392,7 @@ const READ_WAIT: Duration = Duration::from_secs(10);
 pub const PUSH_TEST_WAIT: Duration =
     Duration::from_secs(crate::push::apns::SEND_WITH_PROBE_WORST_CASE.as_secs() + 10);
 
-async fn await_reply<T>(
+pub(crate) async fn await_reply<T>(
     rx: &mut broadcast::Receiver<ServerMsg>,
     request_id: &str,
     pick: impl Fn(ServerMsg) -> Option<T>,
@@ -428,7 +428,7 @@ async fn await_reply_within<T>(
         .context("the daemon did not answer")?
 }
 
-fn new_request_id() -> String {
+pub(crate) fn new_request_id() -> String {
     uuid::Uuid::new_v4().to_string()
 }
 

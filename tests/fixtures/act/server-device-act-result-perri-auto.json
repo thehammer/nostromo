@@ -1,0 +1,107 @@
+{
+  "auto_unavailable": {
+    "action_id": "5a1d9e3c-2b7f-4c60-9a8e-1f0b3d5c7e92",
+    "at_ms": 1795000001000,
+    "host": "mac-b",
+    "reason": "auto_unavailable",
+    "server_time_ms": 1795000001050,
+    "state": "refused",
+    "type": "device_act_result"
+  },
+  "egress_metadata": {
+    "action_id": "5a1d9e3c-2b7f-4c60-9a8e-1f0b3d5c7e92",
+    "at_ms": 1795000001000,
+    "host": "mac-b",
+    "reason": "egress_metadata",
+    "server_time_ms": 1795000001050,
+    "state": "refused",
+    "type": "device_act_result"
+  },
+  "kind_not_allowed": {
+    "action_id": "5a1d9e3c-2b7f-4c60-9a8e-1f0b3d5c7e92",
+    "at_ms": 1795000001000,
+    "host": "mac-b",
+    "reason": "kind_not_allowed",
+    "server_time_ms": 1795000001050,
+    "state": "refused",
+    "type": "device_act_result"
+  },
+  "not_configured_at_mac": {
+    "action_id": "5a1d9e3c-2b7f-4c60-9a8e-1f0b3d5c7e92",
+    "at_ms": 1795000001000,
+    "host": "mac-b",
+    "reason": "not_configured_at_mac",
+    "server_time_ms": 1795000001050,
+    "state": "refused",
+    "type": "device_act_result"
+  },
+  "not_open": {
+    "action_id": "5a1d9e3c-2b7f-4c60-9a8e-1f0b3d5c7e92",
+    "at_ms": 1795000001000,
+    "host": "mac-b",
+    "reason": "not_open",
+    "server_time_ms": 1795000001050,
+    "state": "refused",
+    "type": "device_act_result"
+  },
+  "off": {
+    "action_id": "7c3fb05e-4d91-4e82-9ca0-3b2d5f7e90b4",
+    "at_ms": 1795000001000,
+    "by": "Sample iPhone",
+    "choice": "off",
+    "host": "mac-b",
+    "reason": null,
+    "server_time_ms": 1795000001050,
+    "state": "answered",
+    "type": "device_act_result"
+  },
+  "off_host_unreachable": {
+    "action_id": "7c3fb05e-4d91-4e82-9ca0-3b2d5f7e90b4",
+    "at_ms": 1795000001000,
+    "host": "mac-b",
+    "reason": "host_unreachable",
+    "server_time_ms": 1795000001050,
+    "state": "refused",
+    "type": "device_act_result"
+  },
+  "off_kind_not_allowed": {
+    "action_id": "7c3fb05e-4d91-4e82-9ca0-3b2d5f7e90b4",
+    "at_ms": 1795000001000,
+    "host": "mac-b",
+    "reason": "kind_not_allowed",
+    "server_time_ms": 1795000001050,
+    "state": "refused",
+    "type": "device_act_result"
+  },
+  "on": {
+    "action_id": "5a1d9e3c-2b7f-4c60-9a8e-1f0b3d5c7e92",
+    "at_ms": 1795000001000,
+    "by": "Sample iPhone",
+    "choice": "on",
+    "host": "mac-b",
+    "reason": null,
+    "server_time_ms": 1795000001050,
+    "state": "answered",
+    "type": "device_act_result"
+  },
+  "reconfirmed": {
+    "action_id": "6b2eaf4d-3c80-4d71-8b9f-2a1c4e6d8fa3",
+    "at_ms": 1795000001000,
+    "by": "Sample iPhone",
+    "choice": "reconfirmed",
+    "host": "mac-b",
+    "reason": null,
+    "server_time_ms": 1795000001050,
+    "state": "answered",
+    "type": "device_act_result"
+  },
+  "scope_changed": {
+    "action_id": "5a1d9e3c-2b7f-4c60-9a8e-1f0b3d5c7e92",
+    "at_ms": 1795000001000,
+    "host": "mac-b",
+    "reason": "scope_changed",
+    "server_time_ms": 1795000001050,
+    "state": "refused",
+    "type": "device_act_result"
+  }
+}

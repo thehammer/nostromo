@@ -10,18 +10,33 @@ use crate::data::perri_decisions::PostedReview;
 
 /// False when `text` holds any of: `@` before an ASCII letter or digit (a
 /// mention, an e-mail address), `://`, `www.` or `mailto:` in any case, `![`,
-/// `](`, `]:`, or `<` before an ASCII letter, `/`, `!` or `?` (a tag, a comment,
-/// an autolink).
+/// `](`, `]:`, `<` before an ASCII letter, `/`, `!` or `?` (a tag, a comment, an
+/// autolink), or an HTML character reference: GitHub renders `&#64;name` as
+/// `@name`, so one could spell any of the others.
 pub fn auto_text_ok(text: &str) -> bool {
     const FORBIDDEN: [&str; 6] = ["://", "www.", "mailto:", "![", "](", "]:"];
     let lower = text.to_ascii_lowercase();
     if FORBIDDEN.iter().any(|f| lower.contains(f)) {
         return false;
     }
+    if has_character_reference(&lower) {
+        return false;
+    }
     !lower.as_bytes().windows(2).any(|w| match w[0] {
         b'@' => w[1].is_ascii_alphanumeric(),
         b'<' => w[1].is_ascii_alphabetic() || matches!(w[1], b'/' | b'!' | b'?'),
         _ => false,
+    })
+}
+
+/// Is there an `&name;`, `&#64;` or `&#x40;`? CommonMark needs the `;`, so `&str`
+/// and `a && b` are not references.
+fn has_character_reference(text: &str) -> bool {
+    text.split('&').skip(1).any(|after| {
+        after.split_once(';').is_some_and(|(name, _)| {
+            let name = name.strip_prefix('#').unwrap_or(name);
+            !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric())
+        })
     })
 }
 
@@ -58,6 +73,12 @@ mod tests {
         "Vec<String>",
         "`Vec<String>` in a code span",
         "```\n@decorator\n```",
+        "thanks &#64;someone",
+        "thanks &#x40;someone",
+        "thanks &commat;someone",
+        "thanks @&#97;b",
+        "see https&#58;//example.com",
+        "&lt;img&gt;",
     ];
 
     const SAFE: &[&str] = &[
@@ -71,6 +92,9 @@ mod tests {
         "ünïcode ✓",
         "ends with @",
         "ends with <",
+        "take a &str or &mut self; not a String",
+        "a && b; then c & d;",
+        "ends with &",
     ];
 
     #[test]

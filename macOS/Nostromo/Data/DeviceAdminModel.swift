@@ -180,6 +180,13 @@ enum DeviceAdminCopy {
         case "approved_pr": return "Approved a PR"
         case "requested_changes": return "Requested changes on a PR"
         case "left_review": return "Left a review for this Mac"
+        case "auto_mode_on": return "Turned on Perri's auto mode"
+        case "auto_mode_reconfirmed": return "Kept Perri's auto mode on"
+        case "auto_mode_off": return "Turned off Perri's auto mode"
+        case "auto_mode_tripped": return "Auto mode turned itself off"
+        case "auto_mode_lapsed": return "Auto mode lapsed"
+        case "auto_posted": return "Posted a review in auto mode"
+        case "auto_skipped_own_pr": return "Not auto-reviewed: authored by you"
         default: return kind
         }
     }
@@ -240,12 +247,17 @@ enum DeviceAdminCopy {
         "decision_changed": "The decision changed",
         "decision_stale": "The PR changed since Perri read it",
         "not_open": "The decision is no longer open",
+        "auto_unavailable": "Auto mode is not available here",
+        "scope_changed": "Auto mode's rules changed",
+        "not_configured_at_mac": "Turn auto mode on at this Mac first",
+        "kind_not_allowed": "Not from this kind of device",
         "unknown": "a reason this version does not know",
     ]
 
     /// The Device activity kinds of Perri from devices: their `perri_off` is the "Perri from devices" switch,
     /// not the review queue.
-    static let perriFromDevicesKinds: Set<String> = ["started_review", "approved_pr", "requested_changes", "left_review"]
+    static let perriFromDevicesKinds: Set<String> = ["started_review", "approved_pr", "requested_changes", "left_review",
+                                                     "auto_mode_on", "auto_mode_reconfirmed"]
     static let perriFromDevicesOff = "Perri from devices is off"
 
     /// `reason` in words, for an entry of `kind`.

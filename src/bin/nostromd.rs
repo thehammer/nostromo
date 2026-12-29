@@ -525,6 +525,9 @@ async fn main() -> Result<()> {
         // Off unless a person turned it on at this Mac (or, on a personal Mac,
         // from an accepted phone after that). It is the engine's gate for an
         // auto post: without it nothing is ever posted without an answer.
+        if let Some(warning) = config.perri_auto_warning() {
+            warn!("{warning}");
+        }
         let auto = nostromo::perri_auto::PerriAuto::open(nostromo::perri_auto::PerriAutoDeps {
             state_root: state_root.clone(),
             host: host.clone(),

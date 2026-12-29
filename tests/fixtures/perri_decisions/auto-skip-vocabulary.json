@@ -1,0 +1,20 @@
+{
+  "auto_skip": [
+    "own_pr",
+    "repo_not_allowed",
+    "recommendation",
+    "low_confidence",
+    "checks_incomplete",
+    "commands_denied",
+    "secret_in_draft",
+    "batch_member",
+    "ci_not_green",
+    "turned_off",
+    "rate_limit",
+    "work_host",
+    "identity_changed",
+    "already_reviewed",
+    "unsafe_text",
+    "author_not_trusted"
+  ]
+}
