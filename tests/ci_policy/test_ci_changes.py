@@ -937,6 +937,7 @@ class GroupGateTableTests(unittest.TestCase):
         (38, ["scripts/ci_main_runs.py"], T, T, T, T),
         (37, ["scripts/ci_scheduled_full.py"], F, F, F, T),
         (37, ["scripts/ci_main_alert.py"], F, F, F, T),
+        (37, ["scripts/ci_main_unverified.py"], F, F, F, T),
     ]
 
     def test_every_row_gets_the_expected_verdicts(self):
@@ -2060,6 +2061,7 @@ BUNDLE_ARCHIVE_ROWS = [
         "scripts/qa/lib/x.sh",
         "scripts/ci_scheduled_full.py",
         "scripts/ci_main_alert.py",
+        "scripts/ci_main_unverified.py",
     )
 ] + [
     # packaging of the iOS archive: archive only
@@ -2125,7 +2127,7 @@ class BundleArchiveGateTableTests(unittest.TestCase):
 
 
 class MainRunScriptListTests(unittest.TestCase):
-    """The `changes` job runs two of the new scripts (a change to them runs everything); the other two
+    """The `changes` job runs two of the `main` run scripts (a change to them runs everything); the others
     belong to their own workflows."""
 
     def test_the_scripts_the_changes_job_runs_are_swift_job_scripts(self):
@@ -2134,7 +2136,7 @@ class MainRunScriptListTests(unittest.TestCase):
                 self.assertIn(path, _mod()._SWIFT_JOB_SCRIPTS)
 
     def test_the_scripts_of_the_other_workflows_are_listed_as_not_read_by_swift(self):
-        for path in ("scripts/ci_scheduled_full.py", "scripts/ci_main_alert.py"):
+        for path in ("scripts/ci_scheduled_full.py", "scripts/ci_main_alert.py", "scripts/ci_main_unverified.py"):
             with self.subTest(path=path):
                 self.assertIn(path, _mod()._SCRIPTS_NOT_READ_BY_SWIFT)
 

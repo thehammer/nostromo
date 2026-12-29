@@ -15,6 +15,7 @@ import io
 import os
 import re
 import unittest
+import urllib.error
 from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 
@@ -134,11 +135,11 @@ def issue(number, title, **extra):
     return dict(number=number, title=title, state="open", **extra)
 
 
-def alert(api, dry=False, env=None, flags=(), run_id=None):
-    """(exit code, stdout). `ALERT_*` variables are only those in `env`."""
+def alert(api, dry=False, env=None, flags=(), run_id=None, err=None):
+    """(exit code, stdout). `ALERT_*` variables are only those in `env`; stderr goes to `err`."""
     argv = ["--repo", REPO, "--run-id", str(api.target["id"]) if run_id is None else run_id]
     argv += (["--dry-run"] if dry else []) + list(flags)
-    out, err = io.StringIO(), io.StringIO()
+    out, err = io.StringIO(), io.StringIO() if err is None else err
     mod = mrt.load("ci_main_alert")
     with mock.patch.dict(os.environ), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
         os.environ.pop("ALERT_DRY_RUN", None)
@@ -199,11 +200,17 @@ class WhichRunsCountTests(AlertCase):
                 self.quiet(FakeApi(target, [real_linux()]), "not a main run")
 
     def test_a_run_that_did_not_fail_or_succeed_does_nothing(self):
-        for conclusion in ("cancelled", "skipped", "neutral", "action_required"):
+        for conclusion in ("skipped", "neutral", "action_required"):
             for target in (failed_push(conclusion=conclusion), failed_full(conclusion=conclusion)):
                 with self.subTest(conclusion, event=target["event"]):
-                    self.quiet(FakeApi(target, [real_linux()], issues=[issue(3, PUSH_TITLE), issue(4, FULL_TITLE)]),
-                               conclusion if conclusion == "cancelled" else None)
+                    self.quiet(FakeApi(target, [real_linux()], issues=[issue(3, PUSH_TITLE), issue(4, FULL_TITLE)]))
+
+    def test_a_cancelled_run_in_which_nothing_really_failed_does_nothing(self):
+        jobs = [job("Rust tests shard 1/4", "cancelled", steps=False), aggregate("Rust tests")]
+        for target in (failed_push(conclusion="cancelled"), failed_full(conclusion="cancelled")):
+            with self.subTest(event=target["event"]):
+                self.quiet(FakeApi(target, jobs, issues=[issue(3, PUSH_TITLE), issue(4, FULL_TITLE)]),
+                           "concluded cancelled")
 
     def test_a_stale_run_does_nothing_whether_red_or_green(self):
         for newer in ("success", "failure"):
@@ -408,6 +415,163 @@ class CancelledTimeLimitTests(AlertCase):
     def test_a_linux_job_over_its_limit_in_a_cancelled_run_stays_quiet(self):
         target = failed_push(conclusion="cancelled", run_attempt=2)
         self.quiet(FakeApi(target, [over_limit("Rust tests shard 1/4", labels=LIN)]), "cancelled")
+
+
+class CancelledRunWithRealFailureTests(AlertCase):
+    """MAS-10: a cancel does not hide a check that had already failed."""
+
+    KINDS = ((failed_push, PUSH_TITLE), (failed_full, FULL_TITLE))
+    AGGREGATES = [aggregate("Build & Lint"), aggregate("Rust tests"), aggregate()]
+
+    def assert_says_cancelled(self, body):
+        self.assertTrue(
+            any("may not have finished" in ln and re.search("(?i)cancel", ln) for ln in body.splitlines()), body)
+
+    def test_mas10_a_real_failure_opens_the_issue_and_the_body_says_the_run_was_cancelled(self):
+        by_person = job("Mac tests shard 3/3", "cancelled", MAC, notes=[BY_PERSON])
+        linux_by_person = job("Python tests", "cancelled", notes=[BY_PERSON], steps=False)
+        newer_push = job("Rust format", "cancelled", notes=[NEWER_PUSH], steps=False)
+        rows = {
+            "a Linux failure": (real_linux(), []),
+            "a Linux failure, a person cancelled the macOS jobs": (real_linux(), [by_person] + self.AGGREGATES),
+            "a macOS test failure": (real_mac(), [aggregate()]),
+            "a macOS test failure, a person cancelled other jobs": (
+                real_mac(), [by_person, linux_by_person] + self.AGGREGATES),
+            "a Linux failure, a newer push cancelled other jobs": (real_linux(), [newer_push]),
+        }
+        for name, (failed, others) in rows.items():
+            for make, title in self.KINDS:
+                with self.subTest(name, title=title):
+                    api = FakeApi(make(conclusion="cancelled"), [failed] + others)
+                    body = self.opens(api, title)
+                    self.assertIn(failed["name"], body)
+                    self.assertIn(api.jobs[0]["html_url"], body)
+                    for other in api.jobs[1:]:
+                        if other["conclusion"] == "cancelled":
+                            self.assertNotIn(other["html_url"], body)
+                    self.assert_says_cancelled(body)
+
+    def test_mas10_a_run_that_was_not_cancelled_does_not_say_it_was(self):
+        body = self.opens(FakeApi(failed_push(), [real_linux()]), PUSH_TITLE)
+        self.assertNotIn("may not have finished", body)
+
+    def test_mas10_beside_a_persons_cancel_a_lost_runner_is_not_listed_as_a_failure(self):
+        jobs = [real_linux(), lost(), job("Mac tests shard 3/3", "cancelled", MAC, notes=[BY_PERSON])]
+        api = FakeApi(failed_push(conclusion="cancelled"), jobs)
+        body = self.opens(api, PUSH_TITLE)
+        self.assertIn(api.jobs[0]["html_url"], body)
+        self.assertNotIn(api.jobs[1]["html_url"], body)
+
+    def test_without_a_persons_cancel_a_lost_runner_beside_a_real_failure_is_listed(self):
+        api = FakeApi(failed_push(conclusion="cancelled"), [real_linux(), lost()])
+        body = self.opens(api, PUSH_TITLE)
+        self.assertIn(api.jobs[1]["html_url"], body)
+
+    def test_a_failed_job_a_person_cancelled_is_not_a_failure(self):
+        for labels in (MAC, LIN):
+            stopped = job("Mac tests shard 2/3", "failure", labels, "make mac-test", [BY_PERSON])
+            for conclusion in ("failure", "cancelled"):
+                with self.subTest("alone", labels=labels, conclusion=conclusion):
+                    self.quiet(FakeApi(failed_push(conclusion=conclusion), [stopped]))
+                with self.subTest("beside a real failure", labels=labels, conclusion=conclusion):
+                    api = FakeApi(failed_push(conclusion=conclusion), [real_linux(), stopped])
+                    body = self.opens(api, PUSH_TITLE)
+                    self.assertIn(api.jobs[0]["html_url"], body)
+                    self.assertNotIn(api.jobs[1]["html_url"], body)
+
+    def test_a_stale_cancelled_run_with_a_real_failure_stays_quiet(self):
+        api = FakeApi(failed_push(50, conclusion="cancelled"), [real_linux()], runs=[run(51)])
+        self.quiet(api, "stale")
+
+
+class PersonCancelledTests(AlertCase):
+    """MAS-11: a person's cancel is not a failure of `main`."""
+
+    LINE = "concluded cancelled, not by a lost macOS job: nothing to do"
+
+    def test_mas11_linux_passed_the_person_cancelled_the_macos_jobs_and_the_aggregates_failed(self):
+        # The shape of run 52441751729.
+        jobs = [
+            job("Rust format"),
+            job("Rust tests shard 1/4"),
+            job("Mac tests shard 1/3", "cancelled", MAC, notes=[BY_PERSON]),
+            job("Mac tests shard 2/3", "cancelled", MAC, notes=[BY_PERSON]),
+            job("Distributed app bundle", "cancelled", MAC, notes=[BY_PERSON], steps=False),
+            aggregate("Build & Lint"),
+            aggregate("Rust tests"),
+            aggregate("Swift tests (Mac app)"),
+        ]
+        for make in (failed_push, failed_full):
+            for attempt in (1, 2):
+                target = make(conclusion="cancelled", run_attempt=attempt)
+                with self.subTest(event=target["event"], attempt=attempt):
+                    self.quiet(FakeApi(target, jobs), self.LINE)
+
+    def test_mas11_failed_aggregates_alone_in_a_cancelled_run_stay_quiet(self):
+        # Parts that never started report `skipped`, so no part is left to explain the aggregate.
+        jobs = [job("Mac tests shard 1/3", "skipped", MAC, steps=False), aggregate(), aggregate("Build & Lint")]
+        self.quiet(FakeApi(failed_push(conclusion="cancelled"), jobs), self.LINE)
+
+    def test_mas11_only_lost_or_cancelled_jobs_stay_quiet(self):
+        by_person = job("Mac tests shard 3/3", "cancelled", MAC, notes=[BY_PERSON])
+        rows = {
+            "a lost runner": lost(),
+            "a job over its limit": over_limit(),
+            "a timed-out job": timed_out("Mac tests shard 2/3"),
+        }
+        for name, spec in rows.items():
+            with self.subTest(name):
+                jobs = [spec, by_person, aggregate()]
+                self.quiet(FakeApi(failed_push(conclusion="cancelled", run_attempt=2), jobs), self.LINE)
+
+
+def refusal(status):
+    return urllib.error.HTTPError("https://api.github.com/repos/o/r/issues", status, "refused", {}, io.BytesIO())
+
+
+class RefusingApi(FakeApi):
+    """Each new-issue request raises the next of `errors`, then succeeds."""
+
+    def __init__(self, errors):
+        super().__init__(failed_push(), [real_linux()])
+        self.errors = list(errors)
+
+    def write(self, method, path, body):
+        if (method, path) == ("POST", "/repos/%s/issues" % REPO) and self.errors:
+            raise self.errors.pop(0)
+        return super().write(method, path, body)
+
+
+class AssigneeRefusedTests(AlertCase):
+    """MAS-12: an assignee GitHub refuses must not lose the alert."""
+
+    def test_mas12_a_4xx_is_posted_once_more_without_assignees(self):
+        for status in (403, 422):
+            with self.subTest(status):
+                api = RefusingApi([refusal(status)])
+                err = io.StringIO()
+                code, out = alert(api, err=err)
+                self.assertEqual(code, 0, out)
+                first, second = created(api)
+                self.assertIn("assignees", first)
+                self.assertEqual(second, {"title": first["title"], "body": first["body"]})
+                self.assertTrue(err.getvalue().strip(), "the reason is printed")
+
+    def test_mas12_a_5xx_or_a_timeout_is_not_retried(self):
+        for error in (refusal(500), refusal(502), TimeoutError("timed out"), urllib.error.URLError("reset")):
+            with self.subTest(error=str(error)):
+                api = RefusingApi([error])
+                with self.assertRaises(type(error)):
+                    alert(api)
+                self.assertEqual(len(created(api)), 1)
+
+    def test_mas12_a_second_failure_propagates(self):
+        for second in (422, 500):
+            with self.subTest(second):
+                api = RefusingApi([refusal(422), refusal(second)])
+                with self.assertRaises(urllib.error.HTTPError):
+                    alert(api)
+                self.assertEqual(len(created(api)), 2)
 
 
 class IssueAuthorTests(AlertCase):
