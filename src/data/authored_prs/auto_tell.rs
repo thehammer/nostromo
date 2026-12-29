@@ -597,7 +597,8 @@ impl NoticeEngine {
 const SETTLE_EVERY: Duration = Duration::from_secs(60);
 
 /// Run auto-tell for the daemon's life: every published list is looked at,
-/// and whenever the engine reports a change the told records are written.
+/// and whenever the engine reports a change the told records are written. Times
+/// are the notice engine's own clock: outcomes are matched against its records.
 pub fn spawn(
     engine: Arc<NoticeEngine>,
     actions: Arc<AuthoredPrActions>,
@@ -622,7 +623,7 @@ pub fn spawn(
                         .as_ref()
                         .map(|s| s.prs.clone())
                         .unwrap_or_default();
-                    auto.on_snapshot(&prs, engine.as_ref(), now_ms());
+                    auto.on_snapshot(&prs, engine.as_ref(), engine.now());
                 }
                 changed = changes.changed() => {
                     if changed.is_err() {
@@ -632,20 +633,16 @@ pub fn spawn(
                 }
                 _ = every.tick() => {}
             }
-            for mark in auto.settle(engine.as_ref(), now_ms()) {
+            for mark in auto.settle(engine.as_ref(), engine.now()) {
                 actions.record_told_key(&mark.repo, mark.number, &mark.tag, &mark.attention_key);
             }
             // After `on_snapshot`, so attention is handed over first.
-            auto.on_ready(&prs, engine.as_ref(), now_ms());
-            for mark in auto.settle_ready(engine.as_ref(), now_ms()) {
+            auto.on_ready(&prs, engine.as_ref(), engine.now());
+            for mark in auto.settle_ready(engine.as_ref(), engine.now()) {
                 actions.record_ready_told(&mark.repo, mark.number, &mark.tag, &mark.head);
             }
         }
     })
-}
-
-fn now_ms() -> i64 {
-    chrono::Utc::now().timestamp_millis()
 }
 
 #[cfg(test)]

@@ -451,7 +451,8 @@ impl NoticeEngine {
         self.changes.subscribe()
     }
 
-    fn now(&self) -> i64 {
+    /// The time on the engine's clock (milliseconds since the epoch).
+    pub(crate) fn now(&self) -> i64 {
         self.clock.now_ms()
     }
 
