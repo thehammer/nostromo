@@ -214,11 +214,27 @@ extension ActCopy {
         case .remoteCommand:     return "Remote and production commands stay on \(host)"
         case .staysOnHost:       return "This kind of request stays on \(host)"
         case .settingsWrite:     return "Changes to Claude's or Nostromo's own settings stay on \(host)"
+        case .protectedTarget(let name):
+            let which = name.map { " (\(protectedName($0)))" } ?? ""
+            return "Touches a protected location\(which): Allow it on \(host)"
         case .hiddenCharacters:  return "Contains hidden characters: Allow it on \(host)"
         case .tooLong:           return "Too long to check here: Allow it on \(host)"
         case .secret:            return "Contains something that looks like a secret: Allow it on \(host)"
         case .unknown:           return "This kind of request stays on \(host)"
         case .cantCheck:         return cantCheckHere(host: host)
+        }
+    }
+
+    private static func protectedName(_ name: ApprovalProtectedName) -> String {
+        switch name {
+        case .claudeJson:     return ".claude.json"
+        case .claudeFolder:   return ".claude"
+        case .nostromoFolder: return ".nostromo"
+        case .claudeLocalMd:  return "CLAUDE.local.md"
+        case .claudeMd:       return "CLAUDE.md"
+        case .agentsMd:       return "AGENTS.md"
+        case .mcpJson:        return ".mcp.json"
+        case .nostromoConfig: return "Nostromo's config.toml"
         }
     }
 

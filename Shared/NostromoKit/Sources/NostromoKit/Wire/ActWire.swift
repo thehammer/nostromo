@@ -270,6 +270,9 @@ public enum ApprovalDenyOnly: Equatable {
     case remoteCommand
     case staysOnHost
     case settingsWrite
+    /// A request that names a protected item. The name is `nil` when the host sent none, or one
+    /// this build does not know.
+    case protectedTarget(ApprovalProtectedName?)
     case hiddenCharacters
     case tooLong
     case secret
@@ -278,8 +281,9 @@ public enum ApprovalDenyOnly: Equatable {
     /// reason kind it does not know): Deny only, in the words of "can't be checked here".
     case cantCheck
 
-    init(wire: String) {
+    init(wire: String, protectedName: ApprovalProtectedName? = nil) {
         switch wire {
+        case "protected_target":   self = .protectedTarget(protectedName)
         case "remote_command":     self = .remoteCommand
         case "stays_on_host":      self = .staysOnHost
         case "settings_write":     self = .settingsWrite
@@ -289,6 +293,18 @@ public enum ApprovalDenyOnly: Equatable {
         default:                   self = .unknown
         }
     }
+}
+
+/// Which protected item a `protected_target` card names (`protected_name`). A closed set.
+public enum ApprovalProtectedName: String, Equatable {
+    case claudeJson = "claude_json"
+    case claudeFolder = "claude_folder"
+    case nostromoFolder = "nostromo_folder"
+    case claudeLocalMd = "claude_local_md"
+    case claudeMd = "claude_md"
+    case agentsMd = "agents_md"
+    case mcpJson = "mcp_json"
+    case nostromoConfig = "nostromo_config"
 }
 
 /// One field of a Bash input beyond `command` and `description` (`timeout`, `run_in_background`).
@@ -515,13 +531,14 @@ extension ServerMsg {
         let created_at_ms: UInt64
         let deadline_at_ms: UInt64
         let deny_only: String?
+        let protected_name: String?
         /// The key was in the frame at all (the daemon always sends it, null when Allow is possible).
         let has_deny_only: Bool
 
         enum CodingKeys: String, CodingKey {
             case card_id, stall_id, nonce, card_digest, agent, tool_name, display_name, tool_kind, mcp, display
             case text_omitted, extras, cwd, reason_kind, description, preview, created_at_ms, deadline_at_ms
-            case deny_only
+            case deny_only, protected_name
         }
 
         init(from decoder: Decoder) throws {
@@ -547,12 +564,17 @@ extension ServerMsg {
             deadline_at_ms = try c.decode(UInt64.self, forKey: .deadline_at_ms)
             deny_only = try c.decodeIfPresent(String.self, forKey: .deny_only)
             has_deny_only = c.contains(.deny_only)
+            // A name of the wrong shape costs the name, not the card.
+            protected_name = try? c.decodeIfPresent(String.self, forKey: .protected_name)
         }
 
         /// Fails closed: a missing `deny_only` key (as against an explicit null), or a `tool_kind` or
         /// `reason_kind` this build does not know, is Deny only.
         var denyOnly: ApprovalDenyOnly? {
-            if let why = deny_only { return ApprovalDenyOnly(wire: why) }
+            if let why = deny_only {
+                let name = protected_name.flatMap(ApprovalProtectedName.init(rawValue:))
+                return ApprovalDenyOnly(wire: why, protectedName: name)
+            }
             if !has_deny_only { return .cantCheck }
             if !Self.knownToolKinds.contains(tool_kind) { return .cantCheck }
             if let reason = reason_kind, !Self.knownReasonKinds.contains(reason) { return .cantCheck }

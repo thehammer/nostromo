@@ -129,6 +129,101 @@ pub(super) fn touches_protected_target(req: &ApprovalRequestWire) -> bool {
     }
 }
 
+/// The protected item a request names, for the card's sentence. A closed set:
+/// never text from the request. Declaration order is priority order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProtectedName {
+    ClaudeJson,
+    ClaudeFolder,
+    NostromoFolder,
+    ClaudeLocalMd,
+    ClaudeMd,
+    AgentsMd,
+    McpJson,
+    NostromoConfig,
+    #[serde(other)]
+    Unknown,
+}
+
+/// The name of the protected item `req` carries, when one can be read off.
+/// Words only: [`touches_protected_target`] has already decided, and nothing
+/// here feeds that decision. `None` for a match that comes only from a glob or
+/// an unresolvable path.
+pub(super) fn protected_name(req: &ApprovalRequestWire) -> Option<ProtectedName> {
+    let cwd = req.cwd.as_deref();
+    if ToolKind::of(&req.tool_name) == ToolKind::Bash {
+        let in_folder = cwd
+            .and_then(|c| normalise(c, None))
+            .and_then(|parts| name_in_components(&parts));
+        return in_folder.or_else(|| {
+            let command = req.input.get("command").and_then(Value::as_str)?;
+            name_in_command(command)
+        });
+    }
+    let mut strings = Vec::new();
+    acted_on_strings(&req.input, &mut strings);
+    strings
+        .iter()
+        .filter(|s| protected_path(s, cwd))
+        .filter_map(|s| normalise(s, cwd))
+        .filter_map(|parts| name_in_components(&parts))
+        .min_by_key(|&name| name as u8)
+}
+
+fn name_in_components(parts: &[String]) -> Option<ProtectedName> {
+    let has = |name: &str| parts.iter().any(|c| c.eq_ignore_ascii_case(name));
+    let last = parts.last()?.to_lowercase();
+    if last.starts_with(".claude.json") {
+        Some(ProtectedName::ClaudeJson)
+    } else if has(".claude") {
+        Some(ProtectedName::ClaudeFolder)
+    } else if has(".nostromo") {
+        Some(ProtectedName::NostromoFolder)
+    } else {
+        match last.as_str() {
+            "claude.local.md" => Some(ProtectedName::ClaudeLocalMd),
+            "claude.md" => Some(ProtectedName::ClaudeMd),
+            "agents.md" => Some(ProtectedName::AgentsMd),
+            ".mcp.json" => Some(ProtectedName::McpJson),
+            // Protected components, and nothing above: Nostromo's config.
+            "config.toml" if protected_components(parts) => Some(ProtectedName::NostromoConfig),
+            _ => None,
+        }
+    }
+}
+
+fn name_in_command(command: &str) -> Option<ProtectedName> {
+    let text = command
+        .chars()
+        .filter(|c| !matches!(c, '\'' | '"' | '\\'))
+        .collect::<String>()
+        .to_lowercase();
+    // `.claude.json` is its own name: it is not a mention of the folder.
+    let without_json = text.replace(".claude.json", " ");
+    [
+        (text.contains(".claude.json"), ProtectedName::ClaudeJson),
+        (
+            without_json.contains(".claude"),
+            ProtectedName::ClaudeFolder,
+        ),
+        (text.contains(".nostromo"), ProtectedName::NostromoFolder),
+        (
+            text.contains("claude.local.md"),
+            ProtectedName::ClaudeLocalMd,
+        ),
+        (text.contains("claude.md"), ProtectedName::ClaudeMd),
+        (text.contains("agents.md"), ProtectedName::AgentsMd),
+        (text.contains(".mcp.json"), ProtectedName::McpJson),
+        (
+            text.contains("nostromo/config.toml"),
+            ProtectedName::NostromoConfig,
+        ),
+    ]
+    .into_iter()
+    .find_map(|(hit, name)| hit.then_some(name))
+}
+
 const PROTECTED_FILES: &[&str] = &["claude.md", "claude.local.md", "agents.md", ".mcp.json"];
 
 /// Lexical components of `path` after `~` / `$HOME` expansion, relative to

@@ -11,7 +11,8 @@
 		WA0000000000000000000102 /* WatchAppModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = WA0000000000000000000002 /* WatchAppModel.swift */; };
 		WA0000000000000000000103 /* PhoneRelay.swift in Sources */ = {isa = PBXBuildFile; fileRef = WA0000000000000000000003 /* PhoneRelay.swift */; };
 		WA0000000000000000000104 /* PairingView.swift in Sources */ = {isa = PBXBuildFile; fileRef = WA0000000000000000000004 /* PairingView.swift */; };
-		WA0000000000000000000105 /* StatusView.swift in Sources */ = {isa = PBXBuildFile; fileRef = WA0000000000000000000005 /* StatusView.swift */; };
+		WA0000000000000000000105 /* NeedsYouListView.swift in Sources */ = {isa = PBXBuildFile; fileRef = WA0000000000000000000005 /* NeedsYouListView.swift */; };
+		WA0000000000000000000106 /* NeedsYouSectionView.swift in Sources */ = {isa = PBXBuildFile; fileRef = WA0000000000000000000019 /* NeedsYouSectionView.swift */; };
 		WA0000000000000000000009 /* NostromoWatch.app in Embed Watch Content */ = {isa = PBXBuildFile; fileRef = WA0000000000000000000008 /* NostromoWatch.app */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		WA000000000000000000000A /* NostromoKit in Frameworks */ = {isa = PBXBuildFile; productRef = WA000000000000000000000B /* NostromoKit */; };
 		WA0000000000000000000018 /* WatchLink.swift in Sources */ = {isa = PBXBuildFile; fileRef = WA0000000000000000000017 /* WatchLink.swift */; };
@@ -185,7 +186,8 @@
 		WA0000000000000000000002 /* WatchAppModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchAppModel.swift; sourceTree = "<group>"; };
 		WA0000000000000000000003 /* PhoneRelay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneRelay.swift; sourceTree = "<group>"; };
 		WA0000000000000000000004 /* PairingView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PairingView.swift; sourceTree = "<group>"; };
-		WA0000000000000000000005 /* StatusView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StatusView.swift; sourceTree = "<group>"; };
+		WA0000000000000000000005 /* NeedsYouListView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NeedsYouListView.swift; sourceTree = "<group>"; };
+		WA0000000000000000000019 /* NeedsYouSectionView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NeedsYouSectionView.swift; sourceTree = "<group>"; };
 		WA0000000000000000000006 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		WA0000000000000000000007 /* NostromoWatch.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = NostromoWatch.entitlements; sourceTree = "<group>"; };
 		WA0000000000000000000008 /* NostromoWatch.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = NostromoWatch.app; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -362,7 +364,8 @@
 				WA0000000000000000000002 /* WatchAppModel.swift */,
 				WA0000000000000000000003 /* PhoneRelay.swift */,
 				WA0000000000000000000004 /* PairingView.swift */,
-				WA0000000000000000000005 /* StatusView.swift */,
+				WA0000000000000000000005 /* NeedsYouListView.swift */,
+				WA0000000000000000000019 /* NeedsYouSectionView.swift */,
 				WA0000000000000000000006 /* Info.plist */,
 				WA0000000000000000000007 /* NostromoWatch.entitlements */,
 			);
@@ -962,7 +965,8 @@
 				WA0000000000000000000102 /* WatchAppModel.swift in Sources */,
 				WA0000000000000000000103 /* PhoneRelay.swift in Sources */,
 				WA0000000000000000000104 /* PairingView.swift in Sources */,
-				WA0000000000000000000105 /* StatusView.swift in Sources */,
+				WA0000000000000000000105 /* NeedsYouListView.swift in Sources */,
+				WA0000000000000000000106 /* NeedsYouSectionView.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

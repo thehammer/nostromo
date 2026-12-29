@@ -295,6 +295,8 @@ class AppStore: ObservableObject {
     /// Fred's Needs you list and per-source states; nil / empty from an older daemon.
     @Published private(set) var fredNeedsYou: FredNeedsYouSnapshot? = nil
     @Published private(set) var fredSources: [FredSourceStatus] = []
+    /// The daemon's per-message archive states, from the last `fred_state`.
+    @Published private(set) var fredArchiveRows: [FredArchiveRow] = []
     /// True only between a `fred_state` frame and the next disconnect. The list is kept across a drop
     /// (dimmed), but it is not a current read until a fresh frame arrives, so nothing shows it as clear.
     @Published private(set) var fredNeedsYouIsCurrent = false
@@ -303,6 +305,12 @@ class AppStore: ObservableObject {
     /// The device code of the archive sign-in. Never the mailbox's or calendar's prompt.
     @Published private(set) var fredArchivePrompt: DeviceFlowPrompt?
     private var fredArchiveGrant = FredArchiveGrantTracker()
+    private var fredArchiveStore: FredArchiveStore?
+    /// Sent archives with no result yet, by request id: the daemon has already dropped their rows, so a
+    /// lost connection puts them back. Memory only, never logged.
+    private var fredUnconfirmedArchives: [String: MailboxItem] = [:]
+    /// Test seam: replaces the daemon connection for archive and undo sends when set.
+    var fredArchiveSender: ((_ op: FredArchiveResult.Op, _ requestId: String, _ messageId: String) -> Bool)?
     /// Fred's Slack state and conversation list (the verified Mac app only). Replaced whole by each
     /// `slack_state` frame: a signed-out or not-set-up frame carries no conversations, so none is kept.
     @Published private(set) var slackState: SlackState? = nil
@@ -547,6 +555,9 @@ class AppStore: ObservableObject {
 
     private init() {
         wireFocusActivity()
+        fredArchiveResults
+            .sink { [weak self] result in MainActor.assumeIsolated { self?.settleFredArchive(result) } }
+            .store(in: &cancellables)
         // Coming forward: the marks should be fresh by the time the operator looks.
         NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)
             .sink { [weak self] _ in self?.sessionListRefresher.requestNow() }
@@ -938,6 +949,7 @@ class AppStore: ObservableObject {
                 self?.sessionListRefresher.connectionChanged(connected)
                 if !connected { self?.daemonDisconnected() }
                 if let self {
+                    if connected { self.publishFredArchiveAvailability(mailbox: self.fredMailbox) }
                     self.deviceAdmin.connectionChanged(connected: connected,
                                                        devicesSupported: connected && self.client.daemonAdvertisesDevices,
                                                        approvalsSupported: connected && self.client.supportsDeviceApprovals)
@@ -1832,11 +1844,16 @@ class AppStore: ObservableObject {
         publishFredArchive()
     }
 
-    /// Test seam: forget the archive state and the mailbox that carried it.
+    /// Test seam: forget the archive state, the mailbox that carried it and the archive store.
     func resetFredArchiveForTesting() {
+        client.connected.send(false)
+        fredArchiveSender = nil
+        fredArchiveStore = nil
+        fredUnconfirmedArchives = [:]
         fredArchiveGrant = FredArchiveGrantTracker()
         publishFredArchive()
         fredMailbox = nil
+        fredArchiveRows = []
     }
 
     private func publishFredArchive() {
@@ -1848,11 +1865,104 @@ class AppStore: ObservableObject {
         if prompt != nil { fredArchivePrompt = prompt }
     }
 
+    // MARK: - Fred archive store
+
+    /// The app's one record of the mail it archived, shared by all windows.
+    @MainActor var fredArchive: FredArchiveStore {
+        if let fredArchiveStore { return fredArchiveStore }
+        let store = FredArchiveStore(
+            clock: Date.init,
+            after: { delay, fire in
+                let work = DispatchWorkItem { MainActor.assumeIsolated { fire() } }
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+                return AnyCancellable { work.cancel() }
+            },
+            sendArchive: { [weak self] requestId, messageId, _, committedAt in
+                self?.sendFredArchive(requestId: requestId, messageId: messageId, committedAt: committedAt)
+                return true
+            },
+            sendUndo: { [weak self] requestId, messageId in
+                self?.sendFredUndo(requestId: requestId, messageId: messageId) ?? false
+            })
+        fredArchiveStore = store
+        return store
+    }
+
+    @MainActor private func sendFredArchive(requestId: String, messageId: String, committedAt: Date) {
+        let sent = fredArchiveSender?(.archive, requestId, messageId)
+            ?? client.fredArchive(requestId: requestId, messageId: messageId,
+                                  committedAtMs: Int64(committedAt.timeIntervalSince1970 * 1000))
+        if sent {
+            fredUnconfirmedArchives[requestId] = fredMailbox?.items.first { $0.id == messageId }
+            return
+        }
+        // The store records the request only once its sender returns, so settle it on the next turn.
+        DispatchQueue.main.async { [weak self] in
+            self?.fredArchive.archiveOutcome(requestId: requestId, .network)
+        }
+    }
+
+    /// An unsent undo needs no settling: the store leaves the message archived and the toast up.
+    private func sendFredUndo(requestId: String, messageId: String) -> Bool {
+        fredArchiveSender?(.undo, requestId, messageId)
+            ?? client.fredUndoArchive(requestId: requestId, messageId: messageId,
+                                      requestedAtMs: Int64(Date().timeIntervalSince1970 * 1000))
+    }
+
+    @MainActor private func settleFredArchive(_ result: FredArchiveResult) {
+        fredUnconfirmedArchives[result.requestId] = nil
+        switch result.op {
+        case .archive?:
+            fredArchive.archiveOutcome(requestId: result.requestId, Self.archiveOutcome(of: result))
+        case .undo?:
+            fredArchive.undoOutcome(requestId: result.requestId, Self.undoOutcome(of: result))
+        case .unknown?, nil:
+            break
+        }
+    }
+
+    private static func archiveOutcome(of result: FredArchiveResult) -> FredArchiveOutcome {
+        if result.ok { return .ok }
+        switch result.reason {
+        case .needsPermission?:           return .permission
+        case .alreadyGone?, .notInInbox?: return .gone
+        case .throttled?:                 return .throttled
+        case .network?:                   return .network
+        case .signInExpired?:             return .signInExpired
+        default:                          return .server
+        }
+    }
+
+    private static func undoOutcome(of result: FredArchiveResult) -> FredUndoOutcome {
+        if result.ok { return .ok }
+        return result.reason == .alreadyGone ? .gone : .gaveUp
+    }
+
+    /// Lists the unconfirmed archives again until the next `fred_state` says what really happened.
+    private func restoreUnconfirmedFredArchives() {
+        let items = fredUnconfirmedArchives.values
+        fredUnconfirmedArchives = [:]
+        guard !items.isEmpty, let mailbox = fredMailbox else { return }
+        fredMailbox = items.reduce(mailbox) { $0.restoring($1) }
+    }
+
+    private func publishFredArchiveAvailability(mailbox: MailboxSnapshot?) {
+        let availability: FredArchiveStoreAvailability = !client.connected.value ? .disconnected
+            : mailbox?.archive?.status == .granted ? .ready : .needsConsent
+        MainActor.assumeIsolated { fredArchive.setAvailability(availability) }
+    }
+
     /// Turn keep-awake on or off. Nothing is applied here: `keepAwakeState` follows the daemon's frame.
     func setKeepAwake(enabled: Bool) { client.sendKeepAwakeSet(enabled: enabled) }
 
     /// Test seam: the nostromod connection dropped.
     func daemonDisconnectedForTesting() { daemonDisconnected() }
+
+    /// Test seam: the connection went up or down, as the live `client.connected` sink sees it.
+    func setDaemonConnectedForTesting(_ connected: Bool) {
+        client.connected.send(connected)
+        if connected { publishFredArchiveAvailability(mailbox: fredMailbox) } else { daemonDisconnected() }
+    }
 
     /// Test seam: a connection came up whose `welcome` did or did not advertise `authored_prs_v1`.
     func daemonConnectedForTesting(authoredPrs supported: Bool, notify: Bool = false, perri: Bool = false,
@@ -1906,6 +2016,9 @@ class AppStore: ObservableObject {
         if fredNeedsYouIsCurrent { fredNeedsYouIsCurrent = false }
         fredArchiveGrant.disconnected()
         publishFredArchive()
+        MainActor.assumeIsolated { fredArchive.setAvailability(.disconnected) }
+        // After the store, so a restored row is no longer marked as archived.
+        restoreUnconfirmedFredArchives()
         slackRequests.failAll(reason: .network)
         perriQueueRequests.failAll()
         if keepAwakeState != nil { keepAwakeState = nil }
@@ -2089,11 +2202,14 @@ class AppStore: ObservableObject {
         case .perriQueueHistoryResp(let response):
             perriQueueRequests.deliver(response)
 
-        case .fredState(let mailbox, let calendar, let needsYou, let sources):
+        case .fredState(let mailbox, let calendar, let needsYou, let sources, let archive):
+            // Before `fredMailbox`, so a surface it redraws already sees the matching availability.
+            publishFredArchiveAvailability(mailbox: mailbox)
             fredMailbox  = mailbox
             fredCalendar = calendar
             fredNeedsYou = needsYou
             fredSources  = sources ?? []
+            if fredArchiveRows != archive { fredArchiveRows = archive }
             fredNeedsYouIsCurrent = true
             fredArchiveGrant.frame(mailbox.archive)
             publishFredArchive()
