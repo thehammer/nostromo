@@ -12,6 +12,7 @@
 mod rig;
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use chrono::Duration as Chrono;
 use nostromo::data::authored_prs::auto_tell::{self, JobPhase};
@@ -411,6 +412,31 @@ async fn prn7_each_head_is_told_once_across_snapshots_regressions_and_a_restart(
     push_change(&again, 1, |p| p.head_sha = sha('b'));
     run(&mut again, &mut driver, 3).await;
     assert_eq!(driver.ready_prs(), [told(1, &passed_at('b'))]);
+}
+
+#[tokio::test]
+async fn a_failed_check_the_relay_reports_makes_it_not_ready_until_the_next_read() {
+    let mut rig = boot_with(
+        vec![green(1, 'a')],
+        RigOpts {
+            relay: true,
+            ..opts()
+        },
+    )
+    .await;
+    assert!(ready_row(&rig, 1).is_some());
+    for (state, still) in [("success", true), ("failure", false)] {
+        let mark = rig.fake.log_len();
+        let mut check = ci_completed(REPO, &sha('a'));
+        check.ci_state = Some(state.to_owned());
+        rig.relay_event(check).await;
+        rig.run(secs(1), Duration::from_millis(250)).await;
+        assert_eq!(ready_row(&rig, 1).is_some(), still, "{state}");
+        assert_eq!(reads_of(&rig, mark, 1), 0, "{state}: before any read");
+        // Not a required check after all: the read says so.
+        rig.run(secs(5), secs(1)).await;
+        assert!(ready_row(&rig, 1).is_some(), "{state}: read again");
+    }
 }
 
 // ── PRN-8, PRN-14: what a ready notice leaves alone ──────────────────────────

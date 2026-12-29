@@ -586,6 +586,50 @@ fn a_restart_forgets_a_waiting_ready_notice_and_keeps_the_jobs_own() {
 }
 
 #[test]
+fn a_job_queued_in_a_ready_turn_wakes_nobody_for_quiet_news() {
+    let r = rig_with_a_told_pr_job();
+    let mut jobs = vec![
+        job(F, "j1", "succeeded").with_pr(PR_URL),
+        job(F, "q", "running").notify(NotifyLevel::Quiet),
+    ];
+    r.jobs(&jobs);
+    ready(&r, 1);
+    r.after(30 * SEC);
+    let before = r.deliveries().len();
+    r.notice_turn_starts(F);
+    jobs[1] = job(F, "q", "succeeded").notify(NotifyLevel::Quiet);
+    r.jobs(&jobs);
+    r.after(30 * SEC);
+    jobs.push(job(F, "n1", "queued"));
+    r.jobs(&jobs);
+    r.turn_ends(F);
+    r.after(HOUR);
+    assert_eq!(r.deliveries().len(), before);
+    assert_eq!(r.status("q").0, NoticeStatus::Held);
+}
+
+#[test]
+fn a_job_from_a_ready_turn_that_the_feed_shows_late_counts_for_the_loop_guard() {
+    let r = rig_with_a_told_pr_job();
+    let mut jobs = vec![job(F, "j1", "succeeded").with_pr(PR_URL)];
+    for k in 1..=3 {
+        r.advance(MIN);
+        ready(&r, k);
+        r.after(30 * SEC);
+        r.notice_turn_starts(F);
+        r.advance(SEC);
+        let mut late = job(F, &format!("n{k}"), "queued");
+        late.created_at = chrono::DateTime::from_timestamp_millis(r.now());
+        r.advance(SEC);
+        r.turn_ends(F);
+        r.advance(SEC);
+        jobs.push(late);
+        r.jobs(&jobs);
+    }
+    assert!(r.focus(F).expect("F").chain_held);
+}
+
+#[test]
 fn a_push_during_a_ready_only_turn_does_not_grow_the_loop_guard_chain() {
     let r = rig_with_a_told_pr_job();
     for k in 1..=5 {

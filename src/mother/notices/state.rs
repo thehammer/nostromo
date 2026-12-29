@@ -382,7 +382,7 @@ impl Host<EventItem> for Jobs<'_> {
     fn record(&mut self, subject: &str, rec: Record<'_, String>) -> bool {
         if rec.states.iter().any(|s| s == PULL_READY) {
             if let Some(note) = self.3.get_mut(subject) {
-                note.settle(rec.status);
+                note.settle(rec.status, rec.at_ms);
             }
         }
         if let Some(pr) = self.1.get_mut(subject) {
@@ -497,7 +497,7 @@ pub(super) struct State {
     /// Focuses whose running notice turn only says PRs are ready to merge.
     ready_only_turns: BTreeSet<String>,
     /// The ready notices handed over, by the subject of the item each is part
-    /// of (see `ready`). In memory only, like the four below.
+    /// of (see `ready`). In memory only, like the six below.
     ready: BTreeMap<String, ReadyNote>,
     /// When each PR last changed so that an earlier read says nothing about
     /// its readiness, by PR subject.
@@ -506,6 +506,10 @@ pub(super) struct State {
     ready_turns: BTreeMap<String, Vec<i64>>,
     /// The newest such turn of each focus, until its next turn starts.
     free_turns: BTreeMap<String, FreeTurn>,
+    /// The focuses whose session is between turns, as far as its events say.
+    idle: BTreeSet<String>,
+    /// The newest generation handed to each focus's session, by tag and lane.
+    handed: BTreeMap<(String, String), u64>,
     /// When this state was made.
     started_ms: i64,
     /// Who hears what, and when: Jonesy's claims and delivery engine.
@@ -783,6 +787,8 @@ impl State {
             pr_moved: BTreeMap::new(),
             ready_turns: BTreeMap::new(),
             free_turns: BTreeMap::new(),
+            idle: BTreeSet::new(),
+            handed: BTreeMap::new(),
             started_ms: now,
             hub,
             mother,
@@ -952,8 +958,9 @@ impl State {
     /// `tag` just queued a job, created at `created_ms` when known. It is
     /// notice-born (loop guard) if `tag` is in a notice turn, or if it was
     /// created inside the turn that just ended and the feed showed it late.
-    pub(super) fn note_job_origin(&mut self, tag: &str) {
-        self.caused_in_running_free_turn(tag);
+    pub(super) fn note_job_origin(&mut self, tag: &str, now: i64) {
+        // Nothing to run: with no creation time only a running turn counts.
+        let _ = self.caused_in_free_turn(tag, None, now);
         self.hub.delivery_mut().note_origin(tag, None);
     }
 
@@ -1524,8 +1531,16 @@ impl State {
                 TurnEvent::Peer(_) | TurnEvent::SessionStarted => {}
             }
         }
-        let mut effects = self.expire_ready(Some((tag, event)), now);
-        effects.extend(self.before_turn(tag, event, now));
+        match event {
+            TurnEvent::Completed | TurnEvent::Discarded => self.idle.insert(tag.to_owned()),
+            _ => self.idle.remove(tag),
+        };
+        let mut effects = Vec::new();
+        // What an exit loses waits again, and is looked at by the next tick.
+        if !matches!(event, TurnEvent::Exited) {
+            effects.extend(self.expire_ready(Some((tag, event)), now));
+        }
+        self.before_turn(tag, event, now);
         // Decided before the hub sees the start: it takes the items out of
         // flight.
         let ready_alone = self.is_ready_alone(tag, event);

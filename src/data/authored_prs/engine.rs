@@ -608,6 +608,10 @@ impl Engine {
                     })
                     .map(|(k, p)| (k.clone(), p.repo.clone()));
                 if let Some((key, spelled)) = hit {
+                    if ev.ci_state.as_deref() == Some("failure") {
+                        // Perhaps a required one: only a new read can tell.
+                        self.forget_readiness(std::slice::from_ref(&key), now);
+                    }
                     self.want_read(key, &spelled, now);
                 }
             }
@@ -889,7 +893,8 @@ impl Engine {
     }
 
     /// What was read about merging these PRs no longer holds or is not known
-    /// (a read failed, a push followed it, or nothing is being read).
+    /// (a read failed, a push or a failed check followed it, or nothing is being
+    /// read).
     fn forget_readiness(&mut self, keys: &[PrKey], now: Instant) {
         for k in keys {
             if let Some(p) = self.prs.get_mut(k) {

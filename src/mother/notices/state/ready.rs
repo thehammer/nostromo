@@ -16,14 +16,16 @@
 //!   waited is not restored.
 //! * **On its own budget.** A turn that only says PRs are ready does not count
 //!   toward the lane's hourly cap or the loop guard; ready notices have a cap
-//!   of their own. If the agent queues a job in that turn, it counts after all.
+//!   of their own. Once the agent queues a job in that turn, it counts.
 //!
 //! What was taken back is [`Outcome::Later`]: the list may hand it over again.
 //! Everything else its item said stays.
 
 use std::collections::BTreeMap;
 
-use jonesy_core::{Author, EventItem, Host, LaneEffect, Level, Reason, Record, Status, Turn};
+use jonesy_core::{
+    Author, EventItem, HoldReason, Host, LaneEffect, Level, Reason, Record, Status, Turn,
+};
 use jonesy_core::{Event, MAIN_LANE};
 
 use super::super::detect::{JobEvent, PULL_READY};
@@ -34,7 +36,7 @@ use super::super::store::{FocusRecord, JobRecord};
 use super::super::{gen_of, NoticeStatus};
 use super::{began_by, pr_subject_of, source, Jobs, State};
 use crate::data::authored_prs::auto_tell::{Outcome, READY_READ_MAX_AGE_MS};
-use crate::ipc::session_manager::{TurnAuthor, TurnEvent};
+use crate::ipc::session_manager::{NoticeDelivery, TurnAuthor, TurnEvent};
 
 /// Turns an hour per focus that only say PRs are ready: as many as the lanes
 /// allow, but counted apart.
@@ -51,18 +53,28 @@ pub(super) struct ReadyNote {
     /// When the newest read that shows the PR ready was sent.
     read_ms: i64,
     fate: Outcome,
+    /// When `fate` was last set.
+    fate_ms: i64,
+    /// It should have been taken back, but its message was already written. If
+    /// that message is lost after all, it goes.
+    unwanted: bool,
 }
 
 impl ReadyNote {
-    /// The hub recorded `status` for an item that carries it.
-    pub(super) fn settle(&mut self, status: Status) {
+    /// The hub recorded `status` at `now` for an item that carries it.
+    pub(super) fn settle(&mut self, status: Status, now: i64) {
         if self.fate == Outcome::Waiting {
             match status {
-                Status::Told => self.fate = Outcome::Told,
-                Status::Dropped | Status::NotSent => self.fate = Outcome::NotTold,
+                Status::Told => self.set(Outcome::Told, now),
+                Status::Dropped | Status::NotSent => self.set(Outcome::NotTold, now),
                 Status::Held | Status::None => {}
             }
         }
+    }
+
+    fn set(&mut self, fate: Outcome, now: i64) {
+        self.fate = fate;
+        self.fate_ms = now;
     }
 }
 
@@ -72,7 +84,7 @@ pub(super) struct FreeTurn {
     gen: u64,
     started_ms: i64,
     ended_ms: Option<i64>,
-    /// The agent queued a job in it: it counts when it ends.
+    /// The agent queued a job in it, and it is not counted yet.
     born: bool,
 }
 
@@ -222,6 +234,8 @@ impl State {
                 } else {
                     Outcome::Later
                 },
+                fate_ms: now,
+                unwanted: false,
             },
         );
         goes
@@ -261,14 +275,9 @@ impl State {
         let Some(subject) = Self::ready_subject(job_id, repo, number) else {
             return (true, Vec::new());
         };
-        if self
-            .ready
-            .get(&subject)
-            .is_some_and(|note| note.fate == Outcome::Told)
-        {
-            return (false, Vec::new());
-        }
-        (true, self.take_back_ready_about(&subject, now))
+        let effects = self.take_back_ready_about(&subject, now);
+        let told = |note: &ReadyNote| matches!(note.fate, Outcome::Told | Outcome::Waiting);
+        (!self.ready.get(&subject).is_some_and(told), effects)
     }
 
     /// What became of the ready notice handed over at `since_ms`.
@@ -322,14 +331,21 @@ impl State {
     }
 
     /// The hub takes back whole items, so the item is taken back and what else
-    /// it said is routed again.
+    /// it said is routed again. A message already written is left alone: it
+    /// would be told a second time.
     fn take_back_one(&mut self, subject: &str, now: i64) -> Vec<LaneEffect> {
-        let Some(note) = self.ready.get_mut(subject) else {
+        let Some(tag) = self.ready.get(subject).map(|note| note.tag.clone()) else {
             return Vec::new();
         };
-        note.fate = Outcome::Later;
-        let tag = note.tag.clone();
         let lane = lane_of(subject);
+        let written = self.is_written(&tag, lane, subject);
+        if let Some(note) = self.ready.get_mut(subject) {
+            if written {
+                note.unwanted = true;
+                return Vec::new();
+            }
+            note.set(Outcome::Later, now);
+        }
         let Some(rest) = self.waiting_item(&tag, lane, subject).map(without_ready) else {
             return Vec::new();
         };
@@ -362,6 +378,48 @@ impl State {
         }
         self.route_again(&tag, lane, rest, now);
         effects
+    }
+
+    /// Is a message about `subject` written to `tag`'s session, its turn still
+    /// to start? An idle session writes what it is handed at once, and what
+    /// waited for a turn as that turn ends.
+    fn is_written(&self, tag: &str, lane: &str, subject: &str) -> bool {
+        let handed = self.handed.get(&(tag.to_owned(), lane.to_owned()));
+        let (Some(handed), true) = (handed, self.idle.contains(tag)) else {
+            return false;
+        };
+        self.hub
+            .lane(lane)
+            .and_then(|lane| lane.actors().get(tag))
+            .is_some_and(|actor| {
+                actor
+                    .bucket
+                    .untold_inflight()
+                    .any(|f| f.item.subject == subject && f.gen <= *handed)
+            })
+    }
+
+    /// Generation `gen` of `tag`'s `lane` is about to be handed to the session.
+    /// `false`: everything in it was taken back meanwhile, so it must not be.
+    pub(in super::super) fn begin_delivery(
+        &mut self,
+        tag: &str,
+        lane: &str,
+        gen: u64,
+        now: i64,
+    ) -> bool {
+        let still = self
+            .hub
+            .lane(lane)
+            .and_then(|lane| lane.actors().get(tag))
+            .is_some_and(|actor| actor.bucket.untold_inflight().any(|f| f.gen == gen));
+        if still {
+            self.handed.insert((tag.to_owned(), lane.to_owned()), gen);
+        } else {
+            // Nothing to settle but the hand-over itself.
+            self.delivered(tag, lane, gen, Some(NoticeDelivery::Queued), now);
+        }
+        still
     }
 
     /// Everything `tag`'s `lane` holds about `subject` and has not told, as one
@@ -437,7 +495,9 @@ impl State {
     }
 
     /// Does this relay event make "ready to merge" untrue for a PR? Then
-    /// [`Self::pr_moved`], for each PR it is about.
+    /// [`Self::pr_moved`], for each PR it is about. A failed check names only a
+    /// commit; the PR of a job is found by the list (`Engine::forget_readiness`),
+    /// which knows its head.
     pub(super) fn ready_after_relay(&mut self, event: &Event, now: i64) -> Vec<LaneEffect> {
         let subjects = match event.kind.as_str() {
             jonesy_github::PULL_SYNCHRONIZED => vec![event.subject.clone()],
@@ -472,7 +532,8 @@ impl State {
             .unwrap_or_default();
         self.take_back_ready(
             |subject, note| {
-                now - note.read_ms > READY_READ_MAX_AGE_MS && !written.iter().any(|s| s == subject)
+                (note.unwanted || now - note.read_ms > READY_READ_MAX_AGE_MS)
+                    && !written.iter().any(|s| s == subject)
             },
             now,
         )
@@ -483,7 +544,7 @@ impl State {
         self.pr_moved
             .retain(|_, at| now - *at <= READY_READ_MAX_AGE_MS);
         self.ready
-            .retain(|_, note| note.fate == Outcome::Waiting || now - note.at_ms <= HOUR_MS);
+            .retain(|_, note| note.fate == Outcome::Waiting || now - note.fate_ms <= HOUR_MS);
         self.ready_turns.retain(|_, turns| {
             turns.retain(|at| now - *at < HOUR_MS);
             !turns.is_empty()
@@ -538,24 +599,17 @@ impl State {
         );
     }
 
-    /// `event` reaches `tag`'s session, and the hub has not seen it yet. A
-    /// free turn that queued a job is given back to its lane, so that its end
-    /// counts for the loop guard.
-    pub(super) fn before_turn(
-        &mut self,
-        tag: &str,
-        event: &TurnEvent,
-        now: i64,
-    ) -> Vec<LaneEffect> {
+    /// `event` reaches `tag`'s session, and the hub has not seen it yet.
+    pub(super) fn before_turn(&mut self, tag: &str, event: &TurnEvent, now: i64) {
         match event {
-            TurnEvent::Completed | TurnEvent::Exited => match self.free_turns.get_mut(tag) {
-                Some(free) if free.born && free.ended_ms.is_none() => self.unfree_turn(tag, now),
-                Some(free) => {
-                    free.ended_ms.get_or_insert(now);
-                    Vec::new()
+            TurnEvent::Completed | TurnEvent::Exited => {
+                if self.free_turns.get(tag).is_some_and(|free| free.born) {
+                    self.count_free_turn(tag, now);
                 }
-                None => Vec::new(),
-            },
+                if let Some(free) = self.free_turns.get_mut(tag) {
+                    free.ended_ms.get_or_insert(now);
+                }
+            }
             TurnEvent::Discarded => {
                 let running = |free: &FreeTurn| free.ended_ms.is_none();
                 if self.free_turns.get(tag).is_some_and(running) {
@@ -564,18 +618,16 @@ impl State {
                         turns.pop();
                     }
                 }
-                Vec::new()
             }
             _ => {
                 self.free_turns.remove(tag);
-                Vec::new()
             }
         }
     }
 
-    /// `tag` queued a job (created at `created_ms`, when known). In a free turn
-    /// it is counted when the turn ends; one learned of after the end counts
-    /// now, when it was created inside the turn.
+    /// `tag` queued a job (created at `created_ms`, when known): the free turn
+    /// that did it counts after all, from now on while it runs. One learned of
+    /// after the end counts when it was created inside the turn.
     pub(super) fn caused_in_free_turn(
         &mut self,
         tag: &str,
@@ -585,36 +637,66 @@ impl State {
         let Some(free) = self.free_turns.get_mut(tag) else {
             return Vec::new();
         };
-        let Some(ended) = free.ended_ms else {
-            free.born = true;
-            return Vec::new();
-        };
-        if !created_ms.is_some_and(|at| at >= free.started_ms && at <= ended) {
+        let (lane, ended) = (free.lane, free.ended_ms);
+        if ended
+            .is_some_and(|ended| !created_ms.is_some_and(|at| at >= free.started_ms && at <= ended))
+        {
             return Vec::new();
         }
-        let mut effects = self.unfree_turn(tag, now);
-        effects.extend(self.hub_turn(tag, None, Turn::Completed, now));
-        effects
-    }
-
-    /// `tag` queued a job just now: a free turn it is in counts when it ends.
-    pub(super) fn caused_in_running_free_turn(&mut self, tag: &str) {
-        if let Some(free) = self.free_turns.get_mut(tag) {
-            free.born |= free.ended_ms.is_none();
+        free.born = true;
+        if self.count_free_turn(tag, now) && ended.is_some() {
+            return self.lane_turn(tag, lane, Turn::Completed, now);
         }
+        Vec::new()
     }
 
-    /// Give a free turn back to its lane, as one that caused work.
-    fn unfree_turn(&mut self, tag: &str, now: i64) -> Vec<LaneEffect> {
-        let Some(free) = self.free_turns.remove(tag) else {
-            return Vec::new();
+    /// Give a free turn back to its lane as one that caused work, so that its
+    /// end counts for the loop guard. Not while the lane holds something for a
+    /// turn to start (a Quiet focus): that would hand it over, and it may wake
+    /// nobody. The ready notices' own cap bounds what is then not counted.
+    fn count_free_turn(&mut self, tag: &str, now: i64) -> bool {
+        let Some((name, gen)) = self.free_turns.get(tag).map(|free| (free.lane, free.gen)) else {
+            return false;
         };
-        let author = Author::Event { gen: free.gen };
-        let effects = self.hub_turn(tag, Some(free.lane), Turn::Started { author }, now);
-        if let Some(lane) = self.hub.lane_mut(free.lane) {
+        let hold = self
+            .hub
+            .lane(name)
+            .and_then(|lane| lane.actors().get(tag)?.bucket.hold)
+            .map(|hold| hold.reason);
+        if matches!(
+            hold,
+            Some(HoldReason::Quiet | HoldReason::SessionNotRunning)
+        ) {
+            return false;
+        }
+        self.free_turns.remove(tag);
+        let author = Author::Event { gen };
+        // Releases nothing: only the holds above go behind a turn that starts.
+        let _ = self.lane_turn(tag, name, Turn::Started { author }, now);
+        if let Some(lane) = self.hub.lane_mut(name) {
             lane.note_origin(tag, None);
         }
-        effects
+        true
+    }
+
+    /// Tell one lane about a turn of `tag`'s; to the others nothing happened.
+    fn lane_turn(&mut self, tag: &str, name: &str, turn: Turn, now: i64) -> Vec<LaneEffect> {
+        let Some(lane) = self.hub.lane_mut(name) else {
+            return Vec::new();
+        };
+        let mut jobs = Jobs(
+            &mut self.mother.jobs,
+            &mut self.prs,
+            &mut self.told,
+            &mut self.ready,
+        );
+        lane.on_turn(&mut jobs, tag, turn, now)
+            .into_iter()
+            .map(|effect| LaneEffect {
+                lane: name.to_owned(),
+                effect,
+            })
+            .collect()
     }
 
     /// Tell the hub about a turn of `tag`'s.

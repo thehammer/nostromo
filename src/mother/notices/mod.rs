@@ -817,7 +817,8 @@ impl NoticeEngine {
     /// `job_id` was just stamped (or first evaluated) as queued by `tag`. When
     /// `tag` is in a notice turn, the job is notice-born (loop guard).
     pub fn note_job_origin(&self, _job_id: &str, tag: &str) {
-        self.lock().note_job_origin(tag);
+        let now = self.now();
+        self.lock().note_job_origin(tag, now);
     }
 
     /// Look at the timers: windows that closed, cap holds whose hour rolled,
@@ -994,6 +995,11 @@ impl NoticeEngine {
                         st.delivered(&tag, &lane, gen, None, now);
                         let effects = st.drop_undrawable(&tag, &lane, now);
                         self.finish(st, effects);
+                        continue;
+                    }
+                    // The lock was released since this was decided.
+                    let now = self.now();
+                    if !self.lock().begin_delivery(&tag, &lane, gen, now) {
                         continue;
                     }
                     let result = match self.port() {

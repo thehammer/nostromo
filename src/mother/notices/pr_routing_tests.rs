@@ -2260,6 +2260,77 @@ fn a_ready_notice_whose_read_is_too_old_is_not_delivered() {
 }
 
 #[test]
+fn a_ready_notice_that_waited_out_a_sleep_is_later_not_lost() {
+    let r = Rig::new();
+    set_focus_mode(&r, F, NotifyLevel::Quiet);
+    ready_notice(&r, READY);
+    r.after(30 * SEC);
+    // The Mac sleeps: no tick for two hours.
+    r.after(2 * HOUR);
+    r.after(SEC);
+    assert_eq!(ready_fate(&r), Outcome::Later);
+}
+
+/// A ready notice waits behind the user's turn, which ends: its message is
+/// written, and the turn it begins is still to start.
+fn written_ready_notice() -> Rig {
+    let r = Rig::new();
+    r.reply(F, Reply::Queued);
+    r.user_turn_starts(F);
+    ready_notice(&r, READY);
+    r.after(30 * SEC);
+    assert_eq!(r.deliveries_to(F).len(), 1);
+    r.turn_ends(F);
+    r
+}
+
+#[test]
+fn a_ready_notice_already_written_is_told_once_whatever_happens_before_its_turn_starts() {
+    let r = written_ready_notice();
+    assert!(!r.engine.retract_ready(None, REPO, 7), "too late");
+    r.notice_turn(F);
+    assert_eq!(ready_fate(&r), Outcome::Told);
+    r.after(HOUR);
+    assert_eq!(r.deliveries_to(F).len(), 1);
+}
+
+#[test]
+fn a_written_ready_notice_that_was_lost_is_not_sent_again_once_it_was_retracted() {
+    let r = written_ready_notice();
+    assert!(!r.engine.retract_ready(None, REPO, 7));
+    // The user's own message came first and cleared the queue.
+    r.user_turn_starts(F);
+    assert_eq!(ready_fate(&r), Outcome::Later);
+    r.turn_ends(F);
+    r.after(HOUR);
+    assert_eq!(r.deliveries_to(F).len(), 1);
+}
+
+#[test]
+fn a_ready_notice_taken_back_between_the_decision_and_the_hand_over_is_not_handed_over() {
+    let r = Rig::with_store();
+    ready_notice(&r, READY);
+    let engine = Arc::downgrade(&r.engine);
+    // The retraction writes the store too: only the first write retracts.
+    let done = std::sync::atomic::AtomicBool::new(false);
+    r.advance(30 * SEC);
+    *r.engine.before_write.lock().unwrap() = Some(Arc::new(move || {
+        if !done.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            let engine = engine.upgrade().expect("the engine");
+            assert!(engine.retract_ready(None, REPO, 7));
+        }
+    }));
+    r.tick();
+    r.after(HOUR);
+    assert!(r.deliveries_to(F).is_empty(), "{:?}", r.deliveries_to(F));
+    assert_eq!(ready_fate(&r), Outcome::Later);
+    // The lane is not left waiting for it.
+    ready_notice(&r, READY);
+    r.after(30 * SEC);
+    assert_eq!(r.deliveries_to(F).len(), 1);
+}
+
+#[test]
 fn a_push_during_a_turn_with_a_review_and_a_ready_pr_still_counts() {
     let r = Rig::with_pr_routing();
     claim_pr(&r, F, 7, None);
