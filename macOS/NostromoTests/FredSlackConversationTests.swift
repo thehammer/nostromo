@@ -294,7 +294,7 @@ class FredSlackViewTestCase: MouseQueueTestCase {
     /// `keyWindow: false` puts it in a plain window, which never reports being the key window.
     func makeSurface(slack: SlackState?, keyWindow: Bool = true) throws -> FredSurfaceView {
         let object = try SlackTestFixtures.fixtureObjects("fred-state-needs-you-slack.json")[0]
-        guard case .fredState(let mailbox, let calendar, let needsYou, let sources) = try SlackTestFixtures.decode(object) else {
+        guard case .fredState(let mailbox, let calendar, let needsYou, let sources, _) = try SlackTestFixtures.decode(object) else {
             throw SlackTestFixtures.Failure(description: "fred-state-needs-you-slack.json is not a fred_state")
         }
         let model = FredSurfaceModel(mailbox: mailbox, calendar: calendar, isConnected: true, needsYou: needsYou,

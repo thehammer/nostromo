@@ -25,11 +25,15 @@ struct FredSurfaceModel {
     var archiveCapability: FredArchiveCapability
     /// The device-code prompt of an archive grant in progress. Shown in the consent sheet only, never in a pane.
     var archivePrompt: DeviceFlowPrompt?
+    /// The daemon's per-message archive states.
+    var archiveRows: [FredArchiveRow]
 
     init(mailbox: MailboxSnapshot? = nil, calendar: CalendarSnapshot? = nil, isConnected: Bool = true,
          needsYou: FredNeedsYouSnapshot? = nil, sources: [FredSourceStatus] = [],
          needsYouIsCurrent: Bool = true, slackState: SlackState? = nil,
-         archiveCapability: FredArchiveCapability = .unsupported, archivePrompt: DeviceFlowPrompt? = nil) {
+         archiveCapability: FredArchiveCapability = .unsupported, archivePrompt: DeviceFlowPrompt? = nil,
+         archiveRows: [FredArchiveRow] = []) {
+        self.archiveRows = archiveRows
         self.archiveCapability = archiveCapability
         self.archivePrompt = archivePrompt
         self.slackState = slackState
@@ -43,6 +47,9 @@ struct FredSurfaceModel {
 
     /// Whether the daemon speaks the Needs you wire (summary, selector and Today strip), or this is an older one.
     var usesNeedsYouLayout: Bool { needsYou != nil || !sources.isEmpty }
+
+    /// Ids of the messages whose undo the daemon has not yet confirmed.
+    var movingBackIds: Set<String> { Set(archiveRows.filter { $0.state == .movingBack }.map(\.messageId)) }
 
     func status(of kind: FredSourceKind) -> FredSourceStatus? { sources.first { $0.source == kind } }
 }
@@ -130,11 +137,12 @@ enum FredPresentation {
         return "\(secs / 86_400) d ago"
     }
 
-    static func inboxSpokenLabel(_ item: MailboxItem, now: Date) -> String {
+    static func inboxSpokenLabel(_ item: MailboxItem, now: Date, movingBack: Bool = false) -> String {
         var parts: [String] = []
         if !item.isRead { parts.append("Unread") }
         if item.vip { parts.append("VIP") }
         if item.isInvite { parts.append("Invite") }
+        if movingBack { parts.append(FredArchiveStrings.movingBack) }
         parts.append(senderName(item.from))
         parts.append(item.subject)
         let when = relativeTime(item.receivedAt, now: now)
@@ -1252,7 +1260,7 @@ final class FredSurfaceView: NSView {
         let mailStatus = model.usesNeedsYouLayout ? model.status(of: .mail) : nil
         let items = FredPresentation.inboxItems(mailbox)
         let previousIds = inboxRows.items.map(\.id)
-        inboxRows.set(items, now: now)
+        inboxRows.set(items, now: now, movingBack: model.movingBackIds)
         let removal = archivedRemoval(from: previousIds)
         inboxPane.render(
             header: FredPresentation.inboxHeader(mailbox, mailStatus: mailStatus),
@@ -2185,6 +2193,7 @@ private final class FredInboxRows: NSObject, NSTableViewDataSource, NSTableViewD
 
     private(set) var items: [MailboxItem] = []
     private var now = Date()
+    private var movingBack: Set<String> = []
     /// The one row made taller to leave room for the archive notice under it.
     var notice: (messageId: String, height: CGFloat)?
     /// Whether a row offers the VoiceOver Archive action, and what that action does.
@@ -2218,8 +2227,9 @@ private final class FredInboxRows: NSObject, NSTableViewDataSource, NSTableViewD
         return Self.rowHeight + notice.height
     }
 
-    func set(_ items: [MailboxItem], now: Date) {
+    func set(_ items: [MailboxItem], now: Date, movingBack: Set<String>) {
         self.items = items
+        self.movingBack = movingBack
         self.now = now
     }
 
@@ -2239,7 +2249,7 @@ private final class FredInboxRows: NSObject, NSTableViewDataSource, NSTableViewD
         table.enumerateAvailableRowViews { rowView, row in
             guard self.items.indices.contains(row),
                   let cell = rowView.view(atColumn: 0) as? FredInboxCell else { return }
-            cell.configure(self.items[row], now: self.now)
+            self.configure(cell, row: row)
         }
     }
 
@@ -2253,8 +2263,13 @@ private final class FredInboxRows: NSObject, NSTableViewDataSource, NSTableViewD
             ?? FredInboxCell()
         cell.offersArchive = offersArchive
         cell.onArchive = onArchive
-        cell.configure(items[row], now: now)
+        configure(cell, row: row)
         return cell
+    }
+
+    private func configure(_ cell: FredInboxCell, row: Int) {
+        let item = items[row]
+        cell.configure(item, now: now, movingBack: movingBack.contains(item.id))
     }
 }
 
@@ -2267,6 +2282,7 @@ private final class FredInboxCell: NSTableCellView {
     private let time = NSTextField(labelWithString: "")
     private let vip = NSTextField(labelWithString: "VIP")
     private let invite = NSTextField(labelWithString: "Invite")
+    private let movingBackMarker = NSTextField(labelWithString: FredArchiveStrings.movingBack)
     /// The message the cell shows now; cells are reused.
     private var item: MailboxItem?
     var offersArchive: (MailboxItem) -> Bool = { _ in false }
@@ -2295,7 +2311,12 @@ private final class FredInboxCell: NSTableCellView {
             tag.setContentHuggingPriority(.required, for: .horizontal)
         }
 
-        let senderRow = NSStackView(views: [sender, vip, invite])
+        movingBackMarker.font = .systemFont(ofSize: 10)
+        movingBackMarker.textColor = Theme.fg
+        movingBackMarker.setAccessibilityIdentifier("fred.row.movingBack")
+        movingBackMarker.setContentHuggingPriority(.required, for: .horizontal)
+
+        let senderRow = NSStackView(views: [sender, vip, invite, movingBackMarker])
         senderRow.orientation = .horizontal
         senderRow.spacing = 6
         senderRow.alignment = .firstBaseline
@@ -2343,7 +2364,7 @@ private final class FredInboxCell: NSTableCellView {
         }]
     }
 
-    func configure(_ item: MailboxItem, now: Date) {
+    func configure(_ item: MailboxItem, now: Date, movingBack: Bool) {
         self.item = item
         dot.isHidden = item.isRead
         sender.stringValue = FredPresentation.senderName(item.from)
@@ -2352,7 +2373,8 @@ private final class FredInboxCell: NSTableCellView {
         time.stringValue = FredPresentation.relativeTime(item.receivedAt, now: now)
         vip.isHidden = !item.vip
         invite.isHidden = !item.isInvite
-        setAccessibilityLabel(FredPresentation.inboxSpokenLabel(item, now: now))
+        movingBackMarker.isHidden = !movingBack
+        setAccessibilityLabel(FredPresentation.inboxSpokenLabel(item, now: now, movingBack: movingBack))
     }
 }
 
