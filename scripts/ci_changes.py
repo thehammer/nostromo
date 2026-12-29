@@ -248,6 +248,7 @@ _SCRIPTS_NOT_READ_BY_SWIFT = frozenset(
         "scripts/ci_remote.py",
         "scripts/ci_rerun_lost_runners.py",
         "scripts/ci_rust_macos.py",
+        "scripts/ci_rust_shards.py",
         "scripts/ci_rust_test_filter.py",
         "scripts/ci_scheduled_full.py",
         "scripts/doctor-preflight.sh",

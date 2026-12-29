@@ -1,0 +1,25 @@
+[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 0.10s
+────────────
+[32;1m Nextest run[0m ID [1mf9737854-b329-4949-9572-d48a77fcdb7f[0m with nextest profile: [1mdefault[0m
+[32;1m    Starting[0m [1m19[0m tests across [1m1[0m binary
+[32;1m        PASS[0m [   0.004s] ( 1/19) [35;1mnostromo::graph_client[0m [34;1mdelta_treats_a_200_error_object_without_value_as_an_error_and_saves_no_link[0m
+[32;1m        PASS[0m [   0.005s] ( 2/19) [35;1mnostromo::graph_client[0m [34;1ma_genuinely_empty_collection_is_still_an_empty_success[0m
+[32;1m        PASS[0m [   0.007s] ( 3/19) [35;1mnostromo::graph_client[0m [34;1mdelta_does_not_return_the_first_page_as_complete_when_a_later_page_fails_after_a_refresh[0m
+[32;1m        PASS[0m [   0.008s] ( 4/19) [35;1mnostromo::graph_client[0m [34;1mdelta_fails_when_the_request_retried_after_a_401_refresh_is_throttled_or_refused[0m
+[32;1m        PASS[0m [   0.005s] ( 5/19) [35;1mnostromo::graph_client[0m [34;1mget_paged_capped_reports_no_cut_when_the_last_page_is_the_cap_or_earlier[0m
+[32;1m        PASS[0m [   0.005s] ( 6/19) [35;1mnostromo::graph_client[0m [34;1mget_paged_capped_stops_at_the_cap_and_says_the_list_was_cut[0m
+[32;1m        PASS[0m [   0.008s] ( 7/19) [35;1mnostromo::graph_client[0m [34;1mget_json_fails_when_the_request_retried_after_a_401_refresh_is_throttled_or_refused[0m
+[32;1m        PASS[0m [   0.005s] ( 8/19) [35;1mnostromo::graph_client[0m [34;1mget_paged_does_not_return_the_first_page_as_complete_when_a_later_page_fails_after_a_refresh[0m
+[32;1m        PASS[0m [   0.003s] ( 9/19) [35;1mnostromo::graph_client[0m [34;1mretry_after_as_an_http_date_is_measured_from_now[0m
+[32;1m        PASS[0m [   0.004s] (10/19) [35;1mnostromo::graph_client[0m [34;1mget_paged_treats_a_200_error_object_without_value_as_an_error[0m
+[32;1m        PASS[0m [   0.002s] (11/19) [35;1mnostromo::graph_client[0m [34;1mretry_after_date_in_the_past_means_no_wait[0m
+[32;1m        PASS[0m [   0.007s] (12/19) [35;1mnostromo::graph_client[0m [34;1mget_paged_fails_when_the_request_retried_after_a_401_refresh_is_throttled_or_refused[0m
+[32;1m        PASS[0m [   0.006s] (13/19) [35;1mnostromo::graph_client[0m [34;1mget_paged_still_follows_every_page[0m
+[32;1m        PASS[0m [   0.003s] (14/19) [35;1mnostromo::graph_client[0m [34;1mretry_after_in_whole_seconds_is_that_many_seconds[0m
+[32;1m        PASS[0m [   0.002s] (15/19) [35;1mnostromo::graph_client[0m [34;1mretry_after_is_capped_at_fifteen_minutes[0m
+[32;1m        PASS[0m [   0.002s] (16/19) [35;1mnostromo::graph_client[0m [34;1mretry_after_that_is_neither_seconds_nor_a_date_is_ignored[0m
+[32;1m        PASS[0m [   0.004s] (17/19) [35;1mnostromo::graph_client[0m [34;1mtest_delta_link_persistence[0m
+[32;1m        PASS[0m [   0.004s] (18/19) [35;1mnostromo::graph_client[0m [34;1mtest_device_flow_happy_path[0m
+[32;1m        PASS[0m [   0.004s] (19/19) [35;1mnostromo::graph_client[0m [34;1mtest_refresh_on_401[0m
+────────────
+[32;1m     Summary[0m [   0.024s] [1m19[0m tests run: [1m19[0m [32;1mpassed[0m, [1m0[0m [33;1mskipped[0m

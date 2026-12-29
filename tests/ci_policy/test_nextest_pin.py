@@ -7,7 +7,14 @@
     and report one test of many), no `flaky-result` (it turns a retried pass into a pass), no
     `[test-groups]`, no `[[profile.*.overrides]]` and no `default-filter` (each can drop, serialise
     or retry tests selectively), and the CI command passes no `--retries`, `--profile`, `-E`,
-    `--filterset`, `--skip` or `--partition` of its own and sets no `NEXTEST_*` override.
+    `--filterset` or `--skip` of its own and sets no `NEXTEST_*` override.
+  * `--partition` is allowed in exactly one form, the `PARTITION_WORDS` expansion on the `Test` line, whose
+    value can only be `slice:<k>/<n>`, n being the number of `rust-test-shard` jobs. A partition changes
+    what one job runs, so it used to be banned outright. It is safe here, and only here, because the
+    `Rust tests` aggregate (scripts/ci_rust_shards.py) fails unless all n slices ran and were cut from the
+    same list of tests. `slice:` deals out single tests, so a big binary is split too. `count:`
+    (deprecated, splits per binary) and `hash:` (uneven) stay forbidden, and so does any partition written
+    out by hand.
 
 Run with:
     python3 -m unittest discover -s tests/ci_policy -p 'test_nextest_pin.py' -v
@@ -25,6 +32,34 @@ VERSION = re.compile(r"^\d+\.\d+\.\d+$")
 FORBIDDEN_KEYS = ("flaky-result", "default-filter", "test-groups", "overrides", "filter", "threads-required", "test-group")
 # Flags the CI command must not carry: each changes what runs or how a failure is counted.
 FORBIDDEN_FLAGS = re.compile(r"(?<![\w-])(--retries|--profile|-P|-E|--filterset|--filter-expr|--skip|--partition|--fail-fast|--max-fail|--flaky-result)(?![\w-])")
+
+# The one allowed partition: nothing when RUST_TEST_PARTITION is empty (a selection that runs whole).
+PARTITION_WORDS = '${RUST_TEST_PARTITION:+--partition "$RUST_TEST_PARTITION"}'
+PARTITION_ENV = "RUST_TEST_PARTITION: ${{ steps.plan.outputs.partition }}"
+
+
+def partition_violations(ci_yml):
+    """What reaches `--partition` can only be `slice:<k>/<n>`, with n the number of shard jobs."""
+    out = []
+    lines = [line.strip() for line in ci_yml.splitlines() if not line.lstrip().startswith("#")]
+    uses = sum(line.count(PARTITION_WORDS) for line in lines)
+    if uses == 0:
+        return out
+    if uses > 1:
+        out.append(f"only one command may be partitioned, found {uses}")
+    values = [line for line in lines if re.match(r"RUST_TEST_PARTITION\s*[:=]", line)]
+    if values != [PARTITION_ENV]:
+        out.append(f"RUST_TEST_PARTITION must be set once, as `{PARTITION_ENV}`; found {values}")
+    job = re.search(r"(?ms)^  rust-test-shard:\n(.*?)(?=^  [A-Za-z0-9_-]+:\n|\Z)", ci_yml)
+    matrix = re.search(r"(?m)^        shard: \[([0-9, ]+)\]$", job.group(1)) if job else None
+    shards = [int(n) for n in matrix.group(1).split(",")] if matrix else []
+    if not shards or shards != list(range(1, len(shards) + 1)):
+        return out + [f"the rust-test-shard matrix must be 1..n, found {shards}"]
+    # The step that sets the output lets nothing through but a slice of n, or nothing.
+    accepted = re.findall(r"partition=\(([^)]*)\)\?", "\n".join(lines))
+    if accepted != [f"slice:[1-{len(shards)}]/{len(shards)}"]:
+        out.append(f"`Plan this shard` must accept only slice:<k>/{len(shards)}, found {accepted}")
+    return out
 
 
 def _walk(node, path=""):
@@ -82,8 +117,13 @@ def violations(ci_yml, nextest_toml):
     out += toml_violations(nextest_toml)
     commands = re.findall(r"cargo nextest run\b[^\n]*", ci_yml)
     for command in commands:
-        for flag in FORBIDDEN_FLAGS.findall(command):
+        # Only the exact expansion is taken out; `--partition` in any other form is still a forbidden flag.
+        rest = command.replace(PARTITION_WORDS, "", 1)
+        if "partition" in rest.lower():
+            out.append(f"the nextest command mentions a partition outside `{PARTITION_WORDS}`: {command.strip()!r}")
+        for flag in FORBIDDEN_FLAGS.findall(rest):
             out.append(f"the nextest command passes {flag}: {command.strip()!r}")
+    out += partition_violations(ci_yml)
     if re.search(r"(?m)^\s*NEXTEST_[A-Z_]+\s*:", ci_yml) or re.search(r"\bNEXTEST_[A-Z_]+=", ci_yml):
         out.append("ci.yml sets a NEXTEST_* variable, which overrides .config/nextest.toml")
     return out
@@ -155,9 +195,51 @@ class NextestPinBitesTests(unittest.TestCase):
         self.assertTrue(violations(self.CI, "[profile]\ndefault = { retries = 1 }\n"))
 
     def test_command_line_overrides_fail(self):
-        for flag in ("--retries 2", "--profile ci", "-E 'not test(x)'", "--filterset 'not test(x)'", "--skip x", "--partition count:1/2", "--fail-fast", "-P ci"):
+        for flag in ("--retries 2", "--profile ci", "-E 'not test(x)'", "--filterset 'not test(x)'", "--skip x", "--partition count:1/2", "--partition hash:1/4",
+                     "--partition slice:1/4", '--partition "$P"', "--fail-fast", "-P ci"):
             with self.subTest(flag=flag):
                 self.assertTrue(violations(self.CI.replace("--no-fail-fast", f"--no-fail-fast {flag}"), self.TOML))
+
+    PARTITIONED = (
+        "jobs:\n"
+        "  rust-test-shard:\n"
+        "    strategy:\n      matrix:\n        shard: [1, 2, 3, 4]\n"
+        "    steps:\n"
+        "      - name: Plan this shard\n        run: |\n"
+        "          re=$'^partition=(slice:[1-4]/4)?$'\n"
+        "      - name: Test\n        env:\n"
+        "          RUST_TEST_PARTITION: ${{ steps.plan.outputs.partition }}\n"
+        "        " + CI.splitlines()[-1] + " " + PARTITION_WORDS + "\n" + "\n".join(CI.splitlines()[:-1]) + "\n"
+    )
+
+    def test_the_planned_slice_is_allowed(self):
+        self.assertEqual(violations(self.PARTITIONED, self.TOML), [])
+
+    def test_any_other_partition_fails(self):
+        for label, old, new in (
+            ("count", "slice:[1-4]/4", "count:[1-4]/4"),
+            ("hash", "slice:[1-4]/4", "hash:[1-4]/4"),
+            ("any kind", "slice:[1-4]/4", "[a-z]+:[1-4]/4"),
+            ("n is not the matrix length", "slice:[1-4]/4", "slice:[1-3]/3"),
+            ("a shard dropped from the matrix", "[1, 2, 3, 4]", "[1, 2, 3]"),
+            ("a gap in the matrix", "[1, 2, 3, 4]", "[1, 2, 4, 5]"),
+            ("no validation", "partition=(slice:[1-4]/4)?", "partition=.*"),
+            ("a hand-written value", "${{ steps.plan.outputs.partition }}", "slice:1/4"),
+            ("a value from elsewhere", "steps.plan.outputs", "steps.select.outputs"),
+            ("a second assignment", "        env:\n", "        env:\n          RUST_TEST_PARTITION: hash:1/4\n"),
+            ("another expansion", ":+--partition", ":---partition"),
+            ("a second flag", PARTITION_WORDS, PARTITION_WORDS + " --partition slice:1/4"),
+            ("the same flag twice", PARTITION_WORDS, PARTITION_WORDS + " " + PARTITION_WORDS),
+            ("a retry next to it", PARTITION_WORDS, PARTITION_WORDS + " --retries 1"),
+        ):
+            with self.subTest(label=label):
+                mutated = self.PARTITIONED.replace(old, new, 1)
+                self.assertNotEqual(mutated, self.PARTITIONED)
+                self.assertTrue(violations(mutated, self.TOML))
+
+    def test_the_real_workflow_is_partitioned_as_planned(self):
+        ci = (ROOT / ".github/workflows/ci.yml").read_text()
+        self.assertEqual(ci.count(PARTITION_WORDS), 1)
 
     def test_a_nextest_environment_override_fails(self):
         self.assertTrue(violations(self.CI + "env:\n  NEXTEST_RETRIES: 2\n", self.TOML))

@@ -13,8 +13,8 @@ only when `decide()` says every failure is infrastructure on a macOS runner:
   `main`, or by any newer scheduled full run. A re-run of an older `main` push run would also wait in
   the workflow's push group and replace (cancel) the newer push run that is pending there;
 * every job that did not pass is either the advisory launch smoke (ignored), a Linux aggregate
-  (`Build & Lint`, `Swift tests (Mac app)`, `Python tooling tests`: their verdict follows their
-  parts), or a macOS job with infrastructure evidence: it timed out, it was cancelled with a
+  (`Build & Lint`, `Rust tests`, `Swift tests (Mac app)`, `Python tooling tests`: their verdict
+  follows their parts), or a macOS job with infrastructure evidence: it timed out, it was cancelled with a
   not-acquired, timeout, shutdown or lost-runner annotation, no step failed, or a step failed with
   such an annotation;
 * no Linux job failed, no macOS job failed a test or a build, nothing was cancelled by a person or
@@ -37,7 +37,7 @@ import urllib.request
 
 API = "https://api.github.com"
 ADVISORY_JOBS = frozenset({"Launch smoke (advisory)"})
-AGGREGATE_JOBS = frozenset({"Build & Lint", "Swift tests (Mac app)", "Python tooling tests"})
+AGGREGATE_JOBS = frozenset({"Build & Lint", "Rust tests", "Swift tests (Mac app)", "Python tooling tests"})
 PASSING = frozenset({"success", "skipped", "neutral"})
 RERUN_EVENTS = frozenset({"pull_request", "push"})
 RERUN_CONCLUSIONS = frozenset({"failure", "cancelled"})

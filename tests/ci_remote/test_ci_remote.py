@@ -243,6 +243,58 @@ class ParseFailedLogEdgeTests(ModuleTestCase):
         self.assertEqual([s.rstrip() for s in result["Quiet"]], ["[unparsed] something happened"])
 
 
+NEXTEST_FIXTURES = os.path.join(REPO_ROOT, "tests", "ci_policy", "fixtures")
+SHARD_JOB = "Rust tests shard 2/4"
+
+
+def nextest_lines(name):
+    """A real coloured `cargo nextest` log, line by line."""
+    with open(os.path.join(NEXTEST_FIXTURES, "nextest_partitioned_%s.txt" % name), encoding="utf-8") as f:
+        return f.read().splitlines()
+
+
+def as_log(lines, job=SHARD_JOB):
+    """`lines` as `gh run view --log-failed` prints them for `job`."""
+    return "".join(line(job, text) + "\n" for text in lines)
+
+
+# `gh` renders ESC as the two characters `^[`; real ESC bytes can arrive too.
+ESCAPES = ("\x1b", "^[")
+
+
+class ParseNextestLogTests(ModuleTestCase):
+    def test_each_failed_test_is_listed_once_by_binary_and_name(self):
+        # nextest prints a failure when it happens and again after the summary; the captured output
+        # of the failing test (`test a_failing_test ... FAILED`, indented) adds nothing.
+        expected = {
+            "failing": ["nostromo::zz_fixture an_exiting_test", "nostromo::zz_fixture a_failing_test"],
+            "aborted": ["nostromo::zz_fixture an_aborting_test"],
+        }
+        for name, items in expected.items():
+            for escape in ESCAPES:
+                with self.subTest(fixture=name, escape=escape):
+                    text = as_log(nextest_lines(name)).replace("\x1b", escape)
+                    self.assertEqual(self.mod.parse_failed_log(text), {SHARD_JOB: items})
+
+    def test_every_failing_status_is_listed_and_a_pass_a_leak_or_a_slow_note_is_not(self):
+        real = next(l for l in nextest_lines("aborted") if "SIGABRT" in l)
+        slow = next(l for l in nextest_lines("cut_off") if "SLOW" in l)
+
+        def status(word, test):
+            return real.replace("SIGABRT", word, 1).replace("an_aborting_test", test)
+
+        lines = [slow, status("PASS", "passed"), status("LEAK", "leaked"),
+                 status("FAIL", "failed"), status("SIGSEGV", "segfaulted"), status("TIMEOUT", "timed_out"),
+                 status("LEAK-FAIL", "leak_failed"), status("FAIL + LEAK", "failed_and_leaked"),
+                 status("ABORT SIG 42", "aborted"),
+                 "        FAIL [  12.002s] (  4/103) nostromo ipc::a::tests::uncoloured_and_padded"]
+        self.assertEqual(self.mod.parse_failed_log(as_log(lines)), {SHARD_JOB: [
+            "nostromo::zz_fixture failed", "nostromo::zz_fixture segfaulted", "nostromo::zz_fixture timed_out",
+            "nostromo::zz_fixture leak_failed", "nostromo::zz_fixture failed_and_leaked",
+            "nostromo::zz_fixture aborted", "nostromo ipc::a::tests::uncoloured_and_padded",
+        ]})
+
+
 # ---------------------------------------------------------------------------
 # select_run
 # ---------------------------------------------------------------------------
@@ -472,7 +524,8 @@ def view(status, conclusion, jobs, url=RUN_URL, event=None):
 
 CHANGES = "Detect changed paths"
 MAC_JOBS = ["Mac tests shard 1/3", "Mac tests shard 2/3", "Mac tests shard 3/3", "Swift tests (Mac app)"]
-RUST_JOBS = ["Rust format", "Rust clippy", "Rust tests", "Rust macOS (platform code)", "Build & Lint"]
+RUST_SHARD_JOBS = ["Rust tests shard %d/4" % k for k in (1, 2, 3, 4)]
+RUST_JOBS = ["Rust format", "Rust clippy", "Rust tests", "Rust macOS (platform code)", "Build & Lint"] + RUST_SHARD_JOBS
 PYTHON_JOBS = ["Python tooling tests", "Python tooling tests (Linux)", "Python tooling tests (macOS-only set)"]
 
 
@@ -521,6 +574,13 @@ class ExpectedGroupJobsTests(ModuleTestCase):
         aggregate = importlib.import_module("ci_mac_aggregate")
         self.assertEqual(self.mod.MAC_SHARD_COUNT, aggregate.SHARD_COUNT)
 
+    def test_the_rust_shard_count_matches_the_aggregate_gate(self):
+        if SCRIPTS_DIR not in sys.path:
+            sys.path.insert(0, SCRIPTS_DIR)
+        aggregate = importlib.import_module("ci_rust_shards")
+        self.assertEqual(self.mod.RUST_SHARD_COUNT, 4)
+        self.assertEqual(self.mod.RUST_SHARD_COUNT, aggregate.SHARD_COUNT)
+
 
 class GroupSettledTests(ModuleTestCase):
     SWIFT_DONE = all_done([CHANGES] + MAC_JOBS + ["Swift tests (NostromoKit)", "iOS simulator build", "tvOS simulator build"])
@@ -544,6 +604,16 @@ class GroupSettledTests(ModuleTestCase):
     def test_a_shard_still_running_is_not_settled(self):
         jobs = [(n, "in_progress", None) if n == "Mac tests shard 2/3" else (n, st, c) for n, st, c in self.SWIFT_DONE]
         self.assertFalse(self.mod.group_settled(jobs_view(jobs), "mac"))
+
+    def test_the_rust_group_waits_for_every_shard_to_be_listed_and_finished(self):
+        done = all_done([CHANGES] + RUST_JOBS)
+        self.assertTrue(self.mod.group_settled(jobs_view(done), "rust"))
+        for shard in RUST_SHARD_JOBS:
+            with self.subTest(shard=shard):
+                listed = [j for j in done if j[0] != shard]
+                self.assertFalse(self.mod.group_settled(jobs_view(listed), "rust"))
+                running = [(n, "in_progress", None) if n == shard else (n, st, c) for n, st, c in done]
+                self.assertFalse(self.mod.group_settled(jobs_view(running), "rust"))
 
     def test_a_failed_changes_job_settles_the_group(self):
         run = jobs_view([(CHANGES, "completed", "failure")])
@@ -887,6 +957,19 @@ class JobInGroupTests(ModuleTestCase):
         self.assertFalse(g("Mac tests shard x/3", "mac"))
         self.assertFalse(g("Mac tests shard 1/3 extra", "mac"))
 
+    def test_rust_test_shards_are_counted_by_the_rust_group_only(self):
+        for name in RUST_SHARD_JOBS:
+            for job in (name, name + " (dispatch)"):
+                with self.subTest(job=job):
+                    self.assertTrue(self.mod.job_in_group(job, "rust"))
+                    for only in ("swift", "python", "mac", "kit", "ios", "tv"):
+                        self.assertFalse(self.mod.job_in_group(job, only), only)
+
+    def test_the_rust_shard_regex_is_strict(self):
+        for name in ("Rust tests shard x/4", "Rust tests shard 1/4 extra", "Old Rust tests shard 1/4"):
+            with self.subTest(name=name):
+                self.assertFalse(self.mod.job_in_group(name, "rust"))
+
     def test_detect_changed_paths_is_in_every_group(self):
         for only in ("rust", "python", "swift", "mac", "kit", "ios", "all"):
             self.assertTrue(self.mod.job_in_group("Detect changed paths", only), only)
@@ -994,6 +1077,16 @@ class CliAttachTests(CliHarness):
         p = self.run_cli("--branch", "feature/x", "--only", "swift", *self.FAST)
         self.assertEqual(p.returncode, 1, self.combined)
         self.assertIn("FAILED iOS simulator build: skipped", p.stdout)
+
+    def test_a_failed_rust_shard_is_reported_as_the_rust_check_with_the_test_name(self):
+        self.config["pr_runs"] = [pr_run(777)]
+        jobs = [(CHANGES, "completed", "success")] + [
+            (n, "completed", "failure" if n in (SHARD_JOB, "Rust tests") else "success") for n in RUST_JOBS]
+        self.config["views"] = [view("completed", "failure", jobs)]
+        self.config["log_failed"] = as_log(nextest_lines("failing")).replace("\x1b", "^[")
+        p = self.run_cli("--branch", "feature/x", "--only", "rust", *self.FAST)
+        self.assertEqual(p.returncode, 1, self.combined)
+        self.assertIn("FAILED Rust tests / shard 2: nostromo::zz_fixture a_failing_test", p.stdout)
 
     def test_failed_lines_only_for_selected_jobs(self):
         self.config["pr_runs"] = [pr_run(777)]
@@ -1423,9 +1516,15 @@ class ShardAttributionTests(ModuleTestCase):
         self.assertEqual(d("Mac tests shard 2/3"), "Swift tests (Mac app) / shard 2")
         self.assertEqual(d("Mac tests shard 3/3 (dispatch)"), "Swift tests (Mac app) (dispatch) / shard 3")
 
+    def test_rust_shard_job_names_read_as_the_rust_check_they_belong_to(self):
+        d = self.mod.display_job_name
+        self.assertEqual(d("Rust tests shard 2/4"), "Rust tests / shard 2")
+        self.assertEqual(d("Rust tests shard 2/4 (dispatch)"), "Rust tests (dispatch) / shard 2")
+
     def test_other_job_names_are_unchanged(self):
         d = self.mod.display_job_name
-        for name in ("Swift tests (Mac app)", "Build & Lint", "Swift tests (NostromoKit) (dispatch)", "Mac tests shard x/3"):
+        for name in ("Swift tests (Mac app)", "Build & Lint", "Swift tests (NostromoKit) (dispatch)", "Mac tests shard x/3",
+                     "Rust tests", "Rust tests shard x/4"):
             self.assertEqual(d(name), name)
 
     def test_failed_log_keys_stay_raw_so_attribution_is_a_display_concern(self):

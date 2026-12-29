@@ -20,7 +20,8 @@ gate is on; otherwise it takes `ubuntu-24.04` and skips its steps.
 | `Build & Lint` | ubuntu-24.04 | **the aggregate of the four Rust jobs below**: succeeds only if all four did (a `Rust macOS (platform code)` that skipped its steps counts as success). This is the required status check. | fmt, clippy and test together | the slowest of the four |
 | `Rust format` | ubuntu-24.04 | `cargo fmt --check` | same | ~15 s |
 | `Rust clippy` | ubuntu-24.04 | `cargo clippy --all-targets -- -D warnings`, then `systemd-analyze verify` on the rendered `dist/systemd/nostromd.service` (the Linux primary's unit) | same; the verify step needs a Linux host with systemd | ~2.5 min |
-| `Rust tests` | ubuntu-24.04 | `cargo nextest run --no-fail-fast` (on a full run, compiles and links the lib, the bins and every test binary; **on a pull request that only changes test files under `tests/`, only the test binaries it can affect**, see "Selecting Rust test binaries on a pull request"; cargo-nextest pinned, no retries), then `cargo test --doc` as its own step because nextest skips doc tests | same (see `docs/rwx-sandbox.md` for the install) | see "Where the time goes" |
+| `Rust tests` | ubuntu-24.04 | **the aggregate of the four Rust shards below** (`scripts/ci_rust_shards.py`): green only if every shard ran, passed and sliced the same list of tests. Its log and job summary name each failed or hung test and list the tests of 10 s or more. | n/a | seconds after the last shard |
+| `Rust tests shard 1/4` … `4/4` | ubuntu-24.04 (x4, parallel) | `cargo nextest run --no-fail-fast --partition slice:N/4` (each shard compiles and links the lib, the bins and every test binary, then runs a quarter of the tests; cargo-nextest pinned, no retries). **On a pull request that only changes test files under `tests/`, only the test binaries it can affect**, usually whole in shard 1 with the other three idle; see "How the Rust tests are sharded" and "Selecting Rust test binaries on a pull request". Shard 1 also runs `cargo test --doc`, because nextest skips doc tests. | the same without `--partition` (see `docs/rwx-sandbox.md` for the install) | ~13-19 min |
 | `Rust macOS (platform code)` | macos-26 (ubuntu-24.04 when `rsmac` is `false`, where every step is skipped) | `cargo clippy --all-targets -- -D warnings` on macOS (every target, every macOS cfg), then `python3 scripts/ci_rust_macos.py run`: only the tests of the files that hold a `target_os` cfg (four `cargo test` commands, never the full suite; the count of code-identity tests that could not be exercised is reported, see below). Feeds `Build & Lint`. | none: the operator does not run cargo on the Mac; `Rust tests` stays on Linux | see "Where the time goes" |
 | `Detect changed paths` | ubuntu-24.04 | `scripts/ci_changes.py` over the PR's changed paths, or on a push to `main` over everything since the last green run; publishes `mac`, `kit`, `ios`, `code`, `pymac`, `rsmac`, `bundle` and `archive` | n/a | ~10 s |
 | `Python tooling tests` | ubuntu-24.04 | **the aggregate of the two Python parts below**: succeeds only if both did. This is the required check name, unchanged. | n/a | seconds after the slower part |
@@ -188,6 +189,63 @@ If it needs trimming later, the first lever is dropping the generic compile step
 `make ios-test` already compiles the app for a simulator; it is kept for now because it also
 covers every simulator architecture.
 
+### How the Rust tests are sharded
+
+`Rust tests` is an aggregate (like `Swift tests (Mac app)`) over four parallel jobs, `Rust tests shard N/4`,
+each on its own `ubuntu-24.04` runner. Each builds for itself and runs `--partition slice:N/4`. nextest lists
+every test of every selected binary and deals them out one by one, so the slices are disjoint and together are
+the whole list, and a big binary (the lib's unit tests) is split like the rest. `scripts/ci_rust_shards.py`
+holds the rules; each shard asks it what to do in `Plan this shard`:
+
+| Selection (`Select Rust tests`) | Mode | What runs |
+|---|---|---|
+| the full suite, anything with `--lib`, or more than 40 test binaries | `partitioned` | every shard, `slice:N/4` |
+| 40 test binaries or fewer (a pull request that only changes tests) | `single` / `idle` | shard 1 runs all of it unpartitioned; shards 2-4 install and build nothing |
+
+**The aggregate fails closed.** A skipped required check counts as passing on GitHub, and a slice that nobody ran
+looks like nothing at all, so each shard uploads a small report (`rust-shard-report-N`, 14 days) and the check is
+green only when all of this holds:
+
+- the shard jobs' result is `success`, and all four reports are there;
+- the reports agree on the selection, the modes are one of the two plans above, and shard N ran `slice:N/4`;
+- in every shard that ran tests, `Test` succeeded, nextest printed its summary, at least one test ran, none failed
+  and none was still running;
+- partitioned shards listed the same number of tests. Slices cut from different lists would leave gaps.
+
+"Re-run failed jobs" re-runs the failed shards and the aggregate, which reads the other shards' reports from the
+earlier attempt. Once those have expired (14 days), use "Re-run all jobs".
+
+With `code` = `false` (docs only) the shards skip their steps and the aggregate passes without reports.
+`--partition` is otherwise forbidden: `tests/ci_policy/test_nextest_pin.py` allows this one form and no other.
+
+**Measured.** "Before" is the last 10 green pull request runs of the full suite up to 2026-12-28 (the build and test
+rows come from two single runs); "after" is two dispatches of the full suite, 52443566182 (green) and 52443580238 (the proof that a failing test
+turns the check red: one deliberately failing test in shard 1, whose doc tests were therefore skipped; cancelled
+once `Build & Lint` had reported):
+
+| | Before | After |
+|---|---|---|
+| `Rust tests` | 26.2 min median (23.8-32.0), one job | 19.7 and 18.3 min from the start of the run |
+| Build, per shard | 9.5-13.5 min | 9.0-13.9 min, mean 11.0 |
+| Test execution | 13-17 min | 3.2-4.7 min per shard |
+
+The build is now most of the time, and one runner can take half as long again as another for the same build. The
+check waits for the slowest of the four, which costs about 2.7 min over an average build.
+
+**Why four.** The build repeats in every shard, so it is a floor that more shards do not lower. Going from 4 to 8
+would save about 2 min for four more full builds, and 10 long jobs per run instead of 6. A personal Free account
+runs 20 jobs at once, so with three pull requests in flight the queue would eat the gain.
+
+**Why every shard builds.** The alternative is one build job that hands a `cargo nextest archive` to the shards.
+It was estimated at about 2.5 min slower (packing, uploading, a second wait for runners, downloading), for a build
+output of about 70 GB. With the build spread measured above the two are closer than that estimate: the archive
+would wait for one average build, not for the slowest of four. It has not been measured. It is the change to try if
+runners become scarce; the slices and the aggregate stay as they are.
+
+`docs/test-time-audit.md` §4.2 decided against splitting while the Mac shards were the critical path. Pull requests
+no longer wait for them ("macOS checks run after merge"), so `Rust tests` is the critical path now. The repeated
+build costs nothing on a public repo.
+
 ### macOS runner starvation: measured 2026-12-16
 
 Hosted `macos-26` runners are the scarce resource (5 concurrent macOS jobs on this account). The last 60
@@ -284,13 +342,14 @@ It re-runs only when all of these hold:
   out; or it was cancelled and carries a lost-runner or timeout annotation (`not acquired by Runner`,
   `has timed out`, `exceeded the maximum execution time`, `received a shutdown signal`, `lost
   communication with the server`); or it failed with no failed step (a lost runner); or a step failed and
-  the job carries one of those annotations. The Linux aggregates `Build & Lint`, `Swift tests (Mac app)`
-  and `Python tooling tests` are ignored: their verdict follows their parts, and the re-run re-runs them.
+  the job carries one of those annotations. The Linux aggregates `Build & Lint`, `Rust tests`,
+  `Swift tests (Mac app)` and `Python tooling tests` are ignored: their verdict follows their parts, and the
+  re-run re-runs them.
   The ` (dispatch)` suffix that a full run puts on every job name is ignored when matching.
 
 It never re-runs:
 
-- when any Linux job failed (`Rust format`, `Rust clippy`, `Rust tests`, `Python tooling tests (Linux)`,
+- when any Linux job failed (`Rust format`, `Rust clippy`, a `Rust tests` shard, `Python tooling tests (Linux)`,
   `Detect changed paths`, or a macOS job that ran on Linux), so a real failure stays red and visible;
 - a macOS job that failed a test or build step without such an annotation (the "Due to capacity
   constraints" warning appears on healthy jobs too and is not evidence);
@@ -726,6 +785,21 @@ ref, so changes apply only to jobs added after they merge.
 
 ### Measured and not shipped
 
+- **Cheaper linking for the Rust test shards.** Cold builds of what a shard compiles (`cargo nextest run --no-run`,
+  `CARGO_PROFILE_DEV_DEBUG=line-tables-only`, no incremental) in the RWX sandbox (4 vCPU), 2026-12-28. A lever had
+  to save at least 10% of the baseline (36 s) and win in both runs:
+
+  | Variant | Run 1 | Run 2 | Mean | `target/` | Kept |
+  |---|---|---|---|---|---|
+  | baseline | 356 s | 358 s | 357 s | 71 GB | |
+  | `CARGO_PROFILE_DEV_SPLIT_DEBUGINFO=unpacked` | 344 s | 344 s | 344 s (-13 s) | 53 GB | no |
+  | mold 3.0.0 through `RUSTFLAGS` | 327 s | 340 s | 333.5 s (-23.5 s) | 78 GB | no |
+
+  The baseline already links with `rust-lld` (the default for this target; `readelf -p .comment` says so), and
+  line tables only already applies to the test profile: `graph_client` is 164 MB, against 608 MB with full
+  debuginfo. Both levers keep `file:line` in panics. The sandbox builds about twice as fast as the GitHub runner,
+  so a lever that saves disk writes could do better there; that was not measured. A full build needs more than the
+  sandbox's default 50 GB disk (`runner: disk: 150gb` was set for the measurement only).
 - **Checking only the platform files' targets in `Rust macOS (platform code)`** (`cargo clippy --all-targets` is
   7.6 of that job's 20 minutes) is not sound, so it stays `--all-targets`. The job type-checks every integration
   test against the macOS build of the library. A test with no platform cfg can call an item that has one
@@ -914,7 +988,7 @@ real name, and skips the rest.
 | `mac` | `Mac tests shard 1/3`, `2/3`, `3/3` and the `Swift tests (Mac app)` aggregate | in the base list below, or under `iOS/` except `iOS/Nostromo/Views/PerriView.swift`, or under `macOS/icon/` |
 | `kit` | `Swift tests (NostromoKit)` | in the base list below, or under `macOS/` or `iOS/` except `macOS/Nostromo/UI/MotherJobGrouping.swift` |
 | `ios` | `iOS simulator build` | in the base list below, or under `macOS/` |
-| `code` | `Rust format`, `Rust clippy`, `Rust tests`, `Python tooling tests (Linux)` | under `docs/` or `.claude/`, except `docs/terminal.md` and `docs/mcp/tools.md` |
+| `code` | `Rust format`, `Rust clippy`, `Rust tests shard 1/4` … `4/4` and the `Rust tests` aggregate, `Python tooling tests (Linux)` | under `docs/` or `.claude/`, except `docs/terminal.md` and `docs/mcp/tools.md` |
 | `pymac` | `Python tooling tests (macOS-only set)` | in the `pymac` list below (docs, Rust, the Swift app and test sources, fixtures, Python suites without a macOS-only test) |
 | `rsmac` | `Rust macOS (platform code)` | skippable under the `rsmac` rules below |
 | `bundle` | `Distributed app bundle` | skippable under the `bundle` and `archive` rules below |
@@ -1214,11 +1288,10 @@ Rust tests, Cargo files) and yet ran every Swift job (three Mac shards of about 
 macOS, NostromoKit, iOS about 12 minutes); 10% were docs-only and yet ran the Rust jobs (about 17
 minutes) and the Python tooling tests (macOS, about 6 minutes).
 
-**Rust is now the long pole for a Rust-only PR.** `Rust tests` takes about 17 minutes and the Mac
-shards about 22, so a PR that skips the Swift jobs finishes when Rust does, about 5 minutes sooner,
-and frees three macOS runners for that long. For a PR that still runs everything (any Swift, CI,
-script or fixture change) the Mac shards stay the long pole; shortening Rust further does nothing for
-those until the shards get shorter.
+**Rust was the long pole for a Rust-only PR** when this was measured: `Rust tests` took about 17 minutes and
+the Mac shards about 22, so a PR that skipped the Swift jobs finished about 5 minutes sooner. Since then the
+macOS checks run after merge and `Rust tests` is split in four; "How the Rust tests are sharded" has the current
+times.
 
 **Runner choice.** `Mac tests shard N/3`, `Swift tests (NostromoKit)` and `iOS simulator build` pick their
 runner from their own output (`mac`, `kit`, `ios`): `runs-on: ${{ needs.changes.outputs.<own> == 'true' && 'macos-26' || 'ubuntu-24.04' }}`.
@@ -1291,7 +1364,7 @@ reading a new file, that test fails until the file is carved out in `scripts/ci_
 
 ### Selecting Rust test binaries on a pull request
 
-On `pull_request` only, the `Select Rust tests` step of `Rust tests` runs `scripts/ci_rust_test_filter.py` over
+On `pull_request` only, the `Select Rust tests` step of each `Rust tests shard N/4` runs `scripts/ci_rust_test_filter.py` over
 the same `HEAD^1..HEAD` diff as the `changes` job and hands `cargo nextest run` cargo target flags
 (`--test <name>`). Binaries left out are neither built nor run. Flags, never a filter expression: nextest would
 still build everything before filtering, and `tests/ci_policy/test_nextest_pin.py` forbids filter flags. Dispatches,
@@ -1335,7 +1408,8 @@ the checkout is not a merge commit; or the script fails or prints anything but t
 
 What to expect: a pull request that touches `src/` saves nothing. One that only touches `tests/` is narrowed: when
 this was written, 18 of 338 test binaries were readers, so changing one test runs about 19. The most widely shared
-support file (`tests/support/ws_rig.rs`, 55 tests) selects about 70.
+support file (`tests/support/ws_rig.rs`, 55 tests) selects about 70. A selection of up to 40 binaries runs in shard 1
+alone; a larger one is sliced over all four ("How the Rust tests are sharded").
 
 The job summary lists what was selected. To force a full run on a branch, dispatch it: `make ci-remote`.
 
@@ -1442,7 +1516,7 @@ own `permissions:` stay `contents: read`).
 | `ONLY` | Jobs that run |
 |---|---|
 | `all` (default) | every job |
-| `rust` | `Build & Lint` and its four parts (`Rust format`, `Rust clippy`, `Rust tests`, `Rust macOS (platform code)`) |
+| `rust` | `Build & Lint` and its four parts (`Rust format`, `Rust clippy`, `Rust tests` with its four shards, `Rust macOS (platform code)`) |
 | `python` | `Python tooling tests`, `Python tooling tests (Linux)`, `Python tooling tests (macOS-only set)` |
 | `swift` | `Swift tests (Mac app)` (and its three shards), `Swift tests (NostromoKit)`, `iOS simulator build`, `tvOS simulator build` (a dispatch never path-gates them: `ONLY` alone selects) |
 | `mac` | `Swift tests (Mac app)` (and its three shards) |
@@ -1499,15 +1573,15 @@ Settings > Billing). A full dispatch uses up to 5 macOS slots at once (python-to
 the Kit-then-iOS chain one at a time), so two simultaneous full dispatches or a
 dispatch plus a PR run will queue. Prefer
 `ONLY=swift`, `mac` or `kit`. Typical wall time (measured 2026-11-23): about 25 min for everything
-(the slowest Mac shard, 20-25 min, dominates; the Rust tests job takes 15-20 min), about 4 min for `kit`.
-Step limits: Rust `Test` 35 min in a 45 min job, Mac shard 35 min in a 45 min job.
+(the slowest Mac shard, 20-25 min, dominates; the Rust tests take 18-20 min), about 4 min for `kit`.
+Step limits: Rust `Test` 25 min in a 35 min shard, Mac shard 35 min in a 45 min job.
 
 If the repo ever goes private (rates assumed; check current pricing): a full
 run bills about 79 macOS minutes (the jobs of run 45931615860, a full `main` push on
 2026-11-27, rounded up per job: Python tooling 6, Mac shards 21 + 20 + 21, NostromoKit 4, iOS 7)
-at about $0.06-0.08/min, plus about 24 Linux minutes at about $0.006-0.008/min (Rust tests 17,
-clippy 3, and one each for format, `changes`, `Build & Lint` and the Mac aggregate). That is about
-$4.9-6.5 per full run, and about $3.7-5.0 for `ONLY=mac` (62 macOS minutes plus the Linux jobs
+at about $0.06-0.08/min, plus about 68 Linux minutes at about $0.006-0.008/min (Rust shards 4 x 15,
+clippy 3, and one each for format, `changes`, `Build & Lint` and the two shard aggregates). That is about
+$5.1-6.9 per full run, and about $3.7-5.0 for `ONLY=mac` (62 macOS minutes plus the Linux jobs
 that always run). Re-measure from a recent run before relying on it: the shards grow with the test count.
 
 ## main: push runs, the scheduled full run and the red-main issue
