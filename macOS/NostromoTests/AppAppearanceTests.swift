@@ -190,6 +190,21 @@ final class AppAppearanceTests: XCTestCase {
         return nil
     }
 
+    /// `color` as a bitmap capture of a layer filled with it reads back.
+    private func renderedSwatch(_ color: CGColor) throws -> NSColor {
+        let host = NSView(frame: NSRect(x: 0, y: 0, width: 20, height: 20))
+        host.wantsLayer = true
+        host.layer?.backgroundColor = color
+        let window = NSWindow(contentRect: host.frame, styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer { window.contentView = nil }
+        host.displayIfNeeded()
+        let rep = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+        host.cacheDisplay(in: host.bounds, to: rep)
+        return try XCTUnwrap(rep.colorAt(x: rep.pixelsWide / 2, y: rep.pixelsHigh / 2)?.usingColorSpace(.sRGB))
+    }
+
     private func renderArchiveNotice(keyWindow: Bool, file: StaticString = #filePath,
                                      line: UInt = #line) throws -> NoticePixels {
         let width: CGFloat = 360
@@ -257,10 +272,11 @@ final class AppAppearanceTests: XCTestCase {
         let fill = barePixels[barePixels.count / 2]
         // A capture that missed the notice's own fill would come back clear (black once converted).
         XCTAssertEqual(fill.alphaComponent, 1, accuracy: 0.01, "the fill was captured, opaque", file: file, line: line)
-        let declared = try XCTUnwrap(notice.layer?.backgroundColor.flatMap(NSColor.init(cgColor:)),
-                                     "the notice has its own fill", file: file, line: line)
-        XCTAssertEqual(declared.alphaComponent, 1, "the notice's fill is opaque", file: file, line: line)
-        XCTAssertEqual(contrastRatio(fill, declared), 1.0, accuracy: 0.1,
+        let declared = try XCTUnwrap(notice.layer?.backgroundColor, "the notice has its own fill",
+                                     file: file, line: line)
+        XCTAssertEqual(declared.alpha, 1, "the notice's fill is opaque", file: file, line: line)
+        // Compare like with like: a bitmap capture shifts a dark colour, so capture the declared one too.
+        XCTAssertEqual(contrastRatio(fill, try renderedSwatch(declared)), 1.0, accuracy: 0.05,
                        "the sampled pixels are the notice's fill", file: file, line: line)
 
         let textPixels = pixels(in: labelRect)
