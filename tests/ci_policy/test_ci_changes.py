@@ -2075,6 +2075,7 @@ BUNDLE_ARCHIVE_ROWS = [
         "Shared/A2UI/Package.swift",
         "Shared/A2UI/Sources/PrivacyInfo.xcprivacy",
         "scripts/ios_archive_check.py",
+        "scripts/ios_without_watch.py",
         "scripts/ExportOptions.plist",
     )
 ] + [
@@ -4508,6 +4509,7 @@ KNOWN_SWIFT_JOB_SCRIPTS = frozenset(
         "scripts/build-identity.sh",
         "scripts/ci_watchos_sdk.sh",
         "scripts/ios_archive_check.py",
+        "scripts/ios_without_watch.py",
         # run by the `changes` job on a push (the second through the first)
         "scripts/ci_push_base.py",
         "scripts/ci_main_runs.py",
