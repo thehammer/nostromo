@@ -6162,6 +6162,211 @@ extension FredSurfaceViewTests {
     }
 }
 
+// MARK: - "Moving back…" (AC20)
+//
+// The daemon says in `fred_state.archive` where each message being archived has got to. An Inbox row whose
+// message is `moving_back` says so, on screen and aloud. No other state, and no other row, does.
+
+@MainActor
+extension FredSurfaceViewTests {
+
+    private var movingBackID: String { "fred.row.movingBack" }
+
+    private func publishArchive(_ mailbox: MailboxSnapshot, _ rows: [FredArchiveRow]) {
+        sut.model = FredSurfaceModel(mailbox: mailbox, calendar: nil, isConnected: true, archiveRows: rows)
+        sut.layoutSubtreeIfNeeded()
+    }
+
+    private func movingBack(_ id: String) -> FredArchiveRow { FredArchiveRow(messageId: id, state: .movingBack) }
+
+    /// `m-0`, `m-1`, `m-2`, newest first, so row i is `m-i`.
+    private func threeMessages(without gone: Set<Int> = []) throws -> MailboxSnapshot {
+        try mailbox(items: (0..<3).filter { !gone.contains($0) }.map {
+            Mail(from: "Sender \($0) <s@x.com>", subject: "subject \($0)", ago: TimeInterval(60 * ($0 + 1)),
+                 id: "m-\($0)")
+        })
+    }
+
+    /// The subjects of the rows that show the marker. Also checks that each row's spoken label agrees.
+    private func markedSubjects(file: StaticString = #filePath, line: UInt = #line) throws -> [String] {
+        var out: [String] = []
+        for row in 0..<(try rowCount("fred.inbox.table", file: file, line: line)) {
+            let marker = try rowField("fred.inbox.table", row, movingBackID, file: file, line: line)
+            let spoken = try rowLabel("fred.inbox.table", row, file: file, line: line)
+            XCTAssertEqual(spoken.contains("Moving back…"), !marker.isHidden,
+                           "row \(row) says one thing and shows another: \(spoken)", file: file, line: line)
+            if !marker.isHidden {
+                XCTAssertEqual(marker.stringValue, "Moving back…", file: file, line: line)
+                out.append(try rowField("fred.inbox.table", row, "fred.row.subject", file: file, line: line).stringValue)
+            }
+        }
+        return out
+    }
+
+    func testARowBeingMovedBackShowsAndSpeaksMovingBackAndOtherRowsDoNot() throws {
+        let mail = try threeMessages()
+        makeView(mailbox: mail)
+        publishArchive(mail, [movingBack("m-1")])
+
+        XCTAssertEqual(try markedSubjects(), ["subject 1"])
+        XCTAssertTrue(visible(try rowField("fred.inbox.table", 1, movingBackID)))
+    }
+
+    func testPendingArchivedAndUnrecognisedStatesShowNoMarker() throws {
+        let mail = try threeMessages()
+        makeView(mailbox: mail)
+        publishArchive(mail, [FredArchiveRow(messageId: "m-0", state: .pending),
+                              FredArchiveRow(messageId: "m-1", state: .archived),
+                              FredArchiveRow(messageId: "m-2", state: .unknown)])
+
+        XCTAssertEqual(try markedSubjects(), [])
+    }
+
+    func testARowForAMessageThatIsNotListedMarksNothing() throws {
+        let mail = try threeMessages()
+        makeView(mailbox: mail)
+        publishArchive(mail, [movingBack("m-99"), movingBack("")])
+
+        XCTAssertEqual(try markedSubjects(), [])
+        XCTAssertEqual(try rowCount("fred.inbox.table"), 3, "no row is invented for it")
+    }
+
+    func testTheMarkerMatchesTheWholeIdIncludingTheAccountPrefix() throws {
+        let mail = try mailbox(items: [
+            Mail(from: "A <a@x.com>", subject: "work", ago: 60, id: "work:abc", account: "work"),
+            Mail(from: "B <b@x.com>", subject: "personal", ago: 120, id: "personal:abc", account: "personal"),
+        ])
+        makeView(mailbox: mail)
+
+        publishArchive(mail, [movingBack("personal:abc")])
+        XCTAssertEqual(try markedSubjects(), ["personal"], "the same native id in another account is another message")
+
+        publishArchive(mail, [movingBack("abc")])
+        XCTAssertEqual(try markedSubjects(), [], "the id without its account prefix names neither")
+    }
+
+    func testTheMarkerSurvivesAClockRefresh() throws {
+        let mail = try threeMessages()
+        makeView(mailbox: mail)
+        publishArchive(mail, [movingBack("m-1")])
+
+        sut.refreshClock()
+        advance(to: now.addingTimeInterval(10 * 60))
+
+        XCTAssertEqual(try markedSubjects(), ["subject 1"])
+        XCTAssertEqual(try rowField("fred.inbox.table", 1, "fred.row.time").stringValue, "12 min ago")
+    }
+
+    func testTheMarkerGoesWhenTheNextModelNoLongerSaysMovingBack() throws {
+        let mail = try threeMessages()
+        makeView(mailbox: mail)
+        let nextRows: [[FredArchiveRow]] = [[], [FredArchiveRow(messageId: "m-1", state: .archived)]]
+
+        for next in nextRows {
+            publishArchive(mail, [movingBack("m-1")])
+            XCTAssertEqual(try markedSubjects(), ["subject 1"])
+            publishArchive(mail, next)
+            XCTAssertEqual(try markedSubjects(), [], "after \(next)")
+        }
+    }
+
+    func testAModelThatSaysNothingAboutArchivingShowsNoMarker() throws {
+        let mail = try threeMessages()
+        makeView(mailbox: mail)
+        XCTAssertEqual(try markedSubjects(), [])
+
+        publishArchive(mail, [movingBack("m-1")])
+        render(mailbox: mail)
+        XCTAssertEqual(try markedSubjects(), [], "a model built without archive rows carries none over")
+    }
+
+    func testTheMarkerStaysWithItsMessageWhenTheRowsMove() throws {
+        makeView(mailbox: try threeMessages())
+        publishArchive(try threeMessages(), [movingBack("m-1")])
+        XCTAssertEqual(try markedSubjects(), ["subject 1"])
+
+        publishArchive(try threeMessages(without: [0]), [movingBack("m-1")])
+        XCTAssertEqual(try markedSubjects(), ["subject 1"], "it moved up a row")
+
+        publishArchive(try threeMessages(without: [1]), [movingBack("m-1")])
+        XCTAssertEqual(try markedSubjects(), [], "no other message inherits it")
+    }
+
+    func testTheSpokenLabelSaysMovingBackOnlyWhenAsked() throws {
+        let item = try XCTUnwrap(try threeMessages().items.first)
+
+        XCTAssertTrue(FredPresentation.inboxSpokenLabel(item, now: now, movingBack: true).contains("Moving back…"))
+        XCTAssertFalse(FredPresentation.inboxSpokenLabel(item, now: now, movingBack: false).contains("Moving back…"))
+        XCTAssertFalse(FredPresentation.inboxSpokenLabel(item, now: now).contains("Moving back…"))
+    }
+
+    // MARK: The frame and the store
+
+    /// A `fred_state` frame as the Mac client decodes it, with `archive` set to the given JSON value.
+    private func archiveRows(inFrameWith archive: Any?,
+                             file: StaticString = #filePath, line: UInt = #line) throws -> [FredArchiveRow] {
+        var object: [String: Any] = [
+            "type": "fred_state",
+            "mailbox": ["unread_count": 0, "items": [Any](), "stale": false] as [String: Any],
+            "calendar": ["events": [Any](), "sweater": "sage", "stale": false] as [String: Any],
+        ]
+        if let archive { object["archive"] = archive }
+        guard case .fredState(_, _, _, _, let rows) = try SlackTestFixtures.decode(object) else {
+            XCTFail("the whole frame should still decode as .fredState", file: file, line: line)
+            throw CocoaError(.coderReadCorrupt)
+        }
+        return rows
+    }
+
+    func testTheFramesArchiveListIsDecoded() throws {
+        let rows = try archiveRows(inFrameWith: [
+            ["message_id": "work:abc", "state": "moving_back"],
+            ["message_id": "m-1", "state": "pending"],
+            ["message_id": "m-2", "state": "archived"],
+        ])
+
+        XCTAssertEqual(rows, [movingBack("work:abc"), FredArchiveRow(messageId: "m-1", state: .pending),
+                              FredArchiveRow(messageId: "m-2", state: .archived)])
+    }
+
+    func testAMissingOrWrongTypedArchiveFieldGivesNoRowsAndTheFrameStillDecodes() throws {
+        XCTAssertEqual(try archiveRows(inFrameWith: nil), [], "an older daemon")
+        XCTAssertEqual(try archiveRows(inFrameWith: NSNull()), [], "null")
+        XCTAssertEqual(try archiveRows(inFrameWith: "moving_back"), [], "a string")
+        XCTAssertEqual(try archiveRows(inFrameWith: 3), [], "a number")
+        XCTAssertEqual(try archiveRows(inFrameWith: ["message_id": "m-1", "state": "moving_back"]), [],
+                       "an object, not a list")
+    }
+
+    func testABadArchiveRowIsSkippedAndTheRestAreKept() throws {
+        let archive: [Any] = [
+            "nonsense",
+            ["state": "moving_back"],
+            ["message_id": 7, "state": "moving_back"] as [String: Any],
+            ["message_id": "m-1", "state": "moving_back"],
+        ]
+
+        XCTAssertEqual(try archiveRows(inFrameWith: archive), [movingBack("m-1")])
+    }
+
+    func testTheStorePublishesTheFramesArchiveRowsAndReplacesThemWithTheNextFrames() throws {
+        let store = AppStore.shared
+        defer {
+            store.resetFredArchiveForTesting()
+            store.daemonDisconnectedForTesting()
+        }
+        let mail = try threeMessages()
+        let cal = try calendar()
+
+        store.applyForTesting(.fredState(mailbox: mail, calendar: cal, needsYou: nil, sources: nil,
+                                         archive: [movingBack("m-1")]))
+        XCTAssertEqual(store.fredArchiveRows, [movingBack("m-1")])
+
+        store.applyForTesting(.fredState(mailbox: mail, calendar: cal, needsYou: nil, sources: nil))
+        XCTAssertEqual(store.fredArchiveRows, [], "each frame carries the whole list")
+    }
+}
+
 
 // MARK: - Inbox options menu
 //

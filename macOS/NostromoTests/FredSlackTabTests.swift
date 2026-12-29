@@ -845,7 +845,7 @@ final class FredSlackTabTests: XCTestCase {
 
     @discardableResult
     private func makeSurface(slack: SlackState?, file: String = "fred-state-needs-you-slack.json") throws -> FredSurfaceView {
-        guard case .fredState(let mailbox, let calendar, let needsYou, let sources) = try frame(file) else {
+        guard case .fredState(let mailbox, let calendar, let needsYou, let sources, _) = try frame(file) else {
             throw XCTSkip("\(file) is not a fred_state")
         }
         let model = FredSurfaceModel(mailbox: mailbox, calendar: calendar, isConnected: true, needsYou: needsYou,

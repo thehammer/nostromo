@@ -13,7 +13,8 @@ enum FredBindings {
             mailbox: store.fredMailbox,
             calendar: store.fredCalendar,
             isConnected: store.client.connected.value,
-            needsYou: store.fredNeedsYou, sources: store.fredSources, slackState: store.slackState),
+            needsYou: store.fredNeedsYou, sources: store.fredSources, slackState: store.slackState,
+            archiveRows: store.fredArchiveRows),
             // The app's one archive store, so every window sees the same archived mail. AppKit calls this on main.
             archive: MainActor.assumeIsolated { store.fredArchive },
             detail: detailActions(store),
@@ -32,14 +33,15 @@ enum FredBindings {
         // `@Published` publishes before the property changes, so combine the
         // emitted values rather than re-reading the store.
         Publishers.CombineLatest(
-            Publishers.CombineLatest3(store.$fredMailbox, store.$fredCalendar, store.client.connected),
+            Publishers.CombineLatest4(store.$fredMailbox, store.$fredCalendar, store.client.connected,
+                                      store.$fredArchiveRows),
             Publishers.CombineLatest4(store.$fredNeedsYou, store.$fredSources, store.$fredNeedsYouIsCurrent,
                                       store.$slackState))
             .receive(on: DispatchQueue.main)
             .sink { [weak surface] base, needs in
                 surface?.model = FredSurfaceModel(mailbox: base.0, calendar: base.1, isConnected: base.2,
                                                   needsYou: needs.0, sources: needs.1, needsYouIsCurrent: needs.2,
-                                                  slackState: needs.3)
+                                                  slackState: needs.3, archiveRows: base.3)
             }
             .store(in: &surface.subscriptions)
         return surface
