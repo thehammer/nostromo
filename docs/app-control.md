@@ -151,19 +151,38 @@ user gesture. A `click`, `key` or `type` aimed at one does nothing: the sheet
 stays up and the app logs `synthetic input refused`. That holds whether or not
 app-control is enabled.
 
-How the app tells (`macOS/Nostromo/Security/`), two signals, either one enough:
+How the app tells (`macOS/Nostromo/Security/`), three signals, any one enough:
 
 - **Depth gate.** Every request runs inside `SyntheticInputGate.begin()` /
   `end()` on the main thread, so anything a control sees while one runs is
-  synthetic. This is what catches `click`, `drag` and `type`.
+  synthetic. This covers `click`, `drag` and `type` while the request runs.
 - **Marker.** Only `key` events carry `SyntheticInputGate.marker` in their
   `CGEvent` source user data, so one delivered after the request returned is
   still recognised. Clicks and drags are **not** stamped: rebuilding a mouse
   event through `NSEvent(cgEvent:)` recomputes its window location from its
-  screen location, unreliably (see the `SyntheticInputGate.stamped` doc). They
-  are delivered while the request runs, so the depth gate covers them.
+  screen location, unreliably (see the `SyntheticInputGate.stamped` doc).
+- **Recorded gesture.** Each `click` and `drag` made during a request is
+  remembered by its event number and the timestamps from mouse-down to mouse-up
+  (`SyntheticInputGate.recordMouseGesture`). A left-mouse event matching both
+  (1 ms of slack) is synthetic even after the request returned, so an action
+  that runs on a later run-loop turn, with the click still `NSApp.currentEvent`,
+  is refused too. A record lasts **1.25 s** (`maxEventAge` + `maxFutureSkew`)
+  after the gesture.
 
-`HumanGesture.permit` refuses either. It also refuses an event-less action
+The recorded gesture has one side effect: for at most 1.25 s after an
+app-control click, input with no event of its own (a VoiceOver press, dictation,
+a terminal's automatic reply) is refused if that click is still
+`NSApp.currentEvent`; the app cannot tell it from a deferred action. A person's
+own click, drag or key press has its own event and is never affected.
+
+**Known remainder.** If a person's real mouse event was already queued when
+app-control's gesture ran, that real event can be the current one afterwards. An
+action deferred from the synthetic click could then still pass, for up to 1 s.
+Closing that would mean refusing a real event.
+
+`HumanGesture.permit` refuses all three, as do the direct callers of
+`SyntheticInputGate.isSynthetic` (terminal keystrokes, the Run Command field and
+others). It also refuses an event-less action
 (an Accessibility `AXPress` from another process) unless VoiceOver is on, and
 **a stale event**: AppKit leaves `NSApp.currentEvent` set to the last event it
 dispatched, even in later timer and dispatch callbacks, so a press arriving

@@ -128,6 +128,7 @@ enum AppControlMouse {
             guard let down = event(.leftMouseDown, window, point, flags, number, clickCount, t),
                   let up = event(.leftMouseUp, window, point, flags, number, clickCount, t + 0.001)
             else { throw AppControlError.failed("could not synthesise mouse events") }
+            SyntheticInputGate.recordMouseGesture(number: number, span: t...(t + 0.001))
             let foreign = takeForeignMouseEvents()
             NSApp.postEvent(up, atStart: false)
             window.sendEvent(down)
@@ -158,6 +159,7 @@ enum AppControlMouse {
             throw AppControlError.failed("could not synthesise mouse events")
         }
         queued.append(up)
+        SyntheticInputGate.recordMouseGesture(number: number, span: t...(t + 0.001 * Double(n + 1)))
         let foreign = takeForeignMouseEvents()
         for e in queued { NSApp.postEvent(e, atStart: false) }
         window.sendEvent(down)
