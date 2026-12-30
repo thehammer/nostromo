@@ -751,6 +751,15 @@ async fn with_more_waiting_than_fits_the_count_stays_true_and_every_host_is_stil
             .unwrap_or_else(|| panic!("a listed item's job is gone: {item}"));
         assert_eq!(job["paused_reason"], "user", "{job}");
     }
+
+    // A listed approval keeps the focus its row is labelled from.
+    let focuses = list_of(
+        &snap.frames,
+        "focus_registry_updated",
+        Some(waiting::SAT),
+        "focuses",
+    );
+    assert_eq!(strings_of(focuses, "tag"), tags.iter().cloned().collect());
 }
 
 // ── a small primary, and what each frame keeps ────────────────────────────────

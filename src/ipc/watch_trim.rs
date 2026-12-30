@@ -5,9 +5,10 @@
 //!
 //! First: jobs that wait or that a waiting item names (and why, nothing else),
 //! sessions with a problem, the focuses' names and labels, decisions without
-//! their words. If that is still too big, `push_waiting` lists as many items as
+//! their words, no approval count of zero. If that is still too big, `push_waiting` lists as many items as
 //! fit, under its true `badge`, and the watch says there are more on the iPhone;
-//! only the jobs and focuses those items need stay, and one session per frame.
+//! only the jobs and focuses those items need stay, one session per frame and one
+//! approval count per host.
 
 use std::collections::HashSet;
 
@@ -61,6 +62,8 @@ pub(super) fn watch_sized(mut body: Value) -> Value {
     };
     let items = waiting_items(&frames);
     let named: HashSet<String> = items.iter().filter_map(mother_ref).collect();
+    // A count of zero holds nothing, and the primary keeps one per tag.
+    frames.retain(|f| kind_of(f) != "approval_pending" || f["count"].as_u64().unwrap_or(0) > 0);
     frames.iter_mut().for_each(|f| slim(f, &named));
     body["frames"] = Value::Array(frames.clone());
     if link_bytes(&body) <= LINK_BUDGET {
@@ -247,6 +250,12 @@ fn cut(frames: &[Value], items: &[Value], kept: &[usize]) -> Vec<Value> {
             _ => {}
         }
     }
+    // One is enough to say a host holds an approval.
+    let mut holding = HashSet::new();
+    out.retain(|f| {
+        kind_of(f) != "approval_pending"
+            || holding.insert(f["host"].as_str().unwrap_or_default().to_owned())
+    });
     out
 }
 
@@ -286,5 +295,40 @@ mod tests {
         ];
         let out = cut(&frames, &items, &[0]);
         assert_eq!(out[1]["focuses"], json!([{"tag": "cody-2"}]));
+    }
+
+    #[test]
+    fn a_count_of_zero_approvals_is_not_sent() {
+        let body = json!({"frames": [
+            {"type": "approval_pending", "host": "kobe", "tag": "cody-1", "count": 0},
+            {"type": "approval_pending", "host": "kobe", "tag": "cody-2", "count": 2},
+        ]});
+        assert_eq!(
+            watch_sized(body)["frames"],
+            json!([{"type": "approval_pending", "host": "kobe", "tag": "cody-2", "count": 2}])
+        );
+    }
+
+    /// What turns a host red survives the cut, once.
+    #[test]
+    fn a_cut_snapshot_keeps_one_problem_session_and_one_approval_count_per_host() {
+        let approval = |host: &str, tag: &str| {
+            json!({"type": "approval_pending", "host": host, "tag": tag, "count": 1})
+        };
+        let frames = vec![
+            json!({"type": "session_list_resp",
+                   "sessions": [{"tag": "cody-1"}, {"tag": "cody-2"}]}),
+            approval("kobe", "cody-1"),
+            approval("kobe", "cody-2"),
+            approval("osaka", "cody-3"),
+        ];
+        assert_eq!(
+            cut(&frames, &[], &[]),
+            vec![
+                json!({"type": "session_list_resp", "sessions": [{"tag": "cody-1"}]}),
+                approval("kobe", "cody-1"),
+                approval("osaka", "cody-3"),
+            ]
+        );
     }
 }

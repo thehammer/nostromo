@@ -879,6 +879,8 @@ final class WatchNeedsYouTests: XCTestCase {
 
         XCTAssertEqual(rows(list).count, 1)
         XCTAssertEqual(list.more, "2 more on your iPhone")
+        XCTAssertEqual(rows(list).first?.why, "At least 3 reviews waiting",
+                       "the row does not state a total it was not sent")
     }
 
     func testAHostWithNoRowsSaysSeeYourIPhoneWhileMoreAreLeftOut() throws {

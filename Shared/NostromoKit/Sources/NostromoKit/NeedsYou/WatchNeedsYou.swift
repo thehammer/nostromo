@@ -244,8 +244,11 @@ public struct WatchNeedsYou: Equatable {
             }
             if !reviews.isEmpty {
                 let noun = reviews.count == 1 ? "review" : "reviews"
+                // With items left out, some of them may be reviews too.
+                let why = content.unlisted > 0 ? "At least \(reviews.count) \(noun) waiting"
+                    : "\(reviews.count) \(noun) waiting"
                 rows.append(row(id: "reviews|\(section)", items: reviews, label: "Perri",
-                                why: "\(reviews.count) \(noun) waiting", isWork: isWork))
+                                why: why, isWork: isWork))
             }
             return rows.sorted { a, b in
                 if a.level != b.level { return a.level == .red }

@@ -129,7 +129,7 @@ says "nothing waiting". Tapping a notification opens the list at its host.
 
 **More than fits.** When the count is higher than the number of items the snapshot lists, the list ends with "N more on
 your iPhone" (N counts items, not rows), and a host with no rows reads "<host>: see your iPhone", never "nothing
-waiting". The list is then at least amber.
+waiting". The list is then at least amber, and a host's reviews row reads "At least N reviews waiting".
 
 **A held approval the list can't show.** The primary puts an approval in `push_waiting` only for a watch that may
 answer it, but the snapshot's `approval_pending` counts it anyway. A host with a count above zero and no approval row
@@ -222,6 +222,7 @@ no frame changes shape and nothing is added:
 | `session_list_resp` | the sessions with a counted problem (they turn the list red) |
 | `focus_list_resp`, `focus_registry_updated` | every focus as `tag`, `display_name`, `agent_name`, `is_built_in`, `label` |
 | `decision_request` | `host`, `tag`, `request_id`, with an empty `prompt` and no `choices` or `detail` |
+| `approval_pending` | the counts above zero |
 
 The other frames are unchanged. A host keeps its frame when its list is empty. Names and labels are cut at 120
 characters (a row draws 60 of a label).
@@ -229,7 +230,7 @@ characters (a row draws 60 of a label).
 **If it is still too big** (56 KiB as the phone would relay it, base64 in JSON): `push_waiting.items` lists as many
 items as fit, one for each host that has any (an approval if it has one, else its oldest), then approvals, then the
 oldest. `badge` stays the true total, so the watch says how many more there are (see "More than fits" under "Through the phone"). Only the jobs
-and focuses of the listed items are then sent, and one problem session per host. The phone's `tooLarge` refusal stays
+and focuses of the listed items are then sent, one problem session per host and one approval count per host. The phone's `tooLarge` refusal stays
 as the last guard.
 
 **`push_waiting`: "Waiting on you".** The snapshot ends with exactly one `push_waiting {items, badge}` frame
