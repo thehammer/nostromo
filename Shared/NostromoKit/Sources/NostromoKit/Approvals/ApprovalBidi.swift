@@ -24,8 +24,11 @@ public enum ApprovalBidi {
 
     /// The runs of `line` as they must be handed to a view: the same runs, the first preceded and
     /// the last followed by one plain run holding the override. Joined, they are `forced(line.text)`.
-    public static func forcedRuns(of line: ApprovalRenderLine) -> [ApprovalRenderRun] {
-        [ApprovalRenderRun(text: lro, kind: .plain, codePoint: nil)] + line.runs
+    public static func forcedRuns(of line: ApprovalRenderLine) -> [ApprovalRenderRun] { forcedRuns(line.runs) }
+
+    /// The same for the runs of one line that is not a card's.
+    public static func forcedRuns(_ runs: [ApprovalRenderRun]) -> [ApprovalRenderRun] {
+        [ApprovalRenderRun(text: lro, kind: .plain, codePoint: nil)] + runs
             + [ApprovalRenderRun(text: pdf, kind: .plain, codePoint: nil)]
     }
 }

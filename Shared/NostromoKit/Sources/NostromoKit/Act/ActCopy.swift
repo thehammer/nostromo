@@ -401,7 +401,28 @@ extension ActCopy {
         }
     }
 
+    // On the card.
+    public static let perriAutoTag = "Auto"
+    public static let perriAutoTagSpoken = "Auto mode"
+    public static let perriRecommendedHint = "Perri recommends this"
+
+    // The sheet that shows the review she drafted.
+    public static let perriReviewTitle = "Perri's review"
+    public static let perriReviewLoading = "Loading the review…"
+    public static func perriReviewUnavailable(host: String) -> String { "No answer from \(host)" }
+    public static func perriReviewWithheld(_ why: PerriDeviceReviewWithheld, host: String) -> String {
+        switch why {
+        case .protected:             return perriTextWithheld(.protected, host: host)
+        case .secret:                return perriTextWithheld(.secret, host: host)
+        case .tooLong:               return perriTextWithheld(.tooLong, host: host)
+        case .notOpen:               return perriNotOpen
+        case .perriOff:              return perriSwitchedOff(host: host)
+        case .notAccepted, .unknown: return perriTextWithheld(.unknown, host: host)
+        }
+    }
+
     // Why it cannot be answered here.
+    static let perriNotOpen = "This decision is no longer open"
     static func perriAnswerOn(_ host: String) -> String { "Answer it on \(host)" }
     static func perriCantCheckHere(host: String) -> String {
         "This decision can't be checked here: answer it on \(host)"
@@ -474,7 +495,7 @@ extension ActCopy {
         switch reason {
         case .decisionChanged:  return "This decision changed: look again"
         case .decisionStale:    return perriStale
-        case .notOpen:          return "This decision is no longer open"
+        case .notOpen:          return perriNotOpen
         case .notAnswerable:    return perriAnswerOn(host)
         case .perriOff:         return perriSwitchedOff(host: host)
         case .perriUnavailable: return perriNotSetUp(host: host)

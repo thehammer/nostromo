@@ -678,7 +678,7 @@ COVER_ALLOWLIST = {("ApprovalCardView.swift", "showsReader")}
 # files must not enable selection (`card_text_selection_violations` in test_ios_conversation_rules.py,
 # and the guard below).
 UNREGISTERED_SYSTEM_MENU = "system text-selection edit menu on selected reply text"
-CARD_FILES_WITHOUT_SELECTION = ("ApprovalCardView.swift", "ApprovalReaderView.swift")
+CARD_FILES_WITHOUT_SELECTION = ("ApprovalCardView.swift", "ApprovalReaderView.swift", "PerriReviewSheet.swift")
 
 
 def card_selection_violations(files):

@@ -587,6 +587,9 @@ def _confirmation_dialog_trailing_spans(source):
     return spans
 
 
+PERRI_DECISION_CARD = "PerriDecisionCardView.swift"
+
+
 def check_one_tap_decision_asymmetry(files):
     """No `Decision`-named file contains `confirmationDialog`, and every
     `perriApprove(` call site under `iOS/` sits inside a `confirmationDialog`
@@ -596,10 +599,16 @@ def check_one_tap_decision_asymmetry(files):
     takes exactly one tap (the modal itself already interrupted the operator
     with full context — the tap IS the confirmation), while a queue approval
     always stays gated, because it posts to GitHub.
+
+    "Decision" here is an agent's `decision_request`. One of Perri's decisions
+    is a review on GitHub, so it is on the gated side: approving against her
+    recommendation asks first (`PERRI_DECISION_CARD`, whose own rules are in
+    `test_ios_perri_queue_policy.py`).
     """
     violations = []
     for path, source in files:
-        if _is_decision_path(path) and "confirmationDialog" in source:
+        if (_is_decision_path(path) and os.path.basename(path) != PERRI_DECISION_CARD
+                and "confirmationDialog" in source):
             violations.append((path, "confirmationDialog found in a Decision-named file — one-tap must stay ungated"))
         spans = _confirmation_dialog_trailing_spans(source)
         for m in re.finditer(r"\bperriApprove\(", source):
@@ -2312,6 +2321,11 @@ class OneTapDecisionAsymmetryTests(unittest.TestCase):
         source = ".confirmationDialog(\"Sure?\", isPresented: $x) { Button(\"OK\") {} }"
         violations = check_one_tap_decision_asymmetry([("DecisionSheetView.swift", source)])
         self.assertTrue(any("Decision-named file" in msg for _, msg in violations))
+
+    def test_only_perris_own_decision_card_may_ask_first(self):
+        source = ".confirmationDialog(\"Sure?\", isPresented: $x) { Button(\"OK\") {} }"
+        self.assertEqual(check_one_tap_decision_asymmetry([("Views/PerriDecisionCardView.swift", source)]), [])
+        self.assertTrue(check_one_tap_decision_asymmetry([("Views/PerriDecisionSheetView.swift", source)]))
 
     def test_bites_when_perriApprove_is_not_inside_a_confirmationDialog(self):
         source = "Button(\"Approve\") { store.perriApprove(number: n, repo: r) }"

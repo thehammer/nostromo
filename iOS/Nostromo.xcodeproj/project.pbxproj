@@ -79,6 +79,8 @@
 		C5000000000000000000A004 /* PerriLinkCopy.swift in Sources */ = {isa = PBXBuildFile; fileRef = C5000000000000000000A003 /* PerriLinkCopy.swift */; };
 		C5000000000000000000A002 /* PerriQueueActionSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = C5000000000000000000A001 /* PerriQueueActionSheet.swift */; };
 		C5000000000000000000A006 /* PerriReviewCardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C5000000000000000000A005 /* PerriReviewCardView.swift */; };
+		C5000000000000000000A00A /* PerriReviewSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = C5000000000000000000A009 /* PerriReviewSheet.swift */; };
+		C5000000000000000000A008 /* PerriDecisionCardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C5000000000000000000A007 /* PerriDecisionCardView.swift */; };
 		B10000000000000000004D02 /* ReplyMarkdownView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000004D01 /* ReplyMarkdownView.swift */; };
 		B1000000000000000000D015 /* ApprovalStallCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000D014 /* ApprovalStallCard.swift */; };
 		B1000000000000000000F903 /* ApprovalReaderView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000F904 /* ApprovalReaderView.swift */; };
@@ -260,6 +262,8 @@
 		C5000000000000000000A003 /* PerriLinkCopy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PerriLinkCopy.swift; sourceTree = "<group>"; };
 		C5000000000000000000A001 /* PerriQueueActionSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PerriQueueActionSheet.swift; sourceTree = "<group>"; };
 		C5000000000000000000A005 /* PerriReviewCardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PerriReviewCardView.swift; sourceTree = "<group>"; };
+		C5000000000000000000A009 /* PerriReviewSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PerriReviewSheet.swift; sourceTree = "<group>"; };
+		C5000000000000000000A007 /* PerriDecisionCardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PerriDecisionCardView.swift; sourceTree = "<group>"; };
 		B10000000000000000004D01 /* ReplyMarkdownView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReplyMarkdownView.swift; sourceTree = "<group>"; };
 		B1000000000000000000D014 /* ApprovalStallCard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ApprovalStallCard.swift; sourceTree = "<group>"; };
 		B1000000000000000000F904 /* ApprovalReaderView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ApprovalReaderView.swift; sourceTree = "<group>"; };
@@ -445,6 +449,8 @@
 				C5000000000000000000A003 /* PerriLinkCopy.swift */,
 				C5000000000000000000A001 /* PerriQueueActionSheet.swift */,
 				C5000000000000000000A005 /* PerriReviewCardView.swift */,
+				C5000000000000000000A009 /* PerriReviewSheet.swift */,
+				C5000000000000000000A007 /* PerriDecisionCardView.swift */,
 				B10000000000000000004D01 /* ReplyMarkdownView.swift */,
 				B1000000000000000000D014 /* ApprovalStallCard.swift */,
 				B1000000000000000000F904 /* ApprovalReaderView.swift */,
@@ -876,6 +882,8 @@
 				C5000000000000000000A004 /* PerriLinkCopy.swift in Sources */,
 				C5000000000000000000A002 /* PerriQueueActionSheet.swift in Sources */,
 				C5000000000000000000A006 /* PerriReviewCardView.swift in Sources */,
+				C5000000000000000000A00A /* PerriReviewSheet.swift in Sources */,
+				C5000000000000000000A008 /* PerriDecisionCardView.swift in Sources */,
 				B10000000000000000004D02 /* ReplyMarkdownView.swift in Sources */,
 				B1000000000000000000D015 /* ApprovalStallCard.swift in Sources */,
 				B1000000000000000000F903 /* ApprovalReaderView.swift in Sources */,
