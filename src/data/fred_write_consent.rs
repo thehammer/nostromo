@@ -287,7 +287,7 @@ impl FredWriteConsent {
             Err(WriteRefreshError::Rejected) => Err(WriteTokenError::SignInExpired),
             Err(WriteRefreshError::Unavailable) => Err(WriteTokenError::Unavailable),
         };
-        if let Err(error) = result.as_ref().map_err(|e| *e) {
+        if let Err(&error) = result.as_ref() {
             if error == WriteTokenError::SignInExpired {
                 self.shared.revoke(&mut inner, REJECTED);
             }

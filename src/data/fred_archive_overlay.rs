@@ -93,8 +93,9 @@ impl ArchiveEntry {
 
     /// Ids that must not be listed: all of them, except the one it is shown under.
     fn hidden_ids(&self) -> impl Iterator<Item = &str> {
-        let original = !matches!(self.state, EntryState::MovingBack | EntryState::Unconfirmed);
-        let original = original.then_some(&self.original_id);
+        let back_as_original =
+            matches!(self.state, EntryState::MovingBack | EntryState::Unconfirmed);
+        let original = (!back_as_original).then_some(&self.original_id);
         original
             .into_iter()
             .chain(&self.archive_id)

@@ -193,7 +193,7 @@ struct Slot {
 
 type Entries = HashMap<String, Slot>;
 
-/// How an archive move ended. Made only by [`Settlement::into_end`].
+/// How an archive move ended.
 #[derive(Debug)]
 enum ArchiveEnd {
     /// In the Archive folder, under this id (never empty).
