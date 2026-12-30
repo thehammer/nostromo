@@ -19,8 +19,10 @@ Code:
 - `src/ipc/router/perri_routing.rs`: the primary's routing of the read and its targeted reply.
 - `src/ipc/device_perri.rs`: the switch.
 - Mac: `macOS/Nostromo/UI/Settings/DevicePerriSettingsSection.swift`.
-- iPhone and iPad (start only): `Wire/PerriDeviceWire.swift`, `Act/PerriReviewCardModel.swift`,
-  `Act/PerriStartStore.swift` and `UI/PerriFeedback.swift` in the Kit, `iOS/Nostromo/Views/PerriReviewCardView.swift`.
+- iPhone and iPad, in the Kit: `Wire/PerriDeviceWire.swift`, `UI/PerriFeedback.swift`; for the start
+  `Act/PerriReviewCardModel.swift` and `Act/PerriStartStore.swift`; for the decisions `Act/PerriDecisionDigest.swift`,
+  `Act/PerriReviewRendering.swift`, `Act/PerriDecisionCardModel.swift` and `Act/PerriAnswerStore.swift`. Views:
+  `PerriReviewCardView.swift`, `PerriDecisionCardView.swift` and `PerriReviewSheet.swift` in `iOS/Nostromo/Views/`.
 
 ## The rule
 
