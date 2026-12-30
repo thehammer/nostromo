@@ -12,7 +12,9 @@
 //   * a watch with no passcode cannot keep a credential: it says so, sends nothing and stores nothing;
 //   * a watch that is already paired ignores a code the phone sends;
 //   * a typed code is trimmed before it is sent;
-//   * the credential lives only in a this-device-only Keychain item and never prints its token.
+//   * the credential lives only in a this-device-only Keychain item and never prints its token;
+//   * "cannot read the credential now" (a locked watch) is not "not paired": nothing is sent, stored or
+//     cleared until a later read answers.
 
 import XCTest
 import Security
@@ -46,10 +48,15 @@ private final class MemoryWatchStore: WatchCredentialStoring {
     private(set) var clears = 0
     /// Whether the watch can keep a credential at all (a passcode is set).
     var canStore = true
+    /// The watch is locked: the item is there or not, but cannot be read now.
+    var locked = false
 
     init(_ credential: WatchCredential? = nil) { self.credential = credential }
 
-    func load() -> WatchCredential? { credential }
+    func read() -> WatchCredentialRead {
+        if locked { return .unavailable }
+        return credential.map { .found($0) } ?? .notFound
+    }
     func save(_ credential: WatchCredential) throws { saves.append(credential); self.credential = credential }
     func clear() { clears += 1; credential = nil }
 }
@@ -65,9 +72,10 @@ final class WatchPairingModelTests: XCTestCase {
         let model: WatchPairingModel
     }
 
-    private func makeRig(stored: WatchCredential? = nil) -> Rig {
+    private func makeRig(stored: WatchCredential? = nil, locked: Bool = false) -> Rig {
         let relay = FakeWatchRelay()
         let store = MemoryWatchStore(stored)
+        store.locked = locked
         let now = nowMs
         let model = WatchPairingModel(relay: relay, store: store, nowMs: { now })
         return Rig(relay: relay, store: store, model: model)
@@ -418,6 +426,121 @@ final class WatchPairingModelTests: XCTestCase {
         let sync = query[kSecAttrSynchronizable as String]
         XCTAssertTrue(sync == nil || (sync as? Bool) == false, "never synced to iCloud")
         XCTAssertEqual(query[kSecValueData as String] as? Data, Data("x".utf8))
+    }
+
+    // MARK: - A credential that cannot be read now
+
+    private let kept = WatchCredential(deviceId: "dev_original", token: "ORIGINAL", primaryName: "Tokyo")
+
+    private func assertUntouched(_ rig: Rig, file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertTrue(rig.relay.sent.isEmpty, "nothing is sent", file: file, line: line)
+        XCTAssertTrue(rig.store.saves.isEmpty, "nothing is stored", file: file, line: line)
+        XCTAssertEqual(rig.store.clears, 0, "nothing is cleared", file: file, line: line)
+    }
+
+    func testAWatchThatCannotReadItsCredentialDoesNotSayItIsNotPaired() {
+        XCTAssertEqual(makeRig(stored: kept, locked: true).model.state, .unknown)
+        XCTAssertEqual(makeRig(locked: true).model.state, .unknown)
+    }
+
+    func testReadingAgainOnceUnlockedFindsThePairing() {
+        let rig = makeRig(stored: kept, locked: true)
+
+        rig.model.reread()
+        XCTAssertEqual(rig.model.state, .unknown, "still locked")
+
+        rig.store.locked = false
+        rig.model.reread()
+
+        XCTAssertEqual(rig.model.state, .paired(primaryName: "Tokyo"))
+        assertUntouched(rig)
+    }
+
+    func testReadingAgainOnceUnlockedWithNothingStoredIsNotPaired() {
+        let rig = makeRig(locked: true)
+        rig.store.locked = false
+
+        rig.model.reread()
+
+        XCTAssertEqual(rig.model.state, .notPaired)
+    }
+
+    func testReadingAgainChangesNothingOnceTheAnswerIsKnown() {
+        let paired = makeRig(stored: kept)
+        paired.store.locked = true
+        paired.model.reread()
+        XCTAssertEqual(paired.model.state, .paired(primaryName: "Tokyo"), "a lock does not unpair")
+
+        let removed = makeRig(stored: kept)
+        removed.model.removed()
+        removed.model.reread()
+        XCTAssertEqual(removed.model.state, .removed, "the removed notice stays until acknowledged")
+    }
+
+    func testAPhoneCodeArrivingWhileLockedSendsAndStoresNothing() async throws {
+        let rig = makeRig(stored: kept, locked: true)
+        answer(rig, status: 200, body: try goldenPairBody())
+
+        await rig.model.receivedPhonePairing(code: "483920", expiresAtMs: nowMs + 60_000)
+
+        XCTAssertEqual(rig.model.state, .unknown)
+        assertUntouched(rig)
+    }
+
+    func testAPhoneCodeArrivingAfterUnlockFindsThePairingBeforeSpendingTheCode() async throws {
+        let rig = makeRig(stored: kept, locked: true)
+        answer(rig, status: 200, body: try goldenPairBody())
+        rig.store.locked = false
+
+        await rig.model.receivedPhonePairing(code: "483920", expiresAtMs: nowMs + 60_000)
+
+        XCTAssertEqual(rig.model.state, .paired(primaryName: "Tokyo"))
+        XCTAssertEqual(rig.store.load(), kept, "no second device")
+        assertUntouched(rig)
+    }
+
+    func testAPhoneCodeArrivingAfterUnlockPairsAWatchThatTurnsOutNotToBePaired() async throws {
+        let rig = makeRig(locked: true)
+        answer(rig, status: 200, body: try goldenPairBody())
+        rig.store.locked = false
+
+        await rig.model.receivedPhonePairing(code: "483920", expiresAtMs: nowMs + 60_000)
+
+        XCTAssertEqual(rig.model.state, .paired(primaryName: "Tokyo"))
+        XCTAssertEqual(rig.store.saves.count, 1)
+    }
+
+    func testAskingForThePrimarysKeyWhileTheCredentialCannotBeReadDoesNothing() async {
+        let rig = makeRig(stored: kept, locked: true)
+
+        await rig.model.checkServerKey()
+
+        XCTAssertEqual(rig.relay.probes, 0)
+        XCTAssertEqual(rig.model.state, .unknown)
+        XCTAssertNil(rig.model.message)
+        assertUntouched(rig)
+    }
+
+    // MARK: - What the Keychain's answer means
+
+    func testAStoredItemThatReadsIsFound() throws {
+        let data = try JSONEncoder().encode(kept)
+
+        XCTAssertEqual(KeychainWatchCredentialStore.result(status: errSecSuccess, item: data), .found(kept))
+    }
+
+    func testOnlyAMissingItemOrACorruptOneIsNotFound() {
+        XCTAssertEqual(KeychainWatchCredentialStore.result(status: errSecItemNotFound, item: nil), .notFound)
+        XCTAssertEqual(KeychainWatchCredentialStore.result(status: errSecSuccess, item: Data("junk".utf8)),
+                       .notFound, "a corrupt item never recovers")
+    }
+
+    func testEveryOtherKeychainAnswerMeansItCannotBeReadNow() {
+        for status in [errSecInteractionNotAllowed, errSecAuthFailed, errSecNotAvailable, errSecParam,
+                       errSecMissingEntitlement] {
+            XCTAssertEqual(KeychainWatchCredentialStore.result(status: status, item: nil), .unavailable,
+                           "status \(status)")
+        }
     }
 
     // MARK: - Words

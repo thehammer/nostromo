@@ -131,6 +131,15 @@ public final class WatchRelayTransport: ObservableObject, DaemonTransport {
 
     // MARK: - One request
 
+    /// `refresh()`, returning only when no request is left in flight, including one started elsewhere: a
+    /// background task must not end before its answer.
+    public func refreshToCompletion() async {
+        await refresh()
+        while inFlight, !Task.isCancelled {
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+    }
+
     public func refresh() async {
         guard !stopped, status != .removed, !inFlight else { return }
         if let notBefore, now() < notBefore { return }

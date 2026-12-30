@@ -1,8 +1,8 @@
 """The Apple Watch app pairs through the iPhone and stays a thin, network-free, decision-free client.
 
-Source scan only (the watchOS compile is CI's; the behaviour is `Shared/NostromoKit/Tests`). Nine properties:
+Source scan only (the watchOS compile is CI's; the behaviour is `Shared/NostromoKit/Tests`). Twelve properties:
 
-  (a) Nothing under `iOS/NostromoWatch/` opens a connection or speaks an Act verb: no `URLSession` (and so
+  (a) Nothing under `iOS/NostromoWatch/` or `iOS/NostromoWatchWidgets/` opens a connection or speaks an Act verb: no `URLSession` (and so
       no `URLSessionWebSocketTask`), no `NWConnection`, no `http://` or `https://` string literal, no
       `device_act_` text, no `ClientDeviceAct` type, no `/v1/watch/act`. The watch reaches the primary only
       through the iPhone (WatchConnectivity); it cannot decide anything.
@@ -32,8 +32,18 @@ Source scan only (the watchOS compile is CI's; the behaviour is `Shared/Nostromo
       files (`PairingView.swift`, `PhoneRelay.swift`) names `DeviceActClient` or `DeviceActStore`, calls
       `.send(`, `sendMessage`, `transferUserInfo` or `updateApplicationContext`, or has `.swipeActions` or a
       tap or long-press gesture; the only `Button` action allowed is the removed screen's
-      `pairing.acknowledgeRemoved()`. `NeedsYouListView.swift` is one of the files scanned.
+      `pairing.acknowledgeRemoved()`. `NeedsYouListView.swift` is one of the files scanned. The widget
+      sources are held to the same rule.
   (i) Those sources read the system's `redactionReasons` for `.privacy`, so the Kit can redact the list.
+  (j) The complication (`iOS/NostromoWatchWidgets/`) can change nothing (no `AppIntent`, no
+      `import AppIntents`, no `Button(intent:`, no `Toggle`) and can name nobody (it never names
+      `WatchNeedsYou`, `WatchSnapshotContent`, `HostRoster`, a roster, `PushWaitingItemWire`, `.host`,
+      `.label` or a repository: what it reads is `WidgetSummary` / `ComplicationState`).
+  (k) It offers the circular, corner, inline and rectangular families, marks its marker
+      `.widgetAccentable()`, and has a `widgetURL`.
+  (l) The project has a `NostromoWatchWidgets` watchOS app-extension target (bundle id under the watch
+      app's), embedded in PlugIns by the NostromoWatch target, which depends on it; its entitlements hold
+      the watch's app group and its Info.plist is a WidgetKit extension's.
 
 Each check is a function over text (or a parsed plist) returning violations (empty == pass), with a
 "bites" test on synthetic input. Each real-tree test first asserts the tree it scans is not empty, so a
@@ -58,6 +68,10 @@ WATCH_LINK = os.path.join(IOS, "Nostromo", "WatchLink.swift")
 WATCH_RELAY = os.path.join(REPO_ROOT, "Shared", "NostromoKit", "Sources", "NostromoKit", "Transport",
                            "WatchRelay.swift")
 PBXPROJ = os.path.join(IOS, "Nostromo.xcodeproj", "project.pbxproj")
+WIDGET_DIR = os.path.join(IOS, "NostromoWatchWidgets")
+WIDGET_PLIST = os.path.join(WIDGET_DIR, "Info.plist")
+WIDGET_ENTITLEMENTS = os.path.join(WIDGET_DIR, "NostromoWatchWidgets.entitlements")
+WATCH_APP_GROUP = "group.com.hammer.nostromo.ios.watch"
 WATCH_SCHEME = os.path.join(IOS, "Nostromo.xcodeproj", "xcshareddata", "xcschemes", "NostromoWatch.xcscheme")
 
 
@@ -454,11 +468,109 @@ def redaction_violations(sources):
 
 
 # --------------------------------------------------------------------------
+# (j) The complication changes nothing and names nobody
+# --------------------------------------------------------------------------
+
+WIDGET_ACTIONS = re.compile(
+    r"\bimport\s+AppIntents\b|\b\w*AppIntent\w*|\bButton\s*\([^)]*?\bintent\s*:|\bToggle\b")
+WIDGET_NAMES = re.compile(
+    r"\bWatchNeedsYou\b|\bWatchSnapshotContent\b|\bHostRoster\b|\b\w*[Rr]oster\b|\bPushWaitingItemWire\b"
+    r"|\.host\b|\.label\b|\b\w*(?:repo|Repo)(?:s|sitory|sitories|Name|Ref)?\b")
+
+
+def widget_action_violations(rel, source):
+    bare = blank_strings(strip_comments(source))
+    return ["%s:%d: can act: %s" % (rel, _line(bare, m.start()), m.group(0).strip())
+            for m in WIDGET_ACTIONS.finditer(bare)]
+
+
+def widget_name_violations(rel, source):
+    # String literals are kept, so a name inside an interpolation is seen.
+    code = strip_comments(source)
+    return ["%s:%d: can name somebody: %s" % (rel, _line(code, m.start()), m.group(0))
+            for m in WIDGET_NAMES.finditer(code)]
+
+
+# --------------------------------------------------------------------------
+# (k) What the complication offers
+# --------------------------------------------------------------------------
+
+WIDGET_REQUIRED = (
+    ".accessoryCircular", ".accessoryCorner", ".accessoryInline", ".accessoryRectangular",
+    ".widgetAccentable()", ".widgetURL(", "WidgetSummary", "ComplicationState",
+)
+
+
+def widget_offer_violations(sources):
+    bare = "\n".join(blank_strings(strip_comments(s)) for s in sources)
+    return ["the widget sources never use %s" % need for need in WIDGET_REQUIRED
+            if not re.search(re.escape(need) + (r"\b" if need[-1].isalnum() else ""), bare)]
+
+
+# --------------------------------------------------------------------------
+# (l) The widget extension in the project
+# --------------------------------------------------------------------------
+
+def widget_project_violations(text):
+    out = []
+    widget_id, widget = _native_target(text, "NostromoWatchWidgets")
+    if widget is None:
+        return ["no native target named NostromoWatchWidgets"]
+    if _setting(widget, "productType") != "com.apple.product-type.app-extension":
+        out.append("NostromoWatchWidgets is not an app extension (productType)")
+    configs = _target_settings(text, widget)
+    if not configs:
+        out.append("NostromoWatchWidgets has no build configurations")
+    for settings in configs:
+        for key, want in (("SDKROOT", "watchos"), ("WATCHOS_DEPLOYMENT_TARGET", "11.0"),
+                          ("PRODUCT_BUNDLE_IDENTIFIER", "$(APP_BUNDLE_IDENTIFIER).watchkitapp.widgets"),
+                          ("CODE_SIGN_ENTITLEMENTS", "NostromoWatchWidgets/NostromoWatchWidgets.entitlements")):
+            if _setting(settings, key) != want:
+                out.append("a NostromoWatchWidgets configuration does not set %s = %s" % (key, want))
+
+    _watch_id, watch = _native_target(text, "NostromoWatch")
+    if watch is None:
+        return out + ["no native target named NostromoWatch"]
+
+    embedded = False
+    for phase_id in _list(watch, "buildPhases"):
+        phase = _object(text, phase_id) or ""
+        files = re.search(r"files = \((.*?)\);", phase, re.S)
+        if ("isa = PBXCopyFilesBuildPhase;" in phase and _setting(phase, "dstSubfolderSpec") == "13"
+                and files and "NostromoWatchWidgets.appex" in files.group(1)):
+            embedded = True
+    if not embedded:
+        out.append("no copy phase (dstSubfolderSpec 13) of the NostromoWatch target embeds NostromoWatchWidgets.appex")
+
+    if not any(re.search(r"\btarget = %s /\*" % re.escape(widget_id), _object(text, dep_id) or "")
+               for dep_id in _list(watch, "dependencies")):
+        out.append("the NostromoWatch target has no target dependency on NostromoWatchWidgets")
+    return out
+
+
+def widget_entitlements_violations(ent):
+    groups = ent.get("com.apple.security.application-groups") or []
+    return [] if WATCH_APP_GROUP in groups else ["widget entitlements lack the app group %s" % WATCH_APP_GROUP]
+
+
+def widget_plist_violations(info):
+    point = (info.get("NSExtension") or {}).get("NSExtensionPointIdentifier")
+    return [] if point == "com.apple.widgetkit-extension" else [
+        "widget Info.plist: NSExtensionPointIdentifier is %r, not com.apple.widgetkit-extension" % point]
+
+
+# --------------------------------------------------------------------------
 # The real tree
 # --------------------------------------------------------------------------
 
 def _list_sources():
     return [f for f in _swift_files(WATCH_DIR) if os.path.basename(f) not in PAIRING_AND_RELAY_FILES]
+
+def _widget_sources(case):
+    files = _swift_files(WIDGET_DIR)
+    case.assertGreater(len(files), 0, "no .swift under iOS/NostromoWatchWidgets: the scan would pass blind")
+    return files
+
 
 def _watch_dirs():
     return sorted(os.path.join(IOS, d) for d in os.listdir(IOS)
@@ -469,6 +581,7 @@ class WatchPolicyTests(unittest.TestCase):
     def test_a_the_watch_sources_open_no_connection_and_speak_no_act_verb(self):
         files = _swift_files(WATCH_DIR)
         self.assertGreater(len(files), 0, "no .swift under iOS/NostromoWatch: the scan would pass blind")
+        files += _widget_sources(self)
         bad = [v for f in files for v in watch_network_violations(_rel(f), _read(f))]
         self.assertEqual(bad, [])
 
@@ -527,6 +640,37 @@ class WatchPolicyTests(unittest.TestCase):
         self.assertIn(LIST_VIEW, [os.path.basename(f) for f in files],
                       "no %s: the scan would pass without the list" % LIST_VIEW)
         self.assertEqual(redaction_violations([_read(f) for f in files]), [])
+
+    def test_h_the_complication_sends_nothing(self):
+        bad = [v for f in _widget_sources(self) for v in list_send_violations(_rel(f), _read(f))]
+        self.assertEqual(bad, [])
+
+    def test_j_the_complication_can_change_nothing(self):
+        bad = [v for f in _widget_sources(self) for v in widget_action_violations(_rel(f), _read(f))]
+        self.assertEqual(bad, [])
+
+    def test_j_the_complication_can_name_nobody(self):
+        bad = [v for f in _widget_sources(self) for v in widget_name_violations(_rel(f), _read(f))]
+        self.assertEqual(bad, [])
+
+    def test_k_the_complication_offers_every_family_tints_its_marker_and_opens_the_app(self):
+        files = _widget_sources(self)
+        self.assertEqual(widget_offer_violations([_read(f) for f in files]), [])
+
+    def test_l_the_project_embeds_the_widget_extension_in_the_watch_app(self):
+        text = _read(PBXPROJ)
+        self.assertIn("PBXNativeTarget", text, "the project file is not being read")
+        self.assertEqual(widget_project_violations(text), [])
+
+    def test_l_the_widget_shares_the_watchs_app_group(self):
+        self.assertTrue(os.path.isfile(WIDGET_ENTITLEMENTS), "no %s" % _rel(WIDGET_ENTITLEMENTS))
+        with open(WIDGET_ENTITLEMENTS, "rb") as fh:
+            self.assertEqual(widget_entitlements_violations(plistlib.load(fh)), [])
+
+    def test_l_the_widget_info_plist_is_a_widgetkit_extension(self):
+        self.assertTrue(os.path.isfile(WIDGET_PLIST), "no %s" % _rel(WIDGET_PLIST))
+        with open(WIDGET_PLIST, "rb") as fh:
+            self.assertEqual(widget_plist_violations(plistlib.load(fh)), [])
 
 
 # --------------------------------------------------------------------------
@@ -745,6 +889,85 @@ class BitesTests(unittest.TestCase):
         self.assertTrue(redaction_violations(["// redactionReasons .privacy\nlet x = 1\n"]))
         self.assertTrue(redaction_violations([good.replace(".contains(.privacy)", ".isEmpty")]))
         self.assertTrue(redaction_violations(["Text(label).privacySensitive()\n"]))
+
+    def test_j_bites_on_each_way_of_acting_and_ignores_comments(self):
+        clean = ('import WidgetKit\n// no AppIntent, no Toggle(\nstruct V: View { var body: some View { Text("Toggle") } }\n')
+        self.assertEqual(widget_action_violations("W.swift", clean), [])
+        for snippet in ("import AppIntents", "struct Deny: AppIntent {}", "struct C: WidgetConfigurationIntent, AppIntent {}",
+                        "AppIntentConfiguration(kind: k) {}", "Button(intent: Deny()) { Text(x) }",
+                        "Button(role: .destructive, intent: Deny()) { x }", "Toggle(isOn: on) { x }",
+                        "Toggle(\"x\", isOn: on, intent: i)"):
+            with self.subTest(snippet=snippet):
+                self.assertTrue(widget_action_violations("W.swift", clean + snippet + "\n"), snippet)
+
+    def test_j_bites_on_each_way_of_naming_somebody(self):
+        clean = ('// never .host or a roster\nlet s = WidgetSummary.read(from: d)\n'
+                 'let t = Text(state.text ?? "").accessibilityLabel(state.accessibilityLabel)\n'
+                 'let report = 1\n')
+        self.assertEqual(widget_name_violations("W.swift", clean), [])
+        for snippet in ("let x: WatchNeedsYou?", "let c = WatchSnapshotContent(frames: f)", "var r = HostRoster()",
+                        'let f = "roster.json"; let roster = 1', "let i: PushWaitingItemWire", "Text(row.host)",
+                        'Text("\\(row.label)")', "let repo = x", "let r: Repository", "Text(job.repoName)"):
+            with self.subTest(snippet=snippet):
+                self.assertTrue(widget_name_violations("W.swift", clean + snippet + "\n"), snippet)
+
+    def test_k_bites_when_any_required_piece_is_missing_or_only_a_comment(self):
+        good = ("let s = WidgetSummary.read(from: d); let c = ComplicationState.make(s, now: n)\n"
+                "m.widgetAccentable()\nv.widgetURL(u)\n"
+                ".supportedFamilies([.accessoryCircular, .accessoryCorner, .accessoryInline, .accessoryRectangular])\n")
+        self.assertEqual(widget_offer_violations([good]), [])
+        for need in WIDGET_REQUIRED:
+            with self.subTest(need=need):
+                gone = good.replace(need, ".other(")
+                self.assertEqual(len(widget_offer_violations([gone + "// " + need + "\n"])), 1, need)
+
+    GOOD_WIDGET_PBX = (
+        "{\n\tobjects = {\n"
+        "\t\tBB03 /* Embed Foundation Extensions */ = {\n\t\t\tisa = PBXCopyFilesBuildPhase;\n"
+        "\t\t\tdstPath = \"\";\n\t\t\tdstSubfolderSpec = 13;\n\t\t\tfiles = (\n"
+        "\t\t\t\tBB01 /* NostromoWatchWidgets.appex in Embed Foundation Extensions */,\n\t\t\t);\n\t\t};\n"
+        "\t\tBB10 /* NostromoWatch */ = {\n\t\t\tisa = PBXNativeTarget;\n"
+        "\t\t\tbuildPhases = (\n\t\t\t\tBB03 /* Embed Foundation Extensions */,\n\t\t\t);\n"
+        "\t\t\tdependencies = (\n\t\t\t\tBB12 /* PBXTargetDependency */,\n\t\t\t);\n\t\t};\n"
+        "\t\tBB20 /* NostromoWatchWidgets */ = {\n\t\t\tisa = PBXNativeTarget;\n"
+        "\t\t\tbuildConfigurationList = BB21 /* list */;\n"
+        "\t\t\tproductType = \"com.apple.product-type.app-extension\";\n\t\t};\n"
+        "\t\tBB12 /* PBXTargetDependency */ = {\n\t\t\tisa = PBXTargetDependency;\n"
+        "\t\t\ttarget = BB20 /* NostromoWatchWidgets */;\n\t\t};\n"
+        "\t\tBB21 /* list */ = {\n\t\t\tisa = XCConfigurationList;\n"
+        "\t\t\tbuildConfigurations = (\n\t\t\t\tBB22 /* Debug */,\n\t\t\t);\n\t\t};\n"
+        "\t\tBB22 /* Debug */ = {\n\t\t\tisa = XCBuildConfiguration;\n\t\t\tbuildSettings = {\n"
+        "\t\t\t\tCODE_SIGN_ENTITLEMENTS = NostromoWatchWidgets/NostromoWatchWidgets.entitlements;\n"
+        "\t\t\t\tPRODUCT_BUNDLE_IDENTIFIER = \"$(APP_BUNDLE_IDENTIFIER).watchkitapp.widgets\";\n"
+        "\t\t\t\tSDKROOT = watchos;\n\t\t\t\tWATCHOS_DEPLOYMENT_TARGET = 11.0;\n\t\t\t};\n\t\t};\n"
+        "\t};\n}\n")
+
+    def test_l_accepts_an_embedded_widget_and_bites_on_each_wrong_piece(self):
+        good = self.GOOD_WIDGET_PBX
+        self.assertEqual(widget_project_violations(good), [])
+        for old, new in (("BB20 /* NostromoWatchWidgets */ = {", "BB20 /* Other */ = {"),
+                         ("product-type.app-extension", "product-type.application"),
+                         ("SDKROOT = watchos;", "SDKROOT = iphoneos;"),
+                         ("TARGET = 11.0;", "TARGET = 10.0;"),
+                         (".watchkitapp.widgets", ".widgets"),
+                         ("CODE_SIGN_ENTITLEMENTS", "OTHER"),
+                         ("dstSubfolderSpec = 13;", "dstSubfolderSpec = 16;"),
+                         ("\t\t\t\tBB03 /* Embed Foundation Extensions */,\n", ""),
+                         ("\t\t\t\tBB12 /* PBXTargetDependency */,\n", ""),
+                         ("target = BB20 ", "target = BB99 ")):
+            with self.subTest(old=old):
+                self.assertIn(old, good)
+                self.assertTrue(widget_project_violations(good.replace(old, new)), old)
+
+    def test_l_bites_on_the_wrong_app_group_or_extension_point(self):
+        group = "com.apple.security.application-groups"
+        self.assertEqual(widget_entitlements_violations({group: [WATCH_APP_GROUP]}), [])
+        self.assertTrue(widget_entitlements_violations({group: ["group.com.hammer.nostromo.ios"]}))
+        self.assertTrue(widget_entitlements_violations({}))
+        point = {"NSExtension": {"NSExtensionPointIdentifier": "com.apple.widgetkit-extension"}}
+        self.assertEqual(widget_plist_violations(point), [])
+        self.assertTrue(widget_plist_violations({}))
+        self.assertTrue(widget_plist_violations({"NSExtension": {"NSExtensionPointIdentifier": "com.apple.usernotifications.service"}}))
 
     def test_the_comment_stripper_keeps_strings_whole(self):
         code = strip_comments('let u = "https://x" // note\n/* gone */ let v = 1\n')
