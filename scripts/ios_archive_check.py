@@ -5,7 +5,7 @@
       The archive's app and extension agree on version, both carry PrivacyInfo.xcprivacy, both
       declare ITSAppUsesNonExemptEncryption = NO. With --commit the app's NostromoBuildCommit is
       that commit and NostromoBuildDirty is 0; with --build both targets carry that build number.
-      With --tvos there is an app only (no extension) and no privacy manifest is asked for.
+      With --tvos there is an app only (no extension); it must carry PrivacyInfo.xcprivacy too.
       With --no-watch the app holds no Watch directory (the watch app was left out of this build).
   ios_archive_check.py entitlements-file <path>   the committed entitlements file exists and carries aps-environment
   ios_archive_check.py entitlement          read an entitlements plist on stdin: aps-environment must be production
@@ -109,7 +109,7 @@ def check_archive(archive, commit=None, build=None, tvos=False, no_watch=False):
     infos = {}
     bundles = [("app", app)] if tvos else [("app", app), ("extension", ext)]
     for label, bundle in bundles:
-        if not tvos and not os.path.isfile(os.path.join(bundle, MANIFEST)):
+        if not os.path.isfile(os.path.join(bundle, MANIFEST)):
             problems.append(f"the {label} has no {MANIFEST} inside the archive")
         info_path = os.path.join(bundle, "Info.plist")
         if not os.path.isfile(info_path):

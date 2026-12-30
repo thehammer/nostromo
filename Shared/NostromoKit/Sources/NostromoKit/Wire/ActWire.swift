@@ -68,6 +68,10 @@ public enum ActResultState: String, Equatable {
     case answered
     case answeredElsewhere = "answered_elsewhere"
     case lost
+    /// Perri's review was started by this action (`run_id` names the run).
+    case runStarted = "run_started"
+    /// Perri's review was already running (`run_id` names it).
+    case runInProgress = "run_in_progress"
     /// Status only: the satellite never received this id. The literal wire value `"unknown"`.
     case neverReceived = "unknown"
     /// A state this build does not know. The message stays IN DOUBT: it is not "never received".
@@ -114,13 +118,18 @@ public enum ActRefusalReason: String, Equatable {
     case perriOff = "perri_off"
     case notFound = "not_found"
     case noEffectOnChecks = "no_effect_on_checks"
+    // Starting Perri's review and answering her decisions (`device_act_perri_start`, `device_act_perri_decide`).
+    case perriUnavailable = "perri_unavailable"
+    case decisionChanged = "decision_changed"
+    case decisionStale = "decision_stale"
+    case notOpen = "not_open"
     case unknown
 
     init(wire: String) { self = ActRefusalReason(rawValue: wire) ?? .unknown }
 }
 
 /// `device_act_result`. `reason` only with `refused` (and `may_have_reached` with `lost`); `by`
-/// and `choice` with `answered` and `answered_elsewhere`.
+/// and `choice` with `answered` and `answered_elsewhere`; `run_id` with `run_started` and `run_in_progress`.
 public struct DeviceActResultWire: Equatable {
     public let actionId: String
     public let host: String
@@ -130,9 +139,11 @@ public struct DeviceActResultWire: Equatable {
     public let serverTimeMs: UInt64
     public let by: String?
     public let choice: String?
+    public let runId: String?
 
     public init(actionId: String, host: String, state: ActResultState, reason: ActRefusalReason? = nil,
-                atMs: UInt64 = 0, serverTimeMs: UInt64 = 0, by: String? = nil, choice: String? = nil) {
+                atMs: UInt64 = 0, serverTimeMs: UInt64 = 0, by: String? = nil, choice: String? = nil,
+                runId: String? = nil) {
         self.actionId = actionId
         self.host = host
         self.state = state
@@ -141,6 +152,7 @@ public struct DeviceActResultWire: Equatable {
         self.serverTimeMs = serverTimeMs
         self.by = by
         self.choice = choice
+        self.runId = runId
     }
 }
 
@@ -419,6 +431,7 @@ extension ServerMsg {
         let server_time_ms: UInt64?
         let by: String?
         let choice: String?
+        let run_id: String?
     }
     private struct WatchPairingWrapper: Decodable {
         let request_id: String
@@ -592,7 +605,10 @@ extension ServerMsg {
             return .deviceActResult(DeviceActResultWire(
                 actionId: m.action_id, host: m.host, state: ActResultState(wire: m.state),
                 reason: m.reason.map(ActRefusalReason.init(wire:)), atMs: m.at_ms ?? 0,
-                serverTimeMs: m.server_time_ms ?? 0, by: m.by, choice: m.choice))
+                serverTimeMs: m.server_time_ms ?? 0, by: m.by, choice: m.choice, runId: m.run_id))
+        case "perri_device_state":
+            guard let state = try? dec.decode(PerriDeviceState.self, from: data) else { return .unknown }
+            return .perriDeviceState(state)
         case "device_watch_pairing":
             guard let m = try? dec.decode(WatchPairingWrapper.self, from: data) else { return .unknown }
             return .deviceWatchPairing(DeviceWatchPairingWire(

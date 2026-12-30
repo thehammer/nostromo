@@ -4,7 +4,10 @@
     Apple lists (UserDefaults, file timestamps, system boot time, disk space, active keyboards) has
     its category declared, with reason codes, in BOTH PrivacyInfo.xcprivacy files (the Kit is linked
     into both bundles). The same goes for the watch app's and its widget's manifests.
+  * The Apple TV app has its own manifest (NostromoTV + NostromoKit): it declares exactly the categories
+    that code uses, with UserDefaults as CA92.1 only (the TV has no app group).
   * The manifests declare no tracking, no tracking domains and no collected data.
+  * Each manifest is in the Resources phase of its own target.
   * ITSAppUsesNonExemptEncryption is NO in both Info.plists, and no bundled crypto library exists.
   * One version for the app, the extension and the tests (iOS/Version.xcconfig); no target sets
     its own MARKETING_VERSION or CURRENT_PROJECT_VERSION.
@@ -30,6 +33,7 @@ WATCH_MANIFEST = "iOS/NostromoWatch/PrivacyInfo.xcprivacy"
 WIDGET_MANIFEST = "iOS/NostromoWatchWidgets/PrivacyInfo.xcprivacy"
 MANIFESTS = (("app", APP_MANIFEST), ("extension", EXT_MANIFEST), ("watch app", WATCH_MANIFEST),
              ("watch widget", WIDGET_MANIFEST))
+TV_MANIFEST = "iOS/NostromoTV/PrivacyInfo.xcprivacy"
 APP_INFO = "iOS/Nostromo/Info.plist"
 EXT_INFO = "iOS/NostromoNotificationService/Info.plist"
 PBXPROJ = "iOS/Nostromo.xcodeproj/project.pbxproj"
@@ -37,6 +41,10 @@ XCCONFIG = "iOS/Version.xcconfig"
 EXPORT_OPTIONS = "scripts/ExportOptions.plist"
 SCAN_DIRS = ["iOS/Nostromo", "iOS/NostromoNotificationService", "iOS/NostromoWatch", "iOS/NostromoWatchWidgets",
              "Shared/NostromoKit/Sources"]
+TV_SCAN_DIRS = ["iOS/NostromoTV", "Shared/NostromoKit/Sources"]
+# Target name -> the manifest its Resources phase must bundle.
+TARGET_MANIFESTS = {"Nostromo": APP_MANIFEST, "NostromoNotificationService": EXT_MANIFEST, "NostromoTV": TV_MANIFEST,
+                    "NostromoWatch": WATCH_MANIFEST, "NostromoWatchWidgets": WIDGET_MANIFEST}
 
 # Apple's required-reason API categories -> a pattern for the symbols that put code in the category.
 CATEGORIES = {
@@ -125,9 +133,32 @@ def undeclared_api_uses(root):
     return problems
 
 
+def tv_api_violations(root):
+    """The TV manifest against the TV's own code: nothing used is missing, nothing unused is declared."""
+    if not os.path.isfile(os.path.join(root, *TV_MANIFEST.split("/"))):
+        return [f"the TV app has no {TV_MANIFEST}"]
+    uses = uses_by_category(root, TV_SCAN_DIRS)
+    have = declared(_plist(root, TV_MANIFEST))
+    problems = [f"{cat} is used ({where[0]}) but not declared in the TV manifest"
+                for cat, where in sorted(uses.items()) if cat not in have]
+    for cat, reasons in have.items():
+        if cat not in uses:
+            problems.append(f"the TV manifest declares {cat}, which no TV code uses")
+        if cat not in REASONS:
+            problems.append(f"the TV manifest declares an unknown category {cat}")
+        elif not reasons or not set(reasons) <= REASONS[cat]:
+            problems.append(f"the TV manifest gives {cat} reasons {reasons}, not codes Apple lists for it")
+        elif cat == "NSPrivacyAccessedAPICategoryUserDefaults" and reasons != ["CA92.1"]:
+            problems.append(f"the TV manifest gives {cat} reasons {reasons}; the TV has no app group, so only CA92.1")
+    return problems
+
+
 def manifest_privacy_violations(root):
     problems = []
-    for _, rel in MANIFESTS:
+    for rel in (*(rel for _, rel in MANIFESTS), TV_MANIFEST):
+        if not os.path.isfile(os.path.join(root, *rel.split("/"))):
+            problems.append(f"{rel} is missing")
+            continue
         m = _plist(root, rel)
         if m.get("NSPrivacyTracking") is not False:
             problems.append(f"{rel}: NSPrivacyTracking must be false")
@@ -184,13 +215,57 @@ def export_options_violations(root):
     return problems
 
 
+def _object(pbx, oid):
+    """The body of the project object with this id, or "" when there is none."""
+    m = re.search(rf"^\t\t{oid} (?:/\*[^\n]*?\*/ )?= \{{(.*?)\}};$", pbx, re.M | re.S)
+    return m.group(1) if m else ""
+
+
+def _listed(body, key):
+    m = re.search(rf"\b{key} = \((.*?)\);", body, re.S)
+    return re.findall(r"^\s*(\w+)\b", m.group(1), re.M) if m else []
+
+
+def resources_phase(pbx, target):
+    """The id of the Resources phase the named native target builds, or None."""
+    m = re.search(rf"^\t\t(\w+) /\* {target} \*/ = \{{\s*isa = PBXNativeTarget;", pbx, re.M)
+    for phase in _listed(_object(pbx, m.group(1)), "buildPhases") if m else []:
+        if "isa = PBXResourcesBuildPhase;" in _object(pbx, phase):
+            return phase
+    return None
+
+
+def _group_children(pbx, folder):
+    """Ids listed by the groups whose folder on disk is `folder`."""
+    children = set()
+    for oid in re.findall(r"^\t\t(\w+) (?:/\*[^\n]*?\*/ )?= \{\n\t\t\tisa = PBXGroup;", pbx, re.M):
+        body = _object(pbx, oid)
+        if re.search(rf"\bpath = {folder};", body):
+            children.update(_listed(body, "children"))
+    return children
+
+
 def manifests_are_in_the_build(root):
     pbx = _read(root, PBXPROJ)
-    built = re.findall(r"(\w+) /\* PrivacyInfo\.xcprivacy in Resources \*/ = \{isa = PBXBuildFile", pbx)
-    phases = re.findall(r"isa = PBXResourcesBuildPhase;(.*?)runOnlyForDeploymentPostprocessing", pbx, re.S)
-    holding = [p for p in phases if any(b in p for b in built)]
-    return [] if len(built) == len(MANIFESTS) and len(holding) == len(MANIFESTS) else [
-        "every PrivacyInfo.xcprivacy must be in its own target's Resources build phase"]
+    problems = []
+    if len(re.findall(r"PrivacyInfo\.xcprivacy in Resources \*/ = \{isa = PBXBuildFile", pbx)) != len(TARGET_MANIFESTS):
+        problems.append("there must be one PrivacyInfo.xcprivacy build file each for every bundled target")
+    for target, rel in TARGET_MANIFESTS.items():
+        if not os.path.isfile(os.path.join(root, *rel.split("/"))):
+            problems.append(f"{target}: {rel} does not exist")
+        phase = resources_phase(pbx, target)
+        if phase is None:
+            problems.append(f"{target}: the target has no Resources build phase")
+            continue
+        own = _group_children(pbx, rel.split("/")[-2])
+        bundled = []
+        for build_file in _listed(_object(pbx, phase), "files"):
+            ref = re.search(r"\bfileRef = (\w+)", _object(pbx, build_file))
+            if ref and re.search(r"\bpath = PrivacyInfo\.xcprivacy;", _object(pbx, ref.group(1))):
+                bundled.append(ref.group(1))
+        if len(bundled) != 1 or bundled[0] not in own:
+            problems.append(f"{target}: its Resources phase must hold exactly its own manifest, {rel}")
+    return problems
 
 
 class PrivacyManifestPolicyTests(unittest.TestCase):
@@ -204,11 +279,18 @@ class PrivacyManifestPolicyTests(unittest.TestCase):
         self.assertTrue(any("NotificationService.swift" in w for w in uses["NSPrivacyAccessedAPICategoryUserDefaults"]))
         self.assertTrue(any("SharedPushState.swift" in w for w in uses["NSPrivacyAccessedAPICategoryUserDefaults"]))
 
+    def test_the_tv_manifest_declares_exactly_the_required_reason_apis_the_tv_app_uses(self):
+        self.assertEqual(tv_api_violations(REPO_ROOT), [])
+
+    def test_the_scan_finds_the_user_defaults_use_in_the_tv_sources_and_the_kit(self):
+        where = uses_by_category(REPO_ROOT, TV_SCAN_DIRS).get("NSPrivacyAccessedAPICategoryUserDefaults", [])
+        self.assertTrue(any(w.startswith("iOS/NostromoTV/") for w in where), where)
+        self.assertTrue(any("TvPairing.swift" in w for w in where), where)
+
     def test_no_tracking_no_domains_no_collected_data(self):
         self.assertEqual(manifest_privacy_violations(REPO_ROOT), [])
 
-    def test_the_manifests_are_built_into_the_app_and_the_extension(self):
-        # The watch app and its widget too.
+    def test_each_manifest_is_built_into_its_own_target_including_the_tv_app(self):
         self.assertEqual(manifests_are_in_the_build(REPO_ROOT), [])
 
     def test_encryption_is_declared_exempt_and_nothing_bundled_contradicts_it(self):
@@ -232,7 +314,7 @@ class BitesTests(unittest.TestCase):
             dest = os.path.join(self.root, *rel.split("/"))
             os.makedirs(os.path.dirname(dest), exist_ok=True)
             shutil.copy(os.path.join(REPO_ROOT, *rel.split("/")), dest)
-        for d in SCAN_DIRS:  # only the sources, not .build
+        for d in sorted(set(SCAN_DIRS + TV_SCAN_DIRS)):  # only the sources (and the TV manifest), not .build
             shutil.copytree(os.path.join(REPO_ROOT, *d.split("/")), os.path.join(self.root, *d.split("/")),
                             dirs_exist_ok=True, ignore=shutil.ignore_patterns(".build"))
 
@@ -242,7 +324,7 @@ class BitesTests(unittest.TestCase):
             fh.write(f"import Foundation\nfunc probe() {{ {line} }}\n")
 
     def test_the_untouched_copy_passes(self):
-        for check in (undeclared_api_uses, manifest_privacy_violations, encryption_violations, version_violations,
+        for check in (undeclared_api_uses, tv_api_violations, manifest_privacy_violations, encryption_violations, version_violations,
                       export_options_violations, manifests_are_in_the_build):
             self.assertEqual(check(self.root), [], check.__name__)
 
@@ -316,6 +398,112 @@ class BitesTests(unittest.TestCase):
         with open(path, "wb") as fh:
             plistlib.dump(o, fh)
         self.assertTrue(export_options_violations(self.root))
+
+    # -- the Apple TV app
+
+    def edit_pbx(self, change):
+        before = _read(self.root, PBXPROJ)
+        after = change(before)
+        self.assertNotEqual(after, before, "the mutation changed nothing")
+        with open(os.path.join(self.root, *PBXPROJ.split("/")), "w") as fh:
+            fh.write(after)
+
+    def tv_manifest_line(self, pbx):
+        """The line of the TV target's Resources phase that lists its manifest."""
+        phase = resources_phase(pbx, "NostromoTV")
+        body = _object(pbx, phase)
+        line = re.search(r"^\t+\w+ /\* PrivacyInfo\.xcprivacy in Resources \*/,\n", body, re.M)
+        self.assertIsNotNone(line, "the TV Resources phase lists no PrivacyInfo.xcprivacy")
+        return body, line.group(0)
+
+    def assert_tv_build_bites(self):
+        problems = manifests_are_in_the_build(self.root)
+        self.assertTrue(any("NostromoTV" in p for p in problems), problems)
+
+    def edit_tv_manifest(self, change):
+        self.assertEqual(tv_api_violations(self.root), [])
+        self.assertEqual(manifest_privacy_violations(self.root), [])
+        m = _plist(self.root, TV_MANIFEST)
+        change(m)
+        with open(os.path.join(self.root, *TV_MANIFEST.split("/")), "wb") as fh:
+            plistlib.dump(m, fh)
+
+    def test_a_removed_tv_manifest_file_fails(self):
+        self.assertEqual(manifests_are_in_the_build(self.root), [])
+        os.remove(os.path.join(self.root, *TV_MANIFEST.split("/")))
+        self.assertTrue(tv_api_violations(self.root))
+        self.assertTrue(manifest_privacy_violations(self.root))
+        self.assert_tv_build_bites()
+
+    def test_a_manifest_dropped_from_the_tv_resources_phase_fails(self):
+        self.assertEqual(manifests_are_in_the_build(self.root), [])
+
+        def drop(pbx):
+            body, line = self.tv_manifest_line(pbx)
+            return pbx.replace(body, body.replace(line, ""))
+
+        self.edit_pbx(drop)
+        self.assert_tv_build_bites()
+
+    def test_a_tv_manifest_built_into_another_target_instead_fails(self):
+        self.assertEqual(manifests_are_in_the_build(self.root), [])
+
+        def move(pbx):
+            body, line = self.tv_manifest_line(pbx)
+            pbx = pbx.replace(body, body.replace(line, ""))
+            other = _object(pbx, resources_phase(pbx, "NostromoWatch"))
+            return pbx.replace(other, other.replace("files = (\n", "files = (\n" + line))
+
+        self.edit_pbx(move)
+        self.assert_tv_build_bites()
+
+    def test_the_tv_app_bundling_the_iphone_apps_manifest_fails(self):
+        self.assertEqual(manifests_are_in_the_build(self.root), [])
+
+        def repoint(pbx):
+            _, line = self.tv_manifest_line(pbx)
+            build_file = line.split()[0]
+            app_ref = next(r for r in _group_children(pbx, "Nostromo")
+                           if "path = PrivacyInfo.xcprivacy;" in _object(pbx, r))
+            return re.sub(rf"^(\t\t{build_file} [^\n]*?fileRef = )\w+", rf"\g<1>{app_ref}", pbx, flags=re.M)
+
+        self.edit_pbx(repoint)
+        self.assert_tv_build_bites()
+
+    def test_a_category_dropped_from_the_tv_manifest_fails(self):
+        self.edit_tv_manifest(lambda m: m.update(NSPrivacyAccessedAPITypes=[]))
+        self.assertTrue(any("not declared" in p for p in tv_api_violations(self.root)))
+
+    def test_a_category_the_tv_app_does_not_use_fails(self):
+        self.edit_tv_manifest(lambda m: m["NSPrivacyAccessedAPITypes"].append({
+            "NSPrivacyAccessedAPIType": "NSPrivacyAccessedAPICategoryDiskSpace",
+            "NSPrivacyAccessedAPITypeReasons": ["E174.1"]}))
+        self.assertTrue(any("no TV code uses" in p for p in tv_api_violations(self.root)))
+
+    def test_an_app_group_or_unlisted_reason_in_the_tv_manifest_fails(self):
+        self.assertEqual(tv_api_violations(self.root), [])
+        original = _plist(self.root, TV_MANIFEST)
+        for reasons in (["CA92.1", "1C8F.1"], ["1C8F.1"], ["XXXX.1"], []):
+            original["NSPrivacyAccessedAPITypes"][0]["NSPrivacyAccessedAPITypeReasons"] = reasons
+            with open(os.path.join(self.root, *TV_MANIFEST.split("/")), "wb") as fh:
+                plistlib.dump(original, fh)
+            self.assertTrue(tv_api_violations(self.root), reasons)
+
+    def test_tracking_or_collected_data_in_the_tv_manifest_fails(self):
+        self.edit_tv_manifest(lambda m: m.update(NSPrivacyTracking=True, NSPrivacyTrackingDomains=["x.example"],
+                                                 NSPrivacyCollectedDataTypes=[{"x": 1}]))
+        problems = manifest_privacy_violations(self.root)
+        self.assertEqual(len(problems), 3, problems)
+        self.assertTrue(all(TV_MANIFEST in p for p in problems), problems)
+
+    def test_an_undeclared_api_use_in_the_tv_sources_or_the_kit_fails_for_the_tv(self):
+        self.assertEqual(tv_api_violations(self.root), [])
+        for folder in TV_SCAN_DIRS:
+            path = os.path.join(self.root, *folder.split("/"), "Probe.swift")
+            with open(path, "w") as fh:
+                fh.write("func probe() { _ = ProcessInfo.processInfo.systemUptime }\n")
+            self.assertTrue(any("SystemBootTime" in p for p in tv_api_violations(self.root)), folder)
+            os.remove(path)
 
 
 if __name__ == "__main__":

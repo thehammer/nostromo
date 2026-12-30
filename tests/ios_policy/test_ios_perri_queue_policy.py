@@ -8,6 +8,8 @@
 * Every new presentation is driven by a named `@State` and registered with `.appCover`; no
   `ApprovalCardView` is drawn in the Perri tab.
 * The device never offers History (the daemon's history verb is for the operator app only).
+* The review card starts Perri only from a tap: one `startPerriReview`, inside a `Button`'s action; it never
+  calls the start store itself, holds no colour literal and takes its haptics from `PerriFeedback`.
 
 Run with: python3 -m unittest discover -s tests/ios_policy -v
 """
@@ -18,7 +20,7 @@ import unittest
 
 REPO_ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 VIEWS = os.path.join(REPO_ROOT, "iOS", "Nostromo", "Views")
-FILES = ("PerriView.swift", "PerriQueueActionSheet.swift")
+FILES = ("PerriView.swift", "PerriQueueActionSheet.swift", "PerriReviewCardView.swift")
 
 # The closed words the daemon sends; none may be a string literal on screen.
 RAW_WORDS = (
@@ -106,6 +108,93 @@ def writes_violations(source):
     return out
 
 
+CARD = "PerriReviewCardView.swift"
+
+
+def _blank_strings(code):
+    """String literals emptied, so a brace or bracket inside one does not count."""
+    return re.sub(r'"(?:[^"\\\n]|\\.)*"', '""', code)
+
+
+def _closing(code, opening):
+    """The index of the bracket that closes `code[opening]`, or the end of the text."""
+    pair = {"{": "}", "(": ")"}[code[opening]]
+    depth = 0
+    for i in range(opening, len(code)):
+        if code[i] == code[opening]:
+            depth += 1
+        elif code[i] == pair:
+            depth -= 1
+            if depth == 0:
+                return i
+    return len(code)
+
+
+def button_action_spans(code):
+    """The (start, end) of every `Button`'s action closure: `action: { }` when the parentheses name one,
+    else the first trailing closure. A label closure is never an action."""
+    spans = []
+    for m in re.finditer(r"\bButton\b\s*", code):
+        i = m.end()
+        if code.startswith("(", i):
+            end = _closing(code, i)
+            arguments = code[i:end]
+            named = re.search(r"\baction\s*:\s*", arguments)
+            if named:
+                opening = i + named.end()
+                if code.startswith("{", opening):
+                    spans.append((opening, _closing(code, opening)))
+                continue
+            i = end + 1
+            while i < len(code) and code[i].isspace():
+                i += 1
+        if code.startswith("{", i):
+            spans.append((i, _closing(code, i)))
+    return spans
+
+
+def start_tap_violations(source):
+    """`startPerriReview` appears once, inside a `Button`'s action, so no appearance, task, change, message
+    or gesture can start a review."""
+    code = _blank_strings(code_without_comments(source))
+    calls = [m.start() for m in re.finditer(r"\bstartPerriReview\b", code)]
+    if len(calls) != 1:
+        return ["startPerriReview appears %d times, not once" % len(calls)]
+    if not any(start < calls[0] < end for start, end in button_action_spans(code)):
+        return ["startPerriReview is not inside a Button's action"]
+    return []
+
+
+def start_store_violations(source):
+    """The store's own `start(host:)` skips the card's rule (`startPerriReview` asks it first)."""
+    code = _blank_strings(code_without_comments(source))
+    if re.search(r"\bstart\s*\(\s*host\s*:", code) or re.search(r"\bperriStartStore\s*[?!]?\s*\.\s*start\b", code):
+        return ["the view calls PerriStartStore.start directly"]
+    return []
+
+
+COLOUR_LITERALS = (
+    r"\bColor\s*\(\s*(?:\.\w+\s*,\s*)?red\s*:", r"\bColor\s*\(\s*hex", r"#colorLiteral", r"\.teal\b",
+    r"\bUIColor\s*\(",
+)
+
+
+def colour_violations(source):
+    code = code_without_comments(source)
+    return ["a colour literal: %s" % m.group(0) for p in COLOUR_LITERALS for m in re.finditer(p, code)]
+
+
+def feedback_violations(source):
+    code = _blank_strings(code_without_comments(source))
+    out = []
+    if not re.search(r"\bPerriFeedback\.event\b", code):
+        out.append("the card does not take its haptics from PerriFeedback")
+    for other in ("ChatFeedback", "ApprovalFeedback"):
+        if re.search(r"\b%s\b" % other, code):
+            out.append("the card uses %s" % other)
+    return out
+
+
 class PerriQueueTabPolicyTests(unittest.TestCase):
 
     def test_no_raw_wire_word_or_code_is_a_string_on_screen(self):
@@ -150,6 +239,64 @@ class PerriQueueTabPolicyTests(unittest.TestCase):
                                          encoding="utf-8").read())
         self.assertIn("TabBadges.perriLabel(count: perriBadge)", app)
         self.assertIn("TabBadges.queueLabel(count: waitingCount)", app)
+
+
+class PerriReviewCardPolicyTests(unittest.TestCase):
+
+    CALL = "store.startPerriReview(host: host, primaryName: primaryName)"
+
+    def test_a_review_is_started_only_by_a_buttons_action(self):
+        self.assertEqual(start_tap_violations(_read(CARD)), [])
+
+    def test_the_start_tap_scan_bites(self):
+        for form in (
+            ".onAppear { %s }", ".task { %s }", ".onChange(of: attempt) { _, _ in %s }",
+            ".onReceive(timer) { _ in %s }", ".onTapGesture { %s }",
+            ".gesture(TapGesture().onEnded { %s })",
+            'Button("Start") { } label: { Text("x").onAppear { %s } }',
+            'Button(action: other) { Text("x").task { %s } }',
+            'Button("Start") { other() }\n.onAppear { %s }',
+            "func go() { %s }",
+        ):
+            self.assertTrue(start_tap_violations(form % self.CALL), form)
+        self.assertTrue(start_tap_violations('Button("a") { %s }\nButton("b") { %s }' % (self.CALL, self.CALL)))
+        self.assertTrue(start_tap_violations('Button("Start") { }'), "no start at all")
+        self.assertTrue(start_tap_violations(".onAppear(perform: store.startPerriReview)"))
+
+    def test_the_start_tap_scan_accepts_every_shape_of_button_action(self):
+        for form in (
+            'Button("Start {") { %s }',
+            'Button { %s } label: { Text("Start") }',
+            'Button(action: { %s }) { Text("Start") }',
+            'Button(action: { Task { %s } }, label: { Text("Start") })',
+            'Button("Start", role: .destructive) { %s }',
+            "Button(Copy.start(host)) {\n    %s\n}",
+        ):
+            self.assertEqual(start_tap_violations(form % self.CALL), [], form)
+
+    def test_the_card_never_calls_the_start_store_itself(self):
+        self.assertEqual(start_store_violations(_read(CARD)), [])
+        self.assertTrue(start_store_violations("Button { store.perriStartStore.start(host: host) }"))
+        self.assertTrue(start_store_violations("Button { starts.start(host: host) }"))
+        self.assertTrue(start_store_violations("Button(action: store.perriStartStore.start) { }"))
+        self.assertEqual(start_store_violations("case .start(let isEnabled): button(isEnabled)"), [])
+        self.assertEqual(start_store_violations("case .start(isEnabled: let on): button(on)"), [])
+
+    def test_the_card_has_no_colour_literal(self):
+        self.assertEqual(colour_violations(_read(CARD)), [])
+        for literal in ("Color(red: 0.1, green: 0.2, blue: 0.3)", "Color(.sRGB, red: 1, green: 0, blue: 0)",
+                        'Color(hex: "#fff")', "#colorLiteral(red: 1, green: 0, blue: 0, alpha: 1)",
+                        ".foregroundStyle(.teal)", "Color.teal", "Color(UIColor(white: 0, alpha: 1))"):
+            self.assertTrue(colour_violations(literal), literal)
+        self.assertEqual(colour_violations(".foregroundStyle(.secondary) // was .teal"), [])
+
+    def test_the_cards_haptics_are_perris_own(self):
+        self.assertEqual(feedback_violations(_read(CARD)), [])
+        good = "PerriFeedback.event(from: old, to: new)"
+        self.assertEqual(feedback_violations(good), [])
+        self.assertTrue(feedback_violations("Text(x)"), "no haptics at all")
+        self.assertTrue(feedback_violations(good + "\nChatFeedback.event(from: a, to: b)"))
+        self.assertTrue(feedback_violations(good + "\nApprovalFeedback.event(from: a, to: b)"))
 
 
 if __name__ == "__main__":

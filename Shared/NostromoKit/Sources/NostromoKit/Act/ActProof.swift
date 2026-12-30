@@ -32,6 +32,8 @@ public enum ActKind: String, Equatable {
     case sendImages = "send_images"
     /// A defer, ignore, hold or unhide of a PR in the Perri queue (`tag` is `"perri"`).
     case perriQueue = "perri_queue"
+    /// Start Perri's review on a personal Mac (`tag` is `"perri"`).
+    case perriStart = "perri_start"
     /// A phone asks the primary for a code to pair its Apple Watch (`host` and `tag` empty, body = the
     /// nonce). Not a session action: the primary answers it itself.
     case pairWatch = "pair_watch"
@@ -102,7 +104,11 @@ public enum ActProof {
         Data("\(requestId)\n\(cardDigest)\n\(answer.bodyText)".utf8)
     }
 
-    /// The `tag` a `perri_queue` is signed for: it is about no session.
+    /// `perri_start`: the fixed word, for the verb names nothing but its host.
+    /// Vector: `tests/fixtures/act/perri-start-signed-bytes.json`.
+    public static func perriStartBody() -> Data { Data("perri_start".utf8) }
+
+    /// The `tag` a `perri_queue` and a `perri_start` are signed for: they are about no session.
     public static let perriQueueTag = "perri"
 
     /// `perri_queue`: `"{op}\n{repo}\n{number}\n{until or -}\n{flags}\n{b64url sha256(reason)}\n{b64url sha256(deferred_to)}"`,

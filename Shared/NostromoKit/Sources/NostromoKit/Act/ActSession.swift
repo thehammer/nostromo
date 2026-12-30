@@ -114,7 +114,8 @@ public final class ActSession: ObservableObject {
     /// concurrent actions wait for the same prompt and all run or all drop. Unlocked: runs at once.
     /// `onDrop` is called once if the action never runs (the prompt failed or was cancelled, or the
     /// session ended before it ran): a caller that marks work "in flight" clears it there.
-    public func perform(_ action: @escaping (any ActSigner) async -> Void,
+    /// `reason` is what the prompt says it is for, when this call is the one that asks.
+    public func perform(reason: String = ActCopy.unlockReason, _ action: @escaping (any ActSigner) async -> Void,
                         onDrop: (@MainActor () -> Void)? = nil) {
         switch state {
         case .unlocked:
@@ -136,7 +137,7 @@ public final class ActSession: ObservableObject {
             let started = generation
             let authenticator = self.authenticator
             Task { @MainActor [weak self] in
-                let context = await authenticator.authenticate(reason: ActCopy.unlockReason)
+                let context = await authenticator.authenticate(reason: reason)
                 await self?.finishUnlock(context, started: started)
             }
         }
