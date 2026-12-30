@@ -62,7 +62,9 @@ enum PerriDecisionFixtures {
         object["review"] = review
     }
 
-    static func setPR(_ object: inout [String: Any], _ index: Int = 0, _ fields: [String: Any]) {
+    static func setPR(_ object: inout [String: Any], _ fields: [String: Any]) { setPR(&object, 0, fields) }
+
+    static func setPR(_ object: inout [String: Any], _ index: Int, _ fields: [String: Any]) {
         var prs = object["prs"] as? [[String: Any]] ?? []
         prs[index].merge(fields) { _, new in new }
         object["prs"] = prs
