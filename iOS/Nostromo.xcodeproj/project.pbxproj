@@ -19,6 +19,7 @@
 		WA0000000000000000000018 /* WatchLink.swift in Sources */ = {isa = PBXBuildFile; fileRef = WA0000000000000000000017 /* WatchLink.swift */; };
 		BT1800000000000000000004 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = BT1800000000000000000002 /* PrivacyInfo.xcprivacy */; };
 		BT1800000000000000000005 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = BT1800000000000000000003 /* PrivacyInfo.xcprivacy */; };
+		BT1800000000000000000008 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = BT1800000000000000000007 /* PrivacyInfo.xcprivacy */; };
 		BP1600000000000000000021 /* NotificationExtensionBundleTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BP1600000000000000000020 /* NotificationExtensionBundleTests.swift */; };
 		BP1600000000000000000002 /* NotificationService.swift in Sources */ = {isa = PBXBuildFile; fileRef = BP1600000000000000000001 /* NotificationService.swift */; };
 		BP1600000000000000000006 /* NostromoNotificationService.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = BP1600000000000000000005 /* NostromoNotificationService.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
@@ -195,6 +196,7 @@
 		BT1800000000000000000001 /* Version.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; name = Version.xcconfig; path = Version.xcconfig; sourceTree = "<group>"; };
 		BT1800000000000000000002 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		BT1800000000000000000003 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
+		BT1800000000000000000007 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		BP1600000000000000000020 /* NotificationExtensionBundleTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotificationExtensionBundleTests.swift; sourceTree = "<group>"; };
 		BP1600000000000000000001 /* NotificationService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotificationService.swift; sourceTree = "<group>"; };
 		BP1600000000000000000003 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
@@ -554,6 +556,7 @@
 				TV0000000000000000000005 /* Assets.xcassets */,
 				TV0000000000000000000003 /* Info.plist */,
 				TV0000000000000000000004 /* NostromoTV.entitlements */,
+				BT1800000000000000000007 /* PrivacyInfo.xcprivacy */,
 			);
 			path = NostromoTV;
 			sourceTree = "<group>";
@@ -785,6 +788,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				TV0000000000000000000006 /* Assets.xcassets in Resources */,
+				BT1800000000000000000008 /* PrivacyInfo.xcprivacy in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

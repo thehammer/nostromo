@@ -65,7 +65,7 @@ FAKE_BUILD_TOOL = SHIM_PRELUDE + textwrap.dedent(
             print("tvOS SDKs:\\n\\ttvOS 26.0\\t-sdk appletvos26.0\\n")
         print("tvOS Simulator SDKs:\\n\\tSimulator - tvOS 26.0\\t-sdk appletvsimulator26.0")
     elif "archive" in argv and opt("-scheme") == "NostromoTV":
-        # The real TV target has no extension, no privacy manifest and no NostromoBuildCommit.
+        # The real TV target has a privacy manifest, but no extension and no NostromoBuildCommit.
         build = [a.split("=", 1)[1] for a in argv if a.startswith("CURRENT_PROJECT_VERSION=")][0]
         app = os.path.join(opt("-archivePath"), TV_APP)
         os.makedirs(app)
@@ -73,6 +73,8 @@ FAKE_BUILD_TOOL = SHIM_PRELUDE + textwrap.dedent(
             plistlib.dump({"CFBundleShortVersionString": "0.1",
                            "CFBundleVersion": os.environ.get("FAKE_TV_BUILD", build),
                            "ITSAppUsesNonExemptEncryption": bool(os.environ.get("FAKE_TV_ENCRYPTION"))}, fh)
+        if not os.environ.get("FAKE_NO_TV_MANIFEST"):
+            open(os.path.join(app, "PrivacyInfo.xcprivacy"), "w").write("x")
     elif "-exportArchive" in argv and os.path.isdir(os.path.join(opt("-archivePath"), TV_APP)):
         os.makedirs(opt("-exportPath"))
         with zipfile.ZipFile(os.path.join(opt("-exportPath"), "NostromoTV.ipa"), "w") as z:
@@ -1091,6 +1093,11 @@ class TestflightScriptTests(unittest.TestCase):
         r = self.run_tv(env={"FAKE_TV_BUILD": "99"})
         self.assert_stopped_after_the_tvos_archive(r)
         self.assertIn("build number", r.stderr)
+
+    def test_a_tvos_archive_without_a_privacy_manifest_stops_before_the_export(self):
+        r = self.run_tv(env={"FAKE_NO_TV_MANIFEST": "1"})
+        self.assert_stopped_after_the_tvos_archive(r)
+        self.assertIn("PrivacyInfo.xcprivacy", r.stderr)
 
     def test_the_asc_values_appear_nowhere_in_tvos_output(self):
         for args in ((), ("--no-upload",), ("--dry-run",), ("--check",), ("--since-last",)):
