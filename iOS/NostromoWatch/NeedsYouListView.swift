@@ -58,6 +58,10 @@ private struct PairedListView: View {
                                 NeedsYouSectionView(section: section)
                                     .id(section.id)
                             }
+                            if let more = needs.more {
+                                Label(more, systemImage: "iphone")
+                                    .font(.footnote)
+                            }
                         } else if freshness.problem == nil {
                             ProgressView()
                                 .frame(maxWidth: .infinity)

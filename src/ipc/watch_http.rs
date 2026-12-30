@@ -16,7 +16,7 @@
 //!   (never chosen by the client).
 //! * `POST /v1/watch/snapshot`: a watch's token; one read-only snapshot of what
 //!   the same device's WebSocket connect replay would carry, restricted to
-//!   [`WATCH_SNAPSHOT_FRAMES`].
+//!   [`WATCH_SNAPSHOT_FRAMES`] and cut to what the watch reads.
 //! * `POST /v1/watch/attach`: a watch's token; the routed attach a phone's
 //!   `session_attach` with `approval_cards` gets, once, restricted to
 //!   [`WATCH_ATTACH_FRAMES`] (cards, gate, stalls, questions; never a turn).
@@ -1730,7 +1730,7 @@ async fn build_tv_wall(
 /// snapshot-only mode (the same `handle_client` the WebSocket bridge uses, under
 /// `PeerTrust::Paired` for this device id, so its replay passes the same
 /// `outbound` filter and sharing rules), collect what it writes, keep the types
-/// on [`WATCH_SNAPSHOT_FRAMES`].
+/// on [`WATCH_SNAPSHOT_FRAMES`], cut to what the watch reads (`watch_trim`).
 ///
 /// The end is deterministic: the session writes its replay, answers the start-up
 /// list requests and returns, which closes the in-memory stream; reading to that
@@ -1785,13 +1785,13 @@ async fn snapshot(
     // Counts only: never a frame's content.
     info!(device = %device_id, frames = frames.len(), "watch snapshot served");
     debug!(device = %device_id, "watch snapshot complete");
-    Reply::ok(json!({
+    Reply::ok(super::watch_trim::watch_sized(json!({
         "v": 1,
         "as_of_ms": chrono::Utc::now().timestamp_millis().max(0),
         "features": features,
         "addresses": hub.watch_addresses(),
         "frames": frames,
-    }))
+    })))
 }
 
 /// Run `device_id`'s ordinary paired session in its snapshot-only mode (the same

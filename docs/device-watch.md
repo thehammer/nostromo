@@ -84,7 +84,8 @@ that breaks these is refused on the phone before a byte reaches the primary.
 
 **Size.** WatchConnectivity carries only about 64 KB in a message (not measured on hardware), and the reply holds the
 body in base64, about a third larger. The phone passes on at most 60 KiB of encoded reply, so a snapshot of up to
-about 45 KiB. A larger one is not cut: the phone answers `tooLarge` (and puts that word in the application context,
+about 45 KiB. The primary keeps a watch's snapshot under that ([cut for the watch](#cut-for-the-watch)). Should a
+larger one arrive all the same, the phone does not cut it: it answers `tooLarge` (and puts that word in the application context,
 for a queued request), and the watch reads "Too much to show here yet".
 
 **What the phone can and cannot do with the watch's token.** The phone sees the watch's bearer token in flight, in
@@ -125,6 +126,10 @@ prompt, view name, job title, repository or PR reference is drawn. When the syst
 reasons are redacted and counts stay. A satellite the watch has heard of that the primary no longer lists reads "not
 heard from" with when it was last seen. With no `push_waiting` frame the count is unknown: no number, and no host
 says "nothing waiting". Tapping a notification opens the list at its host.
+
+**More than fits.** When the count is higher than the number of items the snapshot lists, the list ends with "N more on
+your iPhone" (N counts items, not rows), and a host with no rows reads "<host>: see your iPhone", never "nothing
+waiting". The list is then at least amber, and a host's reviews row reads "At least N reviews waiting".
 
 **A held approval the list can't show.** The primary puts an approval in `push_waiting` only for a watch that may
 answer it, but the snapshot's `approval_pending` counts it anyway. A host with a count above zero and no approval row
@@ -211,15 +216,40 @@ withheld session's job is as a phone sees it.
 
 **Disclosure by construction.** Every frame in a snapshot is one the same device would have been sent, over its
 WebSocket connect replay or live (same `outbound` filter, same sharing rules): work hosts stay counts and fixed
-phrases; withheld sessions stay agent and host only. A frame type not on `WATCH_SNAPSHOT_FRAMES` is dropped:
+phrases; withheld sessions stay agent and host only. What the watch never reads is then cut
+([cut for the watch](#cut-for-the-watch)). A frame type not on `WATCH_SNAPSHOT_FRAMES` is dropped:
 
 `mother_jobs`, `session_list_resp`, `focus_list_resp`, `focus_registry_updated`, `approval_pending`,
 `decision_request` and `decision_resolved` (a satellite's only), `hosts`, and the watch's own `device_act_state` and,
 while a raise waits for its confirm, `device_act_offer` (what a phone is told right after `Welcome`; the watch needs
 the grant id and challenge to confirm), and `push_waiting` (below). A watch ignores any frame type it does not know.
 
+#### Cut for the watch
+
+The phone can hand the watch only about 60 KiB, and a busy primary's full replay is many times that, so a watch's
+snapshot (and only a watch's: phones, iPads, Macs and TVs are sent what they were before) is cut to what
+`NeedsYou/WatchNeedsYou.swift` reads (`src/ipc/watch_trim.rs`). Keys are only removed, or a string cut or emptied, so
+no frame changes shape and nothing is added:
+
+| Frame | What the watch is sent |
+|---|---|
+| `mother_jobs` | the jobs waiting on the operator (`awaiting`, or named by a waiting item), each as `id`, `state`, `paused_reason`, `activity`; no title, question or any other text |
+| `session_list_resp` | the sessions with a counted problem (they turn the list red) |
+| `focus_list_resp`, `focus_registry_updated` | every focus as `tag`, `display_name`, `agent_name`, `is_built_in`, `label` |
+| `decision_request` | `host`, `tag`, `request_id`, with an empty `prompt` and no `choices` or `detail` |
+| `approval_pending` | the counts above zero |
+
+The other frames are unchanged. A host keeps its frame when its list is empty. Names and labels are cut at 120
+characters (a row draws 60 of a label).
+
+**If it is still too big** (56 KiB as the phone would relay it, base64 in JSON): `push_waiting.items` lists as many
+items as fit, one for each host that has any (an approval if it has one, else its oldest), then approvals, then the
+oldest. `badge` stays the true total, so the watch says how many more there are (see "More than fits" under "Through the phone"). Only the jobs
+and focuses of the listed items are then sent, one problem session per host and one approval count per host. The phone's `tooLarge` refusal stays
+as the last guard.
+
 **`push_waiting`: "Waiting on you".** The snapshot ends with exactly one `push_waiting {items, badge}` frame
-(`badge == items.len()`), appended after the session's frames: the push engine's list for **this watch**. The phone's
+(`badge == items.len()`, unless it was [cut for the watch](#cut-for-the-watch)), appended after the session's frames: the push engine's list for **this watch**. The phone's
 app-icon badge (Sessions + Queue + Perri tab badges) is the count of its own `push_waiting` list, and a watch has no push
 registration, so asking the engine as a device would give the wrong list (no approvals, default switches). Instead the
 engine runs the **same single filter** a phone's list goes through, for the watch:

@@ -29,8 +29,11 @@ use rig::*;
 #[path = "support/watch_rig.rs"]
 mod watch;
 use watch::*;
+#[path = "support/watch_projection.rs"]
+mod projection;
 #[path = "support/watch_waiting.rs"]
 mod waiting;
+use projection::{as_the_watch_reads_it, without_null_fields};
 
 // ── fixtures ──────────────────────────────────────────────────────────────────
 
@@ -319,7 +322,15 @@ async fn the_needs_you_frames_of_a_snapshot_are_what_a_connected_phone_holds_for
         .iter()
         .any(|f| f["type"] == "approval_pending" && f["host"] == "kobe"));
 
-    let (watch_has, phone_has) = (watch_kind(&snapshot), watch_kind(&held));
+    // A watch is sent the part of each of those frames it reads (no push engine
+    // here, so no waiting item names a job).
+    let read_by_a_watch: Vec<Value> = held
+        .iter()
+        .cloned()
+        .map(|f| as_the_watch_reads_it(f, &[]))
+        .collect();
+    let sent: Vec<Value> = snapshot.into_iter().map(without_null_fields).collect();
+    let (watch_has, phone_has) = (watch_kind(&sent), watch_kind(&read_by_a_watch));
     let only_watch: Vec<_> = watch_has.difference(&phone_has).collect();
     let only_phone: Vec<_> = phone_has.difference(&watch_has).collect();
     assert!(
