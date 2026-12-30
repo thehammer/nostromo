@@ -845,6 +845,92 @@ final class WatchNeedsYouTests: XCTestCase {
         }
     }
 
+    // MARK: - More waiting than the watch was sent
+
+    // A busy primary lists only the items that fit the link; `badge` stays the true total. The watch says how
+    // many are only on the phone, and never "nothing waiting" for a host it may not have been told about.
+
+    func testNothingMoreIsSaidWhenEveryWaitingItemIsListed() {
+        let one = F.item("a", "decision", host: "tokyo")
+
+        XCTAssertNil(make([F.waiting([one])]).more)
+        XCTAssertNil(make([F.waiting([])]).more)
+        XCTAssertNil(make([F.waiting([one], badge: 0)]).more, "never a negative number of others")
+        XCTAssertNil(make([F.hosts([F.host("kobe")])]).more, "with no badge there is no number of others")
+    }
+
+    func testTheItemsLeftOutAreCountedAsBeingOnTheIPhone() {
+        let items = [F.item("d", "decision", host: "tokyo"),
+                     F.item("a", "approval", host: "tokyo", tag: "cody-1"),
+                     F.item("m", "mother", host: "tokyo", ref: "Job 3f9a1c2e")]
+
+        let list = make([F.waiting(items, badge: 40)])
+
+        XCTAssertEqual(list.more, "37 more on your iPhone")
+        XCTAssertEqual(list.count, 40, "the number stays the phone's badge")
+        XCTAssertEqual(rows(list).count, 3)
+        XCTAssertEqual(make([F.waiting(items, badge: 4)]).more, "1 more on your iPhone")
+    }
+
+    func testTheNumberLeftOutCountsItemsNotRows() {
+        let list = make([F.waiting([F.item("r1", "review", host: "tokyo", ref: "PR #1"),
+                                    F.item("r2", "review", host: "tokyo", ref: "PR #2"),
+                                    F.item("r3", "review", host: "tokyo", ref: "PR #3")], badge: 5)])
+
+        XCTAssertEqual(rows(list).count, 1)
+        XCTAssertEqual(list.more, "2 more on your iPhone")
+    }
+
+    func testAHostWithNoRowsSaysSeeYourIPhoneWhileMoreAreLeftOut() throws {
+        let list = make([F.hosts([F.host("kobe")]),
+                         F.waiting([F.item("d", "decision", host: "tokyo")], badge: 10)])
+
+        XCTAssertEqual(try section(list, "kobe").line, "kobe: see your iPhone")
+        XCTAssertNil(try section(list, "").line, "a host with rows has no line")
+        XCTAssertFalse(shownText(list).contains("nothing waiting"), shownText(list))
+    }
+
+    func testWithEveryItemLeftOutTheListIsNotQuiet() throws {
+        let list = make([F.hosts([F.host("kobe")]), F.waiting([], badge: 5)])
+
+        XCTAssertEqual(list.state, .amber)
+        XCTAssertEqual(list.countText, "5")
+        XCTAssertEqual(list.more, "5 more on your iPhone")
+        XCTAssertEqual(try section(list, "").line, "tokyo: see your iPhone")
+        XCTAssertEqual(try section(list, "kobe").line, "kobe: see your iPhone")
+    }
+
+    func testASessionProblemIsStillSaidWhileMoreAreLeftOut() throws {
+        let list = make([F.hosts([F.host("kobe")]),
+                         F.sessions([F.session("cody-1", problems: 1)], host: "kobe"),
+                         F.waiting([], badge: 5)])
+
+        XCTAssertEqual(try section(list, "kobe").line, "kobe: a session has a problem")
+        XCTAssertEqual(try section(list, "kobe").level, .red)
+        XCTAssertEqual(try section(list, "").line, "tokyo: see your iPhone")
+        XCTAssertEqual(list.state, .red)
+        XCTAssertFalse(shownText(list).contains("nothing waiting"), shownText(list))
+    }
+
+    func testUnheardAndHeldApprovalLinesComeBeforeSeeYourIPhone() throws {
+        let known = roster([HostInfoWire(name: "sendai", egress: .personal)])
+
+        let list = make([F.hosts([F.host("kobe")]), F.approvalPending("cody-1", count: 1, host: "kobe"),
+                         F.waiting([], badge: 5)], roster: known)
+
+        XCTAssertEqual(try section(list, "sendai").line, "sendai: not heard from")
+        XCTAssertEqual(try section(list, "kobe").line, "kobe: approval waiting, see iPhone")
+        XCTAssertEqual(try section(list, "").line, "tokyo: see your iPhone")
+        XCTAssertEqual(list.state, .red)
+    }
+
+    func testRedactionKeepsTheNumberLeftOut() throws {
+        let list = make([F.waiting([], badge: 5)], redacted: true)
+
+        XCTAssertEqual(list.more, "5 more on your iPhone")
+        XCTAssertEqual(try section(list, "").line, "tokyo: see your iPhone")
+    }
+
     // MARK: - The summary rule
 
     private func item(_ kind: PushKindWire, generic: Bool = false) -> PushWaitingItemWire {
