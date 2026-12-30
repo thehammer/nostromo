@@ -12,75 +12,6 @@
 import XCTest
 @testable import NostromoKit
 
-// MARK: - Fixtures (shared with PerriDecisionCardModelTests)
-
-enum PerriDecisionFixtures {
-    static var directory: URL {
-        var url = URL(fileURLWithPath: #filePath)
-        for _ in 0..<5 { url.deleteLastPathComponent() }
-        return url.appendingPathComponent("tests/fixtures/act", isDirectory: true)
-    }
-
-    static func data(_ file: String) throws -> Data {
-        let url = directory.appendingPathComponent(file)
-        guard FileManager.default.fileExists(atPath: url.path) else {
-            XCTFail("fixture not found at \(url.path)")
-            throw ActFixtureError.missing
-        }
-        return try Data(contentsOf: url)
-    }
-
-    static func object(_ file: String) throws -> [String: Any] { try actJSONObject(try data(file)) }
-
-    static func files(prefix: String) throws -> [String] {
-        try FileManager.default.contentsOfDirectory(atPath: directory.path)
-            .filter { $0.hasPrefix(prefix) && $0.hasSuffix(".json") }
-            .sorted()
-    }
-
-    static func decodeCard(_ object: [String: Any]) throws -> PerriDeviceDecisionCard {
-        try JSONDecoder().decode(PerriDeviceDecisionCard.self,
-                                 from: try JSONSerialization.data(withJSONObject: object))
-    }
-
-    /// A golden card (`single`, `batch-3`, ...) with fields changed. With `rehash` the card's
-    /// `card_digest` is made to match what it now says; without, it keeps the golden's.
-    static func card(_ golden: String = "single", rehash: Bool = true,
-                     _ edit: (inout [String: Any]) -> Void = { _ in }) throws -> PerriDeviceDecisionCard {
-        var object = try XCTUnwrap(try Self.object("perri-card-digest-\(golden).json")["card"] as? [String: Any])
-        edit(&object)
-        if rehash {
-            let unhashed = try decodeCard(object)
-            object["card_digest"] = PerriDecisionDigest.digest(of: PerriDecisionDigest.cardBytes(unhashed))
-        }
-        return try decodeCard(object)
-    }
-
-    static func setReview(_ object: inout [String: Any], _ fields: [String: Any]) {
-        var review = object["review"] as? [String: Any] ?? [:]
-        review.merge(fields) { _, new in new }
-        object["review"] = review
-    }
-
-    static func setPR(_ object: inout [String: Any], _ fields: [String: Any]) { setPR(&object, 0, fields) }
-
-    static func setPR(_ object: inout [String: Any], _ index: Int, _ fields: [String: Any]) {
-        var prs = object["prs"] as? [[String: Any]] ?? []
-        prs[index].merge(fields) { _, new in new }
-        object["prs"] = prs
-    }
-
-    /// The review text the Mac sends for the golden single card.
-    static func goldenReview() throws -> PerriDeviceReviewText {
-        let hosted = ServerMsg.decodeHosted(from: try data("server-perri-review-text.json"))
-        guard case .perriReviewText(let frame) = hosted.msg, let review = frame.review else {
-            XCTFail("the review text golden decoded as \(hosted.msg)")
-            throw ActFixtureError.missing
-        }
-        return review
-    }
-}
-
 // MARK: - Tests
 
 @MainActor
@@ -472,29 +403,29 @@ final class PerriDecisionDigestTests: XCTestCase {
     /// Signs, then checks the frame and that the signature covers exactly `reviewDigest` and the golden
     /// card's own digest.
     private func assertSigned(_ answer: PerriDecideAnswer, model: PerriDecisionCardModel, reviewDigest: String,
-                              file: StaticString = #filePath, line: UInt = #line) throws {
+                              line: UInt = #line) throws {
         let rig = ActRig()
 
         let envelope = try rig.client.signPerriDecide(card: model, answer: answer, host: "mac-b",
                                                       signer: rig.ownSigner)
 
-        XCTAssertEqual(envelope.kind, .perriDecide, file: file, line: line)
-        XCTAssertEqual(envelope.host, "mac-b", file: file, line: line)
-        XCTAssertEqual(envelope.tag, "perri", file: file, line: line)
-        XCTAssertEqual(envelope.createdAtMs, rig.clock.createdAtMs(), file: file, line: line)
+        XCTAssertEqual(envelope.kind, .perriDecide, line: line)
+        XCTAssertEqual(envelope.host, "mac-b", line: line)
+        XCTAssertEqual(envelope.tag, "perri", line: line)
+        XCTAssertEqual(envelope.createdAtMs, rig.clock.createdAtMs(), line: line)
         guard case .perriDecide(let message) = envelope.message else {
-            return XCTFail("a decision was built as \(envelope.message)", file: file, line: line)
+            return XCTFail("a decision was built as \(envelope.message)", line: line)
         }
         let object = try encodedObject(message)
-        XCTAssertEqual(object["type"] as? String, "device_act_perri_decide", file: file, line: line)
-        XCTAssertEqual(object["host"] as? String, "mac-b", file: file, line: line)
-        XCTAssertEqual(object["decision_id"] as? String, "AbCdEfGhIjKlMnOpQrStUv", file: file, line: line)
-        XCTAssertEqual(object["nonce"] as? String, "n0Nc3-n0Nc3_n0Nc3-n0Nc", file: file, line: line)
-        XCTAssertEqual(object["answer"] as? String, answer.rawValue, file: file, line: line)
-        XCTAssertEqual(object["card_digest"] as? String, goldenCardDigest, file: file, line: line)
-        XCTAssertEqual(object["review_digest"] as? String, reviewDigest, file: file, line: line)
-        let proof = try XCTUnwrap(object["proof"] as? [String: Any], file: file, line: line)
-        XCTAssertEqual(proof["action_id"] as? String, envelope.actionId, file: file, line: line)
+        XCTAssertEqual(object["type"] as? String, "device_act_perri_decide", line: line)
+        XCTAssertEqual(object["host"] as? String, "mac-b", line: line)
+        XCTAssertEqual(object["decision_id"] as? String, "AbCdEfGhIjKlMnOpQrStUv", line: line)
+        XCTAssertEqual(object["nonce"] as? String, "n0Nc3-n0Nc3_n0Nc3-n0Nc", line: line)
+        XCTAssertEqual(object["answer"] as? String, answer.rawValue, line: line)
+        XCTAssertEqual(object["card_digest"] as? String, goldenCardDigest, line: line)
+        XCTAssertEqual(object["review_digest"] as? String, reviewDigest, line: line)
+        let proof = try XCTUnwrap(object["proof"] as? [String: Any], line: line)
+        XCTAssertEqual(proof["action_id"] as? String, envelope.actionId, line: line)
         let body = ActProof.perriDecideBody(
             decisionId: "AbCdEfGhIjKlMnOpQrStUv", cardDigest: goldenCardDigest, reviewDigest: reviewDigest,
             answer: answer, nonce: "n0Nc3-n0Nc3_n0Nc3-n0Nc")
@@ -502,8 +433,8 @@ final class PerriDecisionDigestTests: XCTestCase {
             kind: .perriDecide, deviceId: rig.credential.deviceId, host: "mac-b", tag: "perri",
             actionId: envelope.actionId, createdAtMs: envelope.createdAtMs, body: body)
         XCTAssertTrue(actVerifies(signature: try XCTUnwrap(proof["sig"] as? String), over: bytes,
-                                  publicKeyX963: rig.publicKeyX963), file: file, line: line)
-        XCTAssertTrue(rig.transport.sent.isEmpty, "signing sends nothing", file: file, line: line)
+                                  publicKeyX963: rig.publicKeyX963), line: line)
+        XCTAssertTrue(rig.transport.sent.isEmpty, "signing sends nothing", line: line)
     }
 
     func testRequestingChangesSignsTheDigestOfTheReviewThatWasRead() throws {

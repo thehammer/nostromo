@@ -692,7 +692,7 @@ final class PerriAnswerStoreTests: XCTestCase {
         answers.openReview(host: "mac-b", decisionId: id)
         try await send(rig, try editedReview {
             $0["body"] = "\(marker) body"
-            $0["comments"] = [["path": "src/\(marker).rs", "line": 1, "side": "right", "body": "\(marker) c"]]
+            $0["comments"] = [["path": "app/\(marker).rs", "line": 1, "side": "right", "body": "\(marker) c"]]
         })
         guard case .shown(let rendering)? = answers.review?.state else { return XCTFail("the text is not shown") }
         XCTAssertTrue(rendering.shownLines.joined().contains(marker), "the barrier: it did arrive")
