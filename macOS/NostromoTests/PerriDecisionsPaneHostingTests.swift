@@ -30,8 +30,9 @@ private final class QuietPerriTransport: PerriDecisionsTransport {
     func perriDecisionAnswer(requestId: String, decisionId: String, answer: PerriAnswer) -> Bool { true }
 }
 
-private func decision(_ id: String, _ number: Int, reasoning: String = "") -> PerriDecisionWire {
-    let pr = PerriDecisionPrWire(repo: "sample-org/sample-app", number: number, title: "Sample change \(number)",
+private func decision(_ id: String, _ number: Int, reasoning: String = "",
+                      repo: String = "sample-org/sample-app") -> PerriDecisionWire {
+    let pr = PerriDecisionPrWire(repo: repo, number: number, title: "Sample change \(number)",
                                  author: "sample-author", changedLines: 418, ci: .success)
     return PerriDecisionWire(id: id, kind: .single, prs: [pr], recommendation: .requestChanges, reasoning: reasoning,
                              draft: nil, state: .open, answered: nil, answers: [.requestChanges, .approve, .leave],
@@ -232,7 +233,10 @@ final class PerriDecisionsPaneHostingTests: MouseQueueTestCase {
     }
 
     func testThePaneFollowsAConfirmationOpeningOnACard() throws {
-        let rig = makeRig([decision("a", 101), decision("b", 102)])
+        // A short confirmation ("Request changes on <repo> #101?") sits in the answer buttons' row at their height.
+        // A long repo name wraps it over several lines (it wraps at 320 pt), so the card grows when it opens.
+        let longRepo = "sample-org/sample-application-with-a-considerably-longer-repository-name-that-wraps"
+        let rig = makeRig([decision("a", 101, repo: longRepo), decision("b", 102)])
         let before = settle(rig)
         assertTight(before, "before")
 
