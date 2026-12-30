@@ -3,10 +3,11 @@
 //! enough for the phone to hand it over WatchConnectivity. Keys are only ever
 //! removed (or a string cut or emptied), so every frame keeps its shape.
 //!
-//! Always: jobs that wait (and why, nothing else), sessions with a problem,
-//! the focuses' names and labels, decisions without their words. If that is
-//! still too big, `push_waiting` lists as many items as fit, under its true
-//! `badge`, and the watch says there are more on the iPhone.
+//! First: jobs that wait or that a waiting item names (and why, nothing else),
+//! sessions with a problem, the focuses' names and labels, decisions without
+//! their words. If that is still too big, `push_waiting` lists as many items as
+//! fit, under its true `badge`, and the watch says there are more on the iPhone;
+//! only the jobs and focuses those items need stay, and one session per frame.
 
 use std::collections::HashSet;
 
