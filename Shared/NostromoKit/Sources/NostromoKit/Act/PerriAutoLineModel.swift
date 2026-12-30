@@ -38,6 +38,9 @@ public struct PerriAutoAttempt: Equatable {
         self.kind = kind
         self.phase = phase
     }
+
+    /// A turn on or keep-on that has no result yet.
+    var isArming: Bool { kind != .turnOff && (phase == .authenticating || phase == .sending) }
 }
 
 /// Everything one Mac's auto line is drawn from.
@@ -168,7 +171,7 @@ public struct PerriAutoLineModel: Equatable {
             if let lapses = card.lapsesMin { lines.append(Line(.detail, ActCopy.perriAutoTurnsOff(at: time(lapses, input)))) }
             if canArm(card, holdsAct: input.holdsAct, isAccepted: input.isAccepted) {
                 lines += travelling(input)
-                controls.insert(.keepOn(isEnabled: !isArming(input)), at: 0)
+                controls.insert(.keepOn(isEnabled: input.attempt?.isArming != true), at: 0)
             } else {
                 lines.append(Line(.blocked, blocker(input, atMac: ActCopy.perriAutoKeepOnAt(input.host))))
             }
@@ -178,7 +181,7 @@ public struct PerriAutoLineModel: Equatable {
 
     private static func off(_ input: PerriAutoLineInput) -> Shown {
         let card = input.card
-        if case (.turnOn, .accepted)? = input.attempt.map({ ($0.kind, $0.phase) }) {
+        if input.attempt?.kind == .turnOn, case .accepted? = input.attempt?.phase {
             return ([Line(.on, PerriAutoCopy.on)], [.turnOff(isEnabled: true)])
         }
         var lines: [Line]
@@ -191,7 +194,7 @@ public struct PerriAutoLineModel: Equatable {
             return (lines + [Line(.blocked, blocker(input, atMac: ActCopy.perriAutoTurnOnAt(input.host)))], [])
         }
         lines += travelling(input) + notDone(input)
-        return (lines, [.turnOn(isEnabled: !isArming(input))])
+        return (lines, [.turnOn(isEnabled: input.attempt?.isArming != true)])
     }
 
     private static func turnedOffBy(_ input: PerriAutoLineInput) -> [Line] {
@@ -213,11 +216,6 @@ public struct PerriAutoLineModel: Equatable {
     }
 
     // MARK: - This phone's own tap
-
-    private static func isArming(_ input: PerriAutoLineInput) -> Bool {
-        guard let attempt = input.attempt, attempt.kind != .turnOff else { return false }
-        return attempt.phase == .authenticating || attempt.phase == .sending
-    }
 
     private static func travelling(_ input: PerriAutoLineInput) -> [Line] {
         guard let attempt = input.attempt, attempt.phase == .sending else { return [] }

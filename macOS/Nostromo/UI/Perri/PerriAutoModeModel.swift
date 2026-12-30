@@ -39,9 +39,9 @@ struct PerriAutoModeModel: Equatable {
 
         var title: String {
             switch self {
-            case .turnOn: return "Turn on\u{2026}"
-            case .keepOn: return "Keep it on"
-            case .turnOff: return "Turn off"
+            case .turnOn: return ActCopy.perriAutoTurnOn
+            case .keepOn: return ActCopy.perriAutoKeepOn
+            case .turnOff: return ActCopy.perriAutoTurnOff
             }
         }
     }

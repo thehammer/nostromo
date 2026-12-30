@@ -11,9 +11,9 @@ enum PerriHostName {
     }
 }
 
-/// Auto mode's row, the review card, then a "Decisions" section with one card per decision. It follows the store: cards whose
-/// decision, last result and sending state did not change are kept (an open confirmation stays open while another
-/// decision changes); a card whose decision changed is rebuilt and its confirmation closes.
+/// Auto mode's row, the review card, then a "Decisions" section with one card per decision. It follows the store:
+/// cards whose decision, last result and sending state did not change are kept (an open confirmation stays open
+/// while another decision changes); a card whose decision changed is rebuilt and its confirmation closes.
 final class PerriDecisionsPaneView: NSStackView {
     /// Auto mode on this Mac: hidden while the daemon does not have it.
     let autoRow: PerriAutoModeRow?

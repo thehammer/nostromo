@@ -126,7 +126,7 @@ public final class PerriAutoStore: ObservableObject {
 
     /// The operator tapped the button of `sheet`, which is on screen. Asks for Face ID every time.
     public func confirm(_ sheet: PerriAutoSheetModel) {
-        guard sheet.canConfirm, let rules = sheet.rules, !isArming(sheet.host) else { return }
+        guard sheet.canConfirm, let rules = sheet.rules, attempts[sheet.host]?.isArming != true else { return }
         let offer = recheck(sheet, rules)
         guard offer != .gone else { return }
         let tap = PerriAutoAttempt(id: UUID().uuidString, kind: sheet.op.attemptKind, phase: .authenticating)
@@ -183,11 +183,6 @@ public final class PerriAutoStore: ObservableObject {
         default: return .gone
         }
         return rules.scopeDigest == card.scopeDigest ? .same : .rulesChanged
-    }
-
-    private func isArming(_ host: String) -> Bool {
-        guard let attempt = attempts[host], attempt.kind != .turnOff else { return false }
-        return attempt.phase == .authenticating || attempt.phase == .sending
     }
 
     private func putBack(_ tap: PerriAutoAttempt, host: String) {

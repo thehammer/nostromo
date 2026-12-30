@@ -69,11 +69,27 @@ final class PerriAutoModeSheet: NSWindowController {
             stack.addArrangedSubview(label(text, font: .systemFont(ofSize: 12)))
         }
 
+        let buttons = buttonBar()
+        contentView.addSubview(buttons)
+
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 20),
+            stack.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 20),
+            stack.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -20),
+            buttons.topAnchor.constraint(equalTo: stack.bottomAnchor, constant: 18),
+            buttons.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -20),
+            buttons.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -20),
+        ])
+        contentView.layoutSubtreeIfNeeded()
+        window?.setContentSize(NSSize(width: Self.contentWidth, height: contentView.fittingSize.height))
+    }
+
+    /// Cancel, and Turn on only when there are rules to agree to.
+    private func buttonBar() -> NSStackView {
         let buttons = NSStackView()
         buttons.orientation = .horizontal
         buttons.spacing = 12
         buttons.translatesAutoresizingMaskIntoConstraints = false
-        contentView.addSubview(buttons)
         cancelButton.target = self
         cancelButton.action = #selector(cancelPressed(_:))
         cancelButton.bezelStyle = .rounded
@@ -86,17 +102,7 @@ final class PerriAutoModeSheet: NSWindowController {
             buttons.addArrangedSubview(turnOn)
             turnOnButton = turnOn
         }
-
-        NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 20),
-            stack.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 20),
-            stack.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -20),
-            buttons.topAnchor.constraint(equalTo: stack.bottomAnchor, constant: 18),
-            buttons.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -20),
-            buttons.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -20),
-        ])
-        contentView.layoutSubtreeIfNeeded()
-        window?.setContentSize(NSSize(width: Self.contentWidth, height: contentView.fittingSize.height))
+        return buttons
     }
 
     private func bodyTexts(state: PerriAutoStateWire, host: String) -> [String] {
