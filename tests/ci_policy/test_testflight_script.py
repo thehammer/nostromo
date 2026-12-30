@@ -251,7 +251,10 @@ class TestflightScriptTests(unittest.TestCase):
         git(self.tmp, "clone", str(origin), str(self.repo))
         git(self.repo, "checkout", "-b", "main")
         (self.repo / PBXPROJ_PATH).parent.mkdir(parents=True)
-        (self.repo / PBXPROJ_PATH).write_text(COMMITTED_PBXPROJ.read_text())
+        # The baseline is the project WITHOUT a widgets target (add_widgets() adds a synthetic one), so the
+        # committed target is renamed out of the script's sight. The committed project has its own test.
+        (self.repo / PBXPROJ_PATH).write_text(
+            COMMITTED_PBXPROJ.read_text().replace("NostromoWatchWidgets", "NostromoWatchExtra"))
         for n in range(3):
             (self.repo / "f.txt").write_text(str(n))
             git(self.repo, "add", "f.txt", PBXPROJ_PATH)
@@ -1377,6 +1380,17 @@ class TestflightScriptTests(unittest.TestCase):
         self.assertEqual(len(lines), 1, r.stdout)
         self.assertIn("included in this build", lines[0])
         self.assertFalse((self.out / "without-watch").exists())
+
+    def test_the_committed_project_includes_its_widgets_and_needs_both_profiles(self):
+        f = self.repo / PBXPROJ_PATH
+        f.write_text(COMMITTED_PBXPROJ.read_text())
+        git(self.repo, "add", PBXPROJ_PATH)
+        git(self.repo, "commit", "-m", "committed project")
+        git(self.repo, "push", "origin", "main")
+        self.assert_included(self.run_script("--no-upload", env=BOTH_WATCH), widgets=True)
+        r = self.run_script("--dry-run", env=WATCH)
+        self.assertNotEqual(r.returncode, 0, r.stdout)
+        self.assertRegex(r.stderr, MISSING_WIDGETS)
 
     def test_a_widgets_profile_is_ignored_when_there_is_no_widgets_target(self):
         self.assert_included(self.run_script("--no-upload", env=BOTH_WATCH))
