@@ -480,6 +480,8 @@ final class PerriDecisionCardModelTests: XCTestCase {
             (.workHost, "auto mode is not allowed on this Mac"),
             (.identityChanged, "the GitHub account changed"),
             (.alreadyReviewed, "you already reviewed this head"),
+            (.unsafeText, "her text has a link, mention or HTML"),
+            (.authorNotTrusted, "the author is not a member or collaborator"),
             (.unknown, "auto mode did not post this"),
         ]
         for (skip, words) in cases {

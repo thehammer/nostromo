@@ -36,6 +36,9 @@ struct PerriView: View {
     /// The decision whose drafted review is being read.
     @State private var reading: DecisionRef?
 
+    /// The rules being read before Perri's auto mode is turned on, or kept on.
+    @State private var autoSheet: PerriAutoSheetModel?
+
     /// The last change that did not happen, in words (shown in place at the top of the list).
     @State private var notice: String?
 
@@ -45,17 +48,19 @@ struct PerriView: View {
     var body: some View {
         let hosted = store.perriSections(primaryName: HostNames.primary)
         let cardHosts = store.perriReviewCardHosts(primaryName: HostNames.primary)
+        let autoHosts = store.perriAutoHosts(primaryName: HostNames.primary)
         let showsPrimary = store.showsPrimary(primaryName: HostNames.primary)
         let primaryHasContent = showsPrimary
             && !(store.perriPrimaryRows.isEmpty && store.perriCurrentPr(for: Self.builtInTag) == nil)
         Group {
             if !store.connected && !store.hasLastKnownContent {
                 disconnectedView
-            } else if !primaryHasContent && hosted.isEmpty && cardHosts.isEmpty {
+            } else if !primaryHasContent && hosted.isEmpty && cardHosts.isEmpty && autoHosts.isEmpty {
                 emptyView
             } else {
                 ScrollViewReader { proxy in
-                    contentList(hosted: hosted, cardHosts: cardHosts, showsPrimary: primaryHasContent)
+                    contentList(hosted: hosted, cardHosts: cardHosts, autoHosts: autoHosts,
+                                showsPrimary: primaryHasContent)
                         .task(id: session.perriDecisionRequested?.id) { await scrollToRequestedDecision(proxy) }
                 }
             }
@@ -63,7 +68,9 @@ struct PerriView: View {
         .animation(.easeInOut(duration: 0.25), value: store.connected)
         .animation(.easeInOut(duration: 0.25), value: store.perriQueue.count)
         .reportsScreen(VisibleScreen.perri(
-            satellites: Set(hosted.map(\.host.name)).union(cardHosts), primaryHasContent: primaryHasContent))
+            satellites: Set(hosted.map(\.host.name)).union(cardHosts)
+                .union(autoHosts.filter { !store.perriAutoIsPrimary(host: $0) }),
+            primaryHasContent: primaryHasContent || autoHosts.contains(where: store.perriAutoIsPrimary)))
         .toolbar { ToolbarItem(placement: .topBarLeading) { HostScopePicker() } }
         .safeAreaInset(edge: .top, spacing: 0) {
             MissedUpdatesBanner(topics: MissedUpdatesNotice.perriTopics)
@@ -101,7 +108,15 @@ struct PerriView: View {
                 .environmentObject(store)
         }
         .appCover(reading != nil)
-        .onChange(of: session.dismissSheetsTick) { _, _ in reading = nil }
+        // The rules of auto mode, read before it is turned on. Its button is the only thing that asks for it.
+        .sheet(item: $autoSheet) { sheet in
+            PerriAutoModeSheet(sheet: sheet, auto: store.perriAutoStore) { autoSheet = nil }
+        }
+        .appCover(autoSheet != nil)
+        .onChange(of: session.dismissSheetsTick) { _, _ in
+            reading = nil
+            autoSheet = nil
+        }
         // The store took the text away (Act withdrawn, un-paired): there is nothing left to show.
         .onReceive(store.perriAnswerStore.$review) { if $0 == nil { reading = nil } }
     }
@@ -184,7 +199,8 @@ struct PerriView: View {
         return out
     }
 
-    private func contentList(hosted: [PerriHostSection], cardHosts: [String], showsPrimary: Bool) -> some View {
+    private func contentList(hosted: [PerriHostSection], cardHosts: [String], autoHosts: [String],
+                             showsPrimary: Bool) -> some View {
         let now = Date()
         let zone = TimeZone.current
         let blocks = blocks(hosted: hosted, showsPrimary: showsPrimary)
@@ -201,15 +217,21 @@ struct PerriView: View {
                 }
             }
 
-            // A Mac's review card heads its block; a Mac with a card and no rows comes after the blocks.
+            // A Mac's review card heads its block; a Mac with a card and no rows comes after the blocks. Auto
+            // mode's line is in its Mac's block, or on its own for a Mac with no rows.
             ForEach(blocks) { block in
                 if !block.isPrimary, cardHosts.contains(block.id) {
                     cardSection(host: block.id, takesReturn: block.id == returnHost)
                 }
-                blockSections(block, now: now, zone: zone)
+                blockSections(block, autoHost: autoHosts.first { blockId(ofAutoHost: $0) == block.id },
+                              now: now, zone: zone)
             }
             ForEach(cardHosts.filter { host in !blocks.contains { !$0.isPrimary && $0.id == host } }, id: \.self) {
                 cardSection(host: $0, takesReturn: $0 == returnHost)
+            }
+            ForEach(autoHosts.filter { host in !blocks.contains { $0.id == blockId(ofAutoHost: host) } },
+                    id: \.self) { host in
+                Section { autoLine(host: host) } header: { Text(blockId(ofAutoHost: host)) }
             }
 
             if showsPrimary, let pr = store.perriCurrentPr(for: Self.builtInTag) {
@@ -217,6 +239,15 @@ struct PerriView: View {
             }
         }
         .listStyle(.insetGrouped)
+    }
+
+    /// The block a Mac's auto line belongs to: the primary's block goes by the name this phone gives it.
+    private func blockId(ofAutoHost host: String) -> String {
+        store.perriAutoIsPrimary(host: host) ? HostNames.primary : host
+    }
+
+    private func autoLine(host: String) -> some View {
+        PerriAutoLineView(host: host, auto: store.perriAutoStore, act: store.deviceActStore) { autoSheet = $0 }
     }
 
     /// A decision's row in the Queue tab was tapped: shows its card.
@@ -242,9 +273,10 @@ struct PerriView: View {
     // MARK: - One Mac's queue
 
     @ViewBuilder
-    private func blockSections(_ block: HostBlock, now: Date, zone: TimeZone) -> some View {
+    private func blockSections(_ block: HostBlock, autoHost: String?, now: Date, zone: TimeZone) -> some View {
         Section {
             headerView(block)
+            if let autoHost { autoLine(host: autoHost) }
         } header: {
             if let title = block.title { Text(title) }
         }

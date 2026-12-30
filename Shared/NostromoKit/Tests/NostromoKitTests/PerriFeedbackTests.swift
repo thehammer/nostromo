@@ -285,3 +285,165 @@ final class PerriDecisionFeedbackTests: XCTestCase {
         XCTAssertEqual(feed(&onlyLeft, [ready, left]), .left)
     }
 }
+
+// MARK: - Auto mode
+
+/// "A haptic for the outcome of this phone's own tap, and one warning when auto mode stops by itself." Nothing
+/// for a cancelled Face ID, a replay, a reconnect or a count that moved.
+final class PerriAutoFeedbackTests: XCTestCase {
+
+    private typealias Phase = PerriAutoAttempt.Phase
+    private typealias Kind = PerriAutoAttempt.Kind
+
+    private func card(_ entry: String, _ edit: (inout [String: Any]) -> Void = { _ in }) throws
+        -> PerriDeviceAutoCard {
+        try PerriAutoFixtures.card(entry, edit)
+    }
+
+    private func attempt(_ kind: Kind, _ phase: Phase, tap: String = "tap-1") -> PerriAutoAttempt {
+        PerriAutoAttempt(id: tap, kind: kind, phase: phase)
+    }
+
+    private func feed(_ memory: inout PerriFeedback.AutoMemory, _ card: PerriDeviceAutoCard?,
+                      _ attempt: PerriAutoAttempt? = nil, host: String = "mac-b",
+                      active: Bool = true) -> PerriFeedback.AutoEvent? {
+        memory.event(host: host, card: card, attempt: attempt, appActive: active)
+    }
+
+    /// A memory whose baseline for `mac-b` is `entry`.
+    private func memory(_ entry: String) throws -> PerriFeedback.AutoMemory {
+        var memory = PerriFeedback.AutoMemory()
+        let first = feed(&memory, try card(entry))
+        XCTAssertNil(first, "the baseline is silent")
+        return memory
+    }
+
+    private let stopped = [
+        "personal_tripped_github_refused", "personal_tripped_github_rate_limited",
+        "personal_tripped_outcome_unknown", "personal_tripped_repeated_failures",
+        "personal_lapsed_not_reconfirmed", "personal_lapsed_identity_changed", "personal_lapsed_rules_changed",
+    ]
+
+    func testStoppingByItselfIsFeltOnce() throws {
+        for before in ["personal_on", "personal_reconfirm_due"] {
+            for after in stopped {
+                var m = try memory(before)
+
+                XCTAssertEqual(feed(&m, try card(after)), .stopped, "\(before) to \(after)")
+                XCTAssertNil(feed(&m, try card(after)), "a re-render: \(after)")
+                XCTAssertNil(feed(&m, try card(before)), "a replay: \(after)")
+                XCTAssertNil(feed(&m, try card(after)), "the same end again: \(after)")
+            }
+        }
+    }
+
+    func testANewEndIsFeltAgain() throws {
+        var m = try memory("personal_on")
+        XCTAssertEqual(feed(&m, try card("personal_tripped_github_refused")), .stopped)
+        XCTAssertNil(feed(&m, try card("personal_on")))
+
+        let later = try card("personal_tripped_github_refused") { $0["ended_min"] = 1_795_100_000_000 as Int64 }
+
+        XCTAssertEqual(feed(&m, later), .stopped)
+    }
+
+    func testEveryOtherChangeOfACardIsSilent() throws {
+        let cases: [(String, String)] = [
+            ("personal_on", "personal_off_by_device"),
+            ("personal_on", "personal_reconfirm_due"),
+            ("personal_reconfirm_due", "personal_on"),
+            ("personal_off", "personal_tripped_github_refused"),
+            ("personal_off", "personal_on"),
+        ]
+        for (before, after) in cases {
+            var m = try memory(before)
+
+            XCTAssertNil(feed(&m, try card(after)), "\(before) to \(after)")
+        }
+        var counting = try memory("personal_on")
+        XCTAssertNil(feed(&counting, try card("personal_on") { $0["posts_since_armed"] = 4 }))
+    }
+
+    func testWhatIsThereWhenTheAppFirstLooksIsSilentForEachMac() throws {
+        var m = try memory("personal_tripped_github_refused")
+        XCTAssertNil(feed(&m, try card("personal_tripped_github_refused")))
+
+        XCTAssertNil(feed(&m, try card("personal_tripped_github_refused"), host: "air"))
+        XCTAssertNil(feed(&m, try card("personal_on"), host: "air"))
+        let later = try card("personal_lapsed_not_reconfirmed") { $0["ended_min"] = 1_795_100_000_000 as Int64 }
+        XCTAssertEqual(feed(&m, later, host: "air"), .stopped)
+    }
+
+    func testTheFirstCardAfterAReconnectIsABaseline() throws {
+        var m = try memory("personal_on")
+
+        m.linkRestarted()
+
+        XCTAssertNil(feed(&m, try card("personal_tripped_github_refused")))
+        XCTAssertNil(feed(&m, try card("personal_tripped_github_refused")))
+    }
+
+    func testAStopWhileTheAppIsNotActiveIsNotFeltThenOrLater() throws {
+        var m = try memory("personal_on")
+
+        XCTAssertNil(feed(&m, try card("personal_tripped_github_refused"), active: false))
+        XCTAssertNil(feed(&m, try card("personal_tripped_github_refused")))
+    }
+
+    func testThisPhonesTurnOnOrKeepOnBeingAcceptedIsFeltOnce() throws {
+        for (kind, entry) in [(Kind.turnOn, "personal_off_by_device"), (.keepOn, "personal_reconfirm_due")] {
+            var m = try memory(entry)
+            let shown = try card(entry)
+            XCTAssertNil(feed(&m, shown, attempt(kind, .authenticating)))
+            XCTAssertNil(feed(&m, shown, attempt(kind, .sending)))
+
+            XCTAssertEqual(feed(&m, shown, attempt(kind, .accepted(atMs: 1))), .turnedOn, "\(kind)")
+
+            XCTAssertNil(feed(&m, shown, attempt(kind, .accepted(atMs: 1))), "\(kind)")
+            m.linkRestarted()
+            XCTAssertNil(feed(&m, shown, attempt(kind, .accepted(atMs: 1))), "after a reconnect: \(kind)")
+        }
+    }
+
+    func testThisPhonesTurnOnThatDidNotHappenIsFeltOnce() throws {
+        let failures: [Phase] = [.refused(.scopeChanged), .refused(.mayHaveReached), .refused(nil), .expired]
+        for kind in [Kind.turnOn, .keepOn] {
+            for failure in failures {
+                var m = try memory("personal_off_by_device")
+                let shown = try card("personal_off_by_device")
+                XCTAssertNil(feed(&m, shown, attempt(kind, .sending)))
+
+                XCTAssertEqual(feed(&m, shown, attempt(kind, failure)), .notTurnedOn, "\(kind) \(failure)")
+                XCTAssertNil(feed(&m, shown, attempt(kind, failure)), "\(kind) \(failure)")
+            }
+        }
+    }
+
+    func testACancelledFaceIDIsSilent() throws {
+        var m = try memory("personal_off_by_device")
+        let shown = try card("personal_off_by_device")
+
+        XCTAssertNil(feed(&m, shown, attempt(.turnOn, .authenticating)))
+        XCTAssertNil(feed(&m, shown))
+    }
+
+    func testThisPhonesAcceptedOffIsFeltOnce() throws {
+        var m = try memory("personal_on")
+        XCTAssertNil(feed(&m, try card("personal_on"), attempt(.turnOff, .sending)))
+        let off = try card("personal_off_by_device")
+
+        XCTAssertEqual(feed(&m, off, attempt(.turnOff, .accepted(atMs: 1))), .turnedOff)
+
+        XCTAssertNil(feed(&m, off, attempt(.turnOff, .accepted(atMs: 1))))
+    }
+
+    func testThisPhonesOffThatDidNotHappenIsSilent() throws {
+        let failures: [Phase] = [.refused(.hostUnreachable), .refused(.kindNotAllowed), .noAnswer]
+        for failure in failures {
+            var m = try memory("personal_on")
+            XCTAssertNil(feed(&m, try card("personal_on"), attempt(.turnOff, .sending)))
+
+            XCTAssertNil(feed(&m, try card("personal_on"), attempt(.turnOff, failure)), "\(failure)")
+        }
+    }
+}

@@ -221,6 +221,7 @@ struct PaneContentView: View {
                     },
                     isPerriFocus: isPerriFocus,
                     perriDecisions: isPerriFocus ? AppStore.shared.perriDecisions : nil,
+                    perriAuto: isPerriFocus ? AppStore.shared.perriAuto : nil,
                     onLoadPR: onLoadPR, openExternalURL: openExternalURL)
             case .loading:
                 loadingView

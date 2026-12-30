@@ -329,7 +329,9 @@ final class PerriDecisionDigestTests: XCTestCase {
     func testAPairedDeviceWithActMaySendTheDecideVerbAndTheTextRead() {
         XCTAssertTrue(OutboundPolicy.actDeviceTypes.contains("device_act_perri_decide"))
         XCTAssertTrue(OutboundPolicy.actDeviceTypes.contains("perri_review_read"))
-        XCTAssertEqual(OutboundPolicy.actDeviceTypes.count, 12)
+        XCTAssertTrue(OutboundPolicy.actDeviceTypes.contains("device_act_perri_auto"))
+        XCTAssertTrue(OutboundPolicy.actDeviceTypes.contains("device_perri_auto_off"))
+        XCTAssertEqual(OutboundPolicy.actDeviceTypes.count, 14)
     }
 
     // MARK: - The only answers

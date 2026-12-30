@@ -56,7 +56,8 @@ enum PerriAutoSkip: String, PerriWireWord, Equatable {
     case lowConfidence = "low_confidence", checksIncomplete = "checks_incomplete"
     case commandsDenied = "commands_denied", secretInDraft = "secret_in_draft", batchMember = "batch_member"
     case ciNotGreen = "ci_not_green", turnedOff = "turned_off", rateLimit = "rate_limit", workHost = "work_host"
-    case identityChanged = "identity_changed", alreadyReviewed = "already_reviewed", unknown
+    case identityChanged = "identity_changed", alreadyReviewed = "already_reviewed"
+    case unsafeText = "unsafe_text", authorNotTrusted = "author_not_trusted", unknown
     static var fallback: PerriAutoSkip { .unknown }
 }
 
@@ -622,12 +623,13 @@ struct PerriAutoLogRowWire: Decodable, Equatable {
     let repo: String?
     let number: Int?
     let head: String?
+    let reviewEvent: PerriAnswer?
     let reviewId: Int64?
     let code: String?
     let reason: String?
 
     enum CodingKeys: String, CodingKey {
-        case at, event, by, repo, number, head, reviewId = "review_id", code, reason
+        case at, event, by, repo, number, head, reviewEvent = "review_event", reviewId = "review_id", code, reason
     }
 }
 
@@ -705,6 +707,34 @@ struct ClientPerriRunGet: Encodable {
     let type_ = "perri_run_get"
     let requestId: String
     enum CodingKeys: String, CodingKey { case type_ = "type", requestId = "request_id" }
+}
+
+struct ClientPerriAutoGet: Encodable {
+    let type_ = "perri_auto_get"
+    let requestId: String
+    enum CodingKeys: String, CodingKey { case type_ = "type", requestId = "request_id" }
+}
+
+/// On, kept on or off. `scopeDigest` and `operatorNonce` go with on and kept on only.
+struct ClientPerriAutoSet: Encodable {
+    let type_ = "perri_auto_set"
+    let requestId: String
+    let enabled: Bool
+    let reconfirm: Bool
+    let scopeDigest: String?
+    let operatorNonce: String?
+    enum CodingKeys: String, CodingKey {
+        case type_ = "type", requestId = "request_id", enabled, reconfirm, scopeDigest = "scope_digest"
+        case operatorNonce = "operator_nonce"
+    }
+}
+
+struct ClientPerriAutoLog: Encodable {
+    let type_ = "perri_auto_log"
+    let requestId: String
+    let sinceMs: Int64?
+    let limit: Int
+    enum CodingKeys: String, CodingKey { case type_ = "type", requestId = "request_id", sinceMs = "since_ms", limit }
 }
 
 // MARK: - Dates

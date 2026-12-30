@@ -49,7 +49,8 @@ public enum NotSentReason: Equatable {
         case .sessionEnded, .notAnswerable, .malformed, .unknown, nil,
              .approvalsOff, .requestChanged, .screenLeft, .timedOut, .denyOnly, .notPending, .decisionsOff,
              .perriOff, .notFound, .noEffectOnChecks,
-             .perriUnavailable, .decisionChanged, .decisionStale, .notOpen:
+             .perriUnavailable, .decisionChanged, .decisionStale, .notOpen,
+             .autoUnavailable, .scopeChanged, .notConfiguredAtMac, .kindNotAllowed:
             self = .couldNotDeliver
         }
     }

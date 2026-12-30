@@ -262,6 +262,7 @@ public final class DaemonStore: ObservableObject {
     public func hostEntries(primaryName: String) -> [HostEntry] {
         let withContent = Set(hostedMotherJobs.keys).union(hostedSessions.keys).union(hostedFocuses.keys)
             .union(hostedPerri.keys).union(hostedPerriDevice.keys).union(hostedDecisions.keys)
+            .union(perriAutoStore.cards.keys.filter { !perriAutoIsPrimary(host: $0) })
             .union(shownApprovalCounts.keys.filter { !$0.isEmpty })
         return hostRoster.entries(primaryName: primaryName, hostsWithContent: withContent,
                                   linkLive: (connected || isReconnectingQuietly) && !isStale)
@@ -543,6 +544,8 @@ public final class DaemonStore: ObservableObject {
     public let perriStartStore: PerriStartStore
     /// This phone's answers to Perri's decisions, and the drafted review being read (in memory only).
     public let perriAnswerStore: PerriAnswerStore
+    /// Perri's auto mode on every Mac, and this phone's taps on it (in memory only).
+    public let perriAutoStore: PerriAutoStore
 
     /// The legacy TCP client, when that is the transport (Settings → Advanced → Local network).
     public var legacyClient: NetworkClient? { client as? NetworkClient }
@@ -630,6 +633,8 @@ public final class DaemonStore: ObservableObject {
                                                session: session, clock: clock)
         self.perriAnswerStore = PerriAnswerStore(transport: client, client: actClient, store: actStore,
                                                  session: session, clock: clock)
+        self.perriAutoStore = PerriAutoStore(transport: client, client: actClient, store: actStore,
+                                             session: session, clock: clock)
         self.scopeDefaults = scopeDefaults
         self.sessionActivity = SessionActivityTracker(store: SessionSeenStore(defaults: scopeDefaults))
         self.scopeSelection = HostScope(storageValue: scopeDefaults.string(forKey: Self.scopeDefaultsKey))
@@ -760,6 +765,14 @@ public final class DaemonStore: ObservableObject {
                 self.objectWillChange.send()
                 for host in self.hostedPerriDevice.keys { self.perriAnswerStore.noteProjection(host: host) }
             }
+            .store(in: &cancellables)
+
+        // A Mac's auto card can be all that is known of it, so the list of Macs follows the cards.
+        perriAutoStore.$cards
+            .removeDuplicates()
+            .dropFirst()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)
 
         // Forward connection state.
@@ -990,6 +1003,7 @@ public final class DaemonStore: ObservableObject {
         perriQueueActions.wipe()
         perriStartStore.wipe()
         perriAnswerStore.wipe()
+        perriAutoStore.wipe()
         decisionEndings = [:]
         endedDecisionCards = [:]
         endedDecisionOrder = []
@@ -1591,6 +1605,39 @@ public final class DaemonStore: ObservableObject {
         }
     }
 
+    // MARK: - Perri's auto mode
+
+    /// The Macs that have an auto line under the current scope, by their own names: the primary first, then
+    /// every satellite in name order, work Macs too.
+    public func perriAutoHosts(primaryName: String) -> [String] {
+        let scope = displayScope(primaryName: primaryName)
+        let listed = HostScopeOptions.ordered(hostEntries(primaryName: primaryName))
+            .filter { scope.matches(host: $0.name, egress: $0.egress) }
+        let primary = listed.contains(where: \.isPrimary) ? deviceActClient.primaryHostName : nil
+        return ([primary].compactMap { $0 } + listed.filter { !$0.isPrimary }.map(\.name))
+            .filter { perriAutoStore.cards[$0] != nil }
+    }
+
+    /// Whether `host` is the paired Mac's own name.
+    public func perriAutoIsPrimary(host: String) -> Bool { host == deviceActClient.primaryHostName }
+
+    /// `host`'s auto mode as it reads now, or nil when it has sent no card.
+    public func perriAutoLine(host: String) -> PerriAutoLineModel? {
+        guard let card = perriAutoStore.cards[host] else { return nil }
+        let linkIsLive = (connected || isReconnectingQuietly) && !isStale
+        let isThere = perriAutoIsPrimary(host: host) || hostRoster.records[host]?.connected == true
+        return PerriAutoLineModel(PerriAutoLineInput(
+            host: host, card: card, holdsAct: perriAutoStore.holdsAct,
+            isAccepted: deviceActStore.hostsAccepted.contains(host), isAway: !(linkIsLive && isThere),
+            device: deviceActStore.deviceName, turnedOffHereAtMs: perriAutoStore.turnedOffHereAtMs(host: host),
+            attempt: perriAutoStore.attempts[host], now: now()))
+    }
+
+    /// The sheet that turns it on on `host`, or keeps it on; nil when it has sent no card.
+    public func perriAutoSheet(host: String, op: PerriAutoOp) -> PerriAutoSheetModel? {
+        perriAutoStore.cards[host].map { PerriAutoSheetModel(host: host, card: $0, op: op) }
+    }
+
     /// Load a specific PR into the Perri current-PR view.
     ///
     /// The daemon writes `current-pr.json` directly (via
@@ -1838,6 +1885,7 @@ extension DaemonStore {
             for kept in retainedActions { kept.didBecomeActive() }
             perriStartStore.didBecomeActive()
             perriAnswerStore.didBecomeActive()
+            perriAutoStore.didBecomeActive()
         }
         sceneActive = (phase == .active)
         updateSessionBackstop()

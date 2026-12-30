@@ -1671,6 +1671,50 @@ class NostromodClient {
         }
     }
 
+    // MARK: Perri's auto mode (`perri_auto_v1`)
+
+    static let perriAutoFeature = "perri_auto_v1"
+
+    var supportsPerriAuto: Bool {
+        sendLock.lock(); defer { sendLock.unlock() }
+        return advertisedFeatures.contains(NostromodClient.perriAutoFeature)
+    }
+
+    @discardableResult
+    func perriAutoGet(requestId: String) -> Bool {
+        sendPerriAutoVerb("perri_auto_get", ClientPerriAutoGet(requestId: requestId))
+    }
+
+    /// Turns it on, or with `reconfirm` keeps it on. The nonce rides with it; the person gate is the caller's.
+    @discardableResult
+    func perriAutoTurnOn(requestId: String, reconfirm: Bool, scopeDigest: String) -> Bool {
+        sendOperatorNonceVerb("perri_auto_set", requiring: NostromodClient.perriAutoFeature) {
+            ClientPerriAutoSet(requestId: requestId, enabled: true, reconfirm: reconfirm, scopeDigest: scopeDigest,
+                               operatorNonce: $0)
+        }
+    }
+
+    /// The kill switch: it carries no nonce, so it works on a connection that has none.
+    @discardableResult
+    func perriAutoTurnOff(requestId: String) -> Bool {
+        sendPerriAutoVerb("perri_auto_set", ClientPerriAutoSet(requestId: requestId, enabled: false, reconfirm: false,
+                                                               scopeDigest: nil, operatorNonce: nil))
+    }
+
+    @discardableResult
+    func perriAutoLog(requestId: String, limit: Int) -> Bool {
+        sendPerriAutoVerb("perri_auto_log", ClientPerriAutoLog(requestId: requestId, sinceMs: nil, limit: limit))
+    }
+
+    /// The auto verbs any local app may send: only the feature is needed.
+    private func sendPerriAutoVerb<T: Encodable>(_ type: String, _ message: T) -> Bool {
+        sendLock.lock(); defer { sendLock.unlock() }
+        let curFd = fd
+        guard curFd >= 0, advertisedFeatures.contains(NostromodClient.perriAutoFeature),
+              let body = try? encoder.encode(message) else { return false }
+        return writeFrameLocked(body, to: curFd, type: type, tag: nil)
+    }
+
     /// Whether the current connection's daemon advertised `device_decisions_v1`.
     var supportsDeviceDecisions: Bool {
         sendLock.lock(); defer { sendLock.unlock() }

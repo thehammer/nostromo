@@ -717,22 +717,25 @@ final class WebSocketClientTests: XCTestCase {
 
     // MARK: - The Act verbs (slice 4)
 
-    /// The twelve verbs a paired device holding Act may send. Not network verbs: they are not in
+    /// The fourteen verbs a paired device holding Act may send. Not network verbs: they are not in
     /// `allowedTypes`, which stays the daemon's thirteen.
     private let actWireTypes = [
         "device_act_confirm", "device_act_send", "device_act_answer", "device_act_approve", "device_act_decide",
         "device_act_perri_queue", "device_act_stop", "device_act_status", "device_act_pair_watch",
-        "device_act_perri_start", "device_act_perri_decide", "perri_review_read",
+        "device_act_perri_start", "device_act_perri_decide", "perri_review_read", "device_act_perri_auto",
+        "device_perri_auto_off",
     ]
 
-    func testTheActVerbsAreExactlyTheTwelveTheDaemonHandlesForAPairedDevice() {
+    func testTheActVerbsAreExactlyTheFourteenTheDaemonHandlesForAPairedDevice() {
         XCTAssertEqual(OutboundPolicy.actDeviceTypes, Set(actWireTypes))
-        XCTAssertEqual(OutboundPolicy.actDeviceTypes.count, 12)
+        XCTAssertEqual(OutboundPolicy.actDeviceTypes.count, 14)
         XCTAssertTrue(OutboundPolicy.actDeviceTypes.contains("device_act_perri_queue"))
         XCTAssertTrue(OutboundPolicy.actDeviceTypes.contains("device_act_pair_watch"))
         XCTAssertTrue(OutboundPolicy.actDeviceTypes.contains("device_act_perri_start"))
         XCTAssertTrue(OutboundPolicy.actDeviceTypes.contains("device_act_perri_decide"))
         XCTAssertTrue(OutboundPolicy.actDeviceTypes.contains("perri_review_read"))
+        XCTAssertTrue(OutboundPolicy.actDeviceTypes.contains("device_act_perri_auto"))
+        XCTAssertTrue(OutboundPolicy.actDeviceTypes.contains("device_perri_auto_off"))
     }
 
     func testTheActVerbsAreApartFromTheNetworkVerbsAndThePushVerbs() {
@@ -789,6 +792,12 @@ final class WebSocketClientTests: XCTestCase {
                                        nonce: "n", answer: .leave, proof: proof))), "device_act_perri_decide")
         XCTAssertEqual(encodedType(client.encodeForSend(
             ClientPerriReviewRead(host: "studio", decisionId: "d"))), "perri_review_read")
+        XCTAssertEqual(encodedType(client.encodeForSend(
+            ClientDeviceActPerriAuto(host: "studio", op: .arm, scopeDigest: "d", proof: proof))),
+                       "device_act_perri_auto")
+        XCTAssertEqual(encodedType(client.encodeForSend(
+            ClientDevicePerriAutoOff(host: "studio", actionId: "6f1b0f6e-6f0c-4a39-8d55-0c4b1f0a9a11"))),
+                       "device_perri_auto_off")
     }
 
     func testTheTransportReportsTheFeaturesOfTheWelcomeIncludingAct() async throws {

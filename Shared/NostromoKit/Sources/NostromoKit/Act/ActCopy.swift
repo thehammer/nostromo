@@ -397,6 +397,8 @@ extension ActCopy {
         case .workHost:        return "auto mode is not allowed on this Mac"
         case .identityChanged: return "the GitHub account changed"
         case .alreadyReviewed: return "you already reviewed this head"
+        case .unsafeText:      return "her text has a link, mention or HTML"
+        case .authorNotTrusted: return "the author is not a member or collaborator"
         case .unknown:         return "auto mode did not post this"
         }
     }
@@ -504,6 +506,67 @@ extension ActCopy {
         case .mayHaveReached:   return "It may have reached \(host). Check there before answering again."
         case .focusClosed:      return staysOnHost(host)
         default:                return text(for: NotSentReason(refusal: reason), host: host, device: device)
+        }
+    }
+}
+
+// MARK: - Perri's auto mode
+
+extension ActCopy {
+    public static let perriAutoTurnOn = "Turn on…"
+    public static let perriAutoKeepOn = "Keep it on"
+    public static let perriAutoTurnOff = "Turn off"
+    public static func perriAutoTurnOnSpoken(host: String) -> String { "Turn on Perri's auto mode on \(host)" }
+    public static func perriAutoKeepOnSpoken(host: String) -> String { "Keep Perri's auto mode on on \(host)" }
+    public static func perriAutoTurnOffSpoken(host: String) -> String { "Turn off Perri's auto mode on \(host)" }
+
+    static let perriAutoOff = "Auto mode off"
+    static let perriAutoTurningOff = "Turning off…"
+    static let perriAutoTurningOn = "Turning on…"
+    static let perriAutoKeepingOn = "Keeping it on…"
+
+    static func perriAutoOn(posted: Int, last: String?) -> String {
+        "\(PerriAutoCopy.on) · \(posted) posted · last \(last ?? "none yet")"
+    }
+    static func perriAutoTurnsOff(at time: String) -> String { "Turns off \(time) unless you keep it on" }
+    static func perriAutoWas(on: Bool, host: String) -> String {
+        "Auto mode was \(on ? "on" : "off") when \(host) was last seen"
+    }
+    static func perriAutoUnavailable(host: String) -> String { "Auto mode is not available on \(host)" }
+    static func perriAutoUnreadable(host: String) -> String { "Auto mode can't be read here: look at \(host)" }
+
+    static func perriAutoTurnOnAt(_ host: String) -> String { "Turn it on at \(host)" }
+    static func perriAutoTurnOnAtFirst(_ host: String) -> String { "Turn it on at \(host) first" }
+    static func perriAutoKeepOnAt(_ host: String) -> String { "Keep it on at \(host)" }
+    static func perriAutoTurnOffAt(_ host: String) -> String { "Turn it off at \(host)" }
+    static func perriAutoNotAvailable(_ host: String) -> String { "Not available on \(host)" }
+    static let perriAutoNotFromHere = "Not from this device"
+
+    /// Why it was not turned on or kept on.
+    static func perriAutoRefusal(_ reason: ActRefusalReason?, host: String, device: String) -> String {
+        switch reason {
+        case .scopeChanged:       return "The rules changed: look again"
+        case .notConfiguredAtMac: return perriAutoTurnOnAtFirst(host)
+        case .autoUnavailable:    return perriAutoNotAvailable(host)
+        case .egressMetadata:     return perriAutoTurnOnAt(host)
+        case .kindNotAllowed:     return perriAutoNotFromHere
+        case .perriOff:           return perriSwitchedOff(host: host)
+        case .perriUnavailable:   return perriNotSetUp(host: host)
+        case .notAccepted:        return notAccepted(host: host, device: device)
+        case .clockSkew:          return "Check this \(device)'s date and time"
+        case .rateLimited:        return "Too many actions, wait a moment"
+        case .expired:            return approvalExpired
+        case .mayHaveReached:     return "No answer from \(host): look at it there"
+        default:                  return text(for: NotSentReason(refusal: reason), host: host, device: device)
+        }
+    }
+
+    /// Why it was not turned off. nil is no answer.
+    static func perriAutoOffRefusal(_ reason: ActRefusalReason?, host: String) -> String {
+        switch reason {
+        case .hostUnreachable: return "\(host) is not reachable: turn it off at the Mac"
+        case .kindNotAllowed:  return perriAutoNotFromHere
+        default:               return "Not turned off: turn it off at \(host)"
         }
     }
 }

@@ -14,6 +14,7 @@
 //   * an answer to one of Perri's decisions (signed; one that posts, with its own fresh Face ID);
 //   * a status read for actions that may be in doubt, and the read of a drafted review (not signed,
 //     not actions);
+//   * Perri's auto mode on or kept on (signed, its own fresh Face ID), and off (not signed: the kill switch);
 //   * a request for a code to pair this phone's Apple Watch (signed, `pair_watch`; its own fresh Face ID).
 //
 // And only when: the app is in the foreground (`scenePhase == .active`), the transport is
@@ -196,6 +197,20 @@ public final class DeviceActClient {
                            message: .perriDecide(message))
     }
 
+    /// Perri's auto mode on on `host`, or kept on. The body carries the digest of the rules this phone SHOWED:
+    /// `rules` is what the sheet drew, never the frame's version or digest.
+    func signPerriAuto(host: String, op: PerriAutoOp, rules: PerriAutoRules,
+                       signer: any ActSigner) throws -> ActEnvelope {
+        let tag = ActProof.perriQueueTag
+        let digest = rules.scopeDigest
+        let body = ActProof.perriAutoBody(op: op, scopeDigest: digest)
+        let (id, at, sig) = try sign(.perriAuto, host: host, tag: tag, body: body, signer: signer)
+        let message = ClientDeviceActPerriAuto(host: host, op: op, scopeDigest: digest,
+                                               proof: ActProofWire(actionId: id, createdAtMs: at, sig: sig))
+        return ActEnvelope(kind: .perriAuto, host: host, tag: tag, actionId: id, createdAtMs: at,
+                           message: .perriAuto(message))
+    }
+
     /// A request for a code to pair this phone's Apple Watch: kind `pair_watch`, empty host and tag, body =
     /// `nonce` (16 or more random bytes, base64url). The only builder of `device_act_pair_watch`.
     func signPairWatch(nonce: String, signer: any ActSigner) throws -> ClientDeviceActPairWatch {
@@ -218,11 +233,11 @@ public final class DeviceActClient {
     /// Sends the signed action. Nothing goes, and the reason says why, unless every guard holds.
     @discardableResult
     func transmit(_ envelope: ActEnvelope) -> ActTransmitRefusal? {
-        // An Allow, a decision answer, a queue change or an answer to Perri is proven by its own fresh Face ID,
-        // not by the Act session, so it needs only the guards of a read; every other verb needs the session
+        // An Allow, a decision answer, a queue change, an answer to Perri or her auto mode is proven by its own
+        // fresh Face ID, not by the Act session, so it needs only the guards of a read; every other verb needs the session
         // unlocked. (Leaving one of Perri's decisions is signed with the session's signer; it posts nothing,
         // and once signed it may go on reconnect within its minute like the others.)
-        let ownFaceID: Set<ActKind> = [.approve, .decide, .perriQueue, .perriDecide]
+        let ownFaceID: Set<ActKind> = [.approve, .decide, .perriQueue, .perriDecide, .perriAuto]
         if let refusal = ownFaceID.contains(envelope.kind) ? readRefusal : refusal { return refusal }
         switch envelope.message {
         case .send(let message):     transport.send(message)
@@ -233,7 +248,18 @@ public final class DeviceActClient {
         case .perriQueue(let message): transport.send(message)
         case .perriStart(let message): transport.send(message)
         case .perriDecide(let message): transport.send(message)
+        case .perriAuto(let message): transport.send(message)
         }
+        return nil
+    }
+
+    /// Turns Perri's auto mode off on `host`. The kill switch: no signature, no Face ID, no Act. The daemon
+    /// tells the same `actionId` its first result again, so sending it twice turns nothing off twice.
+    @discardableResult
+    func sendPerriAutoOff(host: String, actionId: String) -> ActTransmitRefusal? {
+        if session.scenePhase != .active { return .notActive }
+        if !transport.connected { return .disconnected }
+        transport.send(ClientDevicePerriAutoOff(host: host, actionId: actionId))
         return nil
     }
 

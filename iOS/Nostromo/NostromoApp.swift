@@ -212,6 +212,7 @@ struct ContentView: View {
             if let asked, let host = asked.host { apply(.perriDecision(host: host, id: asked.requestId)) }
         }
         .modifier(PerriDecisionHaptics(answers: store.perriAnswerStore))
+        .modifier(PerriAutoHaptics(auto: store.perriAutoStore))
         // Settings lives on the Sessions tab.
         .onChange(of: session.connectionSettingsRequested) { _, requested in if requested { selection = .sessions } }
         .alert(SecurityCopy.securingDidNotFinish, isPresented: Binding(
