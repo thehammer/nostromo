@@ -32,6 +32,8 @@ use rig::*;
 mod watch;
 use nostromo::ipc::device_sharing::{MarkCode, MarkReason};
 use watch::{focus, http_pair, http_snapshot, mint_watch, phone_connect_replay, types_of};
+#[path = "support/watch_projection.rs"]
+mod projection;
 #[path = "support/watch_waiting.rs"]
 mod waiting;
 
@@ -623,7 +625,16 @@ async fn primary_the_primarys_job_list_in_a_snapshot_is_the_list_the_phone_was_s
     };
     let (watch_lists, phone_lists) = (lists_of(&o.snapshot), lists_of(&o.phone));
     assert_eq!(phone_lists.len(), 1, "control: {phone_lists:#?}");
-    assert_eq!(watch_lists, phone_lists);
+    // The same jobs, and of each the part a watch reads.
+    let read_by_a_watch: Vec<Value> = phone_lists
+        .into_iter()
+        .map(|f| projection::as_the_watch_reads_it(f, &[]))
+        .collect();
+    let watch_lists: Vec<Value> = watch_lists
+        .into_iter()
+        .map(projection::without_null_fields)
+        .collect();
+    assert_eq!(watch_lists, read_by_a_watch);
 }
 
 // ── "Waiting on you" on the wrist: no one is shown more than they may see ─────

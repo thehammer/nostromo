@@ -13,6 +13,8 @@
 //   - Red is a waiting approval or a session with a problem; amber is anything else waiting.
 //   - The primary lists an approval only to a watch that may answer it. An `approval_pending` count with no
 //     approval row for its host is still said, from the count alone, and is never quiet.
+//   - A busy primary lists only the items that fit (`badge` stays the true total): the list says how many
+//     are only on the iPhone, and a host with no rows is then never "nothing waiting".
 
 import Foundation
 
@@ -85,9 +87,13 @@ public struct WatchSnapshotContent {
 
     var state: NeedsYouState {
         if !hostsHoldingApprovals.isEmpty { return .red }
-        let state = NeedsYouRule.state(waiting: waiting ?? [], sessions: sessions.values.flatMap { $0 })
+        var state = NeedsYouRule.state(waiting: waiting ?? [], sessions: sessions.values.flatMap { $0 })
+        if state == .quiet && unlisted > 0 { state = .amber }
         return state == .quiet && waiting == nil ? .unknown : state
     }
+
+    /// Items the badge counts that the snapshot had no room to list.
+    var unlisted: Int { max(0, (badge ?? 0) - (waiting?.count ?? 0)) }
 }
 
 public struct WatchNeedsYou: Equatable {
@@ -126,6 +132,8 @@ public struct WatchNeedsYou: Equatable {
     public let sections: [Section]
     public let count: Int?
     public let state: NeedsYouState
+    /// `12 more on your iPhone`, when fewer items are listed than `count` says.
+    public let more: String?
     private let primaryName: String
 
     /// The number to draw: none for an unknown count, and never "0".
@@ -157,6 +165,7 @@ public struct WatchNeedsYou: Equatable {
 
         let held = Set(content.hostsHoldingApprovals.map { satellites.contains($0) ? $0 : "" })
         let builder = Builder(content: content, redacted: redacted)
+        let unlisted = content.unlisted
 
         func section(id: String, name: String, isWork: Bool, isUnheard: Bool, lastKnown: String?) -> Section {
             let rows = builder.rows(waiting[id] ?? [], section: id, isWork: isWork)
@@ -172,6 +181,8 @@ public struct WatchNeedsYou: Equatable {
                 line = "\(name): approval waiting, see iPhone"
             } else if !rows.isEmpty {
                 line = nil
+            } else if unlisted > 0 {
+                line = troubled ? "\(name): a session has a problem" : "\(name): see your iPhone"
             } else if content.waiting == nil {
                 line = "\(name): waiting list not available"
             } else if troubled {
@@ -194,7 +205,9 @@ public struct WatchNeedsYou: Equatable {
         }
 
         return WatchNeedsYou(sections: sections.sorted(by: order), count: content.badge,
-                             state: content.state, primaryName: primaryName)
+                             state: content.state,
+                             more: unlisted > 0 ? "\(unlisted) more on your iPhone" : nil,
+                             primaryName: primaryName)
     }
 
     // MARK: - Private
@@ -231,8 +244,11 @@ public struct WatchNeedsYou: Equatable {
             }
             if !reviews.isEmpty {
                 let noun = reviews.count == 1 ? "review" : "reviews"
+                // With items left out, some of them may be reviews too.
+                let why = content.unlisted > 0 ? "At least \(reviews.count) \(noun) waiting"
+                    : "\(reviews.count) \(noun) waiting"
                 rows.append(row(id: "reviews|\(section)", items: reviews, label: "Perri",
-                                why: "\(reviews.count) \(noun) waiting", isWork: isWork))
+                                why: why, isWork: isWork))
             }
             return rows.sorted { a, b in
                 if a.level != b.level { return a.level == .red }
