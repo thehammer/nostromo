@@ -32,6 +32,8 @@ public enum FredArchiveReason: String, Codable, Equatable {
     case signInExpired   = "sign_in_expired"
     /// An undo gave up: the message is still in the Archive folder.
     case inArchiveFolder = "in_archive_folder"
+    /// The message may be in the Inbox or the Archive folder; its row is back until the Inbox is read again.
+    case unconfirmed
     case unknown
 
     public init(from decoder: Decoder) throws {

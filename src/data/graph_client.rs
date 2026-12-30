@@ -136,6 +136,18 @@ impl GraphHttpError {
             || (self.status == reqwest::StatusCode::SERVICE_UNAVAILABLE
                 && self.retry_after.is_some())
     }
+
+    /// Graph says the item asked for does not exist under that id. Other 404s
+    /// (a mailbox or folder that cannot be found) say nothing about the item.
+    pub fn is_item_not_found(&self) -> bool {
+        self.status == reqwest::StatusCode::NOT_FOUND
+            && serde_json::from_str(&self.body).is_ok_and(|body| names_missing_item(&body))
+    }
+}
+
+/// Whether a 404's `body` is about the item itself.
+fn names_missing_item(body: &serde_json::Value) -> bool {
+    body["error"]["code"] == "ErrorItemNotFound"
 }
 
 impl std::fmt::Display for GraphHttpError {
@@ -346,7 +358,7 @@ impl MoveError {
             403 => Self::Forbidden,
             404 => {
                 let body: serde_json::Value = resp.json().await.unwrap_or_default();
-                if body["error"]["code"] == "ErrorItemNotFound" {
+                if names_missing_item(&body) {
                     Self::Gone
                 } else {
                     Self::DestinationMissing

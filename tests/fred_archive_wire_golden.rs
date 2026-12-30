@@ -133,6 +133,7 @@ fn every_refusal() -> Vec<(FredArchiveReason, FredArchiveOp)> {
             | R::Network
             | R::SignInExpired
             | R::InArchiveFolder
+            | R::Unconfirmed
             | R::Unknown => {}
         }
     }
@@ -149,6 +150,7 @@ fn every_refusal() -> Vec<(FredArchiveReason, FredArchiveOp)> {
         (R::Network, O::Archive),
         (R::SignInExpired, O::Archive),
         (R::InArchiveFolder, O::Undo),
+        (R::Unconfirmed, O::Archive),
     ];
     all.iter().for_each(|(r, _)| listed(*r));
     all
@@ -280,6 +282,7 @@ fn the_golden_results_name_every_reason_once_plus_an_invalid_request_with_no_mes
             "network",
             "sign_in_expired",
             "in_archive_folder",
+            "unconfirmed",
         ]
         .into_iter()
         .collect()

@@ -615,7 +615,8 @@ struct FredUndoArchiveRequest: Encodable, Equatable {
     }
 }
 
-/// `fred_archive_result`: how an archive or undo request ended. A duplicate archive is `ok` with no reason.
+/// `fred_archive_result`: how an archive or undo request ended. A repeat of one already being handled is `ok`,
+/// which only means accepted.
 struct FredArchiveResult: Decodable, Equatable {
     enum Op: String, Decodable {
         case archive, undo, unknown
@@ -640,6 +641,8 @@ struct FredArchiveResult: Decodable, Equatable {
         case network
         case signInExpired   = "sign_in_expired"
         case inArchiveFolder = "in_archive_folder"
+        /// The message may be in the Inbox or the Archive folder; its row is back until the Inbox is read again.
+        case unconfirmed
         case unknown
 
         init(from decoder: Decoder) throws {

@@ -88,6 +88,16 @@ pub enum WriteTokenError {
     Unavailable,
 }
 
+/// A token for moving mail, and which grant issued it.
+#[derive(Debug)]
+pub struct IssuedToken {
+    pub token: WriteToken,
+    /// For [`FredWriteConsent::permission_lost`] and
+    /// [`FredWriteConsent::token_rejected`]. A refresh keeps it; a new consent
+    /// changes it.
+    pub generation: u64,
+}
+
 #[derive(Default)]
 struct Inner {
     /// `Some` exactly while the status is `granted`.
@@ -97,6 +107,9 @@ struct Inner {
     /// Bumped whenever the grant or sign-in is replaced or dropped, so work
     /// that started earlier cannot write its result back.
     generation: u64,
+    /// Microsoft rejected the grant's access token: refresh it whatever its
+    /// expiry says.
+    token_rejected: bool,
 }
 
 struct Shared {
@@ -211,18 +224,29 @@ impl FredWriteConsent {
         self.shared.publish(status, message);
     }
 
-    /// For the archive service, when Graph answers a move with 403.
-    pub fn permission_lost(&self) {
+    /// For the archive service, when Graph answers a move with 403. Does
+    /// nothing unless grant `generation` is still the current one.
+    pub fn permission_lost(&self, generation: u64) {
         let mut inner = self.shared.lock();
-        if inner.grant.is_some() {
+        if inner.grant.is_some() && inner.generation == generation {
             self.shared.revoke(&mut inner, PERMISSION_LOST);
         }
     }
 
-    /// A token for moving mail, refreshing an expired grant first.
-    pub async fn write_token(&self) -> Result<WriteToken, WriteTokenError> {
-        if let Some(token) = self.current_token()? {
-            return Ok(token);
+    /// For the archive service, when Graph answers a move with 401: the next
+    /// [`write_token`](Self::write_token) refreshes the grant. Does nothing
+    /// unless grant `generation` is still the current one.
+    pub fn token_rejected(&self, generation: u64) {
+        let mut inner = self.shared.lock();
+        if inner.grant.is_some() && inner.generation == generation {
+            inner.token_rejected = true;
+        }
+    }
+
+    /// A token for moving mail, refreshing an expired or rejected one first.
+    pub async fn write_token(&self) -> Result<IssuedToken, WriteTokenError> {
+        if let Some(issued) = self.current_token()? {
+            return Ok(issued);
         }
         let asked = Instant::now();
         let mut last_failure = self.refresh.lock().await;
@@ -237,8 +261,8 @@ impl FredWriteConsent {
             let (Some(client), Some(grant)) = (&self.shared.client, &inner.grant) else {
                 return Err(WriteTokenError::NotGranted);
             };
-            if let Some(token) = grant.write_token() {
-                return Ok(token);
+            if let Some(issued) = inner.issue() {
+                return Ok(issued);
             }
             (client.clone(), grant.clone(), inner.generation)
         };
@@ -254,7 +278,8 @@ impl FredWriteConsent {
                 Some(token) => {
                     self.shared.save(&new);
                     inner.grant = Some(new);
-                    Ok(token)
+                    inner.token_rejected = false;
+                    Ok(IssuedToken { token, generation })
                 }
                 // The scope was narrowed: the user has to consent again.
                 None => Err(WriteTokenError::SignInExpired),
@@ -262,7 +287,7 @@ impl FredWriteConsent {
             Err(WriteRefreshError::Rejected) => Err(WriteTokenError::SignInExpired),
             Err(WriteRefreshError::Unavailable) => Err(WriteTokenError::Unavailable),
         };
-        if let Err(error) = result {
+        if let Err(&error) = result.as_ref() {
             if error == WriteTokenError::SignInExpired {
                 self.shared.revoke(&mut inner, REJECTED);
             }
@@ -272,10 +297,25 @@ impl FredWriteConsent {
     }
 
     /// The held grant's token; `Ok(None)` when it needs a refresh.
-    fn current_token(&self) -> Result<Option<WriteToken>, WriteTokenError> {
+    fn current_token(&self) -> Result<Option<IssuedToken>, WriteTokenError> {
         let inner = self.shared.lock();
-        let grant = inner.grant.as_ref().ok_or(WriteTokenError::NotGranted)?;
-        Ok(grant.write_token())
+        if inner.grant.is_none() {
+            return Err(WriteTokenError::NotGranted);
+        }
+        Ok(inner.issue())
+    }
+}
+
+impl Inner {
+    /// The held grant's token; `None` when there is none to hand out as it is.
+    fn issue(&self) -> Option<IssuedToken> {
+        if self.token_rejected {
+            return None;
+        }
+        Some(IssuedToken {
+            token: self.grant.as_ref()?.write_token()?,
+            generation: self.generation,
+        })
     }
 }
 
@@ -305,6 +345,7 @@ impl Shared {
     fn drop_grant(&self, inner: &mut Inner) -> bool {
         inner.generation += 1;
         inner.grant = None;
+        inner.token_rejected = false;
         remove_grant_file(&self.path)
     }
 
@@ -575,6 +616,11 @@ mod tests {
         assert!(!msg.trim().is_empty());
         assert!(!msg.contains("://"), "URL in message: {msg}");
         assert!(!msg.contains("SECRET"), "secret in message: {msg}");
+    }
+
+    /// Which grant the token it hands out comes from.
+    async fn generation(svc: &FredWriteConsent) -> u64 {
+        svc.write_token().await.expect("a write token").generation
     }
 
     async fn write_error(svc: &FredWriteConsent) -> WriteTokenError {
@@ -1000,6 +1046,108 @@ mod tests {
         assert!(svc.write_token().await.is_ok());
     }
 
+    // ── A rejected token ─────────────────────────────────────────────────────
+
+    /// A service over an unexpired stored grant.
+    async fn holding(refresh: Option<&str>) -> (Fx, Arc<FredWriteConsent>) {
+        let fx = Fx::new().await;
+        fx.store_grant(3600, refresh, WRITE_SCOPE);
+        let svc = fx.service().await;
+        (fx, svc)
+    }
+
+    #[tokio::test]
+    async fn a_rejected_token_is_replaced_by_one_refresh_before_the_next_write() {
+        let (fx, svc) = holding(Some("stored-refresh-SECRET")).await;
+        fx.mount_token(granted_answer()).await;
+        let current = generation(&svc).await;
+        assert_eq!(fx.requests_to(TOKEN).await, 0);
+
+        svc.token_rejected(current);
+
+        assert_eq!(generation(&svc).await, current, "a refresh keeps it");
+        assert_eq!(fx.requests_to(TOKEN).await, 1);
+        let saved: Value =
+            serde_json::from_slice(&std::fs::read(fx.grant_path()).unwrap()).unwrap();
+        assert_eq!(saved["access_token"], "new-access-SECRET");
+        assert!(svc.write_token().await.is_ok());
+        assert!(svc.write_token().await.is_ok());
+        assert_eq!(fx.requests_to(TOKEN).await, 1);
+        assert_eq!(status(&svc), Status::Granted);
+    }
+
+    #[tokio::test]
+    async fn a_rejected_token_whose_refresh_is_rejected_needs_consent() {
+        let (fx, svc) = holding(Some("stored-refresh-SECRET")).await;
+        fx.mount_token(oauth_error("invalid_grant", &[])).await;
+
+        svc.token_rejected(generation(&svc).await);
+
+        assert_eq!(write_error(&svc).await, WriteTokenError::SignInExpired);
+        assert_eq!(status(&svc), Status::NeedsConsent);
+        assert_message_is_safe(&svc);
+        assert!(!fx.grant_path().exists());
+    }
+
+    #[tokio::test]
+    async fn a_rejected_token_that_cannot_be_refreshed_needs_consent() {
+        let (fx, svc) = holding(None).await;
+
+        svc.token_rejected(generation(&svc).await);
+
+        write_error(&svc).await;
+        assert_eq!(status(&svc), Status::NeedsConsent);
+        assert_message_is_safe(&svc);
+        assert!(!fx.grant_path().exists());
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_microsoft_after_a_rejected_token_is_tried_again() {
+        let (fx, svc) = holding(Some("stored-refresh-SECRET")).await;
+        Mock::given(method("POST"))
+            .and(path(TOKEN))
+            .respond_with(ResponseTemplate::new(503))
+            .up_to_n_times(1)
+            .mount(&fx.server)
+            .await;
+        fx.mount_token(granted_answer()).await;
+
+        svc.token_rejected(generation(&svc).await);
+
+        // Never the rejected token again.
+        assert_eq!(write_error(&svc).await, WriteTokenError::Unavailable);
+        assert_eq!(status(&svc), Status::Granted);
+        assert!(fx.grant_path().exists());
+        assert!(svc.write_token().await.is_ok());
+        assert!(svc.write_token().await.is_ok());
+        assert_eq!(fx.requests_to(TOKEN).await, 2);
+    }
+
+    /// A service whose first grant, the returned generation, has been turned off
+    /// and replaced by a new consent.
+    async fn consented_twice() -> (Fx, Arc<FredWriteConsent>, u64) {
+        let (fx, svc) = holding(Some("stored-refresh-SECRET")).await;
+        fx.mount_sign_in(granted_answer()).await;
+        let first = generation(&svc).await;
+        svc.turn_off();
+        svc.enable().await;
+        settled(&svc).await;
+        assert_ne!(generation(&svc).await, first);
+        (fx, svc, first)
+    }
+
+    #[tokio::test]
+    async fn a_rejection_of_an_earlier_grants_token_does_nothing() {
+        let (fx, svc, first) = consented_twice().await;
+        let asked = fx.requests_to(TOKEN).await;
+
+        svc.token_rejected(first);
+
+        assert!(svc.write_token().await.is_ok());
+        assert_eq!(fx.requests_to(TOKEN).await, asked);
+        assert_eq!(status(&svc), Status::Granted);
+    }
+
     // ── Permission lost ──────────────────────────────────────────────────────
 
     #[tokio::test]
@@ -1008,11 +1156,26 @@ mod tests {
         fx.store_grant(3600, Some("stored-refresh-SECRET"), WRITE_SCOPE);
         let svc = fx.service().await;
 
-        svc.permission_lost();
+        svc.permission_lost(generation(&svc).await);
 
         assert_eq!(status(&svc), Status::NeedsConsent);
         assert!(!fx.grant_path().exists());
         assert_eq!(write_error(&svc).await, WriteTokenError::NotGranted);
+    }
+
+    #[tokio::test]
+    async fn a_permission_lost_on_an_earlier_grant_leaves_the_new_one_in_place() {
+        let (fx, svc, first) = consented_twice().await;
+
+        svc.permission_lost(first);
+
+        assert_eq!(status(&svc), Status::Granted);
+        assert!(fx.grant_path().exists());
+
+        svc.permission_lost(generation(&svc).await);
+
+        assert_eq!(status(&svc), Status::NeedsConsent);
+        assert!(!fx.grant_path().exists());
     }
 
     #[tokio::test]
@@ -1023,7 +1186,7 @@ mod tests {
         let svc = fx.service().await;
         svc.enable().await;
 
-        svc.permission_lost();
+        svc.permission_lost(0);
         assert_eq!(user_code(&svc).as_deref(), Some("ABCD-1234"));
 
         settled(&svc).await;

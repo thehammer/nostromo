@@ -29,23 +29,23 @@ final class FredArchiveWireTests: XCTestCase {
 
         XCTAssertEqual(results.map(\.requestId),
                        ["req-archive-1", "req-undo-1"]
-                       + (1...12).map { "req-refused-\($0)" }
+                       + (1...13).map { "req-refused-\($0)" }
                        + ["req-invalid-1"])
         XCTAssertEqual(results.map(\.op),
                        [.archive, .undo,
                         .archive, .archive, .archive, .archive, .undo, .archive,
-                        .archive, .archive, .archive, .archive, .archive, .undo,
+                        .archive, .archive, .archive, .archive, .archive, .undo, .archive,
                         .archive])
-        XCTAssertEqual(results.map(\.ok), [true, true] + Array(repeating: false, count: 13))
+        XCTAssertEqual(results.map(\.ok), [true, true] + Array(repeating: false, count: 14))
         XCTAssertEqual(results.map(\.reason),
                        [nil, nil,
                         .notOperatorApp, .invalidRequest, .notInInbox, .notMicrosoft, .undoNotAllowed,
                         .needsPermission, .alreadyGone, .throttled, .serverError, .network,
-                        .signInExpired, .inArchiveFolder,
+                        .signInExpired, .inArchiveFolder, .unconfirmed,
                         .invalidRequest])
         XCTAssertEqual(results.map(\.messageId),
                        ["AAMk-FAKE-0001", "work:AAMk-FAKE-0002"]
-                       + Array(repeating: "AAMk-FAKE-0003", count: 12)
+                       + Array(repeating: "AAMk-FAKE-0003", count: 13)
                        + [nil])
     }
 

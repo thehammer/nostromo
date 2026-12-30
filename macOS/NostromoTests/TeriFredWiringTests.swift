@@ -231,6 +231,7 @@ final class TeriFredWiringTests: XCTestCase {
             (.notMicrosoft, FredArchiveWording.server),
             (.undoNotAllowed, FredArchiveWording.server),
             (.inArchiveFolder, FredArchiveWording.server),
+            (.unconfirmed, FredArchiveWording.server),
             (.unknown, FredArchiveWording.server),
         ]
         for (reason, text) in cases {
@@ -279,6 +280,7 @@ final class TeriFredWiringTests: XCTestCase {
         let reasons: [FredArchiveResult.Reason] = [
             .inArchiveFolder, .needsPermission, .notInInbox, .throttled, .serverError, .network,
             .signInExpired, .notOperatorApp, .invalidRequest, .notMicrosoft, .undoNotAllowed, .unknown,
+            .unconfirmed,
         ]
         for reason in reasons {
             store.resetFredArchiveForTesting()
