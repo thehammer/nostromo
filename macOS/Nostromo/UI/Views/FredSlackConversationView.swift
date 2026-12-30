@@ -1080,9 +1080,14 @@ final class FredSlackMessageView: NSView {
     }
 }
 
+/// AppKit provides `showWritingTools:` up the responder chain without a declaration `#selector` can name.
+@objc private protocol WritingToolsAction {
+    func showWritingTools(_ sender: Any?)
+}
+
 /// Slack text must not reach Apple Intelligence or a spelling/replacement service that can leave this Mac.
 enum FredSlackTextSafety {
-    static let showWritingToolsSelector = Selector(("showWritingTools:"))
+    static let showWritingToolsSelector = #selector(WritingToolsAction.showWritingTools(_:))
 
     static func turnOffWritingTools(_ v: NSTextView) {
         if #available(macOS 15.0, *) { v.writingToolsBehavior = .none }
