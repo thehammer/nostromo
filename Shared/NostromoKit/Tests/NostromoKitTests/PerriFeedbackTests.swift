@@ -104,3 +104,182 @@ final class PerriFeedbackTests: XCTestCase {
         XCTAssertEqual(event(old, new), .runStarted)
     }
 }
+
+// MARK: - Decisions
+
+/// "A haptic for a decision this phone could post the first time it is seen, and for the outcome of this
+/// phone's own answer, once." Nothing for anyone else's answer, a cancel, a replay or a reconnect.
+final class PerriDecisionFeedbackTests: XCTestCase {
+
+    private typealias Phase = PerriAnswerAttempt.Phase
+
+    private let host = "mac-b"
+
+    private func attempt(_ phase: Phase, answer: PerriDecideAnswer = .approve) -> PerriAnswerAttempt {
+        PerriAnswerAttempt(id: "tap-1", answer: answer, nonce: PerriAnswerFixture.nonce, phase: phase)
+    }
+
+    private func card(_ id: String = "d1", state: String = "open", nonce: String = PerriAnswerFixture.nonce,
+                      by: String? = nil, attempt: PerriAnswerAttempt? = nil, isAway: Bool = false,
+                      holdsAct: Bool = true, leaveOnly: Bool = false) throws -> PerriDecisionCardModel {
+        let decoded = try PerriAnswerFixture.card {
+            PerriAnswerFixture.plainApprove(&$0)
+            $0["id"] = id
+            $0["state"] = state
+            $0["nonce"] = nonce
+            if leaveOnly { $0["answers"] = ["leave"] }
+            if let by {
+                $0["answered"] = ["by": ["kind": by, "name": by == "device" ? PerriAnswerFixture.device : "mac-b"],
+                                  "answer": "approve", "at_ms": 1_795_000_090_000] as [String: Any]
+            }
+        }
+        var input = PerriAnswerFixture.input(decoded, attempt: attempt)
+        input.isAway = isAway
+        input.holdsAct = holdsAct
+        return PerriDecisionCardModel(input)
+    }
+
+    /// A memory whose baseline for `host` is `cards`.
+    private func memory(_ cards: [PerriDecisionCardModel] = []) -> PerriFeedback.DecisionMemory {
+        var memory = PerriFeedback.DecisionMemory()
+        let first = memory.event(host: host, cards: cards, appActive: true)
+        XCTAssertNil(first, "the baseline is silent")
+        return memory
+    }
+
+    private func feed(_ memory: inout PerriFeedback.DecisionMemory, _ cards: [PerriDecisionCardModel],
+                      active: Bool = true) -> PerriFeedback.DecisionEvent? {
+        memory.event(host: host, cards: cards, appActive: active)
+    }
+
+    func testANewDecisionThisPhoneCanPostIsFeltOnceForEver() throws {
+        var m = memory()
+
+        XCTAssertEqual(feed(&m, [try card()]), .decisionReady)
+
+        XCTAssertNil(feed(&m, [try card()]), "a re-render")
+        XCTAssertNil(feed(&m, [try card(nonce: PerriAnswerFixture.otherNonce)]), "a re-offer")
+        XCTAssertNil(feed(&m, []))
+        XCTAssertNil(feed(&m, [try card()]), "a replay")
+        XCTAssertNil(feed(&m, [try card(isAway: true)]))
+        XCTAssertNil(feed(&m, [try card()]), "a reconnect")
+    }
+
+    func testWhatIsThereWhenTheAppFirstLooksIsSilent() throws {
+        var m = memory([try card()])
+
+        XCTAssertNil(feed(&m, [try card()]))
+        XCTAssertEqual(feed(&m, [try card(), try card("d2")]), .decisionReady)
+    }
+
+    func testEachMacHasItsOwnBaseline() throws {
+        var m = memory()
+
+        let baseline = m.event(host: "air", cards: [try card("a1")], appActive: true)
+        XCTAssertNil(baseline)
+        let next = m.event(host: "air", cards: [try card("a1"), try card("a2")], appActive: true)
+        XCTAssertEqual(next, .decisionReady)
+    }
+
+    func testADecisionThisPhoneCannotPostIsSilentUntilItCan() throws {
+        var m = memory()
+
+        XCTAssertNil(feed(&m, [try card(holdsAct: false)]))
+        XCTAssertNil(feed(&m, [try card("d2", leaveOnly: true)]))
+        XCTAssertEqual(feed(&m, [try card()]), .decisionReady)
+    }
+
+    func testADecisionSeenWhileTheAppIsNotActiveIsSeenSilently() throws {
+        var m = memory()
+
+        XCTAssertNil(feed(&m, [try card()], active: false))
+        XCTAssertNil(feed(&m, [try card()]))
+    }
+
+    func testThisPhonesAnswerThatIsPostedIsFeltOnce() throws {
+        for pending in [Phase.sending, .accepted] {
+            var m = memory([try card()])
+            XCTAssertNil(feed(&m, [try card(attempt: attempt(pending))]))
+
+            let posted = try card(state: "posted", by: "device", attempt: attempt(.accepted))
+            XCTAssertEqual(feed(&m, [posted]), .posted, "from \(pending)")
+            XCTAssertNil(feed(&m, [posted]))
+        }
+    }
+
+    func testAnAcceptedLeaveIsFeltOnce() throws {
+        var m = memory([try card()])
+        XCTAssertNil(feed(&m, [try card(attempt: attempt(.sending, answer: .leave))]))
+
+        let left = try card(state: "left", by: "device", attempt: attempt(.accepted, answer: .leave))
+        XCTAssertEqual(feed(&m, [left]), .left)
+        XCTAssertNil(feed(&m, [left]))
+    }
+
+    func testAnAnswerThatDidNotHappenIsFeltOnce() throws {
+        let failures: [Phase] = [.refused(.rateLimited), .refused(.mayHaveReached), .refused(nil), .expired,
+                                 .answeredElsewhere(by: "mac-b", answer: .leave)]
+        for failure in failures {
+            var m = memory([try card()])
+            XCTAssertNil(feed(&m, [try card(attempt: attempt(.sending))]))
+
+            XCTAssertEqual(feed(&m, [try card(attempt: attempt(failure))]), .notDone, "\(failure)")
+            XCTAssertNil(feed(&m, [try card(attempt: attempt(failure))]), "\(failure)")
+        }
+    }
+
+    func testAnAcceptedAnswerThatIsNotPostedIsFeltAsNotDone() throws {
+        let outcomes: [(String, PerriDecisionCardModel)] = [
+            ("not posted", try card(state: "not_posted", by: "device", attempt: attempt(.accepted))),
+            ("stale", try card(state: "stale", attempt: attempt(.accepted))),
+            ("offered again", try card(nonce: PerriAnswerFixture.otherNonce, attempt: attempt(.accepted))),
+        ]
+        for (name, outcome) in outcomes {
+            var m = memory([try card()])
+            XCTAssertNil(feed(&m, [try card(attempt: attempt(.accepted))]))
+
+            XCTAssertEqual(feed(&m, [outcome]), .notDone, name)
+            XCTAssertNil(feed(&m, [outcome]), name)
+        }
+    }
+
+    func testTheOutcomeIsFeltEvenInTheFirstCallAfterTheBaseline() throws {
+        var m = memory([try card(attempt: attempt(.sending))])
+
+        XCTAssertEqual(feed(&m, [try card(state: "posted", by: "device", attempt: attempt(.accepted))]), .posted)
+    }
+
+    func testACancelledFaceIDAnotherDevicesAnswerAndAnAutoPostAreSilent() throws {
+        var cancelled = memory([try card()])
+        XCTAssertNil(feed(&cancelled, [try card(attempt: attempt(.authenticating))]))
+        XCTAssertNil(feed(&cancelled, [try card()]))
+
+        for by in ["device", "mac", "auto"] {
+            var m = memory([try card()])
+            XCTAssertNil(feed(&m, [try card(state: "posting", by: by)]), by)
+            XCTAssertNil(feed(&m, [try card(state: "posted", by: by)]), by)
+        }
+    }
+
+    func testNotDoneBeatsPostedBeatsLeftBeatsReady() throws {
+        let failed = try card("fail", attempt: attempt(.expired))
+        let posted = try card("post", state: "posted", by: "device", attempt: attempt(.accepted))
+        let left = try card("left", state: "left", by: "device", attempt: attempt(.accepted, answer: .leave))
+        let ready = try card("new")
+        let before = [try card("fail"), try card("post"), try card("left")]
+        let sending = [try card("fail", attempt: attempt(.sending)), try card("post", attempt: attempt(.sending)),
+                       try card("left", attempt: attempt(.sending, answer: .leave))]
+        func waiting() -> PerriFeedback.DecisionMemory {
+            var m = memory(before)
+            XCTAssertNil(feed(&m, sending))
+            return m
+        }
+
+        var all = waiting()
+        XCTAssertEqual(feed(&all, [ready, left, posted, failed]), .notDone)
+        var noFailure = waiting()
+        XCTAssertEqual(feed(&noFailure, [ready, left, posted]), .posted)
+        var onlyLeft = waiting()
+        XCTAssertEqual(feed(&onlyLeft, [ready, left]), .left)
+    }
+}

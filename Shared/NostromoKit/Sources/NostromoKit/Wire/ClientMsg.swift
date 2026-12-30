@@ -737,6 +737,31 @@ struct ClientDeviceActPerriStart: Codable, Equatable {
     enum CodingKeys: String, CodingKey { case type_ = "type", host, proof }
 }
 
+/// The operator's answer to one of Perri's decisions. It names the decision and, by digest, what was shown.
+/// It has no field for a PR or a text.
+struct ClientDeviceActPerriDecide: Codable, Equatable {
+    var type_ = "device_act_perri_decide"
+    let host: String
+    let decisionId: String
+    let cardDigest: String
+    let reviewDigest: String
+    let nonce: String
+    let answer: PerriDecideAnswer
+    let proof: ActProofWire
+    enum CodingKeys: String, CodingKey {
+        case type_ = "type", host, decisionId = "decision_id", cardDigest = "card_digest"
+        case reviewDigest = "review_digest", nonce, answer, proof
+    }
+}
+
+/// Asks `host` for the drafted review of one decision. A read: nothing is signed.
+struct ClientPerriReviewRead: Codable, Equatable {
+    var type_ = "perri_review_read"
+    let host: String
+    let decisionId: String
+    enum CodingKeys: String, CodingKey { case type_ = "type", host, decisionId = "decision_id" }
+}
+
 struct ClientDeviceActStop: Codable, Equatable {
     var type_ = "device_act_stop"
     let host: String

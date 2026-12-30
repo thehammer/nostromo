@@ -73,7 +73,7 @@ public enum QueueStateGroups {
         if row.needsYou { return .needsYou }
         switch row.kind {
         case .session: return .sessions
-        case .decision, .approval: return .needsYou
+        case .decision, .approval, .perriDecision: return .needsYou
         case .job:
             guard let state = row.jobState, let kind = QueueGroupID(rawValue: state),
                   stateOrder.contains(state) else { return .other }
@@ -84,7 +84,7 @@ public enum QueueStateGroups {
     public static func presentation(for row: MergedQueueRow) -> QueueRowPresentation {
         let line = statusLine(for: row)
         switch row.kind {
-        case .decision, .approval:
+        case .decision, .approval, .perriDecision:
             return QueueRowPresentation(stateLabel: "Needs you", symbol: "hand.raised.fill",
                                         colorRole: .attention, showsActivity: false, statusLine: line)
         case .session:

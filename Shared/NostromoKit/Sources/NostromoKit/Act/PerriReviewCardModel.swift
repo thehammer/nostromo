@@ -251,16 +251,7 @@ public struct PerriReviewCardModel: Equatable {
 
     private static func time(ms: Int64, _ input: PerriReviewCardInput) -> String { time(date(ms: ms), input) }
 
-    /// "2:05 pm", or "Dec 28, 2:05 pm" for another day: a bare time would read as today's.
     private static func time(_ date: Date, _ input: PerriReviewCardInput) -> String {
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = input.timeZone
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = input.timeZone
-        formatter.amSymbol = "am"
-        formatter.pmSymbol = "pm"
-        formatter.dateFormat = calendar.isDate(date, inSameDayAs: input.now) ? "h:mm a" : "MMM d, h:mm a"
-        return formatter.string(from: date)
+        PerriCardTime.string(date, now: input.now, timeZone: input.timeZone)
     }
 }

@@ -8,6 +8,8 @@
 // A word this build does not know decodes to that enum's `unknown`. A decision card it cannot read costs
 // that card, never the frame: a dropped frame would leave an old run on screen as if it were current.
 //
+// `perri_review_text` is the drafted review of one decision, sent only to the device that asked for it.
+//
 // The types carry `PerriDevice` in their names because the Mac app has its own `PerriRunState` and
 // friends for its local wire, and its tests import both modules.
 
@@ -101,7 +103,7 @@ public struct PerriDeviceRun: Decodable, Equatable {
     }
 }
 
-// MARK: - The decision cards (kept here; drawn by the decisions job)
+// MARK: - The decision cards
 
 public enum PerriDeviceDecisionKind: String, PerriDeviceWord, Equatable {
     case single, batch, unknown
@@ -257,6 +259,64 @@ public struct PerriDeviceDecisionCard: Decodable, Equatable, Identifiable {
         case reasoningWithheld = "reasoning_withheld", review, batchLabel = "batch_label", state, answered
         case autoSkip = "auto_skip", notPosted = "not_posted", staleReason = "stale_reason", answers
         case cardDigest = "card_digest"
+    }
+}
+
+// MARK: - The review text (sent only to the device that asked; never kept, never cached)
+
+/// Which side of the diff a comment is on.
+public enum PerriDeviceReviewSide: String, PerriDeviceWord, Equatable {
+    case left, right, unknown
+}
+
+public struct PerriDeviceReviewComment: Decodable, Equatable {
+    public let path: String
+    public let line: Int
+    public let side: PerriDeviceReviewSide
+    public let body: String
+
+    public init(path: String, line: Int, side: PerriDeviceReviewSide, body: String) {
+        self.path = path
+        self.line = line
+        self.side = side
+        self.body = body
+    }
+}
+
+/// The review as it would be posted.
+public struct PerriDeviceReviewText: Decodable, Equatable {
+    public let event: PerriDeviceReviewEvent
+    public let body: String
+    public let comments: [PerriDeviceReviewComment]
+
+    public init(event: PerriDeviceReviewEvent, body: String, comments: [PerriDeviceReviewComment]) {
+        self.event = event
+        self.body = body
+        self.comments = comments
+    }
+}
+
+/// Why the Mac sent no text.
+public enum PerriDeviceReviewWithheld: String, PerriDeviceWord, Equatable {
+    case protected, secret, unknown
+    case tooLong = "too_long"
+    case notOpen = "not_open"
+    case perriOff = "perri_off"
+    case notAccepted = "not_accepted"
+}
+
+/// `perri_review_text`: the answer to `perri_review_read`. The host is the frame's own.
+public struct PerriDeviceReviewTextFrame: Decodable, Equatable {
+    public let decisionId: String
+    public let review: PerriDeviceReviewText?
+    public let withheld: PerriDeviceReviewWithheld?
+
+    enum CodingKeys: String, CodingKey { case decisionId = "decision_id", review, withheld }
+
+    public init(decisionId: String, review: PerriDeviceReviewText?, withheld: PerriDeviceReviewWithheld?) {
+        self.decisionId = decisionId
+        self.review = review
+        self.withheld = withheld
     }
 }
 

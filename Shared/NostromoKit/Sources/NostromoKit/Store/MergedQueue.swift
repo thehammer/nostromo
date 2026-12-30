@@ -11,6 +11,8 @@
 //   - A satellite's held decisions and approvals are rows too ("Answer it on your Mac"): the phone
 //     answers nothing (B10). Their text is whatever the frame carries, or a fixed phrase when it
 //     carries none, so a host's egress profile changing needs no change here.
+//   - An open decision of Perri's on a personal Mac is a row (`perriDecision`; a batch is one). It needs the
+//     operator here only when this phone can post an answer to it. A work Mac has none.
 //   - A scope (`HostScope`) narrows the rows to one kind of Mac or one Mac. Every row then carries
 //     its Mac's name unless the scope is a single Mac that is the only one with rows.
 
@@ -18,7 +20,7 @@ import Foundation
 import CryptoKit
 
 public struct MergedQueueRow: Identifiable, Equatable {
-    public enum Kind: Equatable { case job, session, decision, approval }
+    public enum Kind: Equatable { case job, session, decision, approval, perriDecision }
 
     /// `host|kind|id`: a job is identified by `(host, id)`, so two hosts never collide.
     public let id: String
@@ -51,13 +53,38 @@ public struct MergedQueueRow: Identifiable, Equatable {
     public var statusLine: String? = nil
     /// What the Mac's list orders a job by: `startedAt ?? createdAt` (never `finishedAt`).
     public var listDate: Date? = nil
+    /// A Perri decision row's decision: where a tap goes.
+    public var perriDecisionId: String? = nil
 
     public static func == (a: MergedQueueRow, b: MergedQueueRow) -> Bool {
         a.id == b.id && a.hostBadge == b.hostBadge && a.text == b.text && a.needsYou == b.needsYou
             && a.isMetadataOnly == b.isMetadataOnly && a.recency == b.recency
             && a.footnote == b.footnote && a.isLastKnown == b.isLastKnown
             && a.lastKnownLabel == b.lastKnownLabel && a.jobState == b.jobState && a.listDate == b.listDate
-            && a.tag == b.tag && a.statusLine == b.statusLine
+            && a.tag == b.tag && a.statusLine == b.statusLine && a.perriDecisionId == b.perriDecisionId
+    }
+}
+
+/// One of Perri's open decisions as the merged queue lists it.
+public struct PerriDecisionQueueItem: Equatable {
+    public let id: String
+    public let text: String
+    /// This phone could post an answer to it.
+    public let canPostHere: Bool
+    public let offeredAt: Date
+
+    public init(id: String, text: String, canPostHere: Bool, offeredAt: Date) {
+        self.id = id
+        self.text = text
+        self.canPostHere = canPostHere
+        self.offeredAt = offeredAt
+    }
+
+    /// nil when nothing waits on the operator: it is not open, or Perri passed the PR over.
+    public init?(_ model: PerriDecisionCardModel) {
+        guard model.card.state == .open, model.card.recommendation != .skip else { return nil }
+        self.init(id: model.card.id, text: model.queueText, canPostHere: model.canPostHere,
+                  offeredAt: Date(timeIntervalSince1970: TimeInterval(model.card.offeredAtMs) / 1000))
     }
 }
 
@@ -71,7 +98,7 @@ public enum MergedQueue {
     /// satellites' only; the primary's own decisions are not rows here, but its approval counts (key `""`)
     /// are. `focusLabels` (host, `""` for the primary -> tag -> label) names a personal host's or the
     /// primary's approval row; a work host's row never uses one. `hosts` says which Macs are
-    /// connected, for the last-known marking.
+    /// connected, for the last-known marking. `perriDecisions` are Perri's open decisions by satellite.
     public static func rows(primaryJobs: [MotherJob],
                             primarySessions: [SessionInfo],
                             hostedJobs: [String: [MotherJob]],
@@ -82,6 +109,7 @@ public enum MergedQueue {
                             approvalCounts: [String: [String: Int]] = [:],
                             focusLabels: [String: [String: String]] = [:],
                             answerHereFocuses: Set<String> = [],
+                            perriDecisions: [String: [PerriDecisionQueueItem]] = [:],
                             scope: HostScope? = nil,
                             hosts: [HostEntry] = [],
                             now: Date = Date(),
@@ -101,6 +129,9 @@ public enum MergedQueue {
                 .map { approvalRow(tag: $0.key, count: $0.value, host: host, hostName: host ?? primaryName,
                                    label: labels[$0.key], metadataOnly: metadataOnly,
                                    answerHere: host != nil && answerHereFocuses.contains("\(host ?? "")|\($0.key)")) }
+            if let host, hostEgress == .personal {
+                added += (perriDecisions[host] ?? []).map { perriDecisionRow($0, host: host) }
+            }
             let known = entry(host)
             let lastKnown = known.map { !$0.connected } ?? false
             let label = known.flatMap { HostScopeOptions.lastKnownLabel($0, now: now) }
@@ -109,7 +140,7 @@ public enum MergedQueue {
         add(host: nil, jobs: primaryJobs, sessions: primarySessions, decisions: [],
             approvals: approvalCounts[""] ?? [:])
         let satellites = Set(hostedJobs.keys).union(hostedSessions.keys).union(hostedDecisions.keys)
-            .union(approvalCounts.keys.filter { !$0.isEmpty })
+            .union(approvalCounts.keys.filter { !$0.isEmpty }).union(perriDecisions.keys)
         for host in satellites.sorted() {
             add(host: host, jobs: hostedJobs[host] ?? [], sessions: hostedSessions[host] ?? [],
                 decisions: hostedDecisions[host] ?? [], approvals: approvalCounts[host] ?? [:])
@@ -177,6 +208,14 @@ public enum MergedQueue {
                               isLastKnown: false, lastKnownLabel: nil)
     }
 
+    private static func perriDecisionRow(_ item: PerriDecisionQueueItem, host: String) -> MergedQueueRow {
+        MergedQueueRow(id: "\(host)|perri|\(item.id)", kind: .perriDecision, host: host, hostBadge: nil,
+                       isMetadataOnly: false, needsYou: item.canPostHere, text: item.text, recency: item.offeredAt,
+                       job: nil, session: nil,
+                       footnote: item.canPostHere ? ActCopy.answerHere : ReasonPhrases.answerOn(host: host),
+                       isLastKnown: false, lastKnownLabel: nil, listDate: item.offeredAt, perriDecisionId: item.id)
+    }
+
     /// The permission requests a focus holds: only a count. A personal host's or the primary's row is
     /// named by the focus label the Sessions tab shows; a work host's is a fixed phrase, no label.
     private static func approvalRow(tag: String, count: Int, host: String?, hostName: String, label: String?,
@@ -217,13 +256,15 @@ extension MergedQueueRow {
         MergedQueueRow(id: id, kind: kind, host: host, hostBadge: hostBadge, isMetadataOnly: isMetadataOnly,
                        needsYou: needsYou, text: text, recency: recency, job: job, session: session,
                        footnote: footnote, isLastKnown: isLastKnown, lastKnownLabel: lastKnownLabel,
-                       jobState: jobState, tag: tag, statusLine: statusLine, listDate: listDate)
+                       jobState: jobState, tag: tag, statusLine: statusLine, listDate: listDate,
+                       perriDecisionId: perriDecisionId)
     }
 
     fileprivate func with(lastKnown: Bool, label: String?) -> MergedQueueRow {
         MergedQueueRow(id: id, kind: kind, host: host, hostBadge: hostBadge, isMetadataOnly: isMetadataOnly,
                        needsYou: needsYou, text: text, recency: recency, job: job, session: session,
                        footnote: footnote, isLastKnown: lastKnown, lastKnownLabel: label,
-                       jobState: jobState, tag: tag, statusLine: statusLine, listDate: listDate)
+                       jobState: jobState, tag: tag, statusLine: statusLine, listDate: listDate,
+                       perriDecisionId: perriDecisionId)
     }
 }

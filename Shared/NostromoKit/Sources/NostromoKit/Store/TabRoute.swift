@@ -4,7 +4,8 @@
 //
 // The rule: **a session's chat is only ever pushed onto the Sessions tab's stack.** Every approval and
 // decision lives on the Sessions tab (`TabBadges.home`), so every route to a session's chat opens there.
-// Queue (Mother jobs) and Perri (reviews) are reached only through `.root(...)`, popped to their root.
+// Queue (Mother jobs) and Perri (reviews) are reached through `.root(...)`, popped to their root; a Perri
+// decision's row in the Queue opens the Perri tab at that decision's card (`.perriDecision`).
 // One function per entry point; the app applies the result in one place.
 
 import Foundation
@@ -14,12 +15,15 @@ public enum TabRoute: Equatable, Sendable {
     case root(TabBadges.Home)
     /// The Sessions tab, its stack holding only that session's chat.
     case sessionChat(host: String, tag: String)
+    /// The Perri tab, at the card of that decision.
+    case perriDecision(host: String, id: String)
 
     /// The tab this route shows.
     public var tab: TabBadges.Home {
         switch self {
         case .root(let home): return home
         case .sessionChat: return .sessions
+        case .perriDecision: return .perri
         }
     }
 

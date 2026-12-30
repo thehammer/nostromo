@@ -34,6 +34,8 @@ public enum ActKind: String, Equatable {
     case perriQueue = "perri_queue"
     /// Start Perri's review on a personal Mac (`tag` is `"perri"`).
     case perriStart = "perri_start"
+    /// The operator's answer to one of Perri's decisions (`tag` is `"perri"`).
+    case perriDecide = "perri_decide"
     /// A phone asks the primary for a code to pair its Apple Watch (`host` and `tag` empty, body = the
     /// nonce). Not a session action: the primary answers it itself.
     case pairWatch = "pair_watch"
@@ -108,7 +110,15 @@ public enum ActProof {
     /// Vector: `tests/fixtures/act/perri-start-signed-bytes.json`.
     public static func perriStartBody() -> Data { Data("perri_start".utf8) }
 
-    /// The `tag` a `perri_queue` and a `perri_start` are signed for: they are about no session.
+    /// `perri_decide`: `"{decision_id}\n{card_digest}\n{review_digest}\n{answer}\n{nonce}"`. Both digests are
+    /// the ones the phone computed from what it drew, never the frame's.
+    /// Vector: `tests/fixtures/act/perri-decide-signed-bytes.json`.
+    public static func perriDecideBody(decisionId: String, cardDigest: String, reviewDigest: String,
+                                       answer: PerriDecideAnswer, nonce: String) -> Data {
+        Data("\(decisionId)\n\(cardDigest)\n\(reviewDigest)\n\(answer.rawValue)\n\(nonce)".utf8)
+    }
+
+    /// The `tag` every Perri verb is signed for: they are about no session.
     public static let perriQueueTag = "perri"
 
     /// `perri_queue`: `"{op}\n{repo}\n{number}\n{until or -}\n{flags}\n{b64url sha256(reason)}\n{b64url sha256(deferred_to)}"`,
