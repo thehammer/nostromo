@@ -213,8 +213,8 @@ pub enum Finish {
         per_pr: Vec<(u64, PrResult)>,
     },
     /// An auto trigger refused before any POST (`ci_not_green`, `turned_off`,
-    /// `already_reviewed`):
-    /// back to `open` with the skip, a new nonce and `offered_at_ms`.
+    /// `already_reviewed`): back to `open` with the skip, a new nonce and
+    /// `offered_at_ms`.
     AutoRefused(AutoSkip),
 }
 

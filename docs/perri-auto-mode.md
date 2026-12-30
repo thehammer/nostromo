@@ -59,8 +59,7 @@ review by the operator on that head stops it, whatever its date or state, and so
 batch only that PR is left out. This Mac's own records (kept seven days after a decision ends) stop the whole decision: a
 review it already posted on one of those heads, whoever answered, or one it could not tell the fate of. A decision with
 nothing posted goes back to a person as `already_reviewed`. A new head starts over: an approval there can follow a change
-request on an earlier head. A person's answer is not held to this; it
-is stopped only by a review made since the decision.
+request on an earlier head. A person's answer is not held to this; it is stopped only by a review made since the decision.
 
 ## What turns it off by itself
 
@@ -170,7 +169,8 @@ and each PR it left because you wrote it.
   own session when it connects to the daemon. While a run is active, one that says it is `perri-run` could propose for the
   PRs of that run, and auto mode would judge that proposal by the rules above like any other.
 - **Prompt injection.** The text rule keeps an unattended post from pinging people, linking, loading an image, hiding HTML
-  or commanding a bot by `/command` or `bors`. Other bots' phrases are not covered. The author rule keeps strangers' PRs out. `owner/repo#1` references and suggestion blocks are not covered.
+  or commanding a bot by `/command` or `bors`. The author rule keeps strangers' PRs out. Other bots' phrases,
+  `owner/repo#1` references and suggestion blocks are not covered.
 - **A review cannot be undone.** Answer a wrong approval with a later Request changes; the audit's review id and head are
   for finding it.
 - **A local process that can write the state directory** could forge the file. It takes effect only at the next start, and
