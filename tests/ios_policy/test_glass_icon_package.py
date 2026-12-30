@@ -543,30 +543,35 @@ def _wired(root, rel):
         v.append("%s: AppIcon.icon's PBXFileReference is not lastKnownFileType = folder.iconcomposer.icon; "
                  "(Xcode would treat the package as an opaque folder or a plain file)" % rel)
     build_files = re.findall(r"^\t\t(\w+) /\*[^\n]*\*/ = \{isa = PBXBuildFile; fileRef = %s\b" % ref_id, text, re.M)
-    if len(build_files) != 1:
-        v.append("%s has %d PBXBuildFile entries for AppIcon.icon, want exactly one" % (rel, len(build_files)))
-        bf_id = None
-    else:
-        bf_id = build_files[0]
 
     phases = dict(_objects(text, "PBXResourcesBuildPhase"))
-    # The tvOS app (`NostromoTV`) has its own tvOS brand-assets icon stack, not this package; the watch app
-    # (`NostromoWatch`, embedded in the iOS app) has no icon of its own yet.
-    others = ("name = NostromoTV;", "name = NostromoWatch;")
-    apps = [body for _, body in _objects(text, "PBXNativeTarget")
-            if 'productType = "com.apple.product-type.application";' in body
-            and not any(o in body for o in others)]
+    # The tvOS app (`NostromoTV`) has its own tvOS brand-assets icon stack, not this package. The watch app
+    # (`NostromoWatch`, embedded in the iOS app) ships this package too: it declares watchOS circles.
+    all_apps = [body for _, body in _objects(text, "PBXNativeTarget")
+                if 'productType = "com.apple.product-type.application";' in body
+                and "name = NostromoTV;" not in body]
+    watch = [body for body in all_apps if "name = NostromoWatch;" in body]
+    apps = [body for body in all_apps if body not in watch]
+    icon_targets = apps + watch
     if len(apps) != 1:
         v.append("%s has %d application targets, want exactly one" % (rel, len(apps)))
-    elif bf_id:
-        app_phases = [p for p in _id_list(apps[0], "buildPhases") if p in phases]
-        if not any(bf_id in _id_list(phases[p], "files") for p in app_phases):
-            v.append("%s: AppIcon.icon (%s) is not in the application target's Resources phase: "
-                     "it would not be compiled and the app would have no icon" % (rel, bf_id))
+    else:
+        if len(build_files) != len(icon_targets):
+            v.append("%s has %d PBXBuildFile entries for AppIcon.icon, want exactly one per app that ships it (%d)"
+                     % (rel, len(build_files), len(icon_targets)))
+        wanted = set()
+        for target in icon_targets:
+            app_phases = [p for p in _id_list(target, "buildPhases") if p in phases]
+            wanted.update(app_phases)
+            found = [f for p in app_phases for f in _id_list(phases[p], "files") if f in build_files]
+            if len(found) != 1:
+                v.append("%s: AppIcon.icon is not in the application target's Resources phase exactly once (%s): "
+                         "it would not be compiled and the app would have no icon"
+                         % (rel, "watch app" if target in watch else "app"))
         for pid, body in sorted(phases.items()):
-            if pid not in app_phases and bf_id in _id_list(body, "files"):
-                v.append("%s: AppIcon.icon (%s) is also in Resources phase %s, which is not the application "
-                         "target's (an extension would bundle the app icon)" % (rel, bf_id, pid))
+            if pid not in wanted and any(f in _id_list(body, "files") for f in build_files):
+                v.append("%s: AppIcon.icon is also in Resources phase %s, which is not the application "
+                         "target's (an extension would bundle the app icon)" % (rel, pid))
 
     groups = [body for _, body in _objects(text, "PBXGroup") if re.search(r"^\t\t\tpath = Nostromo;", body, re.M)]
     if len(groups) != 1:
@@ -575,9 +580,10 @@ def _wired(root, rel):
         v.append("%s: AppIcon.icon (%s) is not a child of the Nostromo group" % (rel, ref_id))
 
     names = [n for n in re.findall(r"ASSETCATALOG_COMPILER_APPICON_NAME = ([^;]+);", text) if n != TVOS_ICON_NAME]
-    if len(names) < 2:
-        v.append("%s sets ASSETCATALOG_COMPILER_APPICON_NAME %d times, want at least two (Debug and Release)"
-                 % (rel, len(names)))
+    needed = 2 * max(1, len(icon_targets))
+    if len(names) < needed:
+        v.append("%s sets ASSETCATALOG_COMPILER_APPICON_NAME %d times, want at least %d (Debug and Release per app)"
+                 % (rel, len(names), needed))
     for n in sorted(set(names) - {"AppIcon"}):
         v.append("%s sets ASSETCATALOG_COMPILER_APPICON_NAME = %s, want AppIcon (the package's name)" % (rel, n))
     if "NostromoGlass" in text:
@@ -861,6 +867,11 @@ class BitesTests(unittest.TestCase):
                 self.assertBites(check_wired, rel, "Resources phase")
                 self.restore(rel)
 
+    def test_wired_bites_when_dropped_from_the_watch_app_only(self):
+        line = "\t\t\t\tWA0000000000000000000091 /* AppIcon.icon in Resources */,\n"
+        self.edit(IOS_PBXPROJ, lambda t: t.replace(line, ""))
+        self.assertBites(check_wired, IOS_PBXPROJ, "watch app")
+
     def test_wired_bites_when_the_file_type_is_a_plain_folder(self):
         for rel in PBXPROJS:
             with self.subTest(project=rel):
@@ -897,7 +908,7 @@ class BitesTests(unittest.TestCase):
 
     def test_wired_bites_on_a_missing_appicon_name(self):
         self.edit(IOS_PBXPROJ, lambda t: t.replace("ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;", "", 1))
-        self.assertBites(check_wired, IOS_PBXPROJ, "at least two")
+        self.assertBites(check_wired, IOS_PBXPROJ, "at least 4")
 
     def test_wired_bites_on_the_experiments_name(self):
         self.edit(IOS_PBXPROJ, lambda t: t + "\n/* NostromoGlass.icon */\n")

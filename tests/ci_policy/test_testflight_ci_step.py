@@ -32,6 +32,14 @@ class TestflightCiStepTests(unittest.TestCase):
         self.assertEqual(
             conditions, ["needs.changes.outputs.ios == 'true' && needs.changes.outputs.archive == 'true'"])
 
+    def test_the_step_also_archives_a_staged_copy_without_the_watch_app_and_checks_it(self):
+        _, staged = step_body().split("scripts/ios_without_watch.py stage")
+        for needle in ("scripts/build-identity.sh print",
+                       'archive -project "$RUNNER_TEMP/without-watch/iOS/Nostromo.xcodeproj"',
+                       "-configuration Release", "CODE_SIGNING_ALLOWED=NO", "ios_archive_check.py archive",
+                       "--no-watch"):
+            self.assertIn(needle, staged)
+
     def test_no_workflow_signs_uploads_or_holds_an_app_store_connect_key(self):
         for wf in (ROOT / ".github" / "workflows").glob("*.yml"):
             text = wf.read_text()

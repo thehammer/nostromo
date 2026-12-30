@@ -48,7 +48,7 @@ changed paths are in this set):
     `scripts/<dir>/` prefixes (see "Scripts" below). A script on no list runs every Swift group.
 
 Scripts. `_SWIFT_JOB_SCRIPTS` names the scripts the Swift jobs run or read (this gate, `mac_shards.py`,
-`ci_mac_aggregate.py`, `build-identity.sh`, `ci_watchos_sdk.sh`, `ios_archive_check.py`, the runner-pool
+`ci_mac_aggregate.py`, `build-identity.sh`, `ci_watchos_sdk.sh`, `ios_archive_check.py`, `ios_without_watch.py`, the runner-pool
 step's `ci_mac_runner.py` and `selfhosted/trust.py`, and `ci_push_base.py` with its `ci_main_runs.py`); they are never
 skippable. The classifier does not decide from that set: it skips a script only when it is on
 `_SCRIPTS_NOT_READ_BY_SWIFT`. The rule is NOT "`scripts/**` minus a keep-list": a new script, a new
@@ -226,6 +226,7 @@ _SWIFT_JOB_SCRIPTS = frozenset(
         "scripts/build-identity.sh",  # run-script phase of both Xcode projects
         "scripts/ci_watchos_sdk.sh",  # Kit and iOS jobs: SDK check, `--kit-decision`
         "scripts/ios_archive_check.py",  # iOS job: archive and entitlements checks
+        "scripts/ios_without_watch.py",  # iOS job: the copy of the project without the watch app
         "scripts/ci_mac_runner.py",  # the `changes` job's pool step picks every macOS job's runner
         "scripts/selfhosted/trust.py",  # the pool step's rules (imported by ci_mac_runner.py)
         "scripts/ci_push_base.py",  # the `changes` job: what a push to main is compared with
@@ -472,6 +473,7 @@ _BUNDLE_SKIPPABLE_FILES = frozenset(
         "scripts/ci_mac_aggregate.py",
         "scripts/ci_watchos_sdk.sh",
         "scripts/ios_archive_check.py",
+        "scripts/ios_without_watch.py",
         "scripts/mac_shards.py",
     )
 )
@@ -481,6 +483,7 @@ _ARCHIVE_TRIGGER_FILES = frozenset(
         "scripts/ExportOptions.plist",
         "scripts/build-identity.sh",
         "scripts/ios_archive_check.py",
+        "scripts/ios_without_watch.py",
         "scripts/testflight.sh",
     )
     + _GATE_WIRING_SCRIPTS
