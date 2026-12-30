@@ -370,7 +370,7 @@ final class PerriAutoLineModelTests: XCTestCase {
     }
 
     func testWhileTurningOnOrKeepingOnItSaysSo() throws {
-        let on = model(try card("personal_off"), attempt: attempt(.turnOn, .sending))
+        let on = model(try card("personal_tripped_github_refused"), attempt: attempt(.turnOn, .sending))
         XCTAssertEqual(texts(on, .detail), ["Turning on…"])
 
         let armed = model(try card("personal_off_by_device"), attempt: attempt(.turnOn, .sending))

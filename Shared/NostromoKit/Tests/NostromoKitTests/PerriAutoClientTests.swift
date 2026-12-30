@@ -230,6 +230,53 @@ final class PerriAutoClientTests: XCTestCase {
         XCTAssertEqual(setup.rig.authenticator.callCount, 0)
     }
 
+    func testConfirmForWhatTheCardAlreadySaysSendsNothingAndAsksForNoFaceID() async throws {
+        // Everything else would let these through: the Mac allows a device, this one may, and the rules match.
+        let cases: [(String, PerriAutoOp)] = [
+            ("personal_on", .arm),
+            ("personal_reconfirm_due", .arm),
+            ("personal_off_by_device", .reconfirm),
+            ("personal_tripped_github_refused", .reconfirm),
+            ("personal_lapsed_not_reconfirmed", .reconfirm),
+        ]
+        for (entry, op) in cases {
+            let name = "\(op.rawValue) on \(entry)"
+            let setup = try await on(entry)
+            let sheet = try setup.sheet(op)
+            XCTAssertEqual(setup.auto.cards[setup.host]?.deviceArm, .allowed, name)
+            XCTAssertTrue(setup.auto.holdsAct, name)
+            XCTAssertTrue(sheet.canConfirm, name)
+
+            setup.auto.confirm(sheet)
+
+            await assertNothingSent(setup, name)
+            XCTAssertEqual(setup.rig.authenticator.callCount, 0, name)
+            XCTAssertNil(setup.attempt, name)
+            XCTAssertNil(setup.auto.felt, name)
+        }
+    }
+
+    func testASecondConfirmWhileFaceIDIsUpDoesNotAskAgainAndOneArmGoesOut() async throws {
+        let setup = try await armable()
+        try await setup.holdAtFaceID()
+        let first = try XCTUnwrap(setup.attempt)
+
+        setup.auto.confirm(try setup.sheet())
+        await actSettle()
+
+        XCTAssertEqual(setup.rig.authenticator.callCount, 1, "not asked again")
+        XCTAssertEqual(setup.rig.authenticator.pendingCount, 1)
+        XCTAssertEqual(setup.attempt, first, "the first tap is still the one waiting")
+
+        setup.passFaceID()
+
+        await actEventually("it is sent") { !setup.arms.isEmpty }
+        await actSettle()
+        XCTAssertEqual(setup.arms.count, 1)
+        XCTAssertEqual(setup.rig.authenticator.callCount, 1)
+        XCTAssertEqual(setup.phase, .sending)
+    }
+
     func testNothingIsSentWithoutATap() async throws {
         let setup = await PerriAutoSetup()
         await assertNothingSent(setup, "init")

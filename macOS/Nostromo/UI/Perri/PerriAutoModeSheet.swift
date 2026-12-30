@@ -95,7 +95,8 @@ final class PerriAutoModeSheet: NSWindowController {
             buttons.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -20),
             buttons.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -20),
         ])
-        window?.fitContent(toWidth: Self.contentWidth)
+        contentView.layoutSubtreeIfNeeded()
+        window?.setContentSize(NSSize(width: Self.contentWidth, height: contentView.fittingSize.height))
     }
 
     private func bodyTexts(state: PerriAutoStateWire, host: String) -> [String] {
