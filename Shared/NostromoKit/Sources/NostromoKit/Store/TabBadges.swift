@@ -13,7 +13,7 @@
 //     is Mac work, and its row already reads "Needs your Mac". Mother jobs are the Queue tab's rows.
 //   - Perri: `.review` items (PRs from others that need the operator's review).
 //
-// Invariant: Sessions + Queue + Perri == `push_waiting.count` == the app icon's badge. Generic is checked
+// Invariant: Sessions + `queue(waiting:)` + Perri == `push_waiting.count` == the app icon's badge. Generic is checked
 // before `kind` (a generic item's `kind` is a placeholder), so each item counts exactly once.
 //
 // Perri's decisions (`MergedQueueRow.Kind.perriDecision`) are not push items: nothing notifies of them, so
@@ -40,7 +40,7 @@ public enum TabBadges {
         }
     }
 
-    /// The Queue tab lists Mother jobs and Perri's decisions: no session, decision or approval row.
+    /// The Queue tab lists Mother jobs and Perri's decisions: no session, held-decision or approval row.
     public static func queueTabRows(_ rows: [MergedQueueRow]) -> [MergedQueueRow] {
         rows.filter { $0.kind == .job || $0.kind == .perriDecision }
     }

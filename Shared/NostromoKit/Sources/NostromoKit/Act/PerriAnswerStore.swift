@@ -67,8 +67,8 @@ public final class PerriAnswerStore: ObservableObject {
     /// The one open sheet, and the only place a review's text is held.
     @Published public private(set) var review: OpenReview?
     @Published public private(set) var felt: Felt?
-    /// Bumped when time alone changed what the cards show (the second at the end of a review is up).
-    @Published private var readTick = 0
+    /// Published so that views redraw when time alone changes it (the second at the end of a review is up).
+    @Published private var glance = Glance()
 
     /// Every decision of a host as it stands now, `reading` and `attempt` left nil. Asked again after Face ID:
     /// with none wired nothing is signed.
@@ -93,6 +93,14 @@ public final class PerriAnswerStore: ObservableObject {
         let digest: String
         var facts: PerriDeviceCardReview
         var gate: ReadToEndGate
+
+        func isRead(at now: ContinuousClock.Instant) -> Bool { gate.isRead(digest: digest, at: now) }
+    }
+
+    /// What time alone changes in the open sheet.
+    private struct Glance: Equatable {
+        var mode: ReadToEndGate.Mode = .scroll
+        var isRead = false
     }
 
     /// The offer the open sheet's text was asked for.
@@ -157,8 +165,7 @@ public final class PerriAnswerStore: ObservableObject {
 
     private func reading(_ key: String, facts: PerriDeviceCardReview) -> PerriReviewReading? {
         guard let reading = readings[key], reading.facts == facts else { return nil }
-        return PerriReviewReading(event: reading.event, digest: reading.digest,
-                                  isRead: reading.gate.isRead(digest: reading.digest, at: clock.now()))
+        return PerriReviewReading(event: reading.event, digest: reading.digest, isRead: reading.isRead(at: clock.now()))
     }
 
     private func currentInput(host: String, decisionId: String) -> PerriDecisionCardInput? {
@@ -182,7 +189,7 @@ public final class PerriAnswerStore: ObservableObject {
         let reason = card.promptReason(for: answer)
         if answer == .leave {
             session.perform(reason: reason, { [weak self] signer in
-                await self?.finish(tap, card: card, key: key) { $0.session.isUnlocked ? signer : nil }
+                await self?.signAndSend(tap, card: card, key: key) { $0.session.isUnlocked ? signer : nil }
             }, onDrop: { [weak self] in
                 self?.putBack(tap, key: key)
             })
@@ -196,11 +203,11 @@ public final class PerriAnswerStore: ObservableObject {
     private func post(_ tap: PerriAnswerAttempt, card: PerriDecisionCardModel, key: String, reason: String) async {
         guard let context = await session.authenticateForAllow(reason: reason) else { return putBack(tap, key: key) }
         defer { context.invalidate() }
-        await finish(tap, card: card, key: key) { $0.session.signer(with: context) }
+        await signAndSend(tap, card: card, key: key) { $0.session.signer(with: context) }
     }
 
     /// Face ID passed: checks the card again, signs and sends.
-    private func finish(_ tap: PerriAnswerAttempt, card: PerriDecisionCardModel, key: String,
+    private func signAndSend(_ tap: PerriAnswerAttempt, card: PerriDecisionCardModel, key: String,
                         signer: (PerriAnswerStore) -> (any ActSigner)?) async {
         // The Face ID sheet leaves the app inactive until it is gone.
         let active = await session.waitUntilActive()
@@ -533,26 +540,16 @@ public final class PerriAnswerStore: ObservableObject {
             }
         }
         if let loadingSince, clock.now() - loadingSince >= Self.reviewWindow { setReview(.unavailable) }
-        let glance = Glance(mode: reviewMode, isRead: isShownRead)
-        if glance != lastGlance {
-            lastGlance = glance
-            readTick += 1
-        }
+        let current = Glance(mode: reviewMode, isRead: isShownRead)
+        if current != glance { glance = current }
     }
 
-    /// What time alone changes in the open sheet.
-    private struct Glance: Equatable {
-        var mode: ReadToEndGate.Mode = .scroll
-        var isRead = false
-    }
-    private var lastGlance = Glance()
+    private var isShownRead: Bool { shownReading?.isRead(at: clock.now()) ?? false }
 
-    private var isShownRead: Bool {
-        shownReading.map { $0.gate.isRead(digest: $0.digest, at: clock.now()) } ?? false
+    /// Whether the open sheet may change within seconds by time alone, so it is checked several times a second.
+    private var isReading: Bool {
+        loadingSince != nil || (shownKey != nil && !isShownRead) || isShownRead != glance.isRead
     }
-
-    /// Whether the open sheet can still change by time alone: that is a matter of a second, not of a minute.
-    private var isReading: Bool { loadingSince != nil || (shownKey != nil && !isShownRead) || isShownRead != lastGlance.isRead }
 
     private func scheduleChecks() {
         guard checkTask == nil else { return }
