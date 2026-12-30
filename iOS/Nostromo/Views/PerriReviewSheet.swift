@@ -6,7 +6,8 @@
 // scroll view, or VoiceOver focus on the last line. When the end cannot be observed the text is paged, and the
 // last page counts. The rule itself is `PerriAnswerStore`'s (`ReadToEndGate`); this file says what is visible.
 //
-// The text is `PerriAnswerStore.review`, read from there and kept nowhere else. It is gone when this closes.
+// The text is `PerriAnswerStore.review`, read from there and kept nowhere else. It is gone when this closes, and
+// covered while the app is not in front, so the app switcher's picture has none of it.
 
 import SwiftUI
 import NostromoKit
@@ -18,8 +19,10 @@ struct PerriReviewSheet: View {
     let onClose: () -> Void
 
     @EnvironmentObject private var store: DaemonStore
+    @Environment(\.scenePhase) private var scenePhase
     @State private var confirming: PerriAnswerToConfirm?
-    /// Where the text is on screen.
+    /// The sheet's content on the screen, and the text's part of it.
+    @State private var screen = CGRect.null
     @State private var area = CGRect.null
 
     private var host: String { ref.host ?? "" }
@@ -37,13 +40,15 @@ struct PerriReviewSheet: View {
                     .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { area = $0 }
                 if let card {
                     Divider()
-                    VStack(alignment: .leading, spacing: 10) {
-                        PerriDecisionStatus(card: card)
-                        PerriDecisionButtons(card: card, answers: answers, isDefault: true, confirming: $confirming)
+                    // At the largest text sizes the answers scroll, so they leave room for the text.
+                    ViewThatFits(in: .vertical) {
+                        answerPanel(card)
+                        ScrollView { answerPanel(card) }
                     }
-                    .padding()
                 }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { screen = $0 }
             .environment(\.layoutDirection, .leftToRight)
             .navigationTitle(ActCopy.perriReviewTitle)
             .navigationBarTitleDisplayMode(.inline)
@@ -51,10 +56,19 @@ struct PerriReviewSheet: View {
                 ToolbarItem(placement: .cancellationAction) { Button("Close", action: onClose) }
             }
         }
+        .overlay { if scenePhase != .active { FocusSnapshotCover() } }
         // Left for the Mac: there is nothing more to do here.
         .onChange(of: card?.input.attempt) { _, attempt in
             if attempt?.answer == .leave, attempt?.phase == .accepted { onClose() }
         }
+    }
+
+    private func answerPanel(_ card: PerriDecisionCardModel) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            PerriDecisionStatus(card: card)
+            PerriDecisionButtons(card: card, answers: answers, isDefault: true, confirming: $confirming)
+        }
+        .padding()
     }
 
     @ViewBuilder
@@ -63,7 +77,8 @@ struct PerriReviewSheet: View {
         case .shown(let drawn):
             // Another text is another view: what was seen of the last one says nothing about it.
             // Nothing is being read under the question "against her recommendation?".
-            PerriReviewText(drawn: drawn, card: card, answers: answers, visibleArea: confirming == nil ? area : .zero)
+            PerriReviewText(drawn: drawn, card: card, answers: answers,
+                            visibleArea: confirming == nil ? area.intersection(screen) : .zero)
                 .id(drawn.digest)
         case .loading:
             ProgressView(ActCopy.perriReviewLoading)
@@ -139,20 +154,24 @@ private struct PerriReviewText: View {
 
     /// Says whether the end of the text is on screen now.
     private func endMoved() {
+        // The layout is reported whatever the app is doing: it is what says the end can be observed.
+        let isLaidOut = !boxFrame.isNull && !markerFrame.isNull
+        if isLaidOut { answers.reviewGeometryReported() }
         guard scenePhase == .active else { return }
+        let isEndInside = ApprovalEndVisibility.endIsVisible(marker: markerFrame, textBox: boxFrame,
+                                                             visibleArea: visibleArea)
         if isPaged {
-            if page == pages.count - 1, !visibleArea.isEmpty {
+            // With no layout reported even here, turning to the last page is all there is to go by.
+            let isEndShown = isEndInside || (!isLaidOut && !visibleArea.isEmpty)
+            if page == pages.count - 1, isEndShown {
                 answers.reviewLastPageShown()
             } else {
                 answers.reviewEndMoved(visible: false)
             }
             return
         }
-        // Nothing was laid out yet: that is not a report.
-        guard !boxFrame.isNull, !markerFrame.isNull else { return }
-        answers.reviewGeometryReported()
-        let isEndInside = ApprovalEndVisibility.endIsVisible(marker: markerFrame, textBox: boxFrame,
-                                                             visibleArea: visibleArea)
+        // Nothing was laid out yet: there is nothing to say about the end.
+        guard isLaidOut else { return }
         // VoiceOver reads the last line without scrolling to the marker below it.
         let isEndRead = !visibleArea.isEmpty && focusedRow != nil && focusedRow == lastSpokenRow
         answers.reviewEndMoved(visible: isEndInside || isEndRead)
@@ -177,12 +196,7 @@ private struct PerriReviewText: View {
                         .accessibilityLabel(row.spoken)
                         .accessibilityFocused($focusedRow, equals: index)
                 }
-                Color.clear
-                    .frame(height: 0)
-                    .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frame in
-                        markerFrame = frame
-                        endMoved()
-                    }
+                endMarker
             }
             .padding()
         }
@@ -190,6 +204,16 @@ private struct PerriReviewText: View {
             boxFrame = frame
             endMoved()
         }
+    }
+
+    /// A view of no height after the last line.
+    private var endMarker: some View {
+        Color.clear
+            .frame(height: 0)
+            .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frame in
+                markerFrame = frame
+                endMoved()
+            }
     }
 
     private static func font(_ row: Row) -> Font {
@@ -220,8 +244,13 @@ private struct PerriReviewText: View {
                             }
                         }
                     }
+                    if page == pages.count - 1 { endMarker }
                 }
                 .padding()
+            }
+            .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frame in
+                boxFrame = frame
+                endMoved()
             }
             // Each page starts at its top.
             .id(page)

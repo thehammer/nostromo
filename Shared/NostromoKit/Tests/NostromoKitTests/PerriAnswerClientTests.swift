@@ -716,6 +716,33 @@ final class PerriAnswerClientTests: XCTestCase {
         XCTAssertEqual(setup.phase(), .accepted)
     }
 
+    func testAnExpiredAnswerThatTurnsOutTakenDuringTheNextFaceIDStopsTheSecondOne() async throws {
+        let cases: [(ActResultState, String, Phase)] = [
+            (.answered, "approve", .accepted),
+            (.answeredElsewhere, "leave", .answeredElsewhere(by: "mac-b", answer: .leave)),
+        ]
+        for (state, choice, outcome) in cases {
+            let setup = try await plain()
+            let actionId = try await setup.send(.approve)
+            let firstTap = try XCTUnwrap(setup.attempt()?.id)
+            await setup.rig.setConnected(false)
+            setup.pass(seconds: 61)
+            XCTAssertEqual(setup.phase(), .expired)
+            await setup.rig.setConnected(true)
+            await actSettle()
+            try await setup.holdAtFaceID(.approve)
+
+            await setup.result(actionId, state, choice: choice)
+            setup.passFaceID()
+            await actEventually("the second tap is over") { setup.phase() != .authenticating }
+            await actSettle()
+
+            XCTAssertEqual(setup.frames.count, 1, "\(state): nothing more is signed or sent")
+            XCTAssertEqual(setup.phase(), outcome, "\(state)")
+            XCTAssertEqual(setup.attempt()?.id, firstTap, "\(state): the first answer is the one shown")
+        }
+    }
+
     func testASentAnswerWithNoResultAtOneMinuteIsAskedAboutOnceThenMayHaveReached() async throws {
         let setup = try await plain()
         let actionId = try await setup.send(.approve)

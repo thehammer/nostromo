@@ -300,6 +300,90 @@ final class PerriAnswerStoreTests: XCTestCase {
         XCTAssertTrue(try isRead(setup))
     }
 
+    /// The end has been on screen for less than a second when the sheet goes back to loading.
+    private func partlyRead() async throws -> PerriAnswerSetup {
+        let setup = try await changes()
+        try await setup.openWithText()
+        setup.answers.reviewGeometryReported()
+        setup.answers.reviewEndMoved(visible: true)
+        setup.pass(milliseconds: 600)
+        return setup
+    }
+
+    private func assertUnread(_ setup: PerriAnswerSetup, _ message: String,
+                              file: StaticString = #filePath, line: UInt = #line) throws {
+        XCTAssertFalse(try isRead(setup), message, file: file, line: line)
+        XCTAssertFalse(try setup.model().enabledAnswers.contains(.requestChanges), message, file: file, line: line)
+    }
+
+    /// The same text is back on screen: it takes a whole new second with its end reported visible.
+    private func assertNeedsAFreshSecond(_ setup: PerriAnswerSetup,
+                                         file: StaticString = #filePath, line: UInt = #line) async throws {
+        try await setup.deliver(try PerriAnswerFixture.textFrame())
+        XCTAssertEqual(setup.answers.review?.state, try shown(), file: file, line: line)
+        try assertUnread(setup, "as it arrives", file: file, line: line)
+        setup.pass(seconds: 5)
+        try assertUnread(setup, "its end was not reported", file: file, line: line)
+
+        setup.answers.reviewEndMoved(visible: true)
+        setup.pass(milliseconds: 900)
+        try assertUnread(setup, "900 ms", file: file, line: line)
+        setup.pass(milliseconds: 100)
+        XCTAssertTrue(try isRead(setup), file: file, line: line)
+    }
+
+    func testTimeSpentLoadingAfterAReofferDoesNotCountAsReading() async throws {
+        let setup = try await partlyRead()
+
+        try reoffer(setup)
+        XCTAssertEqual(setup.answers.review?.state, .loading)
+        setup.pass(seconds: 1)
+
+        try assertUnread(setup, "behind the spinner")
+        try await assertNeedsAFreshSecond(setup)
+    }
+
+    func testChangedReviewFactsWithTheSameTextDoNotKeepThePartOfASecond() async throws {
+        let setup = try await partlyRead()
+
+        setup.put(try PerriAnswerFixture.card {
+            $0["review"] = PerriAnswerFixture.review(event: "request_changes", hasText: true, comments: 3)
+        })
+        setup.answers.noteProjection(host: "mac-b")
+        XCTAssertEqual(setup.answers.review?.state, .loading)
+        setup.pass(seconds: 1)
+
+        try await assertNeedsAFreshSecond(setup)
+    }
+
+    func testClosingTheSheetWhileItLoadsAgainDoesNotLetTheSecondRunOn() async throws {
+        let setup = try await partlyRead()
+
+        try reoffer(setup)
+        setup.answers.closeReview()
+        setup.pass(seconds: 30)
+
+        try assertUnread(setup, "closed while loading")
+        open(setup)
+        try await assertNeedsAFreshSecond(setup)
+    }
+
+    func testADecisionLeftElsewhereWhileTheSheetIsOpenOnItDropsTheText() async throws {
+        for kind in ["mac", "device"] {
+            let setup = try await changes()
+            try await setup.openWithText()
+
+            setup.put(try PerriAnswerFixture.card {
+                $0["state"] = "left"
+                $0["answers"] = [String]()
+                $0["answered"] = ["by": ["kind": kind, "name": "kobe"], "answer": "leave", "at_ms": 1] as [String: Any]
+            })
+            setup.answers.noteProjection(host: "mac-b")
+
+            XCTAssertEqual(setup.answers.review?.state, .withheld(.notOpen), kind)
+        }
+    }
+
     func testAReofferWithOtherTextStartsUnread() async throws {
         let setup = try await changes()
         try await setup.openWithText()

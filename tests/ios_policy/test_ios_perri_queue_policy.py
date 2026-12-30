@@ -368,6 +368,124 @@ def read_to_end_violations(source):
     return out
 
 
+def _functions(code):
+    """The (start, end) of every `func`'s body."""
+    return [(m.end() - 1, _closing(code, m.end() - 1)) for m in re.finditer(r"\bfunc\s+\w+[^{}]*\{", code)]
+
+
+def _enclosing(index, spans):
+    """The innermost span around `index`, else None."""
+    around = [s for s in spans if s[0] < index < s[1]]
+    return max(around) if around else None
+
+
+def _blocks(code):
+    return [(m.start(), _closing(code, m.start())) for m in re.finditer(r"\{", code)]
+
+
+def geometry_report_violations(source):
+    """Geometry that arrives while the app is inactive is still geometry: unreported, the gate takes the end to
+    be unobservable and pages the text."""
+    code = _code(source)
+    calls = [m.start() for m in re.finditer(r"\breviewGeometryReported\b", code)]
+    if not calls:
+        return ["the sheet never calls reviewGeometryReported"]
+    out = []
+    for call in calls:
+        span = _enclosing(call, _functions(code)) or _enclosing(call, _blocks(code)) or (0, len(code))
+        if re.search(r"\bscenePhase\b", code[span[0]:call]):
+            out.append("reviewGeometryReported depends on scenePhase")
+    return out
+
+
+def _end_names(code):
+    """`endIsVisible`, and every name whose value comes from it."""
+    names = {"endIsVisible"}
+    while True:
+        known = "|".join(names)
+        found = set(re.findall(r"\b(?:let|var)\s+(\w+)[^=\n{]*=[^\n]*\b(?:%s)\b" % known, code))
+        found |= set(re.findall(r"\b(?:var|func)\s+(\w+)[^={\n]*(?:->\s*Bool\s*|:\s*Bool\s*)\{\s*(?:return\s+)?"
+                                r"(?:[\w.!]+\s*(?:&&|\|\|)\s*)*!?\s*(?:ApprovalEndVisibility\s*\.\s*)?(?:%s)\b"
+                                % known, code))
+        if found <= names:
+            return names
+        names |= found
+
+
+def _marker_names(code):
+    """Every var, func or struct whose own declaration observes geometry."""
+    names = set()
+    for m in re.finditer(r"\b(?:var|func|struct)\s+(\w+)[^={}\n]*\{", code):
+        if "onGeometryChange" in code[m.end() - 1:_closing(code, m.end() - 1)]:
+            names.add(m.group(1))
+    return names - {"body"}
+
+
+def _has_end_marker(body, names):
+    """The geometry is observed here, or by something declared elsewhere and used here (not `x.name`)."""
+    return "onGeometryChange" in body or any(
+        re.search(r"(?<![\w.])%s\b(?!\s*:)" % re.escape(name), body) for name in names)
+
+
+def paged_end_violations(source):
+    """The last page is read when its end is on screen, not when it is turned to: the paged text has its own
+    marker, and every `reviewLastPageShown` waits for `ApprovalEndVisibility.endIsVisible`."""
+    code = _code(source)
+    out = []
+    paged = [code[a:b] for a, b in _spans(code, r"\bScrollView\b") if re.search(r"\bpages\s*\[", code[a:b])]
+    markers = _marker_names(code)
+    if not paged or not all(_has_end_marker(body, markers) for body in paged):
+        out.append("the paged text has no end marker (onGeometryChange, or a view declaring it, in its ScrollView)")
+    named = re.compile(r"\b(?:%s)\b" % "|".join(_end_names(code)))
+    conditions = list(re.finditer(r"\b(if|guard)\b([^{}]*)\{", code))
+    calls = [m.start() for m in re.finditer(r"\breviewLastPageShown\b", code)]
+    if not calls:
+        out.append("the sheet never calls reviewLastPageShown")
+    for call in calls:
+        start, _ = _enclosing(call, _functions(code)) or _enclosing(call, _blocks(code)) or (0, len(code))
+        governing = []
+        for m in conditions:
+            opening = m.end() - 1
+            if m.start() < start or opening >= call:
+                continue
+            # An `if` governs what its braces hold; a `guard` everything after it.
+            if m.group(1) == "guard" or call < _closing(code, opening):
+                governing.append(m.group(2))
+        if not any(named.search(c) for c in governing):
+            out.append("reviewLastPageShown does not wait for ApprovalEndVisibility.endIsVisible")
+    return out
+
+
+def review_cover_violations(source, files=None):
+    """While the app is anything but active the sheet covers itself, with a view that draws no review text."""
+    code = code_without_comments(source)
+    m = re.search(r"\.overlay\s*\{\s*if\s+scenePhase\s*!=\s*\.active\s*\{\s*(\w+)\(\)\s*\}\s*\}", code)
+    if not m:
+        return ["the sheet has no `.overlay { if scenePhase != .active { <Cover>() } }`"]
+    # The cover is the sheet's own, or one the app shares (which a `private` one in another file is not).
+    declaration = r"struct\s+%s\s*:\s*View\s*\{" % m.group(1)
+    home, cover = code, re.search(declaration, code)
+    for other in (files or {}).values():
+        if cover:
+            break
+        home = code_without_comments(other)
+        cover = re.search(r"(?m)^(?!.*\b(?:private|fileprivate)\b).*?\b" + declaration, home)
+    if not cover:
+        return ["no %s view" % m.group(1)]
+    body = home[cover.end() - 1:_closing(home, cover.end() - 1)]
+    out = []
+    for t in re.finditer(r"\bText\s*\(", body):
+        arg = body[t.end():_closing(body, t.end() - 1)].strip()
+        if not re.fullmatch(r'"[^"\\]*"|ActCopy\.\w+', arg):
+            out.append("the snapshot cover draws Text(%s): it may show nothing of the review" % arg)
+    for word in ("answers", "drawn", "card", "review", "rows", "store"):
+        if re.search(r"\b%s\b" % word, body):
+            out.append("the snapshot cover reads %r" % word)
+    if "systemBackground" not in body:
+        out.append("the snapshot cover is not opaque (no systemBackground fill)")
+    return out
+
+
 def sheet_buttons_violations(source):
     code = _code(source)
     return [] if re.search(r"\bPerriDecisionButtons\s*\(", code) else ["the sheet does not use PerriDecisionButtons"]
@@ -778,6 +896,113 @@ class PerriReviewSheetPolicyTests(unittest.TestCase):
     def test_the_sheet_uses_the_cards_buttons(self):
         self.assertEqual(sheet_buttons_violations(_read(REVIEW_SHEET)), [])
         self.assertTrue(sheet_buttons_violations('Button("Approve") { }'))
+
+
+GOOD_PAGED = """
+@State private var pageEnd = CGRect.null
+private func endMoved() {
+    answers.reviewGeometryReported()
+    guard scenePhase == .active else { return }
+    if isPaged {
+        let isEndInside = ApprovalEndVisibility.endIsVisible(marker: pageEnd, textBox: box,
+                                                             visibleArea: visibleArea)
+        if page == pages.count - 1, isEndInside { answers.reviewLastPageShown() }
+        else { answers.reviewEndMoved(visible: false) }
+    }
+}
+var pagedText: some View {
+    ScrollView(.vertical) {
+        VStack {
+            ForEach(pages[page]) { row in Text(verbatim: row.text) }
+            Color.clear.onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { pageEnd = $0 }
+        }
+    }
+}
+"""
+
+
+class PerriReviewSheetEndAndSnapshotPolicyTests(unittest.TestCase):
+
+    def test_geometry_is_reported_whether_or_not_the_app_is_active(self):
+        self.assertEqual(geometry_report_violations(_read(REVIEW_SHEET)), [])
+
+    def test_the_geometry_scan_bites(self):
+        self.assertEqual(geometry_report_violations(GOOD_PAGED), [])
+        report, guard = "    answers.reviewGeometryReported()\n", "    guard scenePhase == .active else { return }\n"
+        self.assertIn(report + guard, GOOD_PAGED)
+        self.assertTrue(geometry_report_violations(GOOD_PAGED.replace(report + guard, guard + report)))
+        self.assertTrue(geometry_report_violations(
+            "func f() { if scenePhase == .active { answers.reviewGeometryReported() } }"))
+        self.assertTrue(geometry_report_violations("func f() { }"))
+
+    def test_the_last_page_counts_only_when_its_end_is_on_screen(self):
+        self.assertEqual(paged_end_violations(_read(REVIEW_SHEET)), [])
+
+    def test_the_paged_end_scan_bites(self):
+        self.assertEqual(paged_end_violations(GOOD_PAGED), [])
+        condition = "page == pages.count - 1, isEndInside"
+        self.assertIn(condition, GOOD_PAGED)
+        for form in ("isEndInside && page == pages.count - 1", "page == pages.count - 1,\n isEndInside || isEndRead"):
+            self.assertEqual(paged_end_violations(GOOD_PAGED.replace(condition, form)), [], form)
+        computed = ("private var isPageEnd: Bool { ApprovalEndVisibility.endIsVisible(marker: a, textBox: b, "
+                    "visibleArea: c) }\n")
+        self.assertEqual(paged_end_violations(
+            computed + GOOD_PAGED.replace(condition, "page == pages.count - 1, isPageEnd")), [])
+        for bad in (
+            GOOD_PAGED.replace(condition, "page == pages.count - 1"),
+            GOOD_PAGED.replace(condition, "page == pages.count - 1, !visibleArea.isEmpty"),
+            GOOD_PAGED.replace("Color.clear.onGeometryChange", "Color.clear.onAppear"),
+            GOOD_PAGED + "func other() { answers.reviewLastPageShown() }",
+            GOOD_PAGED + "var x: some View { Color.clear.onAppear { answers.reviewLastPageShown() } }",
+        ):
+            self.assertTrue(paged_end_violations(bad), bad)
+
+    def test_the_paged_end_scan_follows_a_marker_declared_elsewhere(self):
+        inline = "Color.clear.onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { pageEnd = $0 }"
+        watch = ".onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { pageEnd = $0 }"
+        self.assertIn(inline, GOOD_PAGED)
+        for use, declared in (
+            ("if page == pages.count - 1 { endMarker }",
+             "private var endMarker: some View {\n    Color.clear\n        %s\n}\n"),
+            ("endMarker()", "private func endMarker() -> some View { Color.clear%s }\n"),
+            ("EndMarker()", "struct EndMarker: View { var body: some View { Color.clear%s } }\n"),
+        ):
+            shared = GOOD_PAGED.replace(inline, use)
+            self.assertEqual(paged_end_violations(shared + declared % watch), [], use)
+            self.assertTrue(paged_end_violations(shared + declared % ".frame(height: 0)"), "no geometry: " + use)
+            self.assertTrue(paged_end_violations(shared), "not declared: " + use)
+            self.assertTrue(paged_end_violations(GOOD_PAGED.replace(inline, "Color.clear") + declared % watch),
+                            "not used in the paged text: " + use)
+
+    def test_the_review_is_covered_while_the_app_is_not_active(self):
+        self.assertEqual(review_cover_violations(_read(REVIEW_SHEET), _app_sources()), [])
+
+    def test_the_review_cover_scan_bites(self):
+        good = ('NavigationStack { x }\n.overlay { if scenePhase != .active { ReviewSnapshotCover() } }\n'
+                'private struct ReviewSnapshotCover: View {\n var body: some View {\n ZStack {\n'
+                '  Rectangle().fill(Color(.systemBackground))\n  Text("Nostromo")\n }\n }\n}')
+        self.assertEqual(review_cover_violations(good), [])
+        for old, new in (
+            (".overlay { if", ".background { if"),
+            ("scenePhase != .active", "scenePhase == .background"),
+            ('Text("Nostromo")', "Text(verbatim: drawn.body)"),
+            ("Rectangle().fill(Color(.systemBackground))", "Color.clear"),
+            ('Text("Nostromo")', 'Text("Nostromo").opacity(answers.review == nil ? 0 : 1)'),
+            ("struct ReviewSnapshotCover", "struct Other"),
+        ):
+            self.assertIn(old, good)
+            self.assertTrue(review_cover_violations(good.replace(old, new)), (old, new))
+
+        # A cover shared from another file of the app is checked the same way.
+        sheet, shared = good.split("private struct ")
+        shared = "struct " + shared
+        self.assertEqual(review_cover_violations(sheet, {"Other.swift": shared}), [])
+        self.assertTrue(review_cover_violations(sheet, {}), "declared nowhere")
+        self.assertTrue(review_cover_violations(sheet, {"Other.swift": "private " + shared}), "not visible here")
+        for old, new in (('Text("Nostromo")', "Text(verbatim: label)"),
+                         ("Rectangle().fill(Color(.systemBackground))", "Color.clear"),
+                         ('Text("Nostromo")', 'Text("Nostromo").opacity(store.x)')):
+            self.assertTrue(review_cover_violations(sheet, {"Other.swift": shared.replace(old, new)}), (old, new))
 
 
 class PerriDecisionPlacesPolicyTests(unittest.TestCase):

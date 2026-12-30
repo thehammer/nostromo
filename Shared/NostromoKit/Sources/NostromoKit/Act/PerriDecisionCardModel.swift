@@ -412,9 +412,9 @@ public struct PerriDecisionCardModel: Equatable {
         return "\(ActCopy.perriPosted(answer)) from \(input.device) · \(time)"
     }
 
-    /// This phone gave the answer.
+    /// This phone gave the answer. Its Leave is not one: what is posted after that is the Mac's.
     private var isMine: Bool {
-        if liveAttempt?.phase == .accepted { return true }
+        if let attempt = liveAttempt, attempt.phase == .accepted, attempt.answer != .leave { return true }
         return card.answered?.by.kind == .device && card.answered?.by.name == input.device
     }
 }

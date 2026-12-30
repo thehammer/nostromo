@@ -644,6 +644,18 @@ final class PerriDecisionCardModelTests: XCTestCase {
         XCTAssertEqual(try status(answered("mac", "kobe", "maybe", at: at742)), "Answered on kobe")
     }
 
+    func testAnAcceptedLeaveNeverReadsAsThisPhonesPostWhenTheMacThenPosts() throws {
+        for golden in ["single", "batch-3"] {
+            let offer = try Fx.card(golden).nonce
+            for state in ["posting", "posted"] {
+                let m = try model(golden, attempt: attempt(.accepted, .leave, nonce: offer),
+                                  ended(state, answered("mac", "studio", "approve", at: at742)))
+
+                XCTAssertEqual(m.statusLine, "Answered on studio: Approve", "\(golden) \(state)")
+            }
+        }
+    }
+
     func testAPostedCardSaysWhoPostedWhatAndWhen() throws {
         let device = "Rivera iPhone"
         let cases: [(kind: String, name: String, answer: String, line: String)] = [

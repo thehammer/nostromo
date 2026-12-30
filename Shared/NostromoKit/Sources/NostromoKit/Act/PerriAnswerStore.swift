@@ -206,7 +206,8 @@ public final class PerriAnswerStore: ObservableObject {
         let active = await session.waitUntilActive()
         // Wiped, or the decision is gone from the Mac, while the sheet was up.
         guard attempts[key] == tap else { return }
-        guard active else { return putBack(tap, key: key) }
+        // The earlier answer turned out to be taken while the sheet was up: there is nothing left to answer.
+        guard active, !isTaken(previous[key], nonce: tap.nonce) else { return putBack(tap, key: key) }
         switch recheck(card, tap.answer) {
         case .refused(let reason):
             previous[key] = nil
@@ -227,6 +228,14 @@ public final class PerriAnswerStore: ObservableObject {
             transmit(envelope.actionId)
             feel(card.host)
             scheduleChecks()
+        }
+    }
+
+    private func isTaken(_ attempt: PerriAnswerAttempt?, nonce: String) -> Bool {
+        guard let attempt, attempt.nonce == nonce else { return false }
+        switch attempt.phase {
+        case .accepted, .answeredElsewhere: return true
+        case .authenticating, .sending, .refused, .expired: return false
         }
     }
 
@@ -410,6 +419,8 @@ public final class PerriAnswerStore: ObservableObject {
     }
 
     private func setReview(_ state: ReviewState) {
+        // A text that leaves the screen is not being read, however long the next one takes.
+        if case .shown = state {} else { reviewInterrupted() }
         loadingSince = nil
         review?.state = state
     }
@@ -432,7 +443,7 @@ public final class PerriAnswerStore: ObservableObject {
 
     /// The Mac's list moved while the sheet is open: another offer, or other facts of the review, is read again.
     private func refreshReview(_ review: OpenReview, _ input: PerriDecisionCardInput?) {
-        guard let card = input?.card else { return setReview(.withheld(.notOpen)) }
+        guard let card = input?.card, card.state != .left else { return setReview(.withheld(.notOpen)) }
         guard card.state == .open, asked != Asked(nonce: card.nonce, facts: card.review) else { return }
         askForText()
     }
