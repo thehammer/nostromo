@@ -965,3 +965,130 @@ extension SyntheticInputGateTests {
         XCTAssertEqual(dragCallers, ["AppControlServer.swift"])
     }
 }
+
+// MARK: - App-control cannot grant permission to archive
+//
+// Granting permission lets Nostromo change the user's mailbox, so only a person may do it. `bin/nostromo-app`
+// can click and type inside a sheet, and the daemon sees the result as the verified app's own. These show
+// the real consent sheet and count the `fred_archive_consent` frames that reach a fake daemon through a real
+// client. The sheet keeps its real gate; nothing here lets synthetic input through. Opening the sheet is not
+// covered: it changes nothing.
+//
+// Not repeated here: `FredSurfaceViewTests.testOnlyAPersonCanGrant` covers a programmatic press and a marked
+// event handed straight to the button (neither goes through `AppControlMouse` or the key path).
+
+@MainActor
+private struct ConsentRig {
+    let window: NSWindow
+    let surface: FredSurfaceView
+    let sheet: FredArchiveConsentController
+    let client: NostromodClient
+    let daemon: FakeDaemon
+}
+
+@MainActor
+extension SyntheticInputGateTests {
+
+    /// Fred's surface in a shown off-screen window with the real consent sheet on it. Granting sends through
+    /// a real client, as `AppStore.requestFredArchiveConsent` does.
+    private func makeConsentRig() throws -> ConsentRig {
+        _ = NSApplication.shared
+        XCTAssertFalse(SyntheticInputGate.allowsSynthetic, "this process must judge like the user's app")
+
+        let daemon = FakeDaemon(scripts: [.init(features: nil, operatorNonce: "nonce-consent")])
+        try daemon.start()
+        let client = NostromodClient(socketPath: daemon.path)
+        // The closure also holds the client until the test is over.
+        addTeardownBlock {
+            _ = client
+            daemon.stop()
+        }
+        client.start()
+        XCTAssertTrue(waitForDaemon { client.connected.value }, "harness: the client never connected")
+
+        let surface = FredSurfaceView(
+            model: FredSurfaceModel(isConnected: true, archiveCapability: .off),
+            archiveConsent: FredArchiveConsentActions(grant: { client.fredArchiveConsent(.enable) },
+                                                      turnOff: { client.fredArchiveConsent(.turnOff) }))
+        let window = ArchiveRigWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 420),
+                                      styleMask: .titled, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.animationBehavior = .none
+        window.contentView = surface
+        window.setFrameOrigin(NSPoint(x: -30000, y: -30000))
+        window.orderFrontRegardless()
+        window.makeKey()
+        addTeardownBlock { @MainActor in
+            if let sheet = window.attachedSheet { window.endSheet(sheet) }
+            window.close()
+        }
+        surface.layoutSubtreeIfNeeded()
+
+        surface.presentArchiveConsent()
+        // The sheet has no arming delay; this is only for it to finish attaching.
+        RunLoop.current.run(until: Date().addingTimeInterval(0.6))
+        let sheet = try XCTUnwrap(surface.archiveConsentController, "the sheet should be open")
+        XCTAssertTrue(sheet.window.sheetParent === window, "harness: the sheet is on Fred's window")
+        XCTAssertFalse(sheet.grantButton.isHiddenOrHasHiddenAncestor, "harness: Grant permission is showing")
+        XCTAssertTrue(sheet.grantButton.isEnabled, "harness: Grant permission is enabled")
+        return ConsentRig(window: window, surface: surface, sheet: sheet, client: client, daemon: daemon)
+    }
+
+    private func waitForDaemon(_ condition: () -> Bool) -> Bool {
+        let deadline = Date().addingTimeInterval(10)
+        while !condition() {
+            if Date() >= deadline { return false }
+            RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.01))
+        }
+        return true
+    }
+
+    /// The `action` of every consent frame the daemon has received. Waits for delayed work first, then sends a
+    /// probe: a frame written before it arrives before it, so once the probe is in, the count is complete.
+    private func consentActionsSent(_ rig: ConsentRig,
+                                    file: StaticString = #filePath, line: UInt = #line) -> [String] {
+        RunLoop.current.run(until: Date().addingTimeInterval(0.6))
+        let probe = "probe-" + UUID().uuidString
+        rig.client.decisionAnswer(requestId: probe, choiceId: "deny")
+        XCTAssertTrue(waitForDaemon {
+            rig.daemon.frames(connection: 0, ofType: "decision_answer")
+                .contains { $0.json["request_id"] as? String == probe }
+        }, "harness: the daemon never received the probe", file: file, line: line)
+        return rig.daemon.frames(connection: 0, ofType: "fred_archive_consent")
+            .map { $0.json["action"] as? String ?? "?" }
+    }
+
+    /// The middle of Grant permission, checked to be what a click there would hit.
+    private func grantPoint(_ rig: ConsentRig) throws -> NSPoint {
+        let button = rig.sheet.grantButton
+        let content = try XCTUnwrap(rig.sheet.window.contentView)
+        let point = button.convert(NSPoint(x: button.bounds.midX, y: button.bounds.midY), to: nil)
+        let hit = content.hitTest(content.superview?.convert(point, from: nil) ?? point)
+        XCTAssertTrue(hit === button, "a click there hits \(String(describing: hit))")
+        try acceptFirstMouse(button)
+        return point
+    }
+
+    func testAClickOnGrantPermissionFromAppControlSendsNoConsentAndThenAPersonsSendsOne() throws {
+        let rig = try makeConsentRig()
+        let point = try grantPoint(rig)
+
+        try asAppControl { try click(rig.sheet.window, at: point) }
+        XCTAssertEqual(consentActionsSent(rig), [])
+
+        try click(rig.sheet.window, at: point)
+        XCTAssertEqual(consentActionsSent(rig), ["enable"], "the same click outside a request is a person's")
+    }
+
+    func testReturnFromAppControlSentToTheConsentSheetSendsNoConsent() throws {
+        let rig = try makeConsentRig()
+        // Focus the button, so the key has the best chance of pressing it.
+        XCTAssertTrue(rig.sheet.window.makeFirstResponder(rig.sheet.grantButton))
+
+        try asAppControl {
+            try sendKey("\r", keyCode: 36, modifiers: [], to: rig.sheet.window, stamped: true)
+        }
+
+        XCTAssertEqual(consentActionsSent(rig), [])
+    }
+}
