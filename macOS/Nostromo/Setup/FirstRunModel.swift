@@ -84,7 +84,7 @@ final class FirstRunModel: ObservableObject {
                 let probe = claudeProbe
                 claudeTask = Task.detached { [weak self] in
                     let status = probe()
-                    await MainActor.run { self?.claude = status }
+                    await self?.setClaude(status)
                 }
             }
         case .requiresApproval:
@@ -94,6 +94,8 @@ final class FirstRunModel: ObservableObject {
             state = .ready
         }
     }
+
+    private func setClaude(_ status: ClaudeCodeStatus) { claude = status }
 
     /// Sets `.conflict` and returns true when the from-source agent is installed. Called before every path
     /// that could register, so a conflicting install is never registered over.

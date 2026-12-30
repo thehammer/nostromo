@@ -155,7 +155,7 @@ public final class CompanionPairingModel: ObservableObject {
     }
 
     /// 16 random bytes, base64url without padding.
-    public static func randomNonce() -> String {
+    nonisolated public static func randomNonce() -> String {
         var bytes = [UInt8](repeating: 0, count: 16)
         if SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) != errSecSuccess {
             bytes = (0..<16).map { _ in UInt8.random(in: .min ... .max) }

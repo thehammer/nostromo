@@ -830,6 +830,61 @@ final class RunCommandFieldTests: RunCommandTestCase {
         XCTAssertTrue(f.rig.sent.refusalReports.isEmpty)
     }
 
+    /// An ordinary text view set up like the command field and hosted in a window of its own: what AppKit offers
+    /// an Accessibility client when nothing is withheld.
+    private func plainTextView(like editor: RunCommandTextView) -> NSTextView {
+        let plain = NSTextView(frame: editor.frame)
+        plain.isRichText = editor.isRichText
+        plain.isEditable = editor.isEditable
+        plain.isSelectable = editor.isSelectable
+        plain.string = editor.string
+        let scroll = NSScrollView(frame: NSRect(origin: .zero, size: editor.frame.size))
+        scroll.documentView = plain
+        makeHostWindow().contentView!.addSubview(scroll)
+        return plain
+    }
+
+    func testNoAttributeOfTheFieldIsOfferedAsSettableInTheRealApp() {
+        let f = openSheet(typed: typedByPerson)
+        let names = f.editor.accessibilityAttributeNames()
+
+        XCTAssertTrue(names.contains(.value), "harness: the field lists its attributes: \(names)")
+        for name in names {
+            XCTAssertFalse(f.editor.accessibilityIsAttributeSettable(name), "\(name.rawValue) is offered as settable")
+        }
+    }
+
+    func testTheQABuildOffersAsSettableWhatAnOrdinaryTextViewDoes() {
+        let f = openSheet(typed: typedByPerson, allowsSynthetic: true)
+        let plain = plainTextView(like: f.editor)
+        let names = f.editor.accessibilityAttributeNames()
+
+        XCTAssertTrue(f.editor.accessibilityIsAttributeSettable(.value))
+        for name in names {
+            XCTAssertEqual(f.editor.accessibilityIsAttributeSettable(name), plain.accessibilityIsAttributeSettable(name),
+                           name.rawValue)
+        }
+    }
+
+    func testAnAccessibilityValueWriteReplacesTheTextInTheQABuild() {
+        let f = openSheet(typed: typedByPerson, allowsSynthetic: true)
+
+        f.editor.accessibilitySetValue("echo from qa", forAttribute: .value)
+
+        XCTAssertEqual(f.editor.string, "echo from qa")
+        XCTAssertTrue(f.rig.sent.refusalReports.isEmpty)
+    }
+
+    func testAnAccessibilitySelectedTextWriteReplacesTheSelectionInTheQABuild() {
+        let f = openSheet(typed: typedByPerson, allowsSynthetic: true)
+        f.editor.setSelectedRange((typedByPerson as NSString).range(of: "mine"))
+
+        f.editor.accessibilitySetValue("yours", forAttribute: .selectedText)
+
+        XCTAssertEqual(f.editor.string, "echo yours")
+        XCTAssertTrue(f.rig.sent.refusalReports.isEmpty)
+    }
+
     // MARK: 8. Always-on scroller and line count
 
     private func scrollView(of f: Field) -> NSScrollView? { f.editor.enclosingScrollView }

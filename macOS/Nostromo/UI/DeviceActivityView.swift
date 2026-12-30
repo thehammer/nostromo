@@ -38,8 +38,9 @@ struct DeviceActivityView: View {
             }
         }
         .onAppear {
-            model.requestActivity()
-            let p = ActivityPoller { [weak model] in model?.requestActivity() }
+            let shown = model
+            shown.requestActivity()
+            let p = ActivityPoller { [weak shown] in shown?.requestActivity() }
             p.setVisible(windowVisible)
             poller = p
         }

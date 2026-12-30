@@ -315,7 +315,7 @@ public struct HostedChatLayout: @unchecked Sendable {
 
         let own = turn.blocks.filter { $0.subagentParent == nil && !$0.answers(agents: context.agentIds) }.count
         var blank: Set<String> = []
-        for (item, position) in zip(items, positions) {
+        for item in items {
             if case .block(_, .text(let text, _)) = item, !text.contains(where: { !$0.isWhitespace }) {
                 blank.insert(item.id)
             }
