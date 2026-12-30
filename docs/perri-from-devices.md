@@ -20,6 +20,8 @@ Code:
 - `src/ipc/router/perri_routing.rs`: the primary's routing of the read and its targeted reply.
 - `src/ipc/device_perri.rs`: the switch.
 - Mac: `macOS/Nostromo/UI/Settings/DevicePerriSettingsSection.swift`.
+- iPhone and iPad (start only): `Wire/PerriDeviceWire.swift`, `Act/PerriReviewCardModel.swift`,
+  `Act/PerriStartStore.swift` and `UI/PerriFeedback.swift` in the Kit, `iOS/Nostromo/Views/PerriReviewCardView.swift`.
 
 ## The rule
 
@@ -224,6 +226,24 @@ Then:
 | The run's transcript, tool calls, prompts | Never |
 | Anything from a protected repo beyond the closed facts | Never |
 
+## The phone: the review card
+
+The Perri tab shows one card per personal Mac that has sent a `perri_device_state`. `PerriReviewCardModel` decides
+every word and the button; the view only draws it.
+
+- **Precedence.** A work Mac says only that details stay on it. A Mac that is away is never shown as reviewing: its
+  last frame is stale. Then queued, running, done, failed, no run. Every state has its time.
+- **Start** is offered only on a Mac with no review under way, to an Act device it accepted, with the gate `open`.
+  Otherwise the card says what is missing. The phone's own link being down is not the Mac being away: the card stays
+  as it was, says "Last known", and Start is disabled.
+- **One tap, one start.** Face ID only when no Act session is open; cancelling sends nothing. A start is never sent by
+  a launch, a reconnect, a timer or in the background. A tap after "no answer" (30 s) sends the identical signed bytes
+  while they are under 110 s old, so the Mac still runs it once; later, or after a refusal, a tap signs a new action.
+- **After `run_started`** the card reads "Queued" until a frame accounts for that run (it names the run, or was made
+  after the answer), so it never falls back to idle while the projection lags.
+- Haptics are `PerriFeedback`'s: only the outcome of this phone's own tap.
+- The projection is held in memory only, never in the content cache: it carries Perri's reasoning.
+
 ## Threat notes
 
 - **The phone ↔ primary hop.** It is `wss://` pinned to the daemon's key once the phone is secured
@@ -248,6 +268,7 @@ Then:
 
 1. The daemon on the primary and on each personal Mac.
 2. The Mac app on each personal Mac.
+3. The iPhone and iPad app. Before the Macs are updated it shows no card, because no `perri_device_state` arrives.
 
 With the switch **off**, nothing changes. An older app ignores the new frames. An older primary does not pass the
 verbs on (the phone sees `host_unreachable` or `malformed`). An older satellite refuses the new verbs.

@@ -729,6 +729,14 @@ struct ClientDeviceActPerriQueue: Codable, Equatable {
     }
 }
 
+/// Start Perri's review on `host`. It names nothing else: no PR, no text, no agent.
+struct ClientDeviceActPerriStart: Codable, Equatable {
+    var type_ = "device_act_perri_start"
+    let host: String
+    let proof: ActProofWire
+    enum CodingKeys: String, CodingKey { case type_ = "type", host, proof }
+}
+
 struct ClientDeviceActStop: Codable, Equatable {
     var type_ = "device_act_stop"
     let host: String
