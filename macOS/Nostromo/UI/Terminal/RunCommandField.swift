@@ -256,6 +256,13 @@ final class RunCommandTextView: NSTextView {
 
     /// A write from another process (an Accessibility client setting the value) is not typing: refused unless
     /// this is a QA build.
+    override func accessibilitySetValue(_ value: Any?, forAttribute attribute: NSAccessibility.Attribute) {
+        guard allowsSynthetic() else { onRefusal(); return }
+        isAllowedAccessibilityWrite = true
+        defer { isAllowedAccessibilityWrite = false }
+        super.accessibilitySetValue(value, forAttribute: attribute)
+    }
+
     override func setAccessibilityValue(_ accessibilityValue: Any?) {
         guard allowsSynthetic() else { onRefusal(); return }
         isAllowedAccessibilityWrite = true
@@ -270,10 +277,9 @@ final class RunCommandTextView: NSTextView {
         super.setAccessibilitySelectedText(accessibilitySelectedText)
     }
 
-    /// Nothing is offered as settable to an Accessibility client unless this is a QA build.
-    override func isAccessibilitySelectorAllowed(_ selector: Selector) -> Bool {
-        if NSStringFromSelector(selector).hasPrefix("setAccessibility"), !allowsSynthetic() { return false }
-        return super.isAccessibilitySelectorAllowed(selector)
+    override func accessibilityIsAttributeSettable(_ attribute: NSAccessibility.Attribute) -> Bool {
+        guard allowsSynthetic() else { return false }
+        return super.accessibilityIsAttributeSettable(attribute)
     }
 
     /// No command text for an Accessibility client in the real app (the terminals' rule).
