@@ -433,11 +433,11 @@ class ActDeviceVerbPolicyTests(unittest.TestCase):
         self.assertEqual(swift_act_device_types(_read(WS_CLIENT)),
                          {"device_act_confirm", "device_act_send", "device_act_answer",
                           "device_act_approve", "device_act_decide", "device_act_perri_queue",
-                          "device_act_stop", "device_act_status", "device_act_pair_watch"})
+                          "device_act_perri_start", "device_act_stop", "device_act_status", "device_act_pair_watch"})
 
     def test_the_rust_act_list_is_found_and_converted_to_wire_names(self):
         rust = rust_act_device_verbs(_read(PEER_RS))
-        self.assertEqual(len(rust), 8, "the eight verbs must have been found")
+        self.assertEqual(len(rust), 9, "the nine verbs must have been found")
         self.assertIn("device_act_send", rust)
         self.assertIn("device_act_status", rust)
         self.assertEqual(rust_act_ahead_verbs(_read(PEER_RS)), {"device_act_pair_watch"},
@@ -477,9 +477,9 @@ class ActDeviceVerbPolicyTests(unittest.TestCase):
         self.assertEqual(rust_act_device_verbs(self.RUST + self.AHEAD), rust_act_device_verbs(self.RUST))
         self.assertEqual(rust_act_ahead_verbs(self.RUST), set())
 
-    def test_the_verbs_no_phone_sends_yet_are_exactly_perris_three_and_the_phone_lists_none(self):
+    def test_the_verbs_no_phone_sends_yet_are_exactly_perris_two_and_the_phone_lists_none(self):
         unsent = rust_act_unsent_verbs(_read(PEER_RS))
-        self.assertEqual(unsent, {"device_act_perri_decide", "device_act_perri_start", "perri_review_read"})
+        self.assertEqual(unsent, {"device_act_perri_decide", "perri_review_read"})
         phone = swift_act_device_types(_read(WS_CLIENT))
         self.assertTrue(phone, "the phone's act set must have been found")
         self.assertEqual(unsent & phone, set(),

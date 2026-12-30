@@ -356,7 +356,7 @@ if [ "$dry" = 1 ]; then
   echo "1. ${archive_cmd[*]}"
   signing_names="NOSTROMO_DIST_IDENTITY$(printf ', %s' "${profile_vars[@]}")"
   if [ "$platform" = tvos ]; then
-    verify="build number, encryption declaration"
+    verify="build number, privacy manifest, encryption declaration"
     after_export="check the exported .ipa holds the app"
     altool_type=" -t $upload_type"
   else

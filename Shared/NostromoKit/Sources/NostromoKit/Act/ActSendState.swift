@@ -48,7 +48,8 @@ public enum NotSentReason: Equatable {
         case .imageUnreadable:             self = .imageUnreadable
         case .sessionEnded, .notAnswerable, .malformed, .unknown, nil,
              .approvalsOff, .requestChanged, .screenLeft, .timedOut, .denyOnly, .notPending, .decisionsOff,
-             .perriOff, .notFound, .noEffectOnChecks:
+             .perriOff, .notFound, .noEffectOnChecks,
+             .perriUnavailable, .decisionChanged, .decisionStale, .notOpen:
             self = .couldNotDeliver
         }
     }

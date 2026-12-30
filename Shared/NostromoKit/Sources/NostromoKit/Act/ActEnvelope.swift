@@ -35,5 +35,6 @@ public struct ActEnvelope: Equatable {
         case approve(ClientDeviceActApprove)
         case decide(ClientDeviceActDecide)
         case perriQueue(ClientDeviceActPerriQueue)
+        case perriStart(ClientDeviceActPerriStart)
     }
 }

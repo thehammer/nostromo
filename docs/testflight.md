@@ -95,7 +95,7 @@ What it checks before it lets anything go:
 * the archive's `NostromoBuildCommit` is HEAD and `NostromoBuildDirty` is `0`, so the build reports a clean commit;
 * the app and the extension have the same version and build number;
 * the watch app is absent when it was left out, and present when it was included;
-* both `PrivacyInfo.xcprivacy` files and the encryption declaration are inside the archive;
+* the app's and the extension's `PrivacyInfo.xcprivacy` and the encryption declaration are inside the archive;
 * the exported app is signed with `aps-environment = production`.
 
 **Versions.** `MARKETING_VERSION` lives in `iOS/Version.xcconfig` only and is shared by the app, the extension
@@ -129,7 +129,7 @@ failure's output goes to `iOS/build/testflight/upload.log` (untracked) rather th
 * **Version mismatch** (`version mismatch: app '0.1', extension ...`): a target set its own
   `MARKETING_VERSION`. Remove it; `iOS/Version.xcconfig` is the only place. `tests/ios_policy` catches this.
 * **Missing manifest** (`has no PrivacyInfo.xcprivacy inside the archive`): the file is not in the target's
-  Resources build phase, or was removed. Both bundles need one.
+  Resources build phase, or was removed. The app, the extension and the TV app each need one.
 * **Duplicate build number** (App Store Connect rejects the upload): the number was already used, usually a
   branch build with the same commit count. Land a commit on main and run again.
 * **`aps-environment` is not `production`**: the export did not use the distribution profile; check that
@@ -143,7 +143,8 @@ failure's output goes to `iOS/build/testflight/upload.log` (untracked) rather th
 * **`No profile for team … matching …`**: the profile name in `NOSTROMO_PROFILE_APP`/`_NSE` does not match an
   installed profile exactly, or the profile does not include the certificate.
 * **A new required-reason API in the code** fails `tests/ios_policy` until its category (and an Apple-listed
-  reason code) is added to both `PrivacyInfo.xcprivacy` files.
+  reason code) is added to the `PrivacyInfo.xcprivacy` of each bundle that uses it (the app and the extension
+  carry the same list; `NostromoKit` code counts for the TV app too).
 
 ## tvOS
 
@@ -164,10 +165,8 @@ The iOS setup above (record, agreements, API key, environment, tester, Distribut
 3. **Environment.** In your shell profile: `export NOSTROMO_PROFILE_TV="<the tvOS profile's name>"`.
 4. **SDK.** The tvOS platform must be installed in Xcode (Settings, Components). `xcodebuild -showsdks` can list
    the SDK before the platform component is downloaded, so install it even if the check passes.
-5. **Privacy manifest (not done yet).** The `NostromoTV` target ships no `PrivacyInfo.xcprivacy`, though the app uses
-   `UserDefaults`, a required-reason API: expect App Store Connect to reject the build (`ITMS-91053`) until a manifest
-   is in the target's Resources, as in the iOS app. The script does not check for it. A rejection that arrives after
-   the upload itself succeeded still leaves the upload recorded, so `--since-last` counts it as released.
+5. **Privacy manifest.** Nothing to do: `iOS/NostromoTV/PrivacyInfo.xcprivacy` is in the `NostromoTV` target's
+   Resources and declares the app's one required-reason API, `UserDefaults` (`CA92.1`; the TV app has no app group).
 
 ### Each release
 
@@ -187,7 +186,7 @@ make testflight-tv                   # archive, verify, export, upload
 * **Records are separate.** `last-upload.json` holds one entry per platform, so an iOS upload never marks tvOS as
   done. A record written before this was added is read as the iOS one.
 * **Separate output.** The tvOS archive, export and `upload.log` are in `iOS/build/testflight-tv`.
-* **What is checked.** The archive's build number and encryption declaration. The TV target stamps no build commit,
+* **What is checked.** The archive's build number, privacy manifest and encryption declaration. The TV target stamps no build commit,
   so the clean-tree and `origin/main` guards are what tie the build to a commit; it has no push, app group or
   extension, so no entitlement is checked.
 
@@ -201,7 +200,8 @@ Builds expire after 90 days, as on iOS.
 
 ### If App Store Connect rejects a tvOS build
 
-* **Missing API declaration** (`ITMS-91053`): see the privacy manifest step above.
+* **Missing API declaration** (`ITMS-91053`): add the category and an Apple-listed reason code to
+  `iOS/NostromoTV/PrivacyInfo.xcprivacy`.
 * **Icon or Top Shelf image**: the images in `iOS/NostromoTV/Assets.xcassets` are placeholders (docs/tv-app.md).
 * A failed upload's output is in `iOS/build/testflight-tv/upload.log`; a later processing problem arrives by email.
 

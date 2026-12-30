@@ -265,3 +265,77 @@ public enum TrayProblem: Equatable {
     /// The host's limits went down: the pictures no longer fit them.
     case overLimits
 }
+
+// MARK: - Perri's review on a personal Mac
+
+extension ActCopy {
+    public static let perriStart = "Start review"
+    /// What VoiceOver calls the button: it names the Mac.
+    public static func perriStartSpoken(host: String) -> String { "Start Perri's review on \(host)" }
+    /// The system prompt of the sheet that opens an Act session for a start.
+    public static func perriStartReason(host: String) -> String { "Start Perri's review on \(host)" }
+    public static func perriSending(host: String) -> String { "Starting on \(host)…" }
+
+    // What the review is doing.
+    public static func perriOn(_ host: String) -> String { "Perri on \(host)" }
+    public static func perriStaysOnHost(_ host: String) -> String { "Perri on \(host) · Details stay on \(host)" }
+    public static func perriIdle(_ host: String, waiting: Int) -> String {
+        "Perri on \(host) · \(counted(waiting, "PR")) waiting"
+    }
+    public static func perriQueued(at time: String) -> String { "Queued · \(time)" }
+    public static func perriStartingOnHost(_ host: String) -> String { "Perri is starting on \(host)" }
+    public static func perriReviewing(_ reviewed: Int, of total: Int, since time: String) -> String {
+        "Reviewing · \(reviewed) of \(total) · since \(time)"
+    }
+    public static func perriDecisionsWaiting(_ count: Int) -> String { "\(counted(count, "decision")) waiting" }
+    public static func perriWaitingForYou(_ count: Int) -> String { "Waiting for you · \(counted(count, "decision"))" }
+    public static func perriDone(decided: Int, left: Int, host: String, at time: String) -> String {
+        "Done · \(decided) decided, \(left) left for \(host) · \(time)"
+    }
+    public static func perriFailed(_ failure: PerriDeviceRunFailure?, host: String, at time: String) -> String {
+        let reason: String
+        switch failure {
+        case .githubUnreachable:           reason = "GitHub is not reachable from \(host)"
+        case .claudeUnavailable:           reason = "Claude is not available on \(host)"
+        case .perriDisabled:               reason = perriNotSetUp(host: host)
+        case .perriStopped, .unknown, nil: reason = "Perri stopped unexpectedly"
+        }
+        return "Failed · \(reason) · \(time)"
+    }
+    public static func perriWentToSleep(_ host: String) -> String { "\(host) went to sleep during the review" }
+    public static func perriLastSeen(_ time: String) -> String { "Last seen \(time)" }
+    public static let perriLastKnown = "Last known"
+
+    // Why there is no Start here.
+    public static func perriStartOnHost(_ host: String) -> String { "Start it on \(host)" }
+    public static func perriSwitchedOff(host: String) -> String { "Perri from devices is off on \(host)" }
+    public static func perriNotSetUp(host: String) -> String { "Perri is not set up on \(host)" }
+
+    /// Why this phone's own start did not happen, nil while it still may (or when it did).
+    public static func perriStartFailure(_ phase: PerriStartAttempt.Phase, host: String, device: String) -> String? {
+        switch phase {
+        case .authenticating, .sending, .started: return nil
+        case .notSent:  return "Not started: \(noConnection)"
+        case .noAnswer: return "Not started: no answer from \(host)"
+        // It may have started: "Not started" would be a guess.
+        case .refused(.mayHaveReached?): return "It may have reached \(host). Check there before starting again."
+        case .refused(let reason):
+            return "Not started: \(perriStartRefusal(reason, host: host, device: device))"
+        }
+    }
+
+    private static func perriStartRefusal(_ reason: ActRefusalReason?, host: String, device: String) -> String {
+        switch reason {
+        case .perriOff:         return perriSwitchedOff(host: host)
+        case .perriUnavailable: return perriNotSetUp(host: host)
+        case .rateLimited:      return "Too many actions, wait a moment"
+        case .expired:          return "Expired, try again"
+        case .egressMetadata:   return "Details stay on \(host)"
+        case .clockSkew:        return clockOff(host: host)
+        case .focusClosed:      return staysOnHost(host)
+        default:                return text(for: NotSentReason(refusal: reason), host: host, device: device)
+        }
+    }
+
+    private static func counted(_ count: Int, _ noun: String) -> String { count == 1 ? "1 \(noun)" : "\(count) \(noun)s" }
+}

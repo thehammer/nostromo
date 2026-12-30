@@ -233,6 +233,8 @@ public enum ServerMsg {
     /// A waiting tool-permission prompt as a device may answer it (sent only to a device that asked
     /// with `approval_cards`).
     case sessionApprovalCard(tag: String, card: ApprovalCardWire)
+    /// A personal satellite's Perri as its paired devices see it: the gate, the run and the decision cards.
+    case perriDeviceState(PerriDeviceState)
     /// The primary's answer to a `client_diagnostics_report` (matched by `seq`).
     case clientDiagnosticsResult(seq: UInt32, outcome: DiagReportOutcome)
 
