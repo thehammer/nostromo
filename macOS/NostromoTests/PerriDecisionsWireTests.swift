@@ -599,3 +599,77 @@ final class PerriDecisionsWireTests: XCTestCase {
         }
     }
 }
+
+/// Perri's auto mode on the wire (`perri_auto_v1`), from the daemon's own goldens: every frame decodes, and no word
+/// in them is one this app does not know.
+final class PerriAutoWireTests: XCTestCase {
+
+    private let client = NostromodClient(socketPath: "/dev/null")
+
+    private func decode(_ object: [String: Any]) throws -> ServerMsg {
+        client.decode(type_: object["type"] as? String ?? "", json: object, raw: try PerriGoldenFiles.raw(object))
+    }
+
+    func testEveryStateInTheGoldenDecodesAndKnowsItsWords() throws {
+        let frames = try PerriGoldenFiles.frames(at: "tests/fixtures/perri_decisions/server-perri-auto-state.json")
+        XCTAssertGreaterThan(frames.count, 10)
+        for (name, object) in frames {
+            guard case .perriAutoState(let frame) = try decode(object) else { XCTFail("\(name)"); continue }
+            XCTAssertNotEqual(frame.error, .unknown, name)
+            guard let auto = frame.auto else { XCTAssertEqual(frame.error, .notOperatorApp, name); continue }
+            XCTAssertNotEqual(auto.state, .unknown, name)
+            XCTAssertNotEqual(auto.deviceArm, .unknown, name)
+            XCTAssertNotEqual(auto.hostEgress, .unknown, name)
+            XCTAssertNotEqual(auto.trip, .unknown, name)
+            XCTAssertNotEqual(auto.lapse, .unknown, name)
+            XCTAssertNotEqual(auto.whyUnavailable, .unknown, name)
+            XCTAssertEqual(auto.scopeDigest.count, 43, name)
+        }
+        guard case .perriAutoState(let on) = try decode(try XCTUnwrap(frames["reply"])) else { return XCTFail("reply") }
+        XCTAssertEqual(on.requestId, "req-1")
+        XCTAssertEqual(on.auto?.state, .on)
+        XCTAssertEqual(on.auto?.armedBy, PerriAutoByWire(kind: .mac, name: "mac-b"))
+        XCTAssertEqual(on.auto?.postsSinceArmed, 3)
+        XCTAssertEqual(on.auto?.deviceArm, .allowed)
+    }
+
+    func testEveryCardInTheGoldenDecodesAndAWorkMacsNamesNobody() throws {
+        let frames = try PerriGoldenFiles.frames(at: "tests/fixtures/act/server-perri-auto-status.json")
+        XCTAssertGreaterThan(frames.count, 20)
+        for (name, object) in frames {
+            guard case .perriAutoStatus(let frame) = try decode(object) else { XCTFail("\(name)"); continue }
+            XCTAssertEqual(frame.host, "mac-b", name)
+            XCTAssertNotEqual(frame.auto.state, .unknown, name)
+            for minute in [frame.auto.sinceMin, frame.auto.endedMin, frame.auto.lastPostMin].compactMap({ $0 }) {
+                XCTAssertEqual(minute % 60_000, 0, name)
+            }
+            guard name.hasPrefix("work_") else { continue }
+            XCTAssertEqual(frame.auto.deviceArm, .atMacOnly, name)
+            for by in [frame.auto.armedBy, frame.auto.endedBy].compactMap({ $0 }) { XCTAssertEqual(by.name, "", name) }
+        }
+    }
+
+    func testTheLogRowsDecode() throws {
+        let frames = try PerriGoldenFiles.frames(at: "tests/fixtures/perri_decisions/server-perri-auto-log-rows.json")
+        guard case .perriAutoLogRows(let frame) = try decode(try XCTUnwrap(frames["rows"])) else { return XCTFail("rows") }
+        let posted = try XCTUnwrap(frame.rows.first { $0.event == "posted" })
+        XCTAssertEqual(posted.repo, "owner/repo")
+        XCTAssertEqual(posted.number, 42)
+        XCTAssertEqual(posted.reviewId, 1_234_567_890)
+        XCTAssertEqual(frame.rows.first { $0.event == "skipped" }?.reason, "unsafe_text")
+        guard case .perriAutoLogRows(let empty) = try decode(try XCTUnwrap(frames["empty"])) else { return XCTFail("empty") }
+        XCTAssertEqual(empty.rows, [])
+    }
+
+    func testAWordFromANewerDaemonReadsUnknownAndTheFrameStillDecodes() throws {
+        let frames = try PerriGoldenFiles.frames(at: "tests/fixtures/act/server-perri-auto-status.json")
+        var object = try XCTUnwrap(frames["personal_on"])
+        var auto = try XCTUnwrap(object["auto"] as? [String: Any])
+        auto["state"] = "hibernating"
+        auto["device_arm"] = "ask_later"
+        object["auto"] = auto
+        guard case .perriAutoStatus(let frame) = try decode(object) else { return XCTFail("decodes") }
+        XCTAssertEqual(frame.auto.state, .unknown)
+        XCTAssertEqual(frame.auto.deviceArm, .unknown)
+    }
+}

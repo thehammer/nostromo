@@ -335,7 +335,25 @@ fn allowed_frames() -> Vec<(&'static str, ServerMsg)> {
                 "host": HOST}),
             ),
         ),
+        ("perri_auto_status", auto_card_frame()),
     ]
+}
+
+/// Perri's auto-mode card as a Mac that knows no better would send it: every
+/// field set, a marker in both names, an unknown field with one, times that are
+/// not on a minute, a count past the cap and a device arm offered.
+fn auto_card_frame() -> ServerMsg {
+    frame(json!({"type": "perri_auto_status", "host": HOST, "auto": {
+        "state": "tripped", "why_unavailable": "no_login", "trip": "github_rate_limited",
+        "lapse": "identity_changed",
+        "since_min": 1_795_000_020_001i64, "confirmed_min": 1_795_000_080_002i64,
+        "reconfirm_due_min": 1_795_604_820_003i64, "lapses_min": 1_795_864_020_004i64,
+        "ended_min": 1_795_000_140_005i64, "last_post_min": 1_795_000_259_999i64,
+        "armed_by": {"kind": "mac", "name": mk("auto_armed_by")},
+        "ended_by": {"kind": "device", "name": mk("auto_ended_by")},
+        "posts_since_armed": 20_000, "rules_version": 1,
+        "scope_digest": nostromo::perri_auto::scope_digest(1), "device_arm": "allowed",
+        "note": mk("auto_note")}}))
 }
 
 #[test]
@@ -1065,6 +1083,167 @@ fn metadata_shape_rejects_frames_that_still_carry_text() {
     }
 }
 
+#[test]
+fn work_egress_the_auto_mode_card_leaves_nameless_floored_capped_and_offering_no_device_arm() {
+    let out = redact_for_uplink_metadata(auto_card_frame(), &KEY).expect("published");
+    assert_eq!(
+        serde_json::to_value(&out).unwrap(),
+        json!({"type": "perri_auto_status", "host": HOST, "auto": {
+            "state": "tripped", "why_unavailable": "no_login", "trip": "github_rate_limited",
+            "lapse": "identity_changed",
+            "since_min": 1_795_000_020_000i64, "confirmed_min": 1_795_000_080_000i64,
+            "reconfirm_due_min": 1_795_604_820_000i64, "lapses_min": 1_795_864_020_000i64,
+            "ended_min": 1_795_000_140_000i64, "last_post_min": 1_795_000_200_000i64,
+            "armed_by": {"kind": "mac", "name": ""}, "ended_by": {"kind": "device", "name": ""},
+            "posts_since_armed": 10_000, "rules_version": 1,
+            "scope_digest": nostromo::perri_auto::scope_digest(1),
+            "device_arm": "at_mac_only"}}),
+        "each field is one the plan allows a work host's card"
+    );
+    // A word this build does not know leaves as `unknown`, never as itself, and
+    // the primary takes no such card.
+    for field in [
+        "state",
+        "why_unavailable",
+        "trip",
+        "lapse",
+        "device_arm",
+        "armed_by",
+        "ended_by",
+    ] {
+        let mut v = serde_json::to_value(auto_card_frame()).unwrap();
+        let at = if field.ends_with("_by") {
+            &mut v["auto"][field]["kind"]
+        } else {
+            &mut v["auto"][field]
+        };
+        *at = json!(mk("auto_word"));
+        let out = redact_for_uplink_metadata(frame(v), &KEY);
+        let json = out.as_ref().map(json_of).unwrap_or_default();
+        assert!(leaked(&json).is_empty(), "{field}: {json}");
+        if field != "device_arm" {
+            assert!(
+                !out.is_some_and(|m| is_uplink_metadata_shape(&m)),
+                "{field}: an unknown word passes for metadata"
+            );
+        }
+    }
+    // Nor does a text in the digest's place leave.
+    let mut v = serde_json::to_value(auto_card_frame()).unwrap();
+    v["auto"]["scope_digest"] = json!(mk("auto_digest"));
+    let out = redact_for_uplink_metadata(frame(v), &KEY);
+    let json = out.as_ref().map(json_of).unwrap_or_default();
+    assert!(leaked(&json).is_empty(), "scope_digest: {json}");
+}
+
+#[test]
+fn metadata_shape_takes_the_redacted_auto_mode_card_and_no_other_value_in_any_of_its_fields() {
+    let base = serde_json::to_value(
+        redact_for_uplink_metadata(auto_card_frame(), &KEY).expect("published"),
+    )
+    .unwrap();
+    let shaped = |v: &Value| {
+        // One the primary cannot even decode is dropped as well.
+        serde_json::from_value::<ServerMsg>(v.clone()).is_ok_and(|m| is_uplink_metadata_shape(&m))
+    };
+    assert!(shaped(&base), "control");
+    let marker = mk("auto_tamper");
+    let off_minute = [
+        json!(1_795_000_020_001i64),
+        json!(1),
+        json!(-60_000),
+        json!(marker),
+    ];
+    let word = [json!("Off"), json!("unknown"), json!(""), json!(marker)];
+    let by = [
+        json!({"kind": "mac", "name": marker}),
+        json!({"kind": "mac", "name": " "}),
+        json!({"kind": "unknown", "name": ""}),
+        json!({"kind": marker, "name": ""}),
+        json!({"kind": "device", "name": "", "device_id": marker}),
+        json!(marker),
+    ];
+    let tampers: Vec<(&str, Vec<Value>)> = vec![
+        ("state", word.to_vec()),
+        ("why_unavailable", word.to_vec()),
+        ("trip", word.to_vec()),
+        ("lapse", word.to_vec()),
+        ("since_min", off_minute.to_vec()),
+        ("confirmed_min", off_minute.to_vec()),
+        ("reconfirm_due_min", off_minute.to_vec()),
+        ("lapses_min", off_minute.to_vec()),
+        ("ended_min", off_minute.to_vec()),
+        ("last_post_min", off_minute.to_vec()),
+        ("armed_by", by.to_vec()),
+        ("ended_by", by.to_vec()),
+        (
+            "posts_since_armed",
+            vec![
+                json!(10_001),
+                json!(4_000_000_000u32),
+                json!(-1),
+                json!(marker),
+            ],
+        ),
+        ("rules_version", vec![json!(-1), json!(marker), Value::Null]),
+        (
+            "scope_digest",
+            vec![
+                json!(""),
+                json!("A".repeat(42)),
+                json!("A".repeat(44)),
+                json!(format!("{} ", "A".repeat(42))),
+                json!(format!("{}+", "A".repeat(42))),
+                json!(marker),
+            ],
+        ),
+        (
+            "device_arm",
+            vec![
+                json!("allowed"),
+                json!("switched_off"),
+                json!("perri_off"),
+                json!("not_configured_at_mac"),
+                json!("unavailable"),
+                json!("unknown"),
+                json!(marker),
+            ],
+        ),
+        // Fields the card does not have.
+        ("repo", vec![json!("owner/repo")]),
+        ("number", vec![json!(12)]),
+        ("account", vec![json!(marker)]),
+        ("configured_at_mac", vec![json!(true)]),
+        ("grant_id", vec![json!("A".repeat(22))]),
+        ("note", vec![json!(marker), json!(""), Value::Null]),
+    ];
+    // Every field of the card is tampered with, so a new one is noticed here.
+    for field in base["auto"].as_object().unwrap().keys() {
+        assert!(
+            tampers.iter().any(|(f, _)| f == field),
+            "{field} is not tampered with"
+        );
+    }
+    for (field, values) in tampers {
+        for bad in values {
+            let mut v = base.clone();
+            v["auto"][field] = bad.clone();
+            assert!(!shaped(&v), "auto.{field} = {bad} passes for metadata");
+        }
+    }
+    // The bounds themselves are in.
+    for (field, good) in [
+        ("posts_since_armed", json!(0)),
+        ("posts_since_armed", json!(10_000)),
+        ("since_min", json!(0)),
+        ("ended_min", Value::Null),
+    ] {
+        let mut v = base.clone();
+        v["auto"][field] = good.clone();
+        assert!(shaped(&v), "auto.{field} = {good}");
+    }
+}
+
 /// Set every string under `key`, at any depth, to `bad`; returns how many.
 fn overwrite_key(v: &mut Value, key: &str, bad: &str) -> usize {
     let mut n = 0;
@@ -1276,8 +1455,11 @@ fn every_server_msg_variant_is_named_in_the_uplink_redaction_match() {
         // devices' three (`device_perri_state`: LocalOnly; `perri_device_state`:
         // a personal host's projection, never from a work host;
         // `perri_review_text`: ActText, a targeted reply only: dropped too),
-        // then `fred_archive_result` (Sensitive, never published)
-        180,
+        // then `fred_archive_result` (Sensitive, never published), then Perri's
+        // auto mode's three (`perri_auto_state`, `perri_auto_log_rows`:
+        // LocalOnly, dropped too; `perri_auto_status`: the one addition to what
+        // a work host publishes, its nameless card, approved as Q-W)
+        183,
         "ServerMsg gained or lost a variant: decide whether it may leave a work host, \
          add it to redact_for_uplink_metadata, then update this count"
     );
@@ -2002,8 +2184,8 @@ fn work_egress_a_sensitive_job_is_dropped_from_the_job_list() {
 
 // ── the arms that publish are exactly the allowed ones ──────────────────────
 
-/// The thirteen frames a `work` satellite may publish.
-const PUBLISHED: [&str; 13] = [
+/// The fourteen frames a `work` satellite may publish.
+const PUBLISHED: [&str; 14] = [
     "MotherJobs",
     "MotherStatusline",
     "PerriState",
@@ -2017,6 +2199,8 @@ const PUBLISHED: [&str; 13] = [
     "DecisionRequest",
     "DecisionResolved",
     "TrackerSummary",
+    // Perri's auto mode as a card (Q-W): closed words, minutes and one count.
+    "PerriAutoStatus",
 ];
 
 const NONE_MARKER: &str = "// Everything else stays on the host";
@@ -2038,7 +2222,7 @@ fn variants_named_in(text: &str) -> Vec<String> {
 }
 
 #[test]
-fn the_uplink_arms_that_publish_are_exactly_the_thirteen_allowed_types() {
+fn the_uplink_arms_that_publish_are_exactly_the_fourteen_allowed_types() {
     let body = redact_fn_body();
     let at = body
         .find(NONE_MARKER)
@@ -2052,7 +2236,7 @@ fn the_uplink_arms_that_publish_are_exactly_the_thirteen_allowed_types() {
     assert_eq!(
         variants_named_in(publishing),
         allowed,
-        "the arms before the closing `None` arm must name exactly the 13 allowed types"
+        "the arms before the closing `None` arm must name exactly the 14 allowed types"
     );
 
     // The closing arm withholds every other variant, and only them.
@@ -2064,7 +2248,7 @@ fn the_uplink_arms_that_publish_are_exactly_the_thirteen_allowed_types() {
     assert_eq!(
         variants_named_in(withheld),
         everything_else,
-        "every ServerMsg variant outside the 13 must be in the closing `None` arm"
+        "every ServerMsg variant outside the 14 must be in the closing `None` arm"
     );
     assert!(
         withheld.contains("=> None,"),

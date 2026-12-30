@@ -1,0 +1,93 @@
+{
+  "empty": {
+    "request_id": "req-4",
+    "rows": [],
+    "type": "perri_auto_log_rows"
+  },
+  "rows": {
+    "request_id": "req-3",
+    "rows": [
+      {
+        "at": "2026-11-18T11:06:40.123Z",
+        "by": {
+          "kind": "mac",
+          "name": "mac-b"
+        },
+        "event": "armed",
+        "rules_version": 1
+      },
+      {
+        "at": "2026-11-18T11:06:40.123Z",
+        "by": {
+          "kind": "mac",
+          "name": "mac-b"
+        },
+        "event": "reconfirmed",
+        "rules_version": 1
+      },
+      {
+        "at": "2026-11-18T11:06:40.123Z",
+        "by": {
+          "kind": "mac",
+          "name": "mac-b"
+        },
+        "event": "turned_off",
+        "rules_version": 1
+      },
+      {
+        "at": "2026-11-18T11:06:40.123Z",
+        "by": {
+          "kind": "trip",
+          "name": ""
+        },
+        "event": "tripped",
+        "reason": "github_refused",
+        "rules_version": 1
+      },
+      {
+        "at": "2026-11-18T11:06:40.123Z",
+        "by": {
+          "kind": "lapse",
+          "name": ""
+        },
+        "event": "lapsed",
+        "reason": "not_reconfirmed",
+        "rules_version": 1
+      },
+      {
+        "at": "2026-11-18T11:06:40.123Z",
+        "confidence": "high",
+        "decision_id": "AbCdEfGhIjKlMnOpQrStUv",
+        "event": "posted",
+        "head": "0123456789abcdef0123456789abcdef01234567",
+        "number": 42,
+        "repo": "owner/repo",
+        "review_event": "approve",
+        "review_id": 1234567890,
+        "text_sha256": "47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU"
+      },
+      {
+        "at": "2026-11-18T11:06:40.123Z",
+        "code": "head_moved",
+        "confidence": "high",
+        "decision_id": "AbCdEfGhIjKlMnOpQrStUv",
+        "event": "not_posted",
+        "head": "0123456789abcdef0123456789abcdef01234567",
+        "number": 42,
+        "repo": "owner/repo",
+        "review_event": "approve",
+        "text_sha256": "47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU"
+      },
+      {
+        "at": "2026-11-18T11:06:40.123Z",
+        "decision_id": "AbCdEfGhIjKlMnOpQrStUv",
+        "event": "skipped",
+        "head": "0123456789abcdef0123456789abcdef01234567",
+        "number": 42,
+        "reason": "unsafe_text",
+        "repo": "owner/repo"
+      }
+    ],
+    "type": "perri_auto_log_rows"
+  }
+}

@@ -124,6 +124,9 @@ struct ActOutstanding {
     expires: Instant,
     last: Option<ActState>,
     resends: u32,
+    /// An unsigned auto-mode off: the one action besides a decide whose result
+    /// a work host may give.
+    off: bool,
 }
 
 impl ActOutstanding {
@@ -193,6 +196,9 @@ pub struct ActRouter {
     state: Mutex<RouterState>,
     /// The primary's own decisions, once installed (`install_local_decisions`).
     local: OnceLock<LocalDecide>,
+    /// The primary's own auto mode, once installed: what an off naming this
+    /// Mac turns off.
+    local_auto: OnceLock<LocalAutoOff>,
     pub drops: ActReplyDrops,
 }
 
@@ -221,6 +227,18 @@ pub struct LocalDecisions {
     /// queue is not running (`perri_off`).
     pub perri_queue: Option<PerriQueueApply>,
 }
+
+/// How a device turns off auto mode on the primary itself: `off(device id,
+/// device name, action id)`.
+pub struct LocalAutoOff {
+    pub host: String,
+    pub off: LocalAutoOffFn,
+}
+
+pub type LocalAutoOffFn = Arc<dyn Fn(&str, &str, &str) -> Result<(), ActRefusal> + Send + Sync>;
+
+/// The most auto-mode offs of one device the primary waits for at once.
+const MAX_OFFS_PER_DEVICE: usize = 32;
 
 /// Who the executor's target answers for while one frame runs.
 type LocalWho = (proof::PublicKey, String, DeviceKind);
@@ -340,6 +358,7 @@ impl ActRouter {
             log,
             state: Mutex::new(RouterState::default()),
             local: OnceLock::new(),
+            local_auto: OnceLock::new(),
             drops: ActReplyDrops::default(),
         }
     }
@@ -373,6 +392,11 @@ impl ActRouter {
         });
     }
 
+    /// Let an auto-mode off that names this Mac apply here (the first call wins).
+    pub fn install_local_auto_off(&self, off: LocalAutoOff) {
+        let _ = self.local_auto.set(off);
+    }
+
     /// The name the primary answers decisions under (`Welcome.host`), if it does.
     pub fn local_host(&self) -> Option<&str> {
         self.local.get().map(|l| l.host.as_str())
@@ -396,6 +420,12 @@ impl ActRouter {
     pub fn handle(&self, hub: &dyn ActHub, device_id: &str, msg: &ClientMsg) {
         if let ClientMsg::DeviceActStatus { host, action_ids } = msg {
             return self.status(hub, device_id, host, action_ids, msg);
+        }
+        if let ClientMsg::DevicePerriAutoOff {
+            host, action_id, ..
+        } = msg
+        {
+            return self.perri_auto_off(hub, device_id, host, action_id);
         }
         let Some(action) = Action::of(msg) else {
             return;
@@ -520,6 +550,103 @@ impl ActRouter {
             .or_insert((reason, now + ACT_DEDUPE_TTL));
     }
 
+    /// The unsigned auto-mode off, from any paired iPhone or iPad, View or Act,
+    /// for a personal or a work host (or this Mac): the kind rule, the host
+    /// connected, then forwarded with the device's name. No proof, no
+    /// acceptance and no allowance: it can only stop auto mode.
+    fn perri_auto_off(&self, hub: &dyn ActHub, device_id: &str, host: &str, action_id: &str) {
+        let name = hub.device_name(device_id).unwrap_or_default();
+        let done = |state, reason: Option<ActRefusal>| {
+            let now_ms = self.clock.wall_ms();
+            let answered = state == ActState::Answered;
+            hub.send_to_device(
+                device_id,
+                ServerMsg::DeviceActResult {
+                    action_id: bounded(action_id),
+                    host: bounded(host),
+                    state,
+                    reason,
+                    at_ms: now_ms,
+                    server_time_ms: now_ms,
+                    by: answered.then(|| name.clone()),
+                    choice: answered.then(|| "off".to_string()),
+                    revision: None,
+                    run_id: None,
+                },
+            );
+        };
+        let refuse = |reason: ActRefusal| {
+            warn!(host = %bounded(host), reason = reason.as_str(), "an auto-mode off was refused on the primary");
+            done(ActState::Refused, Some(reason));
+        };
+        if !hub
+            .device_kind(device_id)
+            .is_some_and(|k| k.rules().may_stop_standing_permission)
+        {
+            return refuse(ActRefusal::KindNotAllowed);
+        }
+        if !proof::is_action_id(action_id) {
+            return refuse(ActRefusal::Malformed);
+        }
+        if let Some(local) = self.local_auto.get().filter(|l| l.host == host) {
+            return match (local.off)(device_id, &name, action_id) {
+                Ok(()) => done(ActState::Answered, None),
+                Err(reason) => refuse(reason),
+            };
+        }
+        if hub.router().host_egress(host).is_none() {
+            return refuse(ActRefusal::HostUnreachable);
+        }
+        let now = self.clock.mono();
+        {
+            let mut st = self.state.lock().unwrap();
+            st.out.retain(|_, o| o.is_open(now));
+            match st.out.get(action_id) {
+                Some(o) if o.device_id != device_id || o.host != host || !o.off => {
+                    drop(st);
+                    return refuse(ActRefusal::Malformed);
+                }
+                // Forwarded again: the satellite says what the first came to.
+                Some(_) => {}
+                None => {
+                    // An off spends no allowance, so what is kept for one is
+                    // bounded here: the device's oldest makes room.
+                    let mut own: Vec<(Instant, String)> = st
+                        .out
+                        .iter()
+                        .filter(|(_, o)| o.off && o.device_id == device_id)
+                        .map(|(id, o)| (o.expires, id.clone()))
+                        .collect();
+                    if own.len() >= MAX_OFFS_PER_DEVICE {
+                        own.sort();
+                        st.out.remove(&own[0].1);
+                    }
+                    st.out.insert(
+                        action_id.to_string(),
+                        ActOutstanding {
+                            device_id: device_id.to_string(),
+                            host: host.to_string(),
+                            kind: ActKind::PerriAuto,
+                            expires: now + ACT_OUTSTANDING_TTL,
+                            last: None,
+                            resends: 0,
+                            off: true,
+                        },
+                    );
+                }
+            }
+        }
+        let msg = ClientMsg::DevicePerriAutoOff {
+            host: host.to_string(),
+            action_id: action_id.to_string(),
+            device_name: Some(name.clone()),
+        };
+        if let Err(reason) = self.forward(hub, device_id, host, &msg) {
+            self.state.lock().unwrap().out.remove(action_id);
+            refuse(reason);
+        }
+    }
+
     fn check_and_forward(
         &self,
         hub: &dyn ActHub,
@@ -537,9 +664,16 @@ impl ActRouter {
         {
             return Err(ActRefusal::NotAct);
         }
+        if action.kind == ActKind::PerriAuto
+            && !hub
+                .device_kind(device_id)
+                .is_some_and(|k| k.rules().may_arm_standing_permission)
+        {
+            return Err(ActRefusal::KindNotAllowed);
+        }
         match hub.router().host_egress(action.host) {
             None => return Err(ActRefusal::HostUnreachable),
-            // A work host takes a decision's answer and nothing else.
+            // A work host takes a decision's answer and no other signed verb.
             Some(Egress::Work) if action.kind != ActKind::Decide => {
                 return Err(ActRefusal::EgressMetadata)
             }
@@ -597,6 +731,7 @@ impl ActRouter {
         // without spending a message token.
         if let Some(known) = st.out.get(action_id) {
             if known.device_id != device_id
+                || known.off
                 || known.host != action.host
                 || known.kind != action.kind
             {
@@ -672,6 +807,7 @@ impl ActRouter {
                 expires: now + ACT_OUTSTANDING_TTL,
                 last: None,
                 resends: 0,
+                off: false,
             },
         );
         drop(st);
@@ -861,7 +997,8 @@ impl ActRouter {
     /// A satellite's `act_reply`. Delivered to every live connection of the
     /// device only when it is a `DeviceActResult` for an action outstanding
     /// (or asked about) for **that** host, naming the record's own host, and from a
-    /// work record only when it is for an outstanding `decide`; otherwise dropped
+    /// work record only when it is for an outstanding `decide` or auto-mode off;
+    /// otherwise dropped
     /// and counted.
     pub fn accept_act_reply(
         &self,
@@ -887,7 +1024,7 @@ impl ActRouter {
         record: &SatelliteRecord,
         msg: ServerMsg,
     ) -> Result<(String, ServerMsg), ActReplyDrop> {
-        // A work host's reply counts only as a decide's result, below.
+        // A work host's reply counts only as a decide's or an off's result, below.
         let work = record.egress != Egress::Personal;
         if work && !matches!(msg, ServerMsg::DeviceActResult { .. }) {
             return Err(ActReplyDrop::WorkHost);
@@ -917,7 +1054,7 @@ impl ActRouter {
             Some(o)
                 if o.host == record.name
                     && state != ActState::Unknown
-                    && (!work || o.kind == ActKind::Decide) =>
+                    && (!work || o.kind == ActKind::Decide || o.off) =>
             {
                 // Not forwarded again after its last word: kept 10 minutes to
                 // answer a re-send.
@@ -928,7 +1065,7 @@ impl ActRouter {
                 o.device_id.clone()
             }
             // A work host is never asked where an action stands, and its word
-            // on anything but an outstanding decide is dropped.
+            // on anything but an outstanding decide or off is dropped.
             _ if work => return Err(ActReplyDrop::WorkHost),
             found => {
                 // Another host's id; an `unknown` from the right host for an
@@ -989,6 +1126,7 @@ fn is_final_on_refusal(kind: ActKind) -> bool {
             | ActKind::PerriQueue
             | ActKind::PerriStart
             | ActKind::PerriDecide
+            | ActKind::PerriAuto
     )
 }
 
@@ -1030,6 +1168,7 @@ mod refused_cap_tests {
             decide: None,
             perri_queue: None,
             perri_decide: None,
+            perri_auto: None,
             images: &[],
             checked: None,
             proof,
@@ -1082,6 +1221,7 @@ mod refused_cap_tests {
             expires: Instant::now(),
             last: None,
             resends: 0,
+            off: false,
         };
         let ActOutstanding {
             device_id,
@@ -1090,9 +1230,10 @@ mod refused_cap_tests {
             expires: _,
             last,
             resends,
+            off,
         } = o;
         assert_eq!((device_id.as_str(), host.as_str()), ("d", "h"));
-        assert_eq!((kind, last, resends), (ActKind::Send, None, 0));
+        assert_eq!((kind, last, resends, off), (ActKind::Send, None, 0, false));
         assert!(
             std::mem::size_of::<ActOutstanding>()
                 <= 2 * std::mem::size_of::<String>()
@@ -1120,6 +1261,7 @@ mod refused_cap_tests {
                     expires: r.clock.mono() + std::time::Duration::from_secs(60),
                     last: None,
                     resends: 0,
+                    off: false,
                 },
             );
         };
@@ -1176,6 +1318,7 @@ mod refused_cap_tests {
             decide: None,
             perri_queue: None,
             perri_decide: None,
+            perri_auto: None,
             images: &images,
             checked: None,
             proof: &p,

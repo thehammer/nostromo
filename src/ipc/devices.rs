@@ -94,6 +94,10 @@ pub struct KindRules {
     pub may_send_messages: bool,
     /// May answer an open decision.
     pub may_answer_decisions: bool,
+    /// May turn Perri's auto mode on or keep it on (signed, with Act).
+    pub may_arm_standing_permission: bool,
+    /// May turn it off (unsigned, any tier).
+    pub may_stop_standing_permission: bool,
     /// May report numbers-only performance snapshots (`ipc::client_diag`).
     pub may_report_diagnostics: bool,
     /// The word the CLI and the Mac use for the kind.
@@ -114,6 +118,8 @@ impl DeviceKind {
             wrist_limits: false,
             may_send_messages: false,
             may_answer_decisions: false,
+            may_arm_standing_permission: false,
+            may_stop_standing_permission: false,
             may_report_diagnostics: false,
             label: "Device",
         };
@@ -126,6 +132,8 @@ impl DeviceKind {
                 may_receive_approval_cards: true,
                 may_send_messages: true,
                 may_answer_decisions: true,
+                may_arm_standing_permission: true,
+                may_stop_standing_permission: true,
                 may_report_diagnostics: true,
                 label: "iPhone",
                 ..BASE
@@ -138,6 +146,8 @@ impl DeviceKind {
                 may_receive_approval_cards: true,
                 may_send_messages: true,
                 may_answer_decisions: true,
+                may_arm_standing_permission: true,
+                may_stop_standing_permission: true,
                 may_report_diagnostics: true,
                 label: "iPad",
                 ..BASE
@@ -2988,6 +2998,8 @@ mod tests {
             wrist_limits: false,
             may_send_messages: false,
             may_answer_decisions: false,
+            may_arm_standing_permission: false,
+            may_stop_standing_permission: false,
             may_report_diagnostics: false,
             label: "Device",
         };
@@ -3002,6 +3014,8 @@ mod tests {
                 wrist_limits: false,
                 may_send_messages: true,
                 may_answer_decisions: true,
+                may_arm_standing_permission: true,
+                may_stop_standing_permission: true,
                 may_report_diagnostics: true,
                 label: "iPhone",
             },
@@ -3015,6 +3029,8 @@ mod tests {
                 wrist_limits: false,
                 may_send_messages: true,
                 may_answer_decisions: true,
+                may_arm_standing_permission: true,
+                may_stop_standing_permission: true,
                 may_report_diagnostics: true,
                 label: "iPad",
             },
@@ -3028,6 +3044,8 @@ mod tests {
                 wrist_limits: true,
                 may_send_messages: false,
                 may_answer_decisions: false,
+                may_arm_standing_permission: false,
+                may_stop_standing_permission: false,
                 may_report_diagnostics: false,
                 label: "Apple Watch",
             },

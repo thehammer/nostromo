@@ -89,6 +89,8 @@ macro_rules! wire_enum {
         }
     };
 }
+/// Auto mode ([`crate::perri_auto`]) declares its closed words the same way.
+pub(crate) use wire_enum;
 
 wire_enum!(
     /// One PR, or a batch of 2..=10 PRs answered together.
@@ -147,8 +149,14 @@ wire_enum!(
 
 wire_enum!(
     /// Why auto mode did not post a decision (it stays answerable by a person).
+    ///
+    /// `repo_not_allowed`, `rate_limit` and `work_host` are kept so an older
+    /// record or peer still decodes. **Nothing produces them**: auto mode has no
+    /// repository allow-list, no posts-per-hour cap, and runs on a work-egress
+    /// Mac (`docs/perri-auto-mode.md`).
     AutoSkip {
         OwnPr => "own_pr",
+        /// Never produced.
         RepoNotAllowed => "repo_not_allowed",
         Recommendation => "recommendation",
         LowConfidence => "low_confidence",
@@ -158,10 +166,17 @@ wire_enum!(
         BatchMember => "batch_member",
         CiNotGreen => "ci_not_green",
         TurnedOff => "turned_off",
+        /// Never produced.
         RateLimit => "rate_limit",
+        /// Never produced.
         WorkHost => "work_host",
         IdentityChanged => "identity_changed",
         AlreadyReviewed => "already_reviewed",
+        /// What would be posted holds a mention, a link, an image or HTML.
+        UnsafeText => "unsafe_text",
+        /// A PR's author is not an owner, member or collaborator (nor
+        /// dependabot), or GitHub would not say.
+        AuthorNotTrusted => "author_not_trusted",
     }
 );
 

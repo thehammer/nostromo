@@ -14,7 +14,8 @@ use super::images::{
     images_body, CheckedImage, DeviceActImage, IMAGE_BYTES_PER_HOUR, IMAGE_BYTES_PER_MINUTE,
 };
 use super::perri::{
-    perri_decide_body, perri_decide_shape_ok, PerriDecideBody, PERRI_START_BODY, PERRI_TAG,
+    perri_auto_body, perri_auto_shape_ok, perri_decide_body, perri_decide_shape_ok, PerriAutoBody,
+    PerriDecideBody, PERRI_START_BODY, PERRI_TAG,
 };
 use super::perri_queue::{perri_queue_body, shape_ok, PerriQueueBody, PERRI_QUEUE_TAG};
 use super::proof::{self, PublicKey};
@@ -45,6 +46,8 @@ pub struct Action<'a> {
     pub perri_queue: Option<PerriQueueBody<'a>>,
     /// The Perri decision a `perri_decide` answers; `None` for any other verb.
     pub perri_decide: Option<PerriDecideBody<'a>>,
+    /// What a `perri_auto` asks of auto mode; `None` for any other verb.
+    pub perri_auto: Option<PerriAutoBody<'a>>,
     /// The pictures a send carries, as sent (empty for a text-only send and
     /// every other verb).
     pub images: &'a [DeviceActImage],
@@ -102,6 +105,7 @@ impl<'a> Action<'a> {
                 decide: None,
                 perri_queue: None,
                 perri_decide: None,
+                perri_auto: None,
                 images,
                 checked: None,
                 proof,
@@ -122,6 +126,7 @@ impl<'a> Action<'a> {
                 decide: None,
                 perri_queue: None,
                 perri_decide: None,
+                perri_auto: None,
                 images: &[],
                 checked: None,
                 proof,
@@ -151,6 +156,7 @@ impl<'a> Action<'a> {
                 decide: None,
                 perri_queue: None,
                 perri_decide: None,
+                perri_auto: None,
                 images: &[],
                 checked: None,
                 proof,
@@ -179,6 +185,7 @@ impl<'a> Action<'a> {
                 decide: None,
                 perri_queue: None,
                 perri_decide: None,
+                perri_auto: None,
                 images: &[],
                 checked: None,
                 proof,
@@ -205,6 +212,7 @@ impl<'a> Action<'a> {
                 }),
                 perri_queue: None,
                 perri_decide: None,
+                perri_auto: None,
                 images: &[],
                 checked: None,
                 proof,
@@ -240,6 +248,7 @@ impl<'a> Action<'a> {
                     until_head_changes: *until_head_changes,
                 }),
                 perri_decide: None,
+                perri_auto: None,
                 images: &[],
                 checked: None,
                 proof,
@@ -255,6 +264,7 @@ impl<'a> Action<'a> {
                 decide: None,
                 perri_queue: None,
                 perri_decide: None,
+                perri_auto: None,
                 images: &[],
                 checked: None,
                 proof,
@@ -283,6 +293,33 @@ impl<'a> Action<'a> {
                     review_digest,
                     nonce,
                     answer: *answer,
+                }),
+                perri_auto: None,
+                images: &[],
+                checked: None,
+                proof,
+            }),
+            ClientMsg::DeviceActPerriAuto {
+                host,
+                op,
+                scope_digest,
+                proof,
+                extra,
+            } => Some(Self {
+                kind: ActKind::PerriAuto,
+                host,
+                tag: PERRI_TAG,
+                text: None,
+                turn_id: None,
+                answer: None,
+                approve: None,
+                decide: None,
+                perri_queue: None,
+                perri_decide: None,
+                perri_auto: Some(PerriAutoBody {
+                    op: *op,
+                    scope_digest,
+                    has_extra: !extra.is_empty(),
                 }),
                 images: &[],
                 checked: None,
@@ -345,10 +382,17 @@ impl<'a> Action<'a> {
         if let (ActKind::PerriDecide, Some(d)) = (self.kind, &self.perri_decide) {
             return Cow::Owned(perri_decide_body(d).unwrap_or_default().into_bytes());
         }
+        if let (ActKind::PerriAuto, Some(a)) = (self.kind, &self.perri_auto) {
+            return Cow::Owned(perri_auto_body(a).unwrap_or_default().into_bytes());
+        }
         match (self.kind, &self.answer) {
             (ActKind::PerriStart, _) => Cow::Borrowed(PERRI_START_BODY.as_bytes()),
             (
-                ActKind::Approve | ActKind::Decide | ActKind::PerriQueue | ActKind::PerriDecide,
+                ActKind::Approve
+                | ActKind::Decide
+                | ActKind::PerriQueue
+                | ActKind::PerriDecide
+                | ActKind::PerriAuto,
                 _,
             ) => Cow::Borrowed(&[]),
             (ActKind::Send, _) => Cow::Borrowed(self.text.unwrap_or_default().as_bytes()),
@@ -418,6 +462,11 @@ impl<'a> Action<'a> {
         }
         if self.kind == ActKind::PerriDecide
             && !self.perri_decide.is_some_and(|d| perri_decide_shape_ok(&d))
+        {
+            return Err(ActRefusal::Malformed);
+        }
+        if self.kind == ActKind::PerriAuto
+            && !self.perri_auto.is_some_and(|a| perri_auto_shape_ok(&a))
         {
             return Err(ActRefusal::Malformed);
         }
@@ -589,12 +638,14 @@ pub fn check_fresh(created_at_ms: u64, now_ms: u64) -> Result<(), ActRefusal> {
 }
 
 /// [`check_fresh`] with the expiry of `kind`: 60 s for an approve, a decide, a
-/// queue change and a Perri decide; 120 s for the rest (a Perri start included).
+/// queue change, a Perri decide and an auto-mode arm; 120 s for the rest (a Perri start included).
 pub fn check_fresh_for(kind: ActKind, created_at_ms: u64, now_ms: u64) -> Result<(), ActRefusal> {
     let expiry = match kind {
-        ActKind::Approve | ActKind::Decide | ActKind::PerriQueue | ActKind::PerriDecide => {
-            ACT_APPROVAL_EXPIRY
-        }
+        ActKind::Approve
+        | ActKind::Decide
+        | ActKind::PerriQueue
+        | ActKind::PerriDecide
+        | ActKind::PerriAuto => ACT_APPROVAL_EXPIRY,
         _ => ACT_EXPIRY,
     };
     check_fresh_within(created_at_ms, now_ms, expiry)
@@ -718,6 +769,7 @@ impl DeviceLimits {
                 | ActKind::PerriQueue
                 | ActKind::PerriStart
                 | ActKind::PerriDecide
+                | ActKind::PerriAuto
         ) && self.messages.take(now) != Verdict::Allow
         {
             return false;
@@ -1040,6 +1092,22 @@ mod tests {
         let mut l = DeviceLimits::new(t0);
         assert!(l.take_action(ActKind::Stop, t0));
         assert!(l.take_action(ActKind::Answer, t0));
+    }
+
+    #[test]
+    fn arming_auto_mode_spends_no_message_token_but_does_spend_an_hourly_slot() {
+        let t0 = Instant::now();
+        let mut l = DeviceLimits::new(t0);
+        assert!(l.take_action(ActKind::PerriAuto, t0));
+        assert_eq!(l.hour.len(), 1, "it is still counted against the hour");
+        assert!(
+            l.take_action(ActKind::Send, t0),
+            "the message allowance is untouched"
+        );
+        assert!(
+            l.take_action(ActKind::PerriAuto, t0),
+            "a spent message allowance does not hold it back"
+        );
     }
 
     #[test]

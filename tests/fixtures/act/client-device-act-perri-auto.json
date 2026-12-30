@@ -1,0 +1,24 @@
+{
+  "arm": {
+    "host": "mac-b",
+    "op": "arm",
+    "proof": {
+      "action_id": "5a1d9e3c-2b7f-4c60-9a8e-1f0b3d5c7e92",
+      "created_at_ms": 1795000000000,
+      "sig": "MEQCIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gAiAhIiMkJSYnKCkqKywtLi8wMTIzNDU2Nzg5Ojs8PT4_QA"
+    },
+    "scope_digest": "k5nVUsVTtgA7Q3sFJnhrx8mGjVkMF2wyDbI9jXzH8_M",
+    "type": "device_act_perri_auto"
+  },
+  "reconfirm": {
+    "host": "mac-b",
+    "op": "reconfirm",
+    "proof": {
+      "action_id": "6b2eaf4d-3c80-4d71-8b9f-2a1c4e6d8fa3",
+      "created_at_ms": 1795000000000,
+      "sig": "MEQCIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gAiAhIiMkJSYnKCkqKywtLi8wMTIzNDU2Nzg5Ojs8PT4_QA"
+    },
+    "scope_digest": "k5nVUsVTtgA7Q3sFJnhrx8mGjVkMF2wyDbI9jXzH8_M",
+    "type": "device_act_perri_auto"
+  }
+}

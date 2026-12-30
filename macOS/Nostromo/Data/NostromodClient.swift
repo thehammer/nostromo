@@ -388,6 +388,10 @@ enum ServerMsg {
     case perriDecisionAnswerResult(PerriDecisionAnswerResultWire)
     case perriRunState(PerriRunStateFrame)
     case perriRunStartResult(PerriRunStartResultWire)
+    // ── Perri's auto mode (`perri_auto_v1`) ──
+    case perriAutoState(PerriAutoStateFrame)
+    case perriAutoLogRows(PerriAutoLogRowsFrame)
+    case perriAutoStatus(PerriAutoStatusFrame)
     // ── device sharing (`device_sharing_v1`; this Mac's own daemon, operator app only) ──
     case deviceSharingState(DeviceSharingStateWire)
     case deviceSharingResult(DeviceSharingResultWire)
@@ -3263,6 +3267,18 @@ class NostromodClient {
         case "perri_run_start_result":
             if let m = try? decoder.decode(PerriRunStartResultWire.self, from: raw) { return .perriRunStartResult(m) }
             log.error("failed to decode perri_run_start_result")
+
+        case "perri_auto_state":
+            if let m = try? decoder.decode(PerriAutoStateFrame.self, from: raw) { return .perriAutoState(m) }
+            log.error("failed to decode perri_auto_state")
+
+        case "perri_auto_log_rows":
+            if let m = try? decoder.decode(PerriAutoLogRowsFrame.self, from: raw) { return .perriAutoLogRows(m) }
+            log.error("failed to decode perri_auto_log_rows")
+
+        case "perri_auto_status":
+            if let m = try? decoder.decode(PerriAutoStatusFrame.self, from: raw) { return .perriAutoStatus(m) }
+            log.error("failed to decode perri_auto_status")
 
         case "device_decisions_state":
             // Rides the approvals case: `AppStore` routes that one to the device model, which splits on the flag.

@@ -9,6 +9,10 @@
 //! [`is_uplink_metadata_shape`] is the pure check the primary runs on what a
 //! `work` satellite sent: re-running the redaction there would re-hash the
 //! `f-` tags, so its output never equals its input.
+//!
+//! Besides the queues' and sessions' metadata, one frame says something the
+//! daemon does by itself: Perri's auto-mode status card (`perri_auto_status`,
+//! `docs/perri-auto-mode.md`), which names no repository, PR, person or device.
 
 use sha2::{Digest, Sha256};
 
@@ -646,6 +650,12 @@ pub fn redact_for_uplink_metadata(
                 by_device: None,
             })
         }
+        // Perri's auto mode as a card: closed words, minutes and one count. The
+        // names of who turned it on or off are blanked.
+        ServerMsg::PerriAutoStatus { host, auto } => Some(ServerMsg::PerriAutoStatus {
+            host,
+            auto: crate::perri_auto::card::for_work_host(auto),
+        }),
         ServerMsg::TrackerSummary {
             tag,
             has_tracker,
@@ -841,6 +851,10 @@ pub fn redact_for_uplink_metadata(
         | ServerMsg::DevicePerriState { .. }
         | ServerMsg::PerriDeviceState { .. }
         | ServerMsg::PerriReviewText { .. }
+        // Auto mode in full names the GitHub account, and its audit names
+        // repositories: this Mac's own peers only.
+        | ServerMsg::PerriAutoState { .. }
+        | ServerMsg::PerriAutoLogRows { .. }
         | ServerMsg::FocusDevicePresence { .. }
         | ServerMsg::FocusDeviceGates { .. }
         | ServerMsg::DeviceSharingResult { .. }
@@ -1078,6 +1092,7 @@ pub fn is_uplink_metadata_shape(msg: &ServerMsg) -> bool {
                 .iter()
                 .all(|n| *n as u64 <= MAX_COUNT)
         }
+        ServerMsg::PerriAutoStatus { auto, .. } => crate::perri_auto::card::is_work_shape(auto),
         _ => false,
     }
 }

@@ -334,49 +334,47 @@ async fn run_generation(
     all_msgs_tx: &broadcast::Sender<ServerMsg>,
 ) -> bool {
     loop {
-        tokio::select! {
-            // Outbound: drain the write queue into the socket.
-            msg = write_rx.recv() => {
-                match msg {
-                    None => {
-                        // All DaemonClient clones were dropped — shut down.
-                        return true;
-                    }
-                    Some(msg) => {
-                        match serde_json::to_vec(&msg) {
-                            Ok(bytes) => {
-                                if write_frame(&mut writer, &bytes).await.is_err() {
-                                    // Socket write failed — reconnect.
-                                    return false;
-                                }
+        // `read_frame` is not cancel-safe: dropped half way, it loses the bytes it
+        // has and every later frame with them. So one read runs to its end,
+        // whatever is written meanwhile (`tests/daemon_client_mid_frame.rs`).
+        let read = read_frame(&mut reader);
+        tokio::pin!(read);
+        let frame = loop {
+            tokio::select! {
+                // Outbound: drain the write queue into the socket.
+                msg = write_rx.recv() => {
+                    // `None`: all DaemonClient clones were dropped — shut down.
+                    let Some(msg) = msg else { return true };
+                    match serde_json::to_vec(&msg) {
+                        Ok(bytes) => {
+                            if write_frame(&mut writer, &bytes).await.is_err() {
+                                // Socket write failed — reconnect.
+                                return false;
                             }
-                            Err(e) => {
-                                warn!("failed to serialise ClientMsg: {e}");
-                            }
+                        }
+                        Err(e) => {
+                            warn!("failed to serialise ClientMsg: {e}");
                         }
                     }
                 }
+                frame = &mut read => break frame,
             }
+        };
 
-            // Inbound: broadcast received frames to all subscribers.
-            frame = read_frame(&mut reader) => {
-                match frame {
-                    Ok(bytes) => {
-                        match super::codec::decode_frame::<ServerMsg>(&bytes) {
-                            Ok(msg) => {
-                                // Ignore send errors — no subscribers is fine.
-                                let _ = all_msgs_tx.send(msg);
-                            }
-                            Err(e) => {
-                                warn!("failed to deserialise server message: {e}");
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        debug!("socket read failed: {e:#}; will reconnect");
-                        return false;
-                    }
+        // Inbound: broadcast received frames to all subscribers.
+        match frame {
+            Ok(bytes) => match super::codec::decode_frame::<ServerMsg>(&bytes) {
+                Ok(msg) => {
+                    // Ignore send errors — no subscribers is fine.
+                    let _ = all_msgs_tx.send(msg);
                 }
+                Err(e) => {
+                    warn!("failed to deserialise server message: {e}");
+                }
+            },
+            Err(e) => {
+                debug!("socket read failed: {e:#}; will reconnect");
+                return false;
             }
         }
     }

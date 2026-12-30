@@ -212,8 +212,9 @@ pub enum Finish {
         answer: Answer,
         per_pr: Vec<(u64, PrResult)>,
     },
-    /// An auto trigger refused before any POST (`ci_not_green`, `turned_off`):
-    /// back to `open` with the skip, a new nonce and `offered_at_ms`.
+    /// An auto trigger refused before any POST (`ci_not_green`, `turned_off`,
+    /// `already_reviewed`): back to `open` with the skip, a new nonce and
+    /// `offered_at_ms`.
     AutoRefused(AutoSkip),
 }
 
@@ -467,13 +468,10 @@ impl DecisionStore {
                     matches!(
                         d.state,
                         DecisionState::Open | DecisionState::Posting | DecisionState::Left
-                    ) && d.prs.iter().any(|p| {
-                        new.prs.iter().any(|q| {
-                            p.number == q.number
-                                && p.head_sha == q.head_sha
-                                && p.repo.eq_ignore_ascii_case(&q.repo)
-                        })
-                    })
+                    ) && d
+                        .prs
+                        .iter()
+                        .any(|p| new.prs.iter().any(|q| same_head(p, q)))
                 }) {
                     return Err(Err(ProposeError::Duplicate(existing.id.clone())));
                 }
@@ -650,14 +648,22 @@ impl DecisionStore {
 
     /// Auto mode's answer: the same lock and first-answer-wins point as
     /// [`Self::answer`], from `open` only (never `left`). The answer is
-    /// `auto_answer`'s; a refusal changes nothing.
+    /// `auto_answer`'s; a refusal changes nothing. Refused (`already_reviewed`)
+    /// when another record says one of its PRs has its review at that head: the
+    /// list GitHub gives the engine may lag behind a post.
     pub fn answer_auto(&self, id: &str, grant_id: &str) -> AutoAnswerResult {
         let host = self.host.clone();
         self.apply(
             |records| {
-                let Some(d) = records.iter_mut().find(|d| d.id == id) else {
+                let Some(at) = records.iter().position(|d| d.id == id) else {
                     return Err(AutoAnswerResult::NotOpen);
                 };
+                let reviewed = records[at].prs.iter().any(|pr| {
+                    records
+                        .iter()
+                        .any(|d| d.id != id && may_have_reviewed(d, pr))
+                });
+                let d = &mut records[at];
                 match closed_to_answers(d) {
                     Some(AnswerResult::Stale) => return Err(AutoAnswerResult::Stale),
                     Some(AnswerResult::AnsweredElsewhere { by, answer }) => {
@@ -673,6 +679,9 @@ impl DecisionStore {
                     Ok(a) => a,
                     Err(skip) => return Err(AutoAnswerResult::Skipped(skip)),
                 };
+                if reviewed {
+                    return Err(AutoAnswerResult::Skipped(AutoSkip::AlreadyReviewed));
+                }
                 d.state = DecisionState::Posting;
                 d.answered = Some(Answered {
                     by: AnsweredBy {
@@ -931,6 +940,35 @@ fn end_on_github(d: &mut PerriDecision, host: &str, answer: Answer, now: DateTim
         grant_id: None,
     });
     d.ended_at = Some(now);
+}
+
+/// The same PR at the same head?
+fn same_head(p: &DecisionPr, q: &DecisionPr) -> bool {
+    p.number == q.number && p.head_sha == q.head_sha && p.repo.eq_ignore_ascii_case(&q.repo)
+}
+
+/// Does `d` say `pr` has, or may have, a review of the operator's at its head:
+/// one this daemon posted (whoever answered), one it cannot tell the fate of, or
+/// one it found on GitHub?
+fn may_have_reviewed(d: &PerriDecision, pr: &DecisionPr) -> bool {
+    let Some(i) = d.prs.iter().position(|p| same_head(p, pr)) else {
+        return false;
+    };
+    match d.state {
+        DecisionState::Posting | DecisionState::Posted | DecisionState::AnsweredOnGithub => true,
+        DecisionState::NotPosted => d.outcome.as_ref().is_some_and(|o| {
+            // A batch says it per PR, in order; a single by its reason.
+            let result = match o.per_pr.get(i) {
+                Some((_, r)) => Some(*r),
+                None => o.reason.map(PrResult::from),
+            };
+            matches!(
+                result,
+                Some(PrResult::Posted | PrResult::AnsweredOnGithub | PrResult::OutcomeUnknown)
+            )
+        }),
+        _ => false,
+    }
 }
 
 /// Does a quarantined record (raw JSON, read as far as it goes) cover one of

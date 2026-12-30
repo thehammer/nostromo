@@ -52,6 +52,11 @@ const FILES: &[&str] = &[
     "server-perri-run-state.json",
     "server-perri-run-start-result.json",
     "client-perri-run-start.json",
+    // Perri's auto mode (job 7a): built by `tests/perri_auto_golden.rs`.
+    "client-perri-auto.json",
+    "server-perri-auto-state.json",
+    "server-perri-auto-log-rows.json",
+    "auto-skip-vocabulary.json",
 ];
 
 fn dir() -> PathBuf {

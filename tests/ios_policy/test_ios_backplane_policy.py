@@ -477,9 +477,13 @@ class ActDeviceVerbPolicyTests(unittest.TestCase):
         self.assertEqual(rust_act_device_verbs(self.RUST + self.AHEAD), rust_act_device_verbs(self.RUST))
         self.assertEqual(rust_act_ahead_verbs(self.RUST), set())
 
-    def test_the_verbs_no_phone_sends_yet_are_exactly_perris_two_and_the_phone_lists_none(self):
+    def test_the_verbs_no_phone_sends_yet_are_exactly_perris_four_and_the_phone_lists_none(self):
         unsent = rust_act_unsent_verbs(_read(PEER_RS))
-        self.assertEqual(unsent, {"device_act_perri_decide", "perri_review_read"})
+        self.assertEqual(unsent, {
+            "device_act_perri_decide", "perri_review_read",
+            # Perri's auto mode (7a): job 7b adds both to the phone.
+            "device_act_perri_auto", "device_perri_auto_off",
+        })
         phone = swift_act_device_types(_read(WS_CLIENT))
         self.assertTrue(phone, "the phone's act set must have been found")
         self.assertEqual(unsent & phone, set(),

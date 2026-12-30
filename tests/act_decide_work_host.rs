@@ -1724,4 +1724,112 @@ async fn a_work_hosts_word_on_anything_but_a_decide_it_was_sent_reaches_nobody()
             .all(|m| !matches!(m, ServerMsg::DeviceActResult { .. })),
         "a work host's unsolicited result reached the phone"
     );
+
+    // Perri's auto-mode off is the other thing a work host is asked: its word on
+    // one it was sent, and only on that, reaches the phone that asked.
+    let secret = "ghp_Zk3Qx8Lm2Vb7Nc4Rd9Tw6Yh1Jp5Ua0Es8Xf";
+    let mut other = Phone::new(&r.primary, "Another iPhone").await;
+    let mut elsewhere = raw_sat(&r.primary, "osaka-work", Egress::Work).await;
+    let result = |action_id: &str, host: &str, state: ActState| ServerMsg::DeviceActResult {
+        action_id: action_id.into(),
+        host: host.into(),
+        state,
+        reason: None,
+        at_ms: 1,
+        server_time_ms: 1,
+        by: Some(format!("{PHONE} {secret}")),
+        choice: Some(format!("off {secret}")),
+        revision: Some(9),
+        run_id: Some("A".repeat(22)),
+    };
+    let reply = |msg: ServerMsg| UplinkFrame::ActReply { msg };
+    let results = |c: &Conn| {
+        c.raw
+            .iter()
+            .filter(|f| f.contains("\"device_act_result\""))
+            .count()
+    };
+
+    // Before it is asked: nothing it says of an off id counts.
+    let id = fresh_action_id();
+    r.sat
+        .send(&reply(result(&id, RAW, ActState::Answered)))
+        .await;
+    r.settle().await;
+    assert_eq!(results(&r.phone.conn), 0, "an answer to an off nobody sent");
+
+    r.phone
+        .conn
+        .send(&ClientMsg::DevicePerriAutoOff {
+            host: RAW.into(),
+            action_id: id.clone(),
+            device_name: None,
+        })
+        .await;
+    let frame = r
+        .sat
+        .next("the off", |f| {
+            f["uplink"] == "act" && f["msg"]["type"] == "device_perri_auto_off"
+        })
+        .await;
+    assert_eq!(frame["device_id"], r.phone.id.as_str());
+    assert_eq!(frame["msg"]["action_id"], id.as_str());
+    assert_eq!(frame["msg"]["device_name"], PHONE);
+
+    // While it is outstanding: not another work host's word on it, not this
+    // host's in another's name, not a shrug, not another id, and no other frame
+    // in its place.
+    elsewhere
+        .send(&reply(result(&id, "osaka-work", ActState::Answered)))
+        .await;
+    elsewhere
+        .send(&reply(result(&id, RAW, ActState::Answered)))
+        .await;
+    elsewhere.settle().await;
+    for msg in [
+        result(&id, "osaka-work", ActState::Answered),
+        result(&id, RAW, ActState::Unknown),
+        result(&fresh_action_id(), RAW, ActState::Answered),
+        ServerMsg::Error {
+            message: format!("{id} {secret}"),
+        },
+        r.resolved(&id),
+    ] {
+        r.sat.send(&reply(msg)).await;
+    }
+    r.settle().await;
+    assert_eq!(results(&r.phone.conn), 0, "somebody else's word on the off");
+
+    // The host it was sent to answers it: the asking phone is told, once, with
+    // who and what redacted again and nothing else of the host's.
+    r.sat
+        .send(&reply(result(&id, RAW, ActState::Answered)))
+        .await;
+    let told = r.phone.story(&id).await;
+    assert_eq!(told.len(), 1);
+    assert_eq!(told[0].0, ActState::Answered);
+    let by = told[0].2.clone().unwrap();
+    assert!(by.starts_with(PHONE), "{by}");
+    assert!(told[0].3.as_deref().is_some_and(|c| c.starts_with("off")));
+    let line = r
+        .phone
+        .conn
+        .raw
+        .iter()
+        .find(|f| f.contains("\"device_act_result\""))
+        .unwrap()
+        .clone();
+    let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert!(
+        v.get("run_id").is_none() && v.get("revision").is_none(),
+        "{line}"
+    );
+
+    // And nobody else hears of any of it.
+    r.settle().await;
+    other.conn.sync().await;
+    assert_eq!(results(&other.conn), 0, "the result reached another phone");
+    for f in r.phone.conn.raw.iter().chain(&other.conn.raw) {
+        assert!(!f.contains(secret), "{f}");
+    }
 }

@@ -428,7 +428,10 @@ impl Draft {
             ActKind::Answer => "answer",
             ActKind::Approve => "approve",
             ActKind::Decide => "decide",
-            ActKind::PerriQueue | ActKind::PerriStart | ActKind::PerriDecide => {
+            ActKind::PerriQueue
+            | ActKind::PerriStart
+            | ActKind::PerriDecide
+            | ActKind::PerriAuto => {
                 unreachable!("the Perri verbs are drafted in their own tests")
             }
         };
@@ -498,7 +501,10 @@ impl Draft {
                     proof,
                 }
             }
-            ActKind::PerriQueue | ActKind::PerriStart | ActKind::PerriDecide => {
+            ActKind::PerriQueue
+            | ActKind::PerriStart
+            | ActKind::PerriDecide
+            | ActKind::PerriAuto => {
                 unreachable!("the Perri verbs are drafted in their own tests")
             }
         }

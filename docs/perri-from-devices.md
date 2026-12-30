@@ -7,7 +7,8 @@ digests, what leaves the Mac, the threats and the install order.
 
 This is the daemon half and the Mac's switch (job 4 of 6 of "Perri from devices"; PRD
 `docs/prds/device-chat-and-perri-review.md`, Feature B). The phone is jobs 5 and 6. The decisions themselves, their
-store and their posting are [perri-decisions.md](perri-decisions.md). Signed Act verbs in general are
+store and their posting are [perri-decisions.md](perri-decisions.md). Turning her auto mode on, keeping it on and
+turning it off from a device is [perri-auto-mode.md](perri-auto-mode.md). Signed Act verbs in general are
 [device-approvals.md](device-approvals.md).
 
 Code:
@@ -185,8 +186,8 @@ Dedupe is by action id, and **a refusal is final** for that action id.
 7. Rate limits.
 8. **`device_perri_gate`**, in order: personal → the switch on (`perri_off`) → Perri enabled here
    (`perri_unavailable`) → Perri's focus not sensitive in the raw registry (`focus_closed`) → the device accepted now,
-   under the key the latest roster lists (`not_accepted`). It is `pub(crate)`; job 7a's auto-mode verb calls it
-   first.
+   under the key the latest roster lists (`not_accepted`). It is `pub(crate)`; the auto-mode
+   arm goes through it too.
 9. A durable `received` record, fsynced, before the runner or the store is touched.
 
 Then:
