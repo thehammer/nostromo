@@ -208,7 +208,7 @@ public final class PerriAnswerStore: ObservableObject {
 
     /// Face ID passed: checks the card again, signs and sends.
     private func signAndSend(_ tap: PerriAnswerAttempt, card: PerriDecisionCardModel, key: String,
-                        signer: (PerriAnswerStore) -> (any ActSigner)?) async {
+                             signer: (PerriAnswerStore) -> (any ActSigner)?) async {
         // The Face ID sheet leaves the app inactive until it is gone.
         let active = await session.waitUntilActive()
         // Wiped, or the decision is gone from the Mac, while the sheet was up.
