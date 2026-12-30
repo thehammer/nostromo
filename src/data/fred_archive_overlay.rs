@@ -30,6 +30,9 @@ pub enum EntryState {
     MovingBack,
     Restored,
     Gone,
+    /// Its move back ended in doubt: shown like `MovingBack` until a count
+    /// read has caught up, and from then on only as the raw Inbox lists it.
+    Unconfirmed,
 }
 
 /// One message being archived or moved back.
@@ -73,12 +76,25 @@ impl fmt::Debug for ArchiveEntry {
 impl ArchiveEntry {
     /// Whether the message belongs in the Inbox.
     fn in_inbox(&self) -> bool {
-        matches!(self.state, EntryState::MovingBack | EntryState::Restored)
+        matches!(
+            self.state,
+            EntryState::MovingBack | EntryState::Restored | EntryState::Unconfirmed
+        )
+    }
+
+    /// Whether the row is shown under its original id, listed or not.
+    fn shown_as_original(&self) -> bool {
+        match self.state {
+            EntryState::MovingBack => true,
+            EntryState::Unconfirmed => !self.reconciled,
+            _ => false,
+        }
     }
 
     /// Ids that must not be listed: all of them, except the one it is shown under.
     fn hidden_ids(&self) -> impl Iterator<Item = &str> {
-        let original = (self.state != EntryState::MovingBack).then_some(&self.original_id);
+        let original = !matches!(self.state, EntryState::MovingBack | EntryState::Unconfirmed);
+        let original = original.then_some(&self.original_id);
         original
             .into_iter()
             .chain(&self.archive_id)
@@ -190,7 +206,7 @@ impl Inner {
             .map(String::as_str)
             .collect();
         for e in &self.entries {
-            if e.state != EntryState::MovingBack {
+            if !e.shown_as_original() {
                 continue;
             }
             let arrival = items.iter().position(|i| {
@@ -208,7 +224,7 @@ impl Inner {
         let mut inserted = false;
         for e in &self.entries {
             let id = match e.state {
-                EntryState::MovingBack => Some(&e.original_id),
+                _ if e.shown_as_original() => Some(&e.original_id),
                 EntryState::Restored if !e.listed => e.inbox_id.as_ref(),
                 _ => None,
             };
@@ -358,10 +374,10 @@ impl ArchiveOverlay {
             .position(|e| e.original_id == entry.original_id)
         {
             let old = &inner.entries[i];
-            if old.state != EntryState::Restored {
+            if !matches!(old.state, EntryState::Restored | EntryState::Unconfirmed) {
                 return false;
             }
-            // Restored under the same id and not yet counted: still one move.
+            // Back under the same id and not yet counted: still one move.
             if !old.reconciled {
                 entry.committed_at = old.committed_at;
                 entry.counted_before = old.counted_before;
@@ -459,6 +475,17 @@ impl ArchiveOverlay {
         self.confirm(original_id, |e| {
             (e.state == EntryState::MovingBack).then(|| {
                 e.state = EntryState::Archived;
+                e.confirmed_at = Some(at);
+            })
+        })
+    }
+
+    /// Nothing could tell where the move back left it: `MovingBack` ->
+    /// `Unconfirmed`, settled at `at`.
+    pub fn unconfirmed(&self, original_id: &str, at: Instant) -> bool {
+        self.confirm(original_id, |e| {
+            (e.state == EntryState::MovingBack).then(|| {
+                e.state = EntryState::Unconfirmed;
                 e.confirmed_at = Some(at);
             })
         })
@@ -902,6 +929,118 @@ mod tests {
         assert!(o.begin(read("a", 2), at(base, 1)));
         assert!(o.apply(&snap, at(base, 2 * 60 * 60)).items.is_empty());
         assert!(o.entry("a").is_some());
+    }
+
+    // ── A move back left in doubt ───────────────────────────────────────────
+
+    /// [`moving_back`] an unread `a` out of an Inbox counting 4, then unable to
+    /// tell at +40 s where it is.
+    fn left_unconfirmed(base: Instant) -> (ArchiveOverlay, MailboxItem) {
+        let a = unread("a", 2);
+        let o = moving_back(&raw(4, &[]), a.clone(), base);
+        assert!(o.unconfirmed("a", at(base, 40)));
+        assert_eq!(o.entry("a").unwrap().state, EntryState::Unconfirmed);
+        (o, a)
+    }
+
+    #[test]
+    fn an_unconfirmed_message_stays_shown_and_counted_until_the_count_is_read_again() {
+        let base = Instant::now();
+        let (o, _) = left_unconfirmed(base);
+        let without = raw(4, &[]);
+        let early = base + Duration::from_millis(41_999);
+        for read_start in [at(base, 41), early] {
+            let shown = o.apply(&without, read_start);
+            assert_eq!(ids(&shown), ["a"]);
+            assert_eq!(shown.unread_count, 5);
+        }
+
+        let shown = o.apply(&without, at(base, 42));
+        assert!(shown.items.is_empty());
+        assert_eq!(shown.unread_count, 4);
+    }
+
+    #[test]
+    fn once_read_again_an_unconfirmed_message_is_shown_only_as_the_inbox_lists_it() {
+        let base = Instant::now();
+        let a = unread("a", 2);
+        let b = unread("b", 1);
+        // Under its old id, under a new one, and not at all.
+        for listed in [
+            raw(5, &[a.clone(), b.clone()]),
+            raw(5, &[moved(&a, "a2"), b.clone()]),
+            raw(4, std::slice::from_ref(&b)),
+        ] {
+            let (o, _) = left_unconfirmed(base);
+            for read_start in [at(base, 42), at(base, 90)] {
+                let shown = o.apply(&listed, read_start);
+                assert_eq!(ids(&shown), ids(&listed));
+                assert_eq!(shown.unread_count, listed.unread_count);
+            }
+        }
+    }
+
+    #[test]
+    fn a_new_inbox_id_listed_while_unconfirmed_is_not_shown_as_a_second_row() {
+        let base = Instant::now();
+        let (o, a) = left_unconfirmed(base);
+        let shown = o.apply(&raw(5, &[moved(&a, "a2")]), at(base, 41));
+        assert_eq!(ids(&shown), ["a"]);
+        assert_eq!(shown.unread_count, 5);
+    }
+
+    #[test]
+    fn a_move_back_left_in_doubt_asks_for_the_count_to_be_read_again() {
+        let base = Instant::now();
+        let o = moving_back(&raw(0, &[]), read("a", 2), base);
+        let mut changes = o.subscribe();
+        let mut rereads = o.subscribe_rereads();
+        changes.borrow_and_update();
+        rereads.borrow_and_update();
+
+        assert!(o.unconfirmed("a", at(base, 40)));
+
+        assert!(changes.has_changed().unwrap());
+        assert!(rereads.has_changed().unwrap());
+    }
+
+    #[test]
+    fn only_a_message_moving_back_can_be_left_unconfirmed() {
+        let now = Instant::now();
+        let o = ArchiveOverlay::new();
+        assert!(!o.unconfirmed("a", now), "no entry");
+        assert!(o.begin(unread("a", 2), now));
+        assert!(!o.unconfirmed("a", now), "pending");
+        assert!(o.archived("a", "arch-a", now));
+        assert!(!o.unconfirmed("a", now), "archived");
+        assert!(o.move_back("a", now));
+        assert!(o.unconfirmed("a", now));
+        assert!(!o.unconfirmed("a", now), "already");
+        assert!(!o.restored("a", "a2", now));
+        assert!(!o.move_back_failed("a", now));
+
+        assert!(o.begin(unread("g", 1), now));
+        assert!(o.gone("g", now));
+        assert!(!o.unconfirmed("g", now), "gone");
+    }
+
+    #[test]
+    fn an_unconfirmed_message_can_be_archived_again() {
+        let base = Instant::now();
+
+        // Before the count has been read again.
+        let (o, a) = left_unconfirmed(base);
+        assert!(o.begin(a, at(base, 41)));
+        assert!(o.apply(&raw(4, &[]), at(base, 41)).items.is_empty());
+
+        // And after it, with the Inbox listing the message.
+        let (o, a) = left_unconfirmed(base);
+        let listed = raw(5, std::slice::from_ref(&a));
+        o.apply(&listed, at(base, 50));
+        assert!(o.begin(a, at(base, 51)));
+        let shown = o.apply(&listed, at(base, 52));
+        assert!(shown.items.is_empty());
+        assert_eq!(shown.unread_count, 4);
     }
 
     // ── Unread count ────────────────────────────────────────────────────────

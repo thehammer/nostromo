@@ -401,6 +401,7 @@ final class WorkWireDecodingTests: XCTestCase {
             ("network", .network),
             ("sign_in_expired", .signInExpired),
             ("in_archive_folder", .inArchiveFolder),
+            ("unconfirmed", .unconfirmed),
             ("unknown", .unknown),
             ("a_newer_daemons_word", .unknown),
         ]

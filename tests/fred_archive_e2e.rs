@@ -11,7 +11,10 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 use fake_graph::{FakeGraph, FakeMail, Folder, MoveOutcome};
 use fred_archive_world::{App, FredArchiveWorld};
+use nostromo::ipc::fred_archive_verbs::FredArchiveOp;
 use nostromo::ipc::protocol::ServerMsg;
+use nostromo::model::activity::ACTIVITY_PATH_ENV;
+use serde_json::Value;
 
 /// Neither id is part of the other, or of anything else on the wire.
 const TARGET: &str = "AAMk-target-7f3a=";
@@ -145,4 +148,78 @@ async fn an_archived_message_leaves_every_app_before_graph_answers_and_never_com
         );
     }
     assert_eq!(world.moves().await.len(), 1);
+}
+
+/// Wait for the answer to `request`, and check that it is an ok `op`.
+async fn assert_ok_result(app: &mut App, request: &str, op: FredArchiveOp) {
+    let result = app.wait_for(request, is_result).await;
+    let ServerMsg::FredArchiveResult {
+        request_id,
+        op: answered,
+        ok,
+        reason,
+        ..
+    } = result
+    else {
+        unreachable!()
+    };
+    assert_eq!((request_id.as_str(), answered), (request, op));
+    assert!(ok, "{request} failed: {reason:?}");
+}
+
+#[tokio::test]
+async fn an_undo_inside_the_window_puts_the_message_back_in_the_inbox_and_the_app() {
+    let fake = FakeGraph::start().await;
+    fake.seed(Folder::Inbox, mail(TARGET, "Archive me", 5));
+    fake.seed(Folder::Inbox, mail(OTHER, "Keep me", 10));
+    let world = FredArchiveWorld::build(fake, 40).await;
+    // The world's temporary log, never the real one.
+    let activity = std::env::var(ACTIVITY_PATH_ENV).expect("the world sets the activity log");
+    let mut app = world.connect_app().await;
+    app.wait_state("the unread message", |s, m| {
+        names(s, TARGET) && m.unread_count == 42
+    })
+    .await;
+
+    app.archive("req-1", TARGET).await;
+    assert_ok_result(&mut app, "req-1", FredArchiveOp::Archive).await;
+    let archived_id = world.fake.current_id(TARGET);
+    assert_eq!(world.folder_of(TARGET), Folder::Archive);
+    app.wait_state("the row to leave", |s, _| !names(s, TARGET))
+        .await;
+
+    app.undo("req-2", TARGET).await;
+    assert_ok_result(&mut app, "req-2", FredArchiveOp::Undo).await;
+
+    assert_eq!(world.folder_of(TARGET), Folder::Inbox);
+    assert_eq!(world.folder_of(OTHER), Folder::Inbox);
+    assert_eq!(
+        world.moves().await,
+        [
+            (TARGET.replace('=', "%3D"), "archive".to_owned()),
+            (archived_id.replace('=', "%3D"), "inbox".to_owned()),
+        ]
+    );
+
+    // The row is back, under the id the message has now.
+    let restored_id = world.fake.current_id(TARGET);
+    world.trigger_poll();
+    world.wait_for_reads(3).await;
+    app.wait_state("the row to return", |_, m| {
+        m.unread_count == 42 && m.items.len() == 2 && m.items.iter().any(|i| i.id == restored_id)
+    })
+    .await;
+
+    let activity = std::fs::read_to_string(activity).expect("the activity log");
+    let audited: Vec<(String, String)> = activity
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).expect("a JSON activity line"))
+        .filter(|l| l["kind"] == "fred_archive")
+        .map(|l| {
+            let text = |key: &str| l[key].as_str().unwrap().to_owned();
+            (text("action"), text("outcome"))
+        })
+        .collect();
+    let expected = [("archive", "ok"), ("undo", "ok")].map(|(a, o)| (a.to_owned(), o.to_owned()));
+    assert_eq!(audited, expected);
 }

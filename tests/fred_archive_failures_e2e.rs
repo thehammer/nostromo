@@ -300,7 +300,7 @@ cases! {
         Case {
             short_window: true,
             folder: Folder::Archive,
-            ..Case::failed(MovesAndNoReadBack(vec![UNANSWERED]), Reason::Network)
+            ..Case::failed(MovesAndNoReadBack(vec![UNANSWERED]), Reason::Unconfirmed)
         };
 
     an_expired_write_token_whose_refresh_is_rejected_restores_the_row:
