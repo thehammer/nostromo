@@ -312,9 +312,7 @@ mod tests {
     /// What turns a host red survives the cut, once.
     #[test]
     fn a_cut_snapshot_keeps_one_problem_session_and_one_approval_count_per_host() {
-        let approval = |host: &str, tag: &str| {
-            json!({"type": "approval_pending", "host": host, "tag": tag, "count": 1})
-        };
+        let approval = |host: &str, tag: &str| json!({"type": "approval_pending", "host": host, "tag": tag, "count": 1});
         let frames = vec![
             json!({"type": "session_list_resp",
                    "sessions": [{"tag": "cody-1"}, {"tag": "cody-2"}]}),
