@@ -533,7 +533,8 @@ public final class PerriAnswerStore: ObservableObject {
                 // It stays known: a result that comes later still corrects this.
                 if clock.now() - askedAt >= Self.statusWindow { set(.refused(.mayHaveReached), for: send) }
             } else if !transport.connected {
-                set(.expired, for: send)
+                // It left this device: "not sent" would be a claim nobody can make.
+                set(.refused(.mayHaveReached), for: send)
             } else {
                 sends[id]?.askedAt = clock.now()
                 ask(about: id)

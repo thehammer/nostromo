@@ -700,13 +700,13 @@ final class PerriAnswerClientTests: XCTestCase {
         XCTAssertTrue(woken.frames.isEmpty)
     }
 
-    func testASentAnswerWhoseLinkIsDownAtOneMinuteExpiresAndALaterResultStillCorrectsIt() async throws {
+    func testASentAnswerWhoseLinkIsDownAtOneMinuteMayHaveReachedAndALaterResultStillCorrectsIt() async throws {
         let setup = try await plain()
         let actionId = try await setup.send(.approve)
         await setup.rig.setConnected(false)
 
         setup.pass(seconds: 61)
-        XCTAssertEqual(setup.phase(), .expired)
+        XCTAssertEqual(setup.phase(), .refused(.mayHaveReached))
         await setup.rig.setConnected(true)
         await actSettle()
         XCTAssertEqual(setup.frames.count, 1, "nothing is transmitted after the minute")
@@ -727,7 +727,7 @@ final class PerriAnswerClientTests: XCTestCase {
             let firstTap = try XCTUnwrap(setup.attempt()?.id)
             await setup.rig.setConnected(false)
             setup.pass(seconds: 61)
-            XCTAssertEqual(setup.phase(), .expired)
+            XCTAssertEqual(setup.phase(), .refused(.mayHaveReached))
             await setup.rig.setConnected(true)
             await actSettle()
             try await setup.holdAtFaceID(.approve)
