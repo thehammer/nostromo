@@ -235,6 +235,8 @@ public enum ServerMsg {
     case sessionApprovalCard(tag: String, card: ApprovalCardWire)
     /// A personal satellite's Perri as its paired devices see it: the gate, the run and the decision cards.
     case perriDeviceState(PerriDeviceState)
+    /// The drafted review of one of Perri's decisions, sent only to the device that asked for it.
+    case perriReviewText(PerriDeviceReviewTextFrame)
     /// The primary's answer to a `client_diagnostics_report` (matched by `seq`).
     case clientDiagnosticsResult(seq: UInt32, outcome: DiagReportOutcome)
 

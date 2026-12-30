@@ -20,8 +20,10 @@ Code:
 - `src/ipc/router/perri_routing.rs`: the primary's routing of the read and its targeted reply.
 - `src/ipc/device_perri.rs`: the switch.
 - Mac: `macOS/Nostromo/UI/Settings/DevicePerriSettingsSection.swift`.
-- iPhone and iPad (start only): `Wire/PerriDeviceWire.swift`, `Act/PerriReviewCardModel.swift`,
-  `Act/PerriStartStore.swift` and `UI/PerriFeedback.swift` in the Kit, `iOS/Nostromo/Views/PerriReviewCardView.swift`.
+- iPhone and iPad, in the Kit: `Wire/PerriDeviceWire.swift`, `UI/PerriFeedback.swift`; for the start
+  `Act/PerriReviewCardModel.swift` and `Act/PerriStartStore.swift`; for the decisions `Act/PerriDecisionDigest.swift`,
+  `Act/PerriReviewRendering.swift`, `Act/PerriDecisionCardModel.swift` and `Act/PerriAnswerStore.swift`. Views:
+  `PerriReviewCardView.swift`, `PerriDecisionCardView.swift` and `PerriReviewSheet.swift` in `iOS/Nostromo/Views/`.
 
 ## The rule
 
@@ -88,7 +90,7 @@ removed or no longer personal.
 ```json
 {"type":"perri_review_read","host":"mac-b","decision_id":"…22…"}
 {"type":"perri_review_text","host":"mac-b","decision_id":"…22…",
- "review":null | {"event":"approve|request_changes","body":"…","comments":[{"path":"…","line":12,"side":"RIGHT","body":"…"}]},
+ "review":null | {"event":"approve|request_changes","body":"…","comments":[{"path":"…","line":12,"side":"right","body":"…"}]},
  "withheld":null | "protected|secret|too_long|not_open|perri_off|not_accepted"}
 ```
 
@@ -244,13 +246,43 @@ every word and the button; the view only draws it.
 - Haptics are `PerriFeedback`'s: only the outcome of this phone's own tap.
 - The projection is held in memory only, never in the content cache: it carries Perri's reasoning.
 
+## The phone: her decisions
+
+Under a Mac's review card the Perri tab lists its decisions: open ones oldest first, then what is being posted, then
+what ended in the last 24 h. Left decisions and PRs she passed over are never listed. `PerriDecisionCardModel` decides
+every word and button, `PerriAnswerStore` what an answer does; the views (`PerriDecisionCardView`, `PerriReviewSheet`)
+only draw. No push notification exists for a decision, and nothing on the phone can merge.
+
+- **A button is enabled only when all of these hold.** (1) The device holds Act, the Mac accepted it and the gate is
+  `open`. (2) The decision is `open`. (3) The digest the phone computes from the card it drew equals `card_digest`; if
+  not, every button is off and the card says to answer on the Mac. (4) No answer of this phone's is on its way. (5) For
+  an answer that posts text, that text was fetched, drawn, and its end was on screen for one second.
+- **What is offered** is the card's `answers`, in order. Whatever the Mac listed, a protected PR and a Discuss decision
+  offer only Leave, and withheld text is never posted.
+- **Read to the end** is the approval card's `ReadToEndGate`, keyed by the digest of the text as drawn: a changed draft
+  starts unread, and going to the background or a dialog over the text restarts the second. VoiceOver on the last line
+  counts. If the end cannot be observed, the text is paged and the last page counts.
+- **Face ID.** Approve and Request changes always ask, with a new `LAContext` that signs once, even inside an open Act
+  session. Approving a PR she would request changes on is confirmed first. Leave uses the Act session.
+- **What is signed** is computed on the phone: the card's digest and the review's digest (a bare approval for a batch,
+  and for approving against her). After Face ID the card is looked up again; if it moved, nothing is signed.
+- **One minute.** A signed answer goes out within 60 s of its signature, the same bytes each time, or never.
+- **A batch** posts bare approvals. The card carries no result per PR, so a batch that ends `not_posted` says that not
+  all were approved and to check on GitHub; it cannot say which.
+- **The review text** is held in memory while its sheet is open: never on disk, never logged. What stays is its digest
+  and whether its end was reached.
+- **Needs you.** Each open decision is a row of the Queue tab, and the Queue badge counts the ones this phone could
+  post an answer to, a batch once. The Perri tab's badge and the app icon's do not count them.
+- **Haptics** (`PerriFeedback.DecisionMemory`): a decision that becomes answerable, once per id; and the outcome of
+  this phone's own answer. Other devices' answers and auto posts are silent.
+
 ## Threat notes
 
 - **The phone ↔ primary hop.** It is `wss://` pinned to the daemon's key once the phone is secured
   ([device-tls.md](device-tls.md)). Before that, or for an older app, it is plain `ws://` with a bearer token. Over
   plain `ws://`, a party reading LAN traffic can read cards and a fetched review text, as it can read transcripts
   today. It **cannot** forge an answer or a start: the satellite checks the Secure Enclave signature against the key
-  its human pinned. Face ID per posting answer is enforced by the phone (job 6). The Mac cannot verify it beyond the
+  its human pinned. Face ID per posting answer is enforced by the phone. The Mac cannot verify it beyond the
   key's `.userPresence` policy.
 - **What the satellite trusts the primary for.** It trusts the primary's `device_id` only to decide whether to
   **send** a card or a review text (reads). Every action is verified by signature on the satellite.
@@ -260,7 +292,7 @@ every word and the button; the view only draws it.
   PR mergeable. The mitigations:
   - Face ID per posting answer;
   - read-to-end for text;
-  - a second confirmation against her recommendation (job 6);
+  - a second confirmation against her recommendation;
   - Device activity;
   - the undo (a Request changes from the Mac) before a merge.
 

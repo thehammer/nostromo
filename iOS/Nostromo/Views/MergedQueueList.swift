@@ -5,8 +5,9 @@
 // Every row carries its Mac's name only when the list holds rows from more than one Mac, or while
 // the scope is a group of Macs (All, Work, Personal). It is
 // read-only: no cancel, retry, answer or approve control (B10). A work host's row is a fixed phrase;
-// tapping it opens a card that says where the details are. The list holds Mother jobs only: no Mac's
-// sessions, and no session's decision or approval (the Sessions tab shows who needs the operator). A Mac
+// tapping it opens a card that says where the details are. The list holds Mother jobs and Perri's open
+// decisions (tapping one opens its card in the Perri tab, where it is answered): no Mac's sessions, and no
+// session's decision or approval (the Sessions tab shows who needs the operator). A Mac
 // that is not connected shows its last-known rows dimmed, with when it was last seen.
 
 import SwiftUI
@@ -18,7 +19,8 @@ struct MergedQueueList: View {
 
     var body: some View {
         let _ = DiagProbe.render(.queueList)
-        // Sessions of every Mac, and their decisions and approvals, are the Sessions tab's; this list is jobs.
+        // Sessions of every Mac, and their decisions and approvals, are the Sessions tab's; this list is jobs
+        // and Perri's decisions.
         let rows = TabBadges.queueTabRows(store.mergedQueue(primaryName: HostNames.primary, includeSessions: false))
         content(rows)
             .toolbar { ToolbarItem(placement: .topBarLeading) { HostScopePicker() } }
@@ -64,6 +66,11 @@ struct MergedQueueList: View {
     private func rowLink(_ row: MergedQueueRow) -> some View {
         if row.isMetadataOnly, let host = row.host {
             NavigationLink { WorkHostCardView(row: row, host: host) } label: { label(row) }
+        } else if let decision = row.perriDecisionId, let host = row.host {
+            Button { session.perriDecisionRequested = DecisionRef(host: host, requestId: decision) } label: {
+                label(row).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
         } else if let job = row.job {
             NavigationLink { MotherJobDetailView(job: job, host: row.host) } label: { label(row) }
         } else {

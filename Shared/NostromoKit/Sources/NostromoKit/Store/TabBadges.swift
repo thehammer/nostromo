@@ -13,8 +13,12 @@
 //     is Mac work, and its row already reads "Needs your Mac". Mother jobs are the Queue tab's rows.
 //   - Perri: `.review` items (PRs from others that need the operator's review).
 //
-// Invariant: Sessions + Queue + Perri == `push_waiting.count` == the app icon's badge. Generic is checked
+// Invariant: Sessions + `queue(waiting:)` + Perri == `push_waiting.count` == the app icon's badge. Generic is checked
 // before `kind` (a generic item's `kind` is a placeholder), so each item counts exactly once.
+//
+// Perri's decisions (`MergedQueueRow.Kind.perriDecision`) are not push items: nothing notifies of them, so
+// neither the icon's badge nor the Perri tab's counts them. They are rows of the Queue tab, and its badge
+// adds the ones this phone can post an answer to (`queue(waiting:rows:)`), each once.
 //
 // Without a push model (legacy transport, push off) the Perri badge falls back to the curated count of
 // the **Needs you** group (`perri(primaryQueue:sections:)`).
@@ -36,9 +40,9 @@ public enum TabBadges {
         }
     }
 
-    /// The Queue tab lists Mother jobs only: no session, decision or approval row.
+    /// The Queue tab lists Mother jobs and Perri's decisions: no session, held-decision or approval row.
     public static func queueTabRows(_ rows: [MergedQueueRow]) -> [MergedQueueRow] {
-        rows.filter { $0.kind == .job }
+        rows.filter { $0.kind == .job || $0.kind == .perriDecision }
     }
 
     /// The Sessions tab's badge: the decisions and approvals that wait on the operator.
@@ -46,6 +50,11 @@ public enum TabBadges {
 
     /// The Queue tab's badge: `.mother` and generic items.
     public static func queue(waiting: [PushWaitingItemWire]) -> Int { count(waiting, in: .queue) }
+
+    /// The Queue tab's badge: those items, and each of Perri's decisions in `rows` that this phone can post.
+    public static func queue(waiting: [PushWaitingItemWire], rows: [MergedQueueRow]) -> Int {
+        queue(waiting: waiting) + rows.filter { $0.kind == .perriDecision && $0.needsYou }.count
+    }
 
     /// The Perri tab's badge with a push model: the `.review` items. It can exceed the rows in the Perri
     /// tab's **Needs you** group (a held PR still counts).

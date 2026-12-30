@@ -235,21 +235,7 @@ struct ApprovalCardView: View {
 
     private static func attributed(_ line: ApprovalRenderLine) -> AttributedString {
         var out = AttributedString()
-        for run in ApprovalBidi.forcedRuns(of: line) {
-            var piece = AttributedString(run.text)
-            switch run.kind {
-            case .invisible:
-                piece.foregroundColor = .white
-                piece.backgroundColor = .orange
-            case .nonAscii:
-                piece.foregroundColor = .blue
-            case .separator:
-                piece.foregroundColor = .secondary
-            case .plain:
-                break
-            }
-            out += piece
-        }
+        for run in ApprovalBidi.forcedRuns(of: line) { out += ApprovalRunText.marked(run) }
         return out
     }
 

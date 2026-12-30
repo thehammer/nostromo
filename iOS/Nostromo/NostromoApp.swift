@@ -142,6 +142,7 @@ struct ContentView: View {
     /// What each tab's badge counts, by home (`TabBadges`): Queue (Mother and generic items), Sessions
     /// (decisions and approvals), Perri (reviews). Together they are the app icon's badge.
     @State private var waitingCount = 0
+    @State private var waitingItems: [PushWaitingItemWire] = []
     @State private var sessionsCount = 0
     @State private var reviewCount = 0
     /// The first home with something waiting, in the order Sessions, Queue, Perri: where the banner and the
@@ -195,6 +196,7 @@ struct ContentView: View {
         .onChange(of: session.push?.tapped) { _, _ in deliverDeny() }
         // Waiting on you: the same count as the app icon's badge, and the list a notification can ask for.
         .onReceive(session.push?.$waiting.eraseToAnyPublisher() ?? Just([]).eraseToAnyPublisher()) { items in
+            waitingItems = items
             waitingCount = TabBadges.queue(waiting: items)
             sessionsCount = TabBadges.sessions(waiting: items)
             reviewCount = TabBadges.perri(waiting: items)
@@ -205,6 +207,11 @@ struct ContentView: View {
             session.dismissSheetsTick += 1
             apply(TabRoute.waitingList(firstHome: firstHome))
         }
+        // A row of the Queue tab about one of Perri's decisions.
+        .onChange(of: session.perriDecisionRequested) { _, asked in
+            if let asked, let host = asked.host { apply(.perriDecision(host: host, id: asked.requestId)) }
+        }
+        .modifier(PerriDecisionHaptics(answers: store.perriAnswerStore))
         // Settings lives on the Sessions tab.
         .onChange(of: session.connectionSettingsRequested) { _, requested in if requested { selection = .sessions } }
         .alert(SecurityCopy.securingDidNotFinish, isPresented: Binding(
@@ -319,7 +326,7 @@ struct ContentView: View {
     }
 
     /// The only writer of `selection` from a route, and of either tab path. A session's chat goes only onto the
-    /// Sessions stack; Queue and Perri are shown at their root.
+    /// Sessions stack; Queue and Perri are shown at their root, Perri scrolled to a decision when one is asked for.
     private func apply(_ route: TabRoute, label: String? = nil) {
         selection = tab(for: route.tab)
         switch route {
@@ -328,6 +335,8 @@ struct ContentView: View {
         case .root(.perri): break
         case .sessionChat(let host, let tag):
             sessionsPath = NavigationPath([ApprovalChatTarget(host: host, tag: tag, label: label)])
+        case .perriDecision(let host, let id):
+            session.perriDecisionRequested = DecisionRef(host: host, requestId: id)
         }
     }
 
@@ -345,6 +354,12 @@ struct ContentView: View {
         case .queue: return "Queue"
         case .perri: return "Perri"
         }
+    }
+
+    /// The Queue tab's badge: its push items, and each of Perri's decisions this phone can post an answer to.
+    /// Those are no push items, so the app icon and the banner do not count them.
+    private var queueBadge: Int {
+        TabBadges.queue(waiting: waitingItems, rows: store.perriDecisionRows(primaryName: HostNames.primary))
     }
 
     /// The Perri tab's badge. With a push model it is the `.review` items, so the three badges sum to the
@@ -371,10 +386,10 @@ struct ContentView: View {
                 .tag(Tab.queue)
                 .tabItem {
                     Label("Queue", systemImage: "tray.full")
-                        .accessibilityLabel(TabBadges.queueLabel(count: waitingCount))
-                        .help(TabBadges.queueLabel(count: waitingCount))
+                        .accessibilityLabel(TabBadges.queueLabel(count: queueBadge))
+                        .help(TabBadges.queueLabel(count: queueBadge))
                 }
-                .badge(waitingCount)
+                .badge(queueBadge)
 
             PerriTab()
                 .tag(Tab.perri)

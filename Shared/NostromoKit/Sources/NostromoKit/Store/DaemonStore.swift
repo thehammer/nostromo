@@ -219,6 +219,7 @@ public final class DaemonStore: ObservableObject {
                          approvalCounts: shownApprovalCounts,
                          focusLabels: focusLabels(primaryName: primaryName),
                          answerHereFocuses: answerHereFocuses,
+                         perriDecisions: perriDecisionItems,
                          scope: displayScope(primaryName: primaryName),
                          hosts: hostEntries(primaryName: primaryName),
                          includeSessions: includeSessions)
@@ -540,6 +541,8 @@ public final class DaemonStore: ObservableObject {
     /// Signs and sends Start review, and says where this phone's last tap on it stands per Mac. A view that
     /// draws a review card observes it: the card reads it, and this store does not republish it.
     public let perriStartStore: PerriStartStore
+    /// This phone's answers to Perri's decisions, and the drafted review being read (in memory only).
+    public let perriAnswerStore: PerriAnswerStore
 
     /// The legacy TCP client, when that is the transport (Settings → Advanced → Local network).
     public var legacyClient: NetworkClient? { client as? NetworkClient }
@@ -625,6 +628,8 @@ public final class DaemonStore: ObservableObject {
                                                    session: session, clock: clock)
         self.perriStartStore = PerriStartStore(transport: client, client: actClient, store: actStore,
                                                session: session, clock: clock)
+        self.perriAnswerStore = PerriAnswerStore(transport: client, client: actClient, store: actStore,
+                                                 session: session, clock: clock)
         self.scopeDefaults = scopeDefaults
         self.sessionActivity = SessionActivityTracker(store: SessionSeenStore(defaults: scopeDefaults))
         self.scopeSelection = HostScope(storageValue: scopeDefaults.string(forKey: Self.scopeDefaultsKey))
@@ -636,6 +641,7 @@ public final class DaemonStore: ObservableObject {
         requester.owner = self
         decisionActions.cardSource = { [weak self] host, requestId in self?.decisionCard(host: host, requestId: requestId) }
         decisionActions.endingSource = { [weak self] _, requestId in self?.decisionEndings[requestId] }
+        perriAnswerStore.inputsSource = { [weak self] host in self?.perriDecisionInputs(host: host) ?? [] }
         bind()
         hydrateFromCache()
     }
@@ -743,6 +749,18 @@ public final class DaemonStore: ObservableObject {
         // reply must not cause a round per flip.
         sessionActivity.onBecameSeen = { [weak self] _ in self?.sessionListRefresher.requestSoon() }
         sessionActivity.onStoppedBeingSeen = { [weak self] _ in self?.sessionListRefresher.requestSoon() }
+
+        // What this phone may answer changed: Perri's decisions, and the badge that counts them, follow.
+        Publishers.CombineLatest(deviceActStore.$tier, deviceActStore.$hostsAccepted)
+            .removeDuplicates { $0 == $1 }
+            .dropFirst()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                guard let self else { return }
+                self.objectWillChange.send()
+                for host in self.hostedPerriDevice.keys { self.perriAnswerStore.noteProjection(host: host) }
+            }
+            .store(in: &cancellables)
 
         // Forward connection state.
         client.connectionStatePublisher
@@ -971,6 +989,7 @@ public final class DaemonStore: ObservableObject {
         decisionActions.wipe()
         perriQueueActions.wipe()
         perriStartStore.wipe()
+        perriAnswerStore.wipe()
         decisionEndings = [:]
         endedDecisionCards = [:]
         endedDecisionOrder = []
@@ -1057,6 +1076,7 @@ public final class DaemonStore: ObservableObject {
         case .perriDeviceState(let state):
             hostedPerriDevice[host] = state
             perriStartStore.noteProjection(host: host, state: state)
+            perriAnswerStore.noteProjection(host: host)
         case .decisionRequest(let tag, let requestId, let prompt, let detail, let choices, _,
                               let deadlineMs, let youMayAnswer, let staysOnHost):
             let key = "\(host)|\(requestId)"
@@ -1536,6 +1556,41 @@ public final class DaemonStore: ObservableObject {
         perriStartStore.start(host: host)
     }
 
+    // MARK: - Perri's decisions on a personal Mac
+
+    /// `host`'s decisions as the Perri tab lists them; none for a work Mac.
+    public func perriDecisionCards(host: String) -> [PerriDecisionCardModel] {
+        guard let state = hostedPerriDevice[host] else { return [] }
+        let listed = PerriDecisionList.shown(state.decisions, updatedAtMs: state.updatedAtMs, now: now())
+        let inputs = Dictionary(perriDecisionInputs(host: host).map { ($0.card.id, $0) },
+                                uniquingKeysWith: { first, _ in first })
+        return listed.compactMap { inputs[$0.id].map(perriAnswerStore.card) }
+    }
+
+    /// The rows of Perri's decisions across every personal Mac, whatever the scope: what the Queue badge counts.
+    public func perriDecisionRows(primaryName: String) -> [MergedQueueRow] {
+        MergedQueue.rows(primaryJobs: [], primarySessions: [], hostedJobs: [:], hostedSessions: [:],
+                         egress: hostEgress, primaryName: primaryName, perriDecisions: perriDecisionItems,
+                         hosts: hostEntries(primaryName: primaryName), now: now())
+    }
+
+    private var perriDecisionItems: [String: [PerriDecisionQueueItem]] {
+        Dictionary(uniqueKeysWithValues: hostedPerriDevice.keys.map { host in
+            (host, perriDecisionCards(host: host).compactMap(PerriDecisionQueueItem.init))
+        })
+    }
+
+    /// Every decision `host` sent, with what this phone may do about it now.
+    private func perriDecisionInputs(host: String) -> [PerriDecisionCardInput] {
+        guard let state = hostedPerriDevice[host], hostRoster.records[host]?.egress != .work else { return [] }
+        return state.decisions.map { card in
+            PerriDecisionCardInput(host: host, card: card, gate: state.gate, holdsAct: perriAnswerStore.holdsAct,
+                                   isAccepted: deviceActStore.hostsAccepted.contains(host),
+                                   isAway: hostRoster.records[host]?.connected != true, canSend: connected,
+                                   device: deviceActStore.deviceName, now: now())
+        }
+    }
+
     /// Load a specific PR into the Perri current-PR view.
     ///
     /// The daemon writes `current-pr.json` directly (via
@@ -1782,6 +1837,7 @@ extension DaemonStore {
             hostedChat?.actions.didBecomeActive()
             for kept in retainedActions { kept.didBecomeActive() }
             perriStartStore.didBecomeActive()
+            perriAnswerStore.didBecomeActive()
         }
         sceneActive = (phase == .active)
         updateSessionBackstop()

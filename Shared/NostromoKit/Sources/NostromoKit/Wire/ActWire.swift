@@ -609,6 +609,9 @@ extension ServerMsg {
         case "perri_device_state":
             guard let state = try? dec.decode(PerriDeviceState.self, from: data) else { return .unknown }
             return .perriDeviceState(state)
+        case "perri_review_text":
+            guard let frame = try? dec.decode(PerriDeviceReviewTextFrame.self, from: data) else { return .unknown }
+            return .perriReviewText(frame)
         case "device_watch_pairing":
             guard let m = try? dec.decode(WatchPairingWrapper.self, from: data) else { return .unknown }
             return .deviceWatchPairing(DeviceWatchPairingWire(

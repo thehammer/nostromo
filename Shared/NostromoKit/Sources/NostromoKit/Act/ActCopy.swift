@@ -339,3 +339,171 @@ extension ActCopy {
 
     private static func counted(_ count: Int, _ noun: String) -> String { count == 1 ? "1 \(noun)" : "\(count) \(noun)s" }
 }
+
+// MARK: - Perri's decisions
+
+extension ActCopy {
+
+    // What a decision is about and what she recommends.
+    static func perriBatch(_ count: Int, label: PerriDeviceBatchLabel?) -> String {
+        switch label {
+        case .dependencyBumps: return "\(count) dependency bumps"
+        case .trivialChanges:  return "\(count) trivial changes"
+        case .cleanPrs:        return "\(count) clean PRs"
+        case .unknown, nil:    return "\(count) PRs"
+        }
+    }
+    static func perriChecks(_ ci: CiState) -> String {
+        switch ci {
+        case .success: return "CI passed"
+        case .pending: return "CI pending"
+        case .failure: return "CI failed"
+        case .unknown: return "CI unknown"
+        }
+    }
+    static func perriRecommendation(_ word: PerriDeviceRecommendation, isBatch: Bool) -> String? {
+        switch word {
+        case .requestChanges: return "Request changes"
+        case .approve:        return isBatch ? "Approve all" : "Approve"
+        case .comment:        return "Approve with a comment"
+        case .discuss:        return "Discuss"
+        case .skip, .unknown: return nil
+        }
+    }
+    static func perriDetailsOn(_ host: String) -> String { "Details on \(host)" }
+    static func perriDiscuss(host: String) -> String { "Perri wants to talk this through · \(ReasonPhrases.answerOn(host: host))" }
+    static func perriTextWithheld(_ why: PerriDeviceTextWithheld, host: String) -> String {
+        switch why {
+        case .protected: return perriDetailsOn(host)
+        case .secret:    return "Contains something that looks like a secret: read it on \(host)"
+        case .tooLong:   return "Too long to read here: read it on \(host)"
+        case .unknown:   return "Read it on \(host)"
+        }
+    }
+
+    /// Why auto mode did not post it: the Mac's own words (`macOS/NostromoTests/PerriCardModelsTests.swift`).
+    public static func perriAutoSkip(_ why: PerriDeviceAutoSkip) -> String {
+        switch why {
+        case .ownPr:           return "authored by you: not auto-reviewed"
+        case .repoNotAllowed:  return "this repository is not in auto mode's list"
+        case .recommendation:  return "Perri did not recommend a verdict"
+        case .lowConfidence:   return "Perri was not confident enough"
+        case .checksIncomplete, .commandsDenied: return "Perri could not check everything"
+        case .secretInDraft:   return "the review may contain a secret: read it first"
+        case .batchMember:     return "one PR in the batch needs you"
+        case .ciNotGreen:      return "checks are not green"
+        case .turnedOff:       return "auto mode was turned off"
+        case .rateLimit:       return "auto mode hit its hourly limit"
+        case .workHost:        return "auto mode is not allowed on this Mac"
+        case .identityChanged: return "the GitHub account changed"
+        case .alreadyReviewed: return "you already reviewed this head"
+        case .unknown:         return "auto mode did not post this"
+        }
+    }
+
+    // On the card.
+    public static let perriAutoTag = "Auto"
+    public static let perriAutoTagSpoken = "Auto mode"
+    public static let perriRecommendedHint = "Perri recommends this"
+
+    // The sheet that shows the review she drafted.
+    public static let perriReviewTitle = "Perri's review"
+    public static let perriReviewLoading = "Loading the review…"
+    public static func perriReviewUnavailable(host: String) -> String { "No answer from \(host)" }
+    public static func perriReviewWithheld(_ why: PerriDeviceReviewWithheld, host: String) -> String {
+        switch why {
+        case .protected:             return perriTextWithheld(.protected, host: host)
+        case .secret:                return perriTextWithheld(.secret, host: host)
+        case .tooLong:               return perriTextWithheld(.tooLong, host: host)
+        case .notOpen:               return perriNotOpen
+        case .perriOff:              return perriSwitchedOff(host: host)
+        case .notAccepted, .unknown: return perriTextWithheld(.unknown, host: host)
+        }
+    }
+
+    // Why it cannot be answered here.
+    static let perriNotOpen = "This decision is no longer open"
+    static func perriCantCheckHere(host: String) -> String {
+        "This decision can't be checked here: answer it on \(host)"
+    }
+
+    // The confirmation before an approval against her recommendation.
+    public static let perriAgainstTitle = "Approve against Perri's recommendation?"
+    public static let perriAgainstConfirm = "Approve"
+    public static let perriAgainstCancel = "Cancel"
+
+    // Where the answer stands.
+    static let perriAnswerSending = "Sending…"
+    static let perriPosting = "Posting…"
+    static let perriPostingByAuto = "Posting by auto mode…"
+    static let perriStale = "Changed since Perri read it"
+    static func perriLeft(host: String) -> String { "Left for \(host)" }
+    static func perriPosted(_ answer: PerriDeviceAnswer) -> String {
+        switch answer {
+        case .approve:         return "Approved"
+        case .requestChanges:  return "Changes requested"
+        case .leave, .unknown: return "Posted"
+        }
+    }
+    /// `Answered on kobe: Request changes`, without the answer when this build does not know it.
+    static func perriAnswered(on by: String, _ answer: PerriDeviceAnswer, host: String, byAuto: Bool = false) -> String {
+        let lead = byAuto ? "Answered by auto mode on \(by)" : answeredOn(by)
+        switch answer {
+        case .approve:        return "\(lead): Approve"
+        case .requestChanges: return "\(lead): Request changes"
+        case .leave:          return "\(lead): \(perriLeft(host: host))"
+        case .unknown:        return lead
+        }
+    }
+
+    /// Why an answered decision was not posted.
+    static func perriNotPosted(_ why: PerriDeviceNotPosted?, host: String) -> String {
+        switch why {
+        case .headMoved:         return "Changed on GitHub since Perri read it"
+        case .prClosed:          return "The PR is closed"
+        case .ownPr:             return "This is your own PR"
+        case .anchorGone:        return "A commented line is no longer in the diff: answer it on \(host)"
+        case .githubRefused:     return "GitHub refused it"
+        case .outcomeUnknown:    return "Check it on GitHub: it may have been posted"
+        case .githubUnreachable: return "GitHub was not reachable from \(host)"
+        case .rateLimited:       return "GitHub is rate-limiting"
+        case .turnedOff:         return "Auto mode was turned off"
+        case .ciNotGreen:        return "Checks are not green"
+        case .identityChanged:   return "The GitHub account changed"
+        case .unknown, nil:      return "Not posted"
+        }
+    }
+    /// The Mac sends no result per PR, so the line does not claim that none was approved.
+    static func perriBatchNotPosted(_ count: Int, reason: String) -> String {
+        "Not all \(count) PRs were approved · \(reason) · Check them on GitHub: some may have been approved"
+    }
+    /// Why the last answer to a decision that is open again was not posted; nil for one that does not reopen it.
+    static func perriTryAgain(_ why: PerriDeviceNotPosted, host: String) -> String? {
+        switch why {
+        case .githubUnreachable, .identityChanged:
+            return "Not posted: \(perriNotPosted(why, host: host)) · try again"
+        case .rateLimited:
+            return "Not posted: \(perriNotPosted(why, host: host)) · try again later"
+        default:
+            return nil
+        }
+    }
+
+    /// The words of a refused answer.
+    public static func perriDecisionRefusal(_ reason: ActRefusalReason?, host: String, device: String) -> String {
+        switch reason {
+        case .decisionChanged:  return "This decision changed: look again"
+        case .decisionStale:    return perriStale
+        case .notOpen:          return perriNotOpen
+        case .notAnswerable:    return ReasonPhrases.answerOn(host: host)
+        case .perriOff:         return perriSwitchedOff(host: host)
+        case .perriUnavailable: return perriNotSetUp(host: host)
+        case .clockSkew:        return "Check the date and time on \(device)"
+        case .expired:          return approvalExpired
+        case .rateLimited:      return "Too many actions, wait a moment"
+        case .mayHaveReached:   return "It may have reached \(host). Check there before answering again."
+        case .focusClosed:      return staysOnHost(host)
+        default:                return text(for: NotSentReason(refusal: reason), host: host, device: device)
+        }
+    }
+}

@@ -307,7 +307,7 @@ struct FocusScreenFrame<Header: View, PaneSurface: View, Chat: View>: View {
 /// not the navigation bar title (the focus's label) and not a presented sheet (the activity sheet,
 /// the card's full-screen reader). It is also up whenever the scene is inactive for any reason
 /// (the Face ID prompt, Control Center, Notification Center).
-private struct FocusSnapshotCover: View {
+struct FocusSnapshotCover: View {
     var body: some View {
         ZStack {
             Rectangle().fill(Color(.systemBackground))

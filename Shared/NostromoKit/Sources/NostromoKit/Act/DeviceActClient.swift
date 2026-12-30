@@ -11,7 +11,9 @@
 // It builds, signs and sends:
 //   * the grant's confirmation (once, with the key just made);
 //   * send, stop, answer and Start review (signed with the Act session's signer);
-//   * a status read for actions that may be in doubt (not signed, not an action);
+//   * an answer to one of Perri's decisions (signed; one that posts, with its own fresh Face ID);
+//   * a status read for actions that may be in doubt, and the read of a drafted review (not signed,
+//     not actions);
 //   * a request for a code to pair this phone's Apple Watch (signed, `pair_watch`; its own fresh Face ID).
 //
 // And only when: the app is in the foreground (`scenePhase == .active`), the transport is
@@ -34,6 +36,8 @@ public enum ActSignError: Error, Equatable {
     case noIdentity
     /// A question index that does not fit the wire (never from a decoded frame).
     case badQuestion
+    /// The answer posts a review whose text this phone has not shown.
+    case notReviewed
 }
 
 @MainActor
@@ -175,6 +179,23 @@ public final class DeviceActClient {
                            message: .perriStart(ClientDeviceActPerriStart(host: host, proof: proof)))
     }
 
+    /// An answer to one of Perri's decisions on `host`. The body carries the digests the PHONE computed from
+    /// what it drew (`card.localDigest`, `card.reviewDigest(for:)`), never the frame's `card_digest`. The only
+    /// answers that exist are `PerriDecideAnswer`'s three. The caller refuses to ask for one the card does not allow.
+    func signPerriDecide(card: PerriDecisionCardModel, answer: PerriDecideAnswer, host: String,
+                         signer: any ActSigner) throws -> ActEnvelope {
+        guard let reviewDigest = card.reviewDigest(for: answer) else { throw ActSignError.notReviewed }
+        let tag = ActProof.perriQueueTag
+        let body = ActProof.perriDecideBody(decisionId: card.card.id, cardDigest: card.localDigest,
+                                            reviewDigest: reviewDigest, answer: answer, nonce: card.card.nonce)
+        let (id, at, sig) = try sign(.perriDecide, host: host, tag: tag, body: body, signer: signer)
+        let message = ClientDeviceActPerriDecide(
+            host: host, decisionId: card.card.id, cardDigest: card.localDigest, reviewDigest: reviewDigest,
+            nonce: card.card.nonce, answer: answer, proof: ActProofWire(actionId: id, createdAtMs: at, sig: sig))
+        return ActEnvelope(kind: .perriDecide, host: host, tag: tag, actionId: id, createdAtMs: at,
+                           message: .perriDecide(message))
+    }
+
     /// A request for a code to pair this phone's Apple Watch: kind `pair_watch`, empty host and tag, body =
     /// `nonce` (16 or more random bytes, base64url). The only builder of `device_act_pair_watch`.
     func signPairWatch(nonce: String, signer: any ActSigner) throws -> ClientDeviceActPairWatch {
@@ -197,9 +218,11 @@ public final class DeviceActClient {
     /// Sends the signed action. Nothing goes, and the reason says why, unless every guard holds.
     @discardableResult
     func transmit(_ envelope: ActEnvelope) -> ActTransmitRefusal? {
-        // An Allow, a decision answer or a queue change is proven by its own fresh Face ID, not by the Act
-        // session, so it needs only the guards of a read; every other verb needs the session unlocked.
-        let ownFaceID: Set<ActKind> = [.approve, .decide, .perriQueue]
+        // An Allow, a decision answer, a queue change or an answer to Perri is proven by its own fresh Face ID,
+        // not by the Act session, so it needs only the guards of a read; every other verb needs the session
+        // unlocked. (Leaving one of Perri's decisions is signed with the session's signer; it posts nothing,
+        // and once signed it may go on reconnect within its minute like the others.)
+        let ownFaceID: Set<ActKind> = [.approve, .decide, .perriQueue, .perriDecide]
         if let refusal = ownFaceID.contains(envelope.kind) ? readRefusal : refusal { return refusal }
         switch envelope.message {
         case .send(let message):     transport.send(message)
@@ -209,6 +232,7 @@ public final class DeviceActClient {
         case .decide(let message):   transport.send(message)
         case .perriQueue(let message): transport.send(message)
         case .perriStart(let message): transport.send(message)
+        case .perriDecide(let message): transport.send(message)
         }
         return nil
     }
@@ -230,6 +254,14 @@ public final class DeviceActClient {
             let ids = Array(actionIds[start..<min(start + ActClient.statusBatch, actionIds.count)])
             transport.send(ClientDeviceActStatus(host: host, actionIds: ids))
         }
+        return nil
+    }
+
+    /// Asks `host` for the drafted review of one decision (a read).
+    @discardableResult
+    func requestPerriReview(host: String, decisionId: String) -> ActTransmitRefusal? {
+        if let refusal = readRefusal { return refusal }
+        transport.send(ClientPerriReviewRead(host: host, decisionId: decisionId))
         return nil
     }
 

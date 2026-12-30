@@ -19,6 +19,7 @@ import NostromoKit
 
 struct PerriView: View {
     @EnvironmentObject var store: DaemonStore
+    @EnvironmentObject private var session: AppSession
 
     /// The built-in Perri focus's session tag — this tab's one, hardcoded
     /// identity (D8). See this file's top doc comment for why.
@@ -31,6 +32,9 @@ struct PerriView: View {
 
     /// The Defer, Ignore or Hold sheet's target. Named so the sheet is registered with the app covers.
     @State private var actionTarget: PerriQueueActionTarget?
+
+    /// The decision whose drafted review is being read.
+    @State private var reading: DecisionRef?
 
     /// The last change that did not happen, in words (shown in place at the top of the list).
     @State private var notice: String?
@@ -50,7 +54,10 @@ struct PerriView: View {
             } else if !primaryHasContent && hosted.isEmpty && cardHosts.isEmpty {
                 emptyView
             } else {
-                contentList(hosted: hosted, cardHosts: cardHosts, showsPrimary: primaryHasContent)
+                ScrollViewReader { proxy in
+                    contentList(hosted: hosted, cardHosts: cardHosts, showsPrimary: primaryHasContent)
+                        .task(id: session.perriDecisionRequested?.id) { await scrollToRequestedDecision(proxy) }
+                }
             }
         }
         .animation(.easeInOut(duration: 0.25), value: store.connected)
@@ -88,6 +95,21 @@ struct PerriView: View {
             PerriQueueActionSheet(target: target) { actionTarget = nil }
         }
         .appCover(actionTarget != nil)
+        // The review Perri drafted, read before it is posted. Its text goes when the sheet does.
+        .fullScreenCover(item: $reading, onDismiss: { store.perriAnswerStore.closeReview() }) { ref in
+            PerriReviewSheet(ref: ref, answers: store.perriAnswerStore, act: store.deviceActStore) { reading = nil }
+                .environmentObject(store)
+        }
+        .appCover(reading != nil)
+        .onChange(of: session.dismissSheetsTick) { _, _ in reading = nil }
+        // The store took the text away (Act withdrawn, un-paired): there is nothing left to show.
+        .onReceive(store.perriAnswerStore.$review) { if $0 == nil { reading = nil } }
+    }
+
+    private func read(_ ref: DecisionRef) {
+        guard let host = ref.host else { return }
+        store.perriAnswerStore.openReview(host: host, decisionId: ref.requestId)
+        reading = ref
     }
 
     // MARK: - A satellite's queue (read-only)
@@ -166,6 +188,7 @@ struct PerriView: View {
         let now = Date()
         let zone = TimeZone.current
         let blocks = blocks(hosted: hosted, showsPrimary: showsPrimary)
+        let returnHost = cardHosts.first { store.perriDecisionCards(host: $0).contains { !$0.buttons.isEmpty } }
         return List {
             if let notice {
                 Section {
@@ -180,11 +203,13 @@ struct PerriView: View {
 
             // A Mac's review card heads its block; a Mac with a card and no rows comes after the blocks.
             ForEach(blocks) { block in
-                if !block.isPrimary, cardHosts.contains(block.id) { cardSection(host: block.id) }
+                if !block.isPrimary, cardHosts.contains(block.id) {
+                    cardSection(host: block.id, takesReturn: block.id == returnHost)
+                }
                 blockSections(block, now: now, zone: zone)
             }
             ForEach(cardHosts.filter { host in !blocks.contains { !$0.isPrimary && $0.id == host } }, id: \.self) {
-                cardSection(host: $0)
+                cardSection(host: $0, takesReturn: $0 == returnHost)
             }
 
             if showsPrimary, let pr = store.perriCurrentPr(for: Self.builtInTag) {
@@ -194,10 +219,24 @@ struct PerriView: View {
         .listStyle(.insetGrouped)
     }
 
-    private func cardSection(host: String) -> some View {
+    /// A decision's row in the Queue tab was tapped: shows its card.
+    private func scrollToRequestedDecision(_ proxy: ScrollViewProxy) async {
+        guard let asked = session.perriDecisionRequested else { return }
+        // The tab may have just appeared: the list needs a moment before it can scroll.
+        try? await Task.sleep(for: .milliseconds(100))
+        guard !Task.isCancelled else { return }
+        withAnimation { proxy.scrollTo(asked.id, anchor: .top) }
+        session.perriDecisionRequested = nil
+    }
+
+    /// A Mac's review card, then the decisions its reviews came to.
+    @ViewBuilder
+    private func cardSection(host: String, takesReturn: Bool) -> some View {
         Section {
             PerriReviewCardView(host: host, starts: store.perriStartStore, act: store.deviceActStore)
         }
+        PerriDecisionSections(host: host, answers: store.perriAnswerStore, act: store.deviceActStore,
+                              takesReturn: takesReturn, onRead: read)
     }
 
     // MARK: - One Mac's queue
@@ -575,5 +614,6 @@ private extension String {
                 let store  = DaemonStore(client: client)
                 return store
             }())
+            .environmentObject(AppSession())
     }
 }

@@ -247,3 +247,32 @@ final class TabBadgesTests: XCTestCase {
         XCTAssertEqual(TabBadges.queueLabel(count: 0), "Queue: 0 waiting on you")
     }
 }
+
+// MARK: - Perri's decisions
+
+extension TabBadgesTests {
+
+    func testTheQueueTabListsMotherJobsAndPerrisDecisions() {
+        let rows = [row("s", kind: .session), row("p", kind: .perriDecision, host: "kobe", needsYou: true),
+                    job("j", "running"), row("a", kind: .approval), row("d", kind: .decision, host: "kobe"),
+                    row("q", kind: .perriDecision, host: "kobe")]
+
+        XCTAssertEqual(TabBadges.queueTabRows(rows).map(\.text), ["p", "j", "q"])
+    }
+
+    func testTheQueueBadgeAddsTheDecisionsThisPhoneCanPostToTheWaitingItems() {
+        let waiting = [waitingJob("j"), waitingReview("r")]
+        let rows = [row("p", kind: .perriDecision, host: "kobe", needsYou: true),
+                    row("q", kind: .perriDecision, host: "kobe"), job("a", "awaiting"),
+                    row("s", kind: .approval, needsYou: true)]
+
+        XCTAssertEqual(TabBadges.queue(waiting: waiting, rows: rows), 2, "the job and one decision")
+        XCTAssertEqual(TabBadges.queue(waiting: waiting, rows: []), TabBadges.queue(waiting: waiting))
+        XCTAssertEqual(TabBadges.queue(waiting: [], rows: rows), 1)
+    }
+
+    func testPerrisDecisionsDoNotMoveThePerriBadge() {
+        XCTAssertEqual(TabBadges.perri(waiting: [waitingReview("r")]), 1)
+        XCTAssertEqual(TabBadges.perri(waiting: []), 0)
+    }
+}

@@ -5716,28 +5716,25 @@ mod tests {
         "DeviceActApprove",
         "DeviceActConfirm",
         "DeviceActDecide",
+        "DeviceActPerriDecide",
         "DeviceActPerriQueue",
         "DeviceActPerriStart",
         "DeviceActSend",
         "DeviceActStatus",
         "DeviceActStop",
+        "PerriReviewRead",
     ];
 
     /// Device Act verbs the daemon takes that no phone sends yet: the phone job
     /// moves each into [`ACT_DEVICE_VERBS`] (precedent: device approvals slice 1).
     const ACT_DEVICE_VERBS_AHEAD_OF_THE_PHONE: &[&str] = &["DeviceActPairWatch"];
 
-    /// Perri from devices: the signed decision and the review read. The daemon
-    /// takes them and no phone lists them
-    /// (`tests/ios_policy/test_ios_backplane_policy.py` holds both halves).
+    /// Perri from devices: the auto mode verbs. The daemon takes them and no
+    /// phone lists them (`tests/ios_policy/test_ios_backplane_policy.py` holds both halves).
     const ACT_DEVICE_VERBS_NO_PHONE_SENDS_YET: &[&str] = &[
         // Perri's auto mode: job 7b adds both to the phone.
         "DeviceActPerriAuto",
         "DevicePerriAutoOff",
-        // Job 6 adds these to the phone's `OutboundPolicy.actDeviceTypes` and moves
-        // them to `ACT_DEVICE_VERBS`, as job 5 did for `DeviceActPerriStart`.
-        "DeviceActPerriDecide",
-        "PerriReviewRead",
     ];
 
     #[test]
