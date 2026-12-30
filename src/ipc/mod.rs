@@ -80,6 +80,7 @@ pub mod visual_relay;
 pub mod visual_wire;
 pub mod voice_summary;
 pub mod watch_http;
+mod watch_trim;
 pub mod work_cards;
 pub mod ws;
 
