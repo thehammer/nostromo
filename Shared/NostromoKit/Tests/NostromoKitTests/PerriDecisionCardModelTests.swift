@@ -223,7 +223,7 @@ final class PerriDecisionCardModelTests: XCTestCase {
     func testADiscussDecisionSaysToAnswerItOnTheMacAndOffersOnlyLeave() throws {
         let m = try model { $0["recommendation"] = "discuss" }
 
-        XCTAssertEqual(m.discussLine, "Perri wants to talk this through · Answer it on studio")
+        XCTAssertEqual(m.discussLine, "Perri wants to talk this through · " + ReasonPhrases.answerOn(host: "studio"))
         XCTAssertEqual(offered(m), [.leave], "even though the Mac sent three answers")
         XCTAssertEqual(recommended(m), [])
         XCTAssertFalse(m.canPostHere)
@@ -378,13 +378,13 @@ final class PerriDecisionCardModelTests: XCTestCase {
 
     func testEachConditionAloneDisablesEveryAnswerLeaveIncluded() throws {
         let conditions: [Condition] = [
-            Condition(name: "no Act", change: { $0.holdsAct = false }, blocked: "Answer it on studio"),
+            Condition(name: "no Act", change: { $0.holdsAct = false }, blocked: ReasonPhrases.answerOn(host: "studio")),
             Condition(name: "not accepted", change: { $0.isAccepted = false },
                       blocked: "studio has not accepted this iPhone"),
             Condition(name: "switched off", change: { $0.gate = .switchedOff },
                       blocked: "Perri from devices is off on studio"),
             Condition(name: "no Perri", change: { $0.gate = .perriOff }, blocked: "Perri is not set up on studio"),
-            Condition(name: "unknown gate", change: { $0.gate = .unknown }, blocked: "Answer it on studio"),
+            Condition(name: "unknown gate", change: { $0.gate = .unknown }, blocked: ReasonPhrases.answerOn(host: "studio")),
             Condition(name: "away", change: { $0.isAway = true }, blocked: "studio is not reachable"),
             Condition(name: "digest differs", rehash: false, card: { $0["reasoning"] = "Something else." },
                       blocked: "This decision can't be checked here: answer it on studio"),
@@ -409,7 +409,7 @@ final class PerriDecisionCardModelTests: XCTestCase {
         everything.gate = .switchedOff
         everything.isAway = true
 
-        XCTAssertEqual(Model(everything).blockedLine, "Answer it on studio")
+        XCTAssertEqual(Model(everything).blockedLine, ReasonPhrases.answerOn(host: "studio"))
         everything.holdsAct = true
         XCTAssertEqual(Model(everything).blockedLine, "studio has not accepted this iPhone")
         everything.isAccepted = true
@@ -584,7 +584,7 @@ final class PerriDecisionCardModelTests: XCTestCase {
             (.decisionChanged, "This decision changed: look again"),
             (.decisionStale, "Changed since Perri read it"),
             (.notOpen, "This decision is no longer open"),
-            (.notAnswerable, "Answer it on studio"),
+            (.notAnswerable, ReasonPhrases.answerOn(host: "studio")),
             (.perriOff, "Perri from devices is off on studio"),
             (.perriUnavailable, "Perri is not set up on studio"),
             (.notAccepted, "studio has not accepted this iPhone"),
@@ -697,7 +697,7 @@ final class PerriDecisionCardModelTests: XCTestCase {
             ("answered_on_github", "maybe", "Answered on GitHub"),
             ("stale", nil, "Changed since Perri read it"),
             ("left", nil, "Left for studio"),
-            ("floating", nil, "Answer it on studio"),
+            ("floating", nil, ReasonPhrases.answerOn(host: "studio")),
         ]
         for c in cases {
             let by = c.answer.map { answered("github", "studio", $0, at: at742) }

@@ -580,7 +580,7 @@ final class PerriAnswerStoreTests: XCTestCase {
     }
 
     func testTheQueueHoldsTheDecisionAndTheBadgesRowsIgnoreTheScope() async throws {
-        let rig = try await makeStoreRig()
+        let rig = try await makeStoreRig(hosts: [("mac-b", "personal"), ("kobe", "work")])
         try await project(rig, [try PerriAnswerFixture.cardObject()])
         func perri(_ rows: [MergedQueueRow]) -> [String] { rows.filter { $0.kind == .perriDecision }.map(\.id) }
         let expected = ["mac-b|perri|\(id)"]

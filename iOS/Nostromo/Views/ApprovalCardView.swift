@@ -188,7 +188,7 @@ struct ApprovalCardView: View {
                             .foregroundStyle(.secondary)
                             .frame(width: 28, alignment: .trailing)
                             .accessibilityHidden(true)
-                        ApprovalRunText.text(ApprovalBidi.forcedRuns(of: line))
+                        Text(Self.attributed(line))
                             .font(.system(.footnote, design: .monospaced))
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .fixedSize(horizontal: false, vertical: true)
@@ -233,6 +233,12 @@ struct ApprovalCardView: View {
         }
     }
 
+    private static func attributed(_ line: ApprovalRenderLine) -> AttributedString {
+        var out = AttributedString()
+        for run in ApprovalBidi.forcedRuns(of: line) { out += ApprovalRunText.marked(run) }
+        return out
+    }
+
     // MARK: Buttons
 
     private func buttons(_ controls: ApprovalCardControls) -> some View {
@@ -254,29 +260,5 @@ struct ApprovalCardView: View {
                 .disabled(!controls.allowEnabled)
             }
         }
-    }
-}
-
-/// Runs of a text the operator answers for, with their hidden and non-ASCII characters marked: the approval
-/// card's lines and Perri's review.
-enum ApprovalRunText {
-    static func text(_ runs: [ApprovalRenderRun]) -> Text {
-        var out = AttributedString()
-        for run in runs {
-            var piece = AttributedString(run.text)
-            switch run.kind {
-            case .invisible:
-                piece.foregroundColor = .white
-                piece.backgroundColor = .orange
-            case .nonAscii:
-                piece.foregroundColor = .blue
-            case .separator:
-                piece.foregroundColor = .secondary
-            case .plain:
-                break
-            }
-            out += piece
-        }
-        return Text(out)
     }
 }

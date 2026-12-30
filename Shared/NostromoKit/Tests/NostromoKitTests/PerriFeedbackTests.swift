@@ -115,8 +115,9 @@ final class PerriDecisionFeedbackTests: XCTestCase {
 
     private let host = "mac-b"
 
-    private func attempt(_ phase: Phase, answer: PerriDecideAnswer = .approve) -> PerriAnswerAttempt {
-        PerriAnswerAttempt(id: "tap-1", answer: answer, nonce: PerriAnswerFixture.nonce, phase: phase)
+    private func attempt(_ phase: Phase, answer: PerriDecideAnswer = .approve,
+                         tap: String = "tap-1") -> PerriAnswerAttempt {
+        PerriAnswerAttempt(id: tap, answer: answer, nonce: PerriAnswerFixture.nonce, phase: phase)
     }
 
     private func card(_ id: String = "d1", state: String = "open", nonce: String = PerriAnswerFixture.nonce,
@@ -262,13 +263,14 @@ final class PerriDecisionFeedbackTests: XCTestCase {
     }
 
     func testNotDoneBeatsPostedBeatsLeftBeatsReady() throws {
-        let failed = try card("fail", attempt: attempt(.expired))
-        let posted = try card("post", state: "posted", by: "device", attempt: attempt(.accepted))
-        let left = try card("left", state: "left", by: "device", attempt: attempt(.accepted, answer: .leave))
+        let failed = try card("fail", attempt: attempt(.expired, tap: "tap-fail"))
+        let posted = try card("post", state: "posted", by: "device", attempt: attempt(.accepted, tap: "tap-post"))
+        let left = try card("left", state: "left", by: "device", attempt: attempt(.accepted, answer: .leave, tap: "tap-left"))
         let ready = try card("new")
         let before = [try card("fail"), try card("post"), try card("left")]
-        let sending = [try card("fail", attempt: attempt(.sending)), try card("post", attempt: attempt(.sending)),
-                       try card("left", attempt: attempt(.sending, answer: .leave))]
+        let sending = [try card("fail", attempt: attempt(.sending, tap: "tap-fail")),
+                       try card("post", attempt: attempt(.sending, tap: "tap-post")),
+                       try card("left", attempt: attempt(.sending, answer: .leave, tap: "tap-left"))]
         func waiting() -> PerriFeedback.DecisionMemory {
             var m = memory(before)
             XCTAssertNil(feed(&m, sending))

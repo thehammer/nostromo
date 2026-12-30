@@ -334,13 +334,13 @@ public struct PerriDecisionCardModel: Equatable {
 
     public var blockedLine: String? {
         guard isOpen else { return nil }
-        if !input.holdsAct { return ActCopy.perriAnswerOn(host) }
+        if !input.holdsAct { return ReasonPhrases.answerOn(host: host) }
         if !input.isAccepted { return ActCopy.notAccepted(host: host, device: input.device) }
         switch input.gate {
         case .open:        break
         case .switchedOff: return ActCopy.perriSwitchedOff(host: host)
         case .perriOff:    return ActCopy.perriNotSetUp(host: host)
-        case .unknown:     return ActCopy.perriAnswerOn(host)
+        case .unknown:     return ReasonPhrases.answerOn(host: host)
         }
         if input.isAway { return ActCopy.hostUnreachable(host) }
         return digestMatches ? nil : ActCopy.perriCantCheckHere(host: host)
@@ -371,7 +371,7 @@ public struct PerriDecisionCardModel: Equatable {
             return isBatch ? ActCopy.perriBatchNotPosted(card.prs.count, reason: reason) : reason
         case .stale:            return ActCopy.perriStale
         case .left:             return ActCopy.perriLeft(host: host)
-        case .unknown:          return ActCopy.perriAnswerOn(host)
+        case .unknown:          return ReasonPhrases.answerOn(host: host)
         }
     }
 
