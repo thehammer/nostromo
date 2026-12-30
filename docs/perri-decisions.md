@@ -91,7 +91,9 @@ in order:
    decision was created (a COMMENTED thread reply included) ends it `answered_on_github`. This covers a review posted
    at the Mac by hand and the second half of an interrupted attempt. The answer recorded is the latest own approval
    or change request's, else `unknown` (in a batch, the members' common answer, else `unknown`). "Since" allows 60
-   seconds before `created_at` wherever a review is looked for: this Mac's clock and GitHub's may disagree;
+   seconds before `created_at` wherever a review is looked for: this Mac's clock and GitHub's may disagree.
+   For auto mode an own review on that head of any date refuses it instead (`already_reviewed`, back to `open`; see
+   [perri-auto-mode.md](perri-auto-mode.md));
 3. reads the pull again: the head must still be the decision's (else `head_moved`, nothing posted);
 4. posts `POST /repos/{repo}/pulls/{n}/reviews` with exactly `{ commit_id, event, body, comments }` from
    `review_for` (a bare approval sends `"body": ""` and no `comments`), following no redirect. Only the status

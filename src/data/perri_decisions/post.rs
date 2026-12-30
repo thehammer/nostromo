@@ -12,7 +12,9 @@
 //!    1a. (auto, approvals only) every check on the head passed, strictly
 //!    ([`Api::ci_green`]).
 //! 2. `GET …/reviews` (at most 3 pages): an own review on that head, submitted
-//!    since the decision was created, ends it `answered_on_github`.
+//!    since the decision was created, ends it `answered_on_github`. For auto, an
+//!    own review on that head of **any** date or state refuses it
+//!    (`already_reviewed`): nobody meant to replace what the operator said.
 //!    2a. The pull again: the head must still be the decision's.
 //!    2b. (auto only) [`AutoGate::still_armed`], immediately before the POST.
 //! 3. `POST …/reviews` with exactly `review_for(decision, answer)`, pinned to
@@ -635,7 +637,9 @@ impl Member {
     fn result(&self) -> PrResult {
         match self {
             Member::Posted { .. } => PrResult::Posted,
-            Member::OnGithub(_) => PrResult::AnsweredOnGithub,
+            Member::OnGithub(_) | Member::AutoRefused(AutoSkip::AlreadyReviewed) => {
+                PrResult::AnsweredOnGithub
+            }
             Member::Crashed | Member::Unresolved => PrResult::OutcomeUnknown,
             _ => PrResult::from(self.failure().unwrap_or(NotPosted::Unknown)),
         }
@@ -644,6 +648,8 @@ impl Member {
     fn failure(&self) -> Option<NotPosted> {
         match self {
             Member::NotPosted(r) => Some(*r),
+            // The PR has its review: like `OnGithub`, no failure.
+            Member::AutoRefused(AutoSkip::AlreadyReviewed) => None,
             Member::AutoRefused(AutoSkip::CiNotGreen) => Some(NotPosted::CiNotGreen),
             Member::AutoRefused(AutoSkip::IdentityChanged) => Some(NotPosted::IdentityChanged),
             Member::AutoRefused(_) => Some(NotPosted::TurnedOff),
@@ -693,6 +699,19 @@ fn own_reviews_on_head<'a>(
                 .as_deref()
                 .is_some_and(|c| c.eq_ignore_ascii_case(head))
             && r.submitted_at.is_some_and(|at| at >= since)
+    })
+}
+
+/// Step 2 for auto: is there any own review on the head, whatever its date or
+/// state? One GitHub ties to no commit counts too: it may be on this head.
+fn ever_reviewed(reviews: &[RawReview], me: &str, head: &str) -> bool {
+    reviews.iter().any(|r| {
+        r.user
+            .as_ref()
+            .is_some_and(|u| u.login.eq_ignore_ascii_case(me))
+            && r.commit_id
+                .as_deref()
+                .is_none_or(|c| c.eq_ignore_ascii_case(head))
     })
 }
 
@@ -1054,11 +1073,15 @@ impl Engine {
         {
             return Member::AutoRefused(AutoSkip::CiNotGreen);
         }
-        // 2. The operator's own review on this head, since the decision.
+        // 2. The operator's own review on this head: any for auto, whose queue
+        // row may know nothing of it; since the decision for a person's answer.
         let reviews = match self.api.reviews(&pr.repo, pr.number).await {
             Ok(r) => r,
             Err(e) => return Member::NotPosted(e.not_posted()),
         };
+        if trigger.is_auto() && ever_reviewed(&reviews, me, &pr.head_sha) {
+            return Member::AutoRefused(AutoSkip::AlreadyReviewed);
+        }
         if let Some(answer) = answer_on_github(&reviews, me, &pr.head_sha, d.created_at) {
             return Member::OnGithub(answer);
         }
@@ -1188,6 +1211,7 @@ impl Engine {
                 Answer::Unknown
             }
         });
+        let already = Member::AutoRefused(AutoSkip::AlreadyReviewed);
         let first_failure = members.iter().find(|m| m.failure().is_some());
         let how = match first_failure {
             // Nothing posted and the first refusal is auto's own: back to open.
@@ -1200,6 +1224,9 @@ impl Engine {
                 digests,
                 per_pr,
             },
+            None if members.contains(&already) && review_ids.is_empty() => {
+                Finish::AutoRefused(AutoSkip::AlreadyReviewed)
+            }
             None if review_ids.is_empty() => Finish::AnsweredOnGithub {
                 answer: on_github.unwrap_or(Answer::Unknown),
                 per_pr,

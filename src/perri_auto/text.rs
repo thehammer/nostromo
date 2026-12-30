@@ -1,8 +1,8 @@
 //! The injection text rule: may auto mode post this text with nobody looking?
 //!
 //! PR text can steer the model that wrote the draft, so a review posted without
-//! a person must not be able to ping people, link anywhere, load an image or
-//! hide HTML. The rule is about the raw characters and knows nothing of
+//! a person must not be able to ping people, link anywhere, load an image, hide
+//! HTML or drive a repository's bot. The rule is about the raw characters and knows nothing of
 //! Markdown: a code span holding `Vec<String>` fails too, and the decision then
 //! waits for a person. That is the intended side to be wrong on.
 
@@ -12,7 +12,8 @@ use crate::data::perri_decisions::PostedReview;
 /// mention, an e-mail address), `://`, `www.` or `mailto:` in any case, `![`,
 /// `](`, `]:`, `<` before an ASCII letter, `/`, `!` or `?` (a tag, a comment, an
 /// autolink), or an HTML character reference: GitHub renders `&#64;name` as
-/// `@name`, so one could spell any of the others.
+/// `@name`, so one could spell any of the others. A line that a repository's bot
+/// would take as a command ([`is_bot_command`]) is refused too.
 pub fn auto_text_ok(text: &str) -> bool {
     const FORBIDDEN: [&str; 6] = ["://", "www.", "mailto:", "![", "](", "]:"];
     let lower = text.to_ascii_lowercase();
@@ -22,11 +23,26 @@ pub fn auto_text_ok(text: &str) -> bool {
     if has_character_reference(&lower) {
         return false;
     }
+    if lower.split(LINE_ENDS).any(is_bot_command) {
+        return false;
+    }
     !lower.as_bytes().windows(2).any(|w| match w[0] {
         b'@' => w[1].is_ascii_alphanumeric(),
         b'<' => w[1].is_ascii_alphabetic() || matches!(w[1], b'/' | b'!' | b'?'),
         _ => false,
     })
+}
+
+/// What a bot's `^` may match after.
+const LINE_ENDS: [char; 4] = ['\n', '\r', '\u{2028}', '\u{2029}'];
+
+/// Would a repository's bot act on this (lowercased) line: a slash command
+/// (`/merge`, `/lgtm`), or bors's (`bors r+`, `bors: merge`)?
+fn is_bot_command(line: &str) -> bool {
+    let line = line.trim_start();
+    let next = |prefix: &str| line.strip_prefix(prefix).and_then(|l| l.chars().next());
+    next("/").is_some_and(|c| c.is_ascii_alphabetic())
+        || next("bors").is_some_and(|c| c.is_whitespace() || c == ':')
 }
 
 /// Is there an `&name;`, `&#64;` or `&#x40;`? CommonMark needs the `;`, so `&str`

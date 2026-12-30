@@ -708,9 +708,7 @@ impl Runner {
             tokio::select! {
                 e = self.events.recv() => match e {
                     Ok(e) => self.auto.on_event(&self.engine, &e),
-                    Err(broadcast::error::RecvError::Lagged(n)) => {
-                        tracing::warn!(n, "perri auto mode missed engine outcomes");
-                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => self.missed_outcomes(),
                     Err(broadcast::error::RecvError::Closed) => return,
                 },
                 r = self.changes.changed() => if r.is_err() { return },
@@ -733,6 +731,24 @@ impl Runner {
         {
             if !now.eq_ignore_ascii_case(&armed) {
                 self.auto.lapse(Lapse::IdentityChanged);
+            }
+        }
+    }
+
+    /// Outcomes were lost, and one of them may have been a reason to stop.
+    fn missed_outcomes(&self) {
+        self.auto.trip(Trip::OutcomeUnknown);
+    }
+
+    /// Take every outcome that is waiting: one may turn auto mode off.
+    fn drain_outcomes(&mut self) {
+        loop {
+            match self.events.try_recv() {
+                Ok(e) => self.auto.on_event(&self.engine, &e),
+                Err(broadcast::error::TryRecvError::Lagged(_)) => self.missed_outcomes(),
+                Err(
+                    broadcast::error::TryRecvError::Empty | broadcast::error::TryRecvError::Closed,
+                ) => return,
             }
         }
     }
@@ -779,7 +795,9 @@ impl Runner {
             login: self.engine.own_login().await.ok(),
             rules_version: auto.store.rules_version(),
         };
-        // Read again: it may have been turned off while GitHub answered.
+        // Read again: it may have been turned off while GitHub answered, or an
+        // earlier post's outcome may be about to.
+        self.drain_outcomes();
         match consider(&auto.store.permission(), &host, d, &facts) {
             Consider::Ignore => {}
             Consider::Skip(why) => {
@@ -823,7 +841,7 @@ impl Runner {
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => {
                     // This decision's outcome may be among the lost ones.
-                    self.auto.trip(Trip::OutcomeUnknown);
+                    self.missed_outcomes();
                     return;
                 }
                 Err(broadcast::error::RecvError::Closed) => return,

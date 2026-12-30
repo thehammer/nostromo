@@ -2,6 +2,8 @@
 //! to the repository, from one `GET /repos/{owner}/{repo}/pulls/{n}` through the
 //! posting engine's own client (its token, its base URL, its respect for a rate
 //! limit), and whether the queue saw the operator's own review on that head.
+//! The queue only saves a read: a row that is missing, stale or has no reviewed
+//! head says nothing, and the engine reads GitHub's own list before it posts.
 //! Nothing GitHub says is logged.
 
 use super::policy::{AuthorFacts, PrFacts};

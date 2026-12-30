@@ -40,11 +40,13 @@ Code:
    refused command during her review, no secret-looking draft.
 5. **The text rule**, on exactly what would be posted, the body and every inline comment. It fails on `@` before a letter
    or digit, `://`, `www.`, `mailto:`, `![`, `](`, `]:`, `<` before a letter, `/`, `!` or `?`, and an HTML character
-   reference such as `&#64;`, which GitHub renders as the character it stands for. Otherwise `unsafe_text`. A bare approval
+   reference such as `&#64;`, which GitHub renders as the character it stands for. It also fails on a line a repository's bot
+   could take as a command: `/` before a letter, or `bors` before a space or `:`. Otherwise `unsafe_text`. A bare approval
    always passes. Code such as `Vec<String>` fails too: the decision waits for a person, by design.
 6. **The author rule**, read live per PR: an `OWNER`, `MEMBER` or `COLLABORATOR`, or `dependabot[bot]` whose account type
    is `Bot`. Anyone else, or a failed read, is `author_not_trusted`. One such PR skips a whole batch.
-7. The operator has no review on that head. Otherwise `already_reviewed`.
+7. The queue shows no review by the operator on that head. Otherwise `already_reviewed`. A row that is missing, stale or
+   incomplete shows nothing, so the engine checks again (below).
 8. Post exactly `review_for(d, auto_answer(d))`.
 
 A skipped decision stays an ordinary open card with the reason in `auto_skip`, and a person can still answer it. The
@@ -52,19 +54,29 @@ engine then makes its own checks: the head is unchanged, an approval's checks ar
 PR, and `AutoGate::still_armed` holds **immediately before each POST**, for the very grant the decision was answered under.
 Every arm and keep-on makes a new grant.
 
+**Never over or beside a review that is already there.** The engine reads GitHub's own list of reviews before each post. Any
+review by the operator on that head stops it, whatever its date or state, and so does one GitHub ties to no commit; in a
+batch only that PR is left out. This Mac's own records (kept seven days after a decision ends) stop the whole decision: a
+review it already posted on one of those heads, whoever answered, or one it could not tell the fate of. A decision with
+nothing posted goes back to a person as `already_reviewed`. A new head starts over: an approval there can follow a change
+request on an earlier head. A person's answer is not held to this; it
+is stopped only by a review made since the decision.
+
 ## What turns it off by itself
 
 | State | Reason | When |
 |---|---|---|
 | `tripped` | `github_refused` | GitHub refused a review (a redirect, 401, 403, 404 or 422) |
 | `tripped` | `github_rate_limited` | GitHub rate-limited it: a 429, or a 403 with rate-limit headers or a secondary limit |
-| `tripped` | `outcome_unknown` | it cannot tell whether a review was posted |
+| `tripped` | `outcome_unknown` | it cannot tell whether a review was posted, or it missed some of its posts' outcomes |
 | `tripped` | `repeated_failures` | three posts in a row were not posted (a `ci_not_green` or `turned_off` neither counts nor resets) |
 | `lapsed` | `not_reconfirmed` | nobody kept it on in time |
 | `lapsed` | `identity_changed` | the token belongs to another account |
 | `lapsed` | `rules_changed` | an update changed the rules; it must be turned on at the Mac again |
 
-If an off, a trip or a lapse cannot be saved, posting stops all the same and the write is tried again.
+If an off, a trip or a lapse cannot be saved (a full disk), posting stops all the same and the write is tried again. The old
+file still says on, so it is deleted, or emptied if it cannot be, and a restart loads **off**. If it can be neither deleted
+nor emptied (a read-only disk), a restart before the write works would load it as on; the daemon's log warns of it.
 
 `<state_root>/perri-auto.json` (0600) holds the permission. A file that is not a complete record loads **off**.
 
@@ -152,8 +164,13 @@ and each PR it left because you wrote it.
 - **No limit of its own.** Posts come only from a review a person started, over the queue as it was then, at most one per
   PR. GitHub's limits apply, and the first refusal or limit turns it off.
 - **A work Mac says a little more.** Whether it is on, how many reviews it posted, when, and why it stopped.
-- **Prompt injection.** The text rule keeps an unattended post from pinging people, linking, loading an image or hiding
-  HTML. The author rule keeps strangers' PRs out. `owner/repo#1` references and suggestion blocks are not covered.
+- **Protected repositories are not exempt.** Auto mode posts on a PHI-protected repository like on any other. The
+  `protected` flag limits only what devices are shown and may answer.
+- **Who proposes is self-declared.** Only the run session `perri-run` may propose a decision, but a local process names its
+  own session when it connects to the daemon. While a run is active, one that says it is `perri-run` could propose for the
+  PRs of that run, and auto mode would judge that proposal by the rules above like any other.
+- **Prompt injection.** The text rule keeps an unattended post from pinging people, linking, loading an image, hiding HTML
+  or commanding a bot by `/command` or `bors`. Other bots' phrases are not covered. The author rule keeps strangers' PRs out. `owner/repo#1` references and suggestion blocks are not covered.
 - **A review cannot be undone.** Answer a wrong approval with a later Request changes; the audit's review id and head are
   for finding it.
 - **A local process that can write the state directory** could forge the file. It takes effect only at the next start, and

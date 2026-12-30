@@ -3382,3 +3382,284 @@ async fn a_reconcile_under_a_different_login_does_not_end_the_decision_posted() 
     assert_eq!(rig.fake.posts().len(), 1, "never re-posted");
     rig.fake.verify();
 }
+
+// ── auto never reviews a head the operator already reviewed ──────────────────
+
+/// GitHub's list is the authority: any own review on the head stops auto,
+/// however old and whatever became of it. A person's answer keeps the narrower
+/// rule (only a review since the decision).
+#[tokio::test(flavor = "multi_thread")]
+async fn auto_never_posts_over_an_own_review_on_the_head_whatever_its_state_or_date() {
+    /// What, the commit GitHub names, seconds from the decision it was
+    /// submitted (`None`: never), its state.
+    type Case = (&'static str, Option<char>, Option<i64>, &'static str);
+    const OLD: i64 = -3 * 24 * 3600;
+    let cases: [Case; 7] = [
+        ("an old approval", Some('a'), Some(OLD), "APPROVED"),
+        (
+            "old changes requested",
+            Some('a'),
+            Some(OLD),
+            "CHANGES_REQUESTED",
+        ),
+        ("an old comment", Some('a'), Some(OLD), "COMMENTED"),
+        ("a dismissed review", Some('a'), Some(OLD), "DISMISSED"),
+        ("a pending review", Some('a'), None, "PENDING"),
+        ("no commit named", None, Some(OLD), "APPROVED"),
+        (
+            "an approval since the decision",
+            Some('a'),
+            Some(2),
+            "APPROVED",
+        ),
+    ];
+    for (what, commit, at, state) in cases {
+        let rig = Rig::armed().await;
+        let h = head('a');
+        rig.fake.add_pr(REPO, 7, &h, "alice");
+        let d = rig.propose(approve(pr(7, &h)));
+        let row = json!({
+            "id": 100,
+            "user": {"login": ME},
+            "commit_id": commit.map(head),
+            "submitted_at": at.map(|s| github_time(secs_after(&d, s))),
+            "state": state,
+            "body": "",
+        });
+        rig.fake.edit(REPO, 7, |p| p.reviews.push(row));
+        let mut events = rig.store.subscribe_events();
+
+        assert_eq!(
+            rig.engine.answer_auto(&d.id, GRANT),
+            AutoAnswerResult::Accepted(Answer::Approve),
+            "{what}"
+        );
+        rig.settle().await;
+
+        assert!(rig.fake.posts().is_empty(), "{what}: posted over it");
+        let after = rig.get(&d.id);
+        assert_reoffered(&d, &after);
+        assert_eq!(after.auto_skip, Some(AutoSkip::AlreadyReviewed), "{what}");
+        assert!(rig.approvals().is_empty(), "{what}");
+        let evs = drain(&mut events);
+        assert_eq!(evs.len(), 1, "{what}");
+        assert_eq!(evs[0].per_pr[0].result, PrResult::AnsweredOnGithub);
+
+        assert_eq!(
+            rig.engine.answer(&d.id, Answer::Approve, mac(MAC_NAME)),
+            AnswerResult::Accepted,
+            "{what}: a person can still answer"
+        );
+        rig.settle().await;
+        let want = match (commit, at) {
+            (Some(_), Some(s)) if s > 0 => DecisionState::AnsweredOnGithub,
+            _ => DecisionState::Posted,
+        };
+        assert_eq!(rig.get(&d.id).state, want, "{what}: a person's answer");
+        rig.fake.verify();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn anothers_review_or_an_own_one_on_another_head_does_not_stop_auto() {
+    let rig = Rig::armed().await;
+    let h = head('a');
+    rig.fake.add_pr(REPO, 7, &h, "alice");
+    let d = rig.propose(approve(pr(7, &h)));
+    let before = secs_after(&d, -3600);
+    rig.fake
+        .add_review(REPO, 7, "bob", &h, before, "CHANGES_REQUESTED");
+    rig.fake
+        .add_review(REPO, 7, ME, &head('0'), before, "APPROVED");
+    rig.fake.edit(REPO, 7, |p| {
+        p.reviews.push(json!({
+            "id": 300, "user": {"login": "bob"}, "commit_id": null,
+            "submitted_at": null, "state": "PENDING", "body": "",
+        }))
+    });
+
+    rig.engine.answer_auto(&d.id, GRANT);
+    rig.settle().await;
+
+    assert_eq!(rig.fake.posts().len(), 1);
+    assert_eq!(rig.get(&d.id).state, DecisionState::Posted);
+    rig.fake.verify();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_auto_batch_skips_only_the_members_the_operator_already_reviewed() {
+    let heads = ['a', 'b', 'c'];
+    for reviewed in [vec![1u64], vec![2], vec![3], vec![1, 2, 3]] {
+        let what = format!("reviewed {reviewed:?}");
+        let rig = Rig::armed().await;
+        for (n, c) in (1u64..).zip(heads) {
+            rig.fake.add_pr(REPO, n, &head(c), "dependabot[bot]");
+        }
+        let d = rig.propose(batch(
+            (1u64..).zip(heads).map(|(n, c)| pr(n, &head(c))).collect(),
+        ));
+        for &n in &reviewed {
+            let at = secs_after(&d, -24 * 3600);
+            let on = head(heads[n as usize - 1]);
+            rig.fake.add_review(REPO, n, ME, &on, at, "APPROVED");
+        }
+
+        rig.engine.answer_auto(&d.id, GRANT);
+        rig.settle().await;
+
+        let posted: Vec<String> = rig.fake.posts().iter().map(|r| r.path.clone()).collect();
+        let want: Vec<String> = (1..=3)
+            .filter(|n| !reviewed.contains(n))
+            .map(reviews_path)
+            .collect();
+        assert_eq!(posted, want, "{what}");
+        let after = rig.get(&d.id);
+        if reviewed.len() == 3 {
+            assert_reoffered(&d, &after);
+            assert_eq!(after.auto_skip, Some(AutoSkip::AlreadyReviewed), "{what}");
+        } else {
+            assert_eq!(after.state, DecisionState::Posted, "{what}");
+            let o = after.outcome.unwrap();
+            let per_pr: Vec<(u64, PrResult)> = (1..=3)
+                .map(|n| {
+                    let result = if reviewed.contains(&n) {
+                        PrResult::AnsweredOnGithub
+                    } else {
+                        PrResult::Posted
+                    };
+                    (n, result)
+                })
+                .collect();
+            assert_eq!(o.per_pr, per_pr, "{what}");
+            assert_eq!(o.review_ids, rig.fake.created(), "{what}");
+        }
+        rig.fake.verify();
+    }
+}
+
+// ── auto never posts twice for a head, whatever GitHub's list shows ──────────
+
+/// How this daemon came to have posted (or may have posted) a review for PR 7
+/// at `head('a')`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Earlier {
+    Auto,
+    Person,
+    /// A batch whose other member was refused.
+    BatchThatEndedNotPosted,
+    /// The POST's answer was lost with the daemon.
+    OutcomeUnknown,
+}
+
+/// A rig holding that record; GitHub's list does not show the review.
+async fn posted_before(how: Earlier) -> (Rig, PerriDecision) {
+    let mut rig = Rig::armed().await;
+    let (a, b) = (head('a'), head('b'));
+    rig.fake.add_pr(REPO, 7, &a, "alice");
+    rig.fake.add_pr(REPO, 8, &b, "alice");
+    rig.fake.script_posts(vec![PostReply::CreatedSilently]);
+    let d = if how == Earlier::BatchThatEndedNotPosted {
+        rig.fake.script_posts(vec![PostReply::Status(422, vec![])]);
+        rig.propose(batch(vec![pr(7, &a), pr(8, &b)]))
+    } else {
+        rig.propose(approve(pr(7, &a)))
+    };
+    if how == Earlier::OutcomeUnknown {
+        rig.engine.inject_crash_after_post();
+    }
+    if how == Earlier::Auto || how == Earlier::OutcomeUnknown {
+        rig.engine.answer_auto(&d.id, GRANT);
+    } else {
+        rig.engine.answer(&d.id, Answer::Approve, mac(MAC_NAME));
+    }
+    rig.settle().await;
+    if how == Earlier::OutcomeUnknown {
+        rig.restart();
+        rig.engine.reconcile_on_start(Duration::from_secs(5)).await;
+        rig.settle().await;
+    }
+    let after = rig.get(&d.id);
+    let want = match how {
+        Earlier::Auto | Earlier::Person => (DecisionState::Posted, None),
+        Earlier::BatchThatEndedNotPosted => {
+            (DecisionState::NotPosted, Some(NotPosted::GithubRefused))
+        }
+        Earlier::OutcomeUnknown => (DecisionState::NotPosted, Some(NotPosted::OutcomeUnknown)),
+    };
+    assert_eq!((after.state, reason(&after)), want, "{how:?}: the set-up");
+    (rig, after)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn auto_refuses_a_head_this_daemon_already_posted_a_review_for() {
+    for how in [
+        Earlier::Auto,
+        Earlier::Person,
+        Earlier::BatchThatEndedNotPosted,
+        Earlier::OutcomeUnknown,
+    ] {
+        let (rig, _) = posted_before(how).await;
+        let posts = rig.fake.posts().len();
+        let again = rig.propose(approve(pr(7, &head('a'))));
+        assert_eq!(
+            rig.engine.answer_auto(&again.id, GRANT),
+            AutoAnswerResult::Skipped(AutoSkip::AlreadyReviewed),
+            "{how:?}"
+        );
+        rig.settle().await;
+        assert_eq!(rig.fake.posts().len(), posts, "{how:?}");
+        let now = rig.get(&again.id);
+        assert_eq!(
+            (now.state, now.answered),
+            (DecisionState::Open, None),
+            "{how:?}: still a person's to answer"
+        );
+
+        rig.engine.answer(&again.id, Answer::Approve, mac(MAC_NAME));
+        rig.settle().await;
+        assert_eq!(rig.fake.posts().len(), posts + 1, "{how:?}: a person's");
+        assert_eq!(rig.get(&again.id).state, DecisionState::Posted, "{how:?}");
+
+        // A new head is not affected.
+        let pushed = head('c');
+        rig.fake.edit(REPO, 7, |p| p.head = pushed.clone());
+        let d = rig.propose(approve(pr(7, &pushed)));
+        assert_eq!(
+            rig.engine.answer_auto(&d.id, GRANT),
+            AutoAnswerResult::Accepted(Answer::Approve),
+            "{how:?}: a new head"
+        );
+        rig.settle().await;
+        assert_eq!(rig.get(&d.id).state, DecisionState::Posted, "{how:?}");
+        rig.fake.verify();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn auto_refuses_a_batch_holding_a_head_this_daemon_already_posted() {
+    let (rig, _) = posted_before(Earlier::Auto).await;
+    rig.fake.add_pr(REPO, 9, &head('d'), "alice");
+    let d = rig.propose(batch(vec![pr(7, &head('a')), pr(9, &head('d'))]));
+    assert_eq!(
+        rig.engine.answer_auto(&d.id, GRANT),
+        AutoAnswerResult::Skipped(AutoSkip::AlreadyReviewed)
+    );
+    rig.settle().await;
+    assert_eq!(rig.fake.posts().len(), 1);
+    rig.fake.verify();
+}
+
+/// A guard against refusing too much: member 8 was tried and nothing was
+/// created for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_member_that_was_not_posted_is_not_held_against_auto() {
+    let (rig, _) = posted_before(Earlier::BatchThatEndedNotPosted).await;
+    let d = rig.propose(approve(pr(8, &head('b'))));
+    assert_eq!(
+        rig.engine.answer_auto(&d.id, GRANT),
+        AutoAnswerResult::Accepted(Answer::Approve)
+    );
+    rig.settle().await;
+    assert_eq!(rig.get(&d.id).state, DecisionState::Posted);
+    rig.fake.verify();
+}

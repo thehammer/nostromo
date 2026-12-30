@@ -47,6 +47,8 @@ use nostromo::ipc::act::activity_log::ActivityLog;
 use nostromo::ipc::act::{ActivityEntry, ActivityKind};
 use nostromo::ipc::protocol::{ClientMsg, ServerMsg, FEATURE_PERRI_AUTO};
 use nostromo::perri_auto::runner::ArmError;
+use nostromo::perri_auto::store::Outcome;
+use nostromo::perri_auto::text::auto_text_ok;
 use nostromo::perri_auto::{
     scope_digest, AutoSetError, AutoState, AutoStatus, By, ByKind, Clock, HostEgress, Lapse,
     PerriAuto, PerriAutoDeps, Trip, AUTO_RULES_VERSION,
@@ -456,6 +458,19 @@ impl std::ops::Deref for World {
 /// Built and started in `nostromd`'s order. The runner is spawned and has not
 /// run yet when this returns.
 async fn boot(uri: &str, dir: &std::path::Path, clock: &Arc<TestClock>, cfg: &Cfg) -> Daemon {
+    let mut d = assemble(uri, dir, clock, cfg).await;
+    d.start();
+    d
+}
+
+impl Daemon {
+    fn start(&mut self) {
+        self.task = Some(self.auto.spawn().expect("the runner starts once"));
+    }
+}
+
+/// [`boot`] without the runner: everything wired, nothing following the engine.
+async fn assemble(uri: &str, dir: &std::path::Path, clock: &Arc<TestClock>, cfg: &Cfg) -> Daemon {
     let root = dir.join("state");
     std::fs::create_dir_all(&root).unwrap();
     let store = Arc::new(DecisionStore::open(&root, HOST));
@@ -483,14 +498,13 @@ async fn boot(uri: &str, dir: &std::path::Path, clock: &Arc<TestClock>, cfg: &Cf
     let (queue, rx) = tokio::sync::watch::channel(None);
     auto.attach_queue(rx);
     engine.reconcile_on_start(Duration::from_secs(10)).await;
-    let task = Some(auto.spawn().expect("the runner starts once"));
     Daemon {
         store,
         engine,
         auto,
         log,
         queue,
-        task,
+        task: None,
     }
 }
 
@@ -1249,6 +1263,123 @@ async fn a_head_the_operator_already_reviewed_is_left() {
     w.skipped(&d, AutoSkip::AlreadyReviewed).await;
 }
 
+/// A review of the operator's own on `commit`, as GitHub lists it.
+fn own_review(commit: &str, state: &str, days_ago: i64) -> Value {
+    let at = Utc::now() - chrono::Duration::days(days_ago);
+    json!({
+        "id": 1, "user": {"login": ME}, "commit_id": commit,
+        "submitted_at": at.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        "state": state, "body": "",
+    })
+}
+
+/// A queue snapshot with a row for PR `n`.
+fn queue_row(n: u64, reviewed: Option<String>, stale: bool) -> PrQueueSnapshot {
+    PrQueueSnapshot {
+        generated_at: Some(Utc::now() - chrono::Duration::days(if stale { 2 } else { 0 })),
+        items: vec![PrQueueItem {
+            repo: REPO.into(),
+            number: n,
+            my_last_reviewed_head: reviewed,
+            ..Default::default()
+        }],
+        stale,
+        error: stale.then(|| "the fetch failed".to_string()),
+        ..Default::default()
+    }
+}
+
+/// Only GitHub's own list knew: nothing posted, open again, and on record.
+async fn left_for_the_own_review(w: &World, d: &PerriDecision) {
+    w.skipped(d, AutoSkip::AlreadyReviewed).await;
+    w.not_posted(d, "answered_on_github").await;
+}
+
+/// Three in one world: were they failures, the third would have turned it off.
+#[tokio::test]
+async fn an_own_review_the_queue_does_not_know_of_is_never_reviewed_over() {
+    let w = World::on().await;
+    type Queue = fn(u64) -> Option<PrQueueSnapshot>;
+    let cases: [(&str, Queue); 3] = [
+        ("no snapshot at all", |_| None),
+        ("a row with no reviewed head", |n| {
+            Some(queue_row(n, None, false))
+        }),
+        ("a stale snapshot", |n| {
+            Some(queue_row(n, Some(head('0')), true))
+        }),
+    ];
+    for (n, (what, queue)) in (1u64..).zip(cases) {
+        w.queue.send_replace(queue(n));
+        let d = w.propose_as(approve(n), |p| {
+            let own = own_review(&p.head, "APPROVED", 3);
+            p.reviews.push(own);
+        });
+        left_for_the_own_review(&w, &d).await;
+        assert_eq!(w.status(), AutoStatus::On, "{what}");
+    }
+    let next = w.propose(approve(9));
+    w.posted(&next).await;
+}
+
+#[tokio::test]
+async fn an_own_change_request_on_the_head_is_never_replaced_by_an_auto_approval() {
+    let w = World::on().await;
+    let d = w.propose_as(approve(1), |p| {
+        let own = own_review(&p.head, "CHANGES_REQUESTED", 5);
+        p.reviews.push(own);
+    });
+    left_for_the_own_review(&w, &d).await;
+    assert_eq!(w.status(), AutoStatus::On);
+    // A person who means to may still approve.
+    w.person_answers(&d, Answer::Approve);
+    w.posted(&d).await;
+    assert_eq!(w.gh.posts_to(REPO, 1).len(), 1);
+    let next = w.propose(approve(2));
+    w.posted(&next).await;
+}
+
+/// GitHub's list stays silent about the first review, so only the daemon's own
+/// record can stop the second, before and after a restart.
+#[tokio::test]
+async fn a_head_auto_mode_posted_is_not_reviewed_again_though_github_does_not_show_the_review() {
+    for restart in [false, true] {
+        let mut w = World::on().await;
+        let first = w.propose_as(approve(1), |p| p.silent = true);
+        w.posted(&first).await;
+        if restart {
+            w.restart().await;
+        }
+
+        let again = w.store.propose(approve(1)).expect("proposed again");
+        eventually("the second proposal to be decided", || {
+            let now = w.get(&again.id);
+            now.auto_skip.is_some() || now.state.is_ended()
+        })
+        .await;
+        w.quiet().await;
+        let now = w.get(&again.id);
+        assert_eq!(
+            (now.state, now.auto_skip),
+            (DecisionState::Open, Some(AutoSkip::AlreadyReviewed)),
+            "restart: {restart}"
+        );
+        assert_eq!(w.gh.posts_to(REPO, 1).len(), 1, "restart: {restart}");
+        let rows = w.audit_about(&again.id);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0]["event"], "skipped");
+        assert_eq!(rows[0]["reason"], "already_reviewed");
+        assert_eq!(w.status(), AutoStatus::On);
+
+        // A new head is another matter.
+        let mut new = approve(1);
+        new.prs[0].head_sha = head('b');
+        let pushed = w.propose(new);
+        w.posted(&pushed).await;
+        assert_eq!(w.gh.posts_to(REPO, 1).len(), 2, "restart: {restart}");
+    }
+}
+
 // ═════════════════════════════════════════════════════════════════════════════
 // 7. CI
 // ═════════════════════════════════════════════════════════════════════════════
@@ -1855,6 +1986,43 @@ async fn a_post_lost_with_the_daemon_turns_it_off_at_the_next_start_unless_githu
     assert_eq!(w.gh.posts().len(), 1);
 }
 
+/// The start's reconcile says the old post's fate is unknown before the new
+/// runner has run; a decision already waiting must not be posted ahead of that.
+#[tokio::test]
+async fn an_outcome_waiting_to_be_read_is_handled_before_a_new_decision_is_posted() {
+    let mut w = World::on().await;
+    let grant = w.grant();
+    w.engine.inject_crash_after_post();
+    let lost = w.propose_as(approve(1), |p| p.silent = true);
+    eventually("the POST", || w.gh.posts().len() == 1).await;
+    w.restart_cold().await;
+    // No await: the runner finds the outcome and the decision together.
+    let next = w.propose(approve(2));
+    assert_tripped(&w, &grant, Trip::OutcomeUnknown, "lost with the daemon").await;
+    w.assert_left_alone(&next, "proposed before the loss was read");
+    assert_eq!(w.gh.posts().len(), 1);
+    assert_eq!(w.audit_about(&lost.id)[0]["code"], "outcome_unknown");
+}
+
+/// The engine's outcome stream holds 64. An outcome auto mode never saw could
+/// have been any of the ones that turn it off.
+#[tokio::test]
+async fn missing_engine_outcomes_turns_it_off() {
+    let mut w = World::on().await;
+    let grant = w.grant();
+    w.engine.idle().await;
+    w.stop().await;
+    w.d = assemble(&w.uri, w.dir.path(), &w.clock, &w.cfg).await;
+    for n in 1..=70 {
+        let d = w.propose(approve(n));
+        w.person_answers(&d, Answer::Approve);
+        w.engine.idle().await;
+    }
+    assert_eq!(w.gh.posts().len(), 70);
+    w.d.start();
+    assert_tripped(&w, &grant, Trip::OutcomeUnknown, "missed outcomes").await;
+}
+
 /// `n`'s head moved since the decision.
 fn moved(p: &mut FakePr) {
     p.head = head('f');
@@ -2402,6 +2570,74 @@ async fn an_off_that_cannot_be_saved_says_so_and_still_stops_every_post() {
     assert!(w.state_file().is_file());
 }
 
+/// A new daemon over the same files: off, and it posts nothing.
+async fn assert_restarts_off(w: &mut World, grant: &str, what: &str) {
+    w.restart().await;
+    assert_eq!(w.status(), AutoStatus::Off, "{what}");
+    assert!(!w.auto.still_armed(grant), "{what}");
+    let d = w.propose(approve(800));
+    w.quiet().await;
+    w.assert_left_alone(&d, what);
+}
+
+#[tokio::test]
+async fn an_off_that_cannot_be_saved_does_not_come_back_as_on_after_a_restart() {
+    let mut w = World::on().await;
+    let grant = w.grant();
+    w.auto.store().fail_writes_for_test(true);
+    assert_eq!(w.auto.off(By::mac(HOST)), Err(AutoSetError::SaveFailed));
+    assert_restarts_off(&mut w, &grant, "an unsaved off").await;
+}
+
+#[tokio::test]
+async fn a_trip_that_cannot_be_saved_does_not_come_back_as_on_after_a_restart() {
+    let mut w = World::on().await;
+    let grant = w.grant();
+    let auto = Arc::clone(&w.auto);
+    w.gh.on(At::DuringThePost, move || {
+        auto.store().fail_writes_for_test(true);
+    });
+    let d = w.propose_as(approve(1), |p| {
+        p.posts
+            .push_back(say(403, vec![], "Resource not accessible"))
+    });
+    w.not_posted(&d, "github_refused").await;
+    assert!(!w.auto.still_armed(&grant), "held");
+    assert_restarts_off(&mut w, &grant, "an unsaved trip").await;
+}
+
+/// The disk works again before the post that was in flight is counted.
+#[tokio::test]
+async fn an_off_that_failed_while_a_post_was_in_flight_still_restarts_off() {
+    let mut w = World::on().await;
+    let grant = w.grant();
+    let auto = Arc::clone(&w.auto);
+    w.gh.on(At::DuringThePost, move || {
+        auto.store().fail_writes_for_test(true);
+        assert_eq!(auto.off(By::mac(HOST)), Err(AutoSetError::SaveFailed));
+        auto.store().fail_writes_for_test(false);
+    });
+    let d = w.propose(approve(1));
+    w.posted(&d).await;
+    assert_restarts_off(&mut w, &grant, "a post in flight").await;
+}
+
+/// With the runner stopped nothing retries the off, so whatever the count
+/// writes is what the next daemon reads.
+#[tokio::test]
+async fn counting_a_late_outcome_does_not_write_an_unsaved_off_back_to_on() {
+    for outcome in [Outcome::Posted, Outcome::Failed] {
+        let mut w = World::on().await;
+        let grant = w.grant();
+        w.stop().await;
+        w.auto.store().fail_writes_for_test(true);
+        assert_eq!(w.auto.off(By::mac(HOST)), Err(AutoSetError::SaveFailed));
+        w.auto.store().fail_writes_for_test(false);
+        w.auto.store().count(&grant, outcome);
+        assert_restarts_off(&mut w, &grant, &format!("{outcome:?} counted")).await;
+    }
+}
+
 // ═════════════════════════════════════════════════════════════════════════════
 // 16. what may be in the text
 // ═════════════════════════════════════════════════════════════════════════════
@@ -2459,6 +2695,50 @@ async fn text_that_could_ping_link_or_hide_is_left_to_a_person_wherever_it_is_in
         let posts = w.gh.posts_to(REPO, d.prs[0].number);
         assert_eq!(posts.len(), 1);
         assert_eq!(posts[0].json(), post_body(&review, &d.prs[0].head_sha));
+    }
+}
+
+/// Text a bot on the repository would act on as the operator's order.
+#[tokio::test]
+async fn a_line_a_bot_would_take_as_a_command_is_left_to_a_person() {
+    for text in [
+        "/merge",
+        "/lgtm",
+        "  /merge",
+        "ok\n/approve",
+        "ok\r\n  /retest",
+        "ok\r/merge",
+        "bors r+",
+        "Bors merge",
+        "BORS r+",
+        "bors: r+",
+        "ok\n  bors try",
+    ] {
+        assert!(!auto_text_ok(text), "{text:?} must be refused");
+    }
+    for text in [
+        "src/lib.rs and a/b",
+        "either/or",
+        "/ alone",
+        "// a comment",
+        "ok\n// a comment",
+        "/1",
+        "neighbors r fine",
+        "we use bors here",
+        "borscht",
+    ] {
+        assert!(auto_text_ok(text), "{text:?} must pass");
+    }
+
+    // In the body and in an inline comment alike.
+    let w = World::on().await;
+    let mut in_body = approve(1);
+    in_body.draft.as_mut().unwrap().body = "ok\n/approve".into();
+    let mut inline = approve(2);
+    inline.draft.as_mut().unwrap().comments[0].body = "bors r+".into();
+    for new in [in_body, inline] {
+        let d = w.propose(new);
+        w.skipped(&d, AutoSkip::UnsafeText).await;
     }
 }
 

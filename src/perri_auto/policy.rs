@@ -39,7 +39,8 @@ pub struct HostFacts {
 pub struct PrFacts {
     /// `None` when the read failed.
     pub author: Option<AuthorFacts>,
-    /// The queue saw the operator's own review on the decision's head.
+    /// The queue saw the operator's own review on the decision's head. `false`
+    /// proves nothing: the engine asks GitHub before it posts.
     pub reviewed_by_me: bool,
 }
 
@@ -118,7 +119,8 @@ pub fn consider(p: &Permission, host: &HostFacts, d: &PerriDecision, prs: &[PrFa
     {
         return Consider::Skip(AutoSkip::AuthorNotTrusted);
     }
-    // 7. The operator has not reviewed that head.
+    // 7. The queue saw no review of the operator's on that head (the engine
+    // checks GitHub's own list).
     if prs.iter().any(|f| f.reviewed_by_me) {
         return Consider::Skip(AutoSkip::AlreadyReviewed);
     }

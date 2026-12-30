@@ -6,7 +6,8 @@
 //! write of a transition that ends the permission (off, a trip, a lapse) must
 //! not leave it posting either, so the store also **holds** it: the permission
 //! still reads as it was, but no grant is good until a write works
-//! ([`AutoStore::retry_held`]).
+//! ([`AutoStore::retry_held`]). The file, which still says on, is deleted or
+//! emptied, so a restart before then loads off.
 //!
 //! The file is not trusted: one that does not hold a complete armed record
 //! loads **off**. Whether it is due or lapsed is computed from the clock at each
@@ -453,9 +454,27 @@ impl AutoStore {
                 Ok(Ending::Ended)
             }
             Err(e) => {
+                self.clear_file();
                 inner.held.get_or_insert((by, trip, lapse));
                 Err(e)
             }
+        }
+    }
+
+    /// Take away the file of a permission that ended and could not be saved: it
+    /// still says on. Neither way needs room on the disk; where the directory
+    /// and the file are both read-only it stays, and a restart loads it as on.
+    fn clear_file(&self) {
+        let cleared = match std::fs::remove_file(&self.path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => std::fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&self.path)
+                .and_then(|f| f.sync_all()),
+            _ => Ok(()),
+        };
+        if cleared.is_err() {
+            tracing::warn!("perri auto mode is off, but its file still says on: a restart would turn it on again");
         }
     }
 
@@ -494,8 +513,9 @@ impl AutoStore {
             }
         }
         let tripped = next.consecutive_failures >= MAX_FAILURES;
-        // A count that cannot be saved still counts for this daemon's life.
-        if self.commit(&mut inner, next.clone()).is_err() {
+        // A count that cannot be saved still counts for this daemon's life. While
+        // an ending is held the record still says on, so it is not written.
+        if inner.held.is_some() || self.commit(&mut inner, next.clone()).is_err() {
             inner.record = next;
         }
         outcome == Outcome::Failed && tripped
