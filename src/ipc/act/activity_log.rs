@@ -54,7 +54,14 @@ pub fn is_action_line(e: &ActivityEntry) -> bool {
         | ActivityKind::StartedReview
         | ActivityKind::ApprovedPr
         | ActivityKind::RequestedChanges
-        | ActivityKind::LeftReview => true,
+        | ActivityKind::LeftReview
+        | ActivityKind::AutoModeOn
+        | ActivityKind::AutoModeReconfirmed
+        | ActivityKind::AutoModeOff
+        | ActivityKind::AutoModeTripped
+        | ActivityKind::AutoModeLapsed
+        | ActivityKind::AutoPosted
+        | ActivityKind::AutoSkippedOwnPr => true,
     }
 }
 

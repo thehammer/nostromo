@@ -13,7 +13,14 @@
     "started_review",
     "approved_pr",
     "requested_changes",
-    "left_review"
+    "left_review",
+    "auto_mode_on",
+    "auto_mode_reconfirmed",
+    "auto_mode_off",
+    "auto_mode_tripped",
+    "auto_mode_lapsed",
+    "auto_posted",
+    "auto_skipped_own_pr"
   ],
   "reasons": [
     "not_act",
@@ -50,6 +57,10 @@
     "decision_changed",
     "decision_stale",
     "not_open",
+    "auto_unavailable",
+    "scope_changed",
+    "not_configured_at_mac",
+    "kind_not_allowed",
     "unknown"
   ],
   "results": [

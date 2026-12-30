@@ -70,10 +70,11 @@ of a batch (with nothing posted, the decision goes back to `open` instead). Late
 review. Leave posts nothing and moves `open` to `left`. A `left` decision stays answerable at the Mac only; `skip`
 is recorded as `left` with no answers. Nothing answers any other state.
 
-**Auto mode** (job 7a finishes it): `auto_answer` gives Perri's recommended answer only for an `open` decision with
+**Auto mode** ([perri-auto-mode.md](perri-auto-mode.md), off by default): `auto_answer` gives Perri's recommended answer only for an `open` decision with
 `confidence = high`, no incomplete checks, no denied commands and no secret-looking draft. It never touches a
 `left` decision. The engine's auto trigger also needs live passing checks for an approval, and asks the kill switch
-(`AutoGate::still_armed`) immediately before each POST. The only gate in this job is `NeverArmed`: nothing auto-posts.
+(`AutoGate::still_armed`) immediately before each POST. The daemon's gate is `perri_auto::PerriAuto`, a permission a person gives at that Mac;
+`NeverArmed` is the default where none is wired.
 
 ## Posting
 
@@ -90,7 +91,9 @@ in order:
    decision was created (a COMMENTED thread reply included) ends it `answered_on_github`. This covers a review posted
    at the Mac by hand and the second half of an interrupted attempt. The answer recorded is the latest own approval
    or change request's, else `unknown` (in a batch, the members' common answer, else `unknown`). "Since" allows 60
-   seconds before `created_at` wherever a review is looked for: this Mac's clock and GitHub's may disagree;
+   seconds before `created_at` wherever a review is looked for: this Mac's clock and GitHub's may disagree.
+   For auto mode an own review on that head of any date refuses it instead (`already_reviewed`, back to `open`; see
+   [perri-auto-mode.md](perri-auto-mode.md));
 3. reads the pull again: the head must still be the decision's (else `head_moved`, nothing posted);
 4. posts `POST /repos/{repo}/pulls/{n}/reviews` with exactly `{ commit_id, event, body, comments }` from
    `review_for` (a bare approval sends `"body": ""` and no `comments`), following no redirect. Only the status

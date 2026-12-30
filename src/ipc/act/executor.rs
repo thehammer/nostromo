@@ -78,6 +78,7 @@ use crate::ipc::client_build::ClientBuild;
 use crate::ipc::devices::{DeviceKind, Egress};
 use crate::ipc::protocol::{ClientMsg, DeviceApproveAnswer, DeviceDecisionAnswer, ServerMsg};
 use crate::ipc::session_manager::{DeviceOutcome, DeviceSender, OutcomeHook};
+use crate::perri_auto::AutoOp;
 
 /// What a Stop did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -221,6 +222,23 @@ pub trait ActTarget: Send + Sync {
         let _ = decision_id;
         None
     }
+    /// Turn Perri's auto mode on, or keep it on, as `device_name`'s. The gate
+    /// and the signature were checked; the rest is the permission's own.
+    fn perri_auto_arm(
+        &self,
+        op: AutoOp,
+        scope_digest: &str,
+        device_name: &str,
+    ) -> Result<(), ActRefusal> {
+        let _ = (op, scope_digest, device_name);
+        Err(ActRefusal::AutoUnavailable)
+    }
+    /// Turn it off as `device_name`'s: `true` when it was on (or had turned
+    /// itself off), `false` when it was off already.
+    fn perri_auto_off(&self, device_name: &str) -> Result<bool, ActRefusal> {
+        let _ = device_name;
+        Err(ActRefusal::AutoUnavailable)
+    }
     /// Queue or write `text` to `tag`'s session as `sender`'s.
     ///
     /// `images` are the checked pictures of a send (empty for a text-only
@@ -242,6 +260,9 @@ pub trait ActTarget: Send + Sync {
         turn_id: Option<&str>,
     ) -> anyhow::Result<StopResult>;
 }
+
+/// The most unsigned offs whose results are kept for a resend.
+const MAX_OFFS_REMEMBERED: usize = 256;
 
 /// Where the executor's answers go: the current uplink connection, if any.
 pub type ReplyFn = Arc<dyn Fn(ServerMsg) + Send + Sync>;
@@ -273,6 +294,13 @@ struct Seen {
     /// For a Perri verb: the line kind of its non-refused lines (which answer
     /// a decide gave), the decision's label, and the run a start named.
     perri: Option<PerriFacts>,
+}
+
+impl Seen {
+    /// The remembered result of an auto-mode off (an arm's choice is never that).
+    fn is_auto_off(&self) -> bool {
+        self.kind == ActKind::PerriAuto && self.choice.as_deref() == Some("off")
+    }
 }
 
 /// What a Perri verb's lines and answers carry beyond the common fields.
@@ -437,6 +465,8 @@ impl ActExecutor {
                         | ActivityKind::ApprovedPr
                         | ActivityKind::RequestedChanges
                         | ActivityKind::LeftReview
+                        | ActivityKind::AutoModeOn
+                        | ActivityKind::AutoModeReconfirmed
                 )
                 && !st.seen.contains_key(&key)
             {
@@ -529,10 +559,16 @@ impl ActExecutor {
     }
 
     fn run_locked(&self, device_id: &str, msg: &ClientMsg) {
-        // 1. A work satellite takes a decision's answer (`device_act_decide`) and
+        // 1. A work satellite takes a decision's answer (`device_act_decide`)
+        // and the unsigned auto-mode off, which can only stop it posting, and
         // nothing else: any other act (a status read included) is dropped and
         // counted, as it always was.
-        if self.egress != Egress::Personal && !matches!(msg, ClientMsg::DeviceActDecide { .. }) {
+        if self.egress != Egress::Personal
+            && !matches!(
+                msg,
+                ClientMsg::DeviceActDecide { .. } | ClientMsg::DevicePerriAutoOff { .. }
+            )
+        {
             self.work_drops.fetch_add(1, Ordering::Relaxed);
             warn!("a work satellite dropped a device action");
             return;
@@ -548,6 +584,14 @@ impl ActExecutor {
         self.flush_suppressed();
         if let ClientMsg::DeviceActStatus { host, action_ids } = msg {
             return self.status(device_id, host, action_ids);
+        }
+        if let ClientMsg::DevicePerriAutoOff {
+            host,
+            action_id,
+            device_name,
+        } = msg
+        {
+            return self.auto_off(device_id, host, action_id, device_name.as_deref());
         }
         // 2. Only a send, a stop or an answer.
         let Some(action) = Action::of(msg) else {
@@ -589,6 +633,7 @@ impl ActExecutor {
                 | ActKind::PerriQueue
                 | ActKind::PerriStart
                 | ActKind::PerriDecide
+                | ActKind::PerriAuto
         ) {
             if let Err(reason) = action.check_shape() {
                 return refuse(reason);
@@ -643,6 +688,16 @@ impl ActExecutor {
         ) && kind.rules().wrist_limits
         {
             return self.refuse_approve(device_id, &name, &action, ActRefusal::NotAct, false);
+        }
+        // Nor any kind but an iPhone or iPad to give a standing permission from.
+        if action.kind == ActKind::PerriAuto && !kind.rules().may_arm_standing_permission {
+            return self.refuse_approve(
+                device_id,
+                &name,
+                &action,
+                ActRefusal::KindNotAllowed,
+                false,
+            );
         }
         // 4. Signed by the pinned key, for this host.
         if !action.verify(&key, device_id, &self.host) {
@@ -769,7 +824,10 @@ impl ActExecutor {
             if let Some(reason) = gate_refusal {
                 return self.refuse_approve(device_id, &name, &action, reason, true);
             }
-        } else if matches!(action.kind, ActKind::PerriStart | ActKind::PerriDecide) {
+        } else if matches!(
+            action.kind,
+            ActKind::PerriStart | ActKind::PerriDecide | ActKind::PerriAuto
+        ) {
             // The one Perri gate: personal, the switch, Perri set up here, the
             // device accepted now (the projection's `gate` and the review read
             // ask the same function).
@@ -887,6 +945,7 @@ impl ActExecutor {
             ActKind::PerriQueue => self.do_perri_queue(device_id, &name, &action),
             ActKind::PerriStart => self.do_perri_start(device_id, &name, &action),
             ActKind::PerriDecide => self.do_perri_decide(device_id, &name, &action),
+            ActKind::PerriAuto => self.do_perri_auto(device_id, &name, &action),
         }
     }
 
@@ -909,8 +968,147 @@ impl ActExecutor {
                     run_id: None,
                 })
             }
+            ActKind::PerriAuto => Some(PerriFacts {
+                line: Some(match action.perri_auto?.op {
+                    AutoOp::Reconfirm => ActivityKind::AutoModeReconfirmed,
+                    _ => ActivityKind::AutoModeOn,
+                }),
+                ..PerriFacts::default()
+            }),
             _ => None,
         }
+    }
+
+    /// A signed arm or keep-on: the permission decides; this only maps its
+    /// answer.
+    fn do_perri_auto(&self, device_id: &str, name: &str, action: &Action<'_>) {
+        let action_id = action.proof.action_id.as_str();
+        let done = match action.perri_auto {
+            Some(a) => self
+                .target
+                .perri_auto_arm(a.op, a.scope_digest, name)
+                .map(|()| a.op),
+            None => Err(ActRefusal::Malformed),
+        };
+        match done {
+            Ok(op) => self.settle_with(
+                device_id,
+                action_id,
+                ActState::Answered,
+                None,
+                Some(name.to_string()),
+                Some(
+                    match op {
+                        AutoOp::Reconfirm => "reconfirmed",
+                        _ => "on",
+                    }
+                    .to_string(),
+                ),
+            ),
+            Err(reason) => self.settle(device_id, action_id, ActState::Refused, Some(reason)),
+        }
+    }
+
+    /// The unsigned off (personal and work hosts alike). It needs no proof, no
+    /// acceptance and no allowance, because all it can do is stop auto mode;
+    /// so its only checks are that it names this Mac and an action id. The
+    /// device's name is the primary's word. The same off again is told what the
+    /// first came to, so a late copy cannot turn off a permission given since. An
+    /// id another action used is no copy: that off is applied, never answered
+    /// from the other action's record.
+    fn auto_off(&self, device_id: &str, host: &str, action_id: &str, name: Option<&str>) {
+        if !proof::is_action_id(action_id) || host != self.host {
+            warn!("an auto-mode off that names no action here was refused");
+            return self.answer(
+                action_id,
+                ActState::Refused,
+                Some(ActRefusal::Malformed),
+                self.clock.wall_ms(),
+            );
+        }
+        let name = name
+            .map(|n| loggable(n, LOG_DEVICE_ID_MAX))
+            .or_else(|| self.target.device_name(device_id))
+            .unwrap_or_else(|| device_id.to_string());
+        let key = (device_id.to_string(), action_id.to_string());
+        let extra = |name: String| Extra {
+            by: Some(name),
+            choice: Some("off".to_string()),
+            ..Extra::default()
+        };
+        let before = {
+            let st = self.state.lock().unwrap();
+            let seen = st.seen.get(&key);
+            seen.map(|s| (s.is_auto_off(), s.at_ms, s.device_name.clone()))
+        };
+        if let Some((true, at_ms, by)) = before {
+            return self.answer_with(action_id, ActState::Answered, None, at_ms, extra(by));
+        }
+        let at_ms = self.clock.wall_ms();
+        match self.target.perri_auto_off(&name) {
+            Ok(was_on) => {
+                // Another action's record under this id stays that action's.
+                if before.is_none() {
+                    self.remember_off(key, &name, at_ms);
+                }
+                // One line when it did something: a flood of offs writes none.
+                if was_on {
+                    self.log.append(&self.entry(
+                        device_id,
+                        &name,
+                        super::perri::PERRI_TAG,
+                        ActivityKind::AutoModeOff,
+                        action_id,
+                        Some(ActState::Answered),
+                        None,
+                    ));
+                }
+                self.answer_with(action_id, ActState::Answered, None, at_ms, extra(name));
+            }
+            // Not remembered: the next try may work.
+            Err(reason) => self.answer(action_id, ActState::Refused, Some(reason), at_ms),
+        }
+    }
+
+    /// Keep an off's result for a resend: [`ACT_DEDUPE_TTL`], and at most
+    /// [`MAX_OFFS_REMEMBERED`] of them (an off costs a device nothing, so its
+    /// record must be bounded by itself).
+    fn remember_off(&self, key: (String, String), name: &str, at_ms: u64) {
+        let now = self.clock.mono();
+        let mut st = self.state.lock().unwrap();
+        st.seen.retain(|_, s| {
+            !s.is_auto_off() || now.saturating_duration_since(s.changed) < ACT_DEDUPE_TTL
+        });
+        if st.seen.values().filter(|s| s.is_auto_off()).count() >= MAX_OFFS_REMEMBERED {
+            let oldest = st
+                .seen
+                .iter()
+                .filter(|(_, s)| s.is_auto_off())
+                .min_by_key(|(_, s)| s.changed)
+                .map(|(k, _)| k.clone());
+            if let Some(k) = oldest {
+                st.seen.remove(&k);
+            }
+        }
+        st.seen.insert(
+            key,
+            Seen {
+                state: ActState::Answered,
+                reason: None,
+                at_ms,
+                changed: now,
+                kind: ActKind::PerriAuto,
+                tag: super::perri::PERRI_TAG.to_string(),
+                device_name: name.to_string(),
+                by: Some(name.to_string()),
+                choice: Some("off".to_string()),
+                own: None,
+                images: (0, 0),
+                op: None,
+                revision: None,
+                perri: None,
+            },
+        );
     }
 
     /// A start: the runner decides; this only maps its answer. A run that is
@@ -1874,6 +2072,7 @@ fn activity_kind(kind: ActKind, state: ActState) -> ActivityKind {
         (ActKind::PerriQueue, _) => ActivityKind::ChangedReviewQueue,
         (ActKind::PerriStart, _) => ActivityKind::StartedReview,
         (ActKind::PerriDecide, _) => ActivityKind::ApprovedPr,
+        (ActKind::PerriAuto, _) => ActivityKind::AutoModeOn,
     }
 }
 
@@ -1894,6 +2093,8 @@ fn perri_facts_of(kind: ActivityKind, focus: Option<&str>) -> Option<PerriFacts>
             | ActivityKind::ApprovedPr
             | ActivityKind::RequestedChanges
             | ActivityKind::LeftReview
+            | ActivityKind::AutoModeOn
+            | ActivityKind::AutoModeReconfirmed
     )
     .then(|| PerriFacts {
         line: Some(kind),
@@ -1942,6 +2143,16 @@ fn kind_of(kind: ActivityKind) -> Option<ActKind> {
         ActivityKind::ApprovedPr | ActivityKind::RequestedChanges | ActivityKind::LeftReview => {
             Some(ActKind::PerriDecide)
         }
-        ActivityKind::RefusedAction | ActivityKind::Status | ActivityKind::AddedWatch => None,
+        ActivityKind::AutoModeOn | ActivityKind::AutoModeReconfirmed => Some(ActKind::PerriAuto),
+        // An off, and what auto mode did by itself, are single lines: no
+        // `received` line opens them.
+        ActivityKind::AutoModeOff
+        | ActivityKind::AutoModeTripped
+        | ActivityKind::AutoModeLapsed
+        | ActivityKind::AutoPosted
+        | ActivityKind::AutoSkippedOwnPr
+        | ActivityKind::RefusedAction
+        | ActivityKind::Status
+        | ActivityKind::AddedWatch => None,
     }
 }

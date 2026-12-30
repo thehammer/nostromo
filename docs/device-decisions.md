@@ -228,17 +228,20 @@ the switch is off. The Mac app's switch and the phone's card have shipped; the c
 ## Work hosts
 
 A **work** satellite (`[uplink] egress = "work"`) publishes metadata only. Decisions are the one thing a device may
-answer there, and the first content that leaves such a Mac, so this section is its whole contract.
+answer there, and the first content that leaves such a Mac. A device may also turn Perri's auto mode off there. This
+section is its whole contract.
 
 **Who may answer.** The same rule as everywhere: the Mac's "Decisions from devices" switch is on, the focus is not
 sensitive and not protected on that Mac (after `phi_repos_exempt`), the content does not stay on the Mac, and the device
 is accepted on that Mac. A work satellite therefore **takes acceptances** (it loads its acceptance store, is sent the
 roster and reports acceptances like a personal one; the Devices pane shows them unchanged) and nothing else changes for it.
 
-**What a work host executes.** `device_act_decide` and nothing else. Every other act kind (send, stop, answer, approve,
-a status read) is still refused by the primary (`egress_metadata`) and, if one arrives anyway, dropped by the satellite
-and counted (`work_drops`). A work host's `act_reply` is taken only as the `device_act_result` of an
-outstanding **decide** for that host (`by` redacted again), or as a decision card (below); anything else is dropped.
+**What a work host executes.** `device_act_decide`, and the unsigned `device_perri_auto_off`, which can only turn
+Perri's auto mode off ([perri-auto-mode.md](perri-auto-mode.md)). Nothing else. Every other act kind (send, stop, answer,
+approve, a status read, turning auto mode on or keeping it on) is still refused by the primary (`egress_metadata`) and,
+if one arrives anyway, dropped by the satellite and counted (`work_drops`). A work host's `act_reply` is taken only as the
+`device_act_result` of an outstanding **decide** or **auto-mode off** for that host (`by` redacted again), or as a
+decision card (below); anything else is dropped.
 
 **The tag.** The device sees, and signs, the **pseudonymous** tag the host publishes (`f-` and eight hex). The
 satellite maps it back by computing `pseudonymous_tag(host_key, t)` over its live focus tags; no match is `focus_closed`.
@@ -256,6 +259,10 @@ satellite maps it back by computing `pseudonymous_tag(host_key, t)` over its liv
   acceptance or its registry changes and when the uplink reconnects (it retains an open decision until it resolves or
   its deadline passes), so a decision opened before a device was accepted becomes answerable, and one that turned
   protected is told to the primary as closed.
+* Perri's auto-mode status card, `perri_auto_status`: closed words, times floored to the minute and one capped count. No
+  repository, PR, text, login, review id, head, device or person name
+  ([perri-auto-mode.md](perri-auto-mode.md#the-status-card)). It is rebuilt by `redact_for_uplink_metadata` and refused by
+  the primary in any other shape.
 * `ServerClass::ActCard`, with `may_receive` false for every trust: no broadcast, subscription, replay, snapshot, push
   engine or uplink metadata path carries it.
 

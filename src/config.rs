@@ -876,6 +876,10 @@ pub struct Config {
     /// `max_minutes`, `model`). Kept raw, like `agents`, so a bad value can
     /// never fail the load; see [`Config::perri_run_settings`].
     pub perri_run: Option<toml::Value>,
+
+    /// `[perri_auto]` is not a setting: auto mode is turned on by a person, never
+    /// by this file. Kept only to say so; see [`Config::perri_auto_warning`].
+    pub perri_auto: Option<toml::Value>,
 }
 
 /// `[lambert]` in `config.toml`. Every key is optional; an unset framer key
@@ -1044,6 +1048,7 @@ impl Default for Config {
             session_autostart: SessionAutostartConfig::default(),
             lambert: LambertConfig::default(),
             perri_run: None,
+            perri_auto: None,
         }
     }
 }
@@ -1380,6 +1385,20 @@ impl Config {
     /// value out of range, which keeps its default.
     pub fn perri_run_settings(&self) -> (crate::perri_run::PerriRunConfig, Vec<String>) {
         crate::perri_run::PerriRunConfig::from_toml(self.perri_run.as_ref())
+    }
+
+    /// One warning when the file has a `[perri_auto]` section, naming its keys and
+    /// never their values. Nothing in it has any effect.
+    pub fn perri_auto_warning(&self) -> Option<String> {
+        let section = self.perri_auto.as_ref()?;
+        let keys: Vec<&str> = section
+            .as_table()
+            .map(|t| t.keys().map(String::as_str).collect())
+            .unwrap_or_default();
+        Some(format!(
+            "[perri_auto] is ignored (keys: {}): Perri's auto mode has no settings here and is turned on only at the Mac app",
+            if keys.is_empty() { "none".to_string() } else { keys.join(", ") }
+        ))
     }
 
     /// Resolved perri state directory.
@@ -3000,5 +3019,29 @@ mod lambert_config_tests {
                 ..LambertSettings::default()
             }
         );
+    }
+}
+
+#[cfg(test)]
+mod perri_auto_section_tests {
+    use super::*;
+
+    #[test]
+    fn an_old_perri_auto_section_is_one_warning_naming_keys_and_never_values() {
+        let config: Config = toml::from_str(
+            "[perri_auto]\nrepos = [\"SECRET-ORG/SECRET-REPO\"]\nmax_posts_per_hour = 7\nenabled = true\n",
+        )
+        .unwrap();
+        let warning = config.perri_auto_warning().unwrap();
+        for key in ["repos", "max_posts_per_hour", "enabled"] {
+            assert!(warning.contains(key), "{warning}");
+        }
+        for value in ["SECRET", "7", "true"] {
+            assert!(!warning.contains(value), "{warning}");
+        }
+        assert_eq!(Config::default().perri_auto_warning(), None);
+        // A value that is no table never fails the load.
+        let odd: Config = toml::from_str("perri_auto = \"on\"").unwrap();
+        assert!(!odd.perri_auto_warning().unwrap().contains("\"on\""));
     }
 }

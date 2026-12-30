@@ -13,6 +13,10 @@
 // The credential (`device_id`, token, the primary's name; no address and no pin: the watch never
 // connects) is kept in the watch's own Keychain group, `WhenPasscodeSetThisDeviceOnly`: turning the
 // watch's passcode off deletes it (PRD), and it never syncs or reaches a backup.
+//
+// It also can't be read while the watch is locked, and a background wake can happen then. "Cannot read
+// now" is its own answer and state (`.unknown`), never "not paired": nothing is deleted or offered until
+// a later read says which it is.
 
 import Foundation
 import Security
@@ -45,17 +49,32 @@ public struct WatchCredential: Codable, Equatable, Sendable, CustomStringConvert
     public var description: String { "WatchCredential(deviceId: \(deviceId), primaryName: \(primaryName))" }
 }
 
+/// What a read of the store said.
+public enum WatchCredentialRead: Equatable, Sendable {
+    case found(WatchCredential)
+    /// Definitely none.
+    case notFound
+    /// Can't tell now (the watch is locked, or the Keychain failed).
+    case unavailable
+}
+
 public protocol WatchCredentialStoring: AnyObject {
     /// Whether `save` can keep a credential at all. Checked before a code is spent: the primary creates the
     /// device when the code is redeemed, so a credential that can't be kept would leave it orphaned.
     var canStore: Bool { get }
-    func load() -> WatchCredential?
+    func read() -> WatchCredentialRead
     func save(_ credential: WatchCredential) throws
     func clear()
 }
 
 extension WatchCredentialStoring {
     public var canStore: Bool { true }
+
+    /// The credential, when it can be read and there is one.
+    public func load() -> WatchCredential? {
+        if case .found(let credential) = read() { return credential }
+        return nil
+    }
 }
 
 public enum WatchCredentialStoreError: Error, Equatable {
@@ -80,15 +99,21 @@ public final class KeychainWatchCredentialStore: WatchCredentialStoring {
     /// `WhenPasscodeSetThisDeviceOnly` items can't be added on a device without a passcode.
     public var canStore: Bool { passcodeSet() }
 
-    public func load() -> WatchCredential? {
+    public func read() -> WatchCredentialRead {
         var query = baseQuery()
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
         var item: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess, let data = item as? Data else {
-            return nil
-        }
-        return try? JSONDecoder().decode(WatchCredential.self, from: data)
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        return Self.result(status: status, item: item as? Data)
+    }
+
+    /// Only a missing item, or one that will never decode, is `notFound`.
+    static func result(status: OSStatus, item: Data?) -> WatchCredentialRead {
+        if status == errSecItemNotFound { return .notFound }
+        guard status == errSecSuccess, let item else { return .unavailable }
+        guard let credential = try? JSONDecoder().decode(WatchCredential.self, from: item) else { return .notFound }
+        return .found(credential)
     }
 
     public func save(_ credential: WatchCredential) throws {
@@ -138,12 +163,15 @@ public enum WatchPairingCopy {
     public static let openOnPhone = "Open on iPhone"
     public static let compareKey = "Check this matches the server key on your Mac"
     public static let needsPasscode = "Set a passcode on this Apple Watch to pair"
+    public static let unlockToContinue = "Unlock your Apple Watch"
 }
 
 @MainActor
 public final class WatchPairingModel: ObservableObject {
 
     public enum State: Equatable {
+        /// The credential can't be read now, so it is not known whether this watch is paired.
+        case unknown
         case notPaired
         /// Typed code: asking the phone for the primary's key.
         case checkingKey
@@ -160,6 +188,8 @@ public final class WatchPairingModel: ObservableObject {
     @Published public private(set) var state: State
     /// The last refusal, in words; nil when none.
     @Published public private(set) var message: String?
+    /// The pairing's credential; set before `state` says paired.
+    private(set) var credential: WatchCredential?
 
     /// What the watch asks to be called. The primary names every watch "Apple Watch" anyway.
     public static let deviceName = "Apple Watch"
@@ -173,7 +203,22 @@ public final class WatchPairingModel: ObservableObject {
         self.relay = relay
         self.store = store
         self.nowMs = nowMs
-        state = store.load().map { .paired(primaryName: $0.primaryName) } ?? .notPaired
+        state = .unknown
+        reread()
+    }
+
+    /// Reads the store again while the answer is still `unknown`: called on each wake and activation.
+    public func reread() {
+        guard state == .unknown else { return }
+        switch store.read() {
+        case .found(let found):
+            credential = found
+            state = .paired(primaryName: found.primaryName)
+        case .notFound:
+            state = .notPaired
+        case .unavailable:
+            break
+        }
     }
 
     /// `POST /v1/watch/pair` with `{"code", "name"}`: no token, no kind (the primary forces `watch`).
@@ -191,8 +236,9 @@ public final class WatchPairingModel: ObservableObject {
 
     /// The phone sent a code after "Add Apple Watch". A code past its expiry is dropped unsent.
     public func receivedPhonePairing(code: String, expiresAtMs: UInt64) async {
-        // Already paired: a stray code would mint a second device and orphan this one.
-        guard state != .redeeming, !isPaired else { return }
+        // Already paired, or maybe: a stray code would mint a second device and orphan this one.
+        reread()
+        guard state != .unknown, state != .redeeming, !isPaired else { return }
         guard nowMs() < expiresAtMs else {
             message = WatchPairingCopy.expired
             return
@@ -204,6 +250,8 @@ public final class WatchPairingModel: ObservableObject {
 
     /// Step 1: the primary's key, read by the phone, to compare with the Mac's. Sends no code.
     public func checkServerKey() async {
+        reread()
+        guard state != .unknown else { return }
         guard store.canStore else {
             message = WatchPairingCopy.needsPasscode
             return
@@ -244,6 +292,7 @@ public final class WatchPairingModel: ObservableObject {
     /// The primary no longer knows this watch: the token is deleted and the watch says so.
     public func removed() {
         store.clear()
+        credential = nil
         message = nil
         state = .removed
     }
@@ -300,14 +349,15 @@ public final class WatchPairingModel: ObservableObject {
             guard let answer = try? JSONDecoder().decode(PairAnswer.self, from: response.body) else {
                 return refuse(WatchPairingCopy.cantReachNostromo)
             }
-            let credential = WatchCredential(deviceId: answer.device_id, token: answer.token,
-                                             primaryName: answer.primary.name)
+            let paired = WatchCredential(deviceId: answer.device_id, token: answer.token,
+                                         primaryName: answer.primary.name)
             do {
-                try store.save(credential)
+                try store.save(paired)
             } catch {
                 return refuse(WatchPairingCopy.cantReachNostromo)
             }
-            state = .paired(primaryName: credential.primaryName)
+            credential = paired
+            state = .paired(primaryName: paired.primaryName)
         case 410: refuse(WatchPairingCopy.expired)
         case 400: refuse(WatchPairingCopy.wrongCode)
         case 429: refuse(WatchPairingCopy.tooManyTries)

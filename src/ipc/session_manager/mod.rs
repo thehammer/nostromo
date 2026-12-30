@@ -901,6 +901,8 @@ pub struct SessionManager {
     authored_pr_actions: Option<Arc<crate::data::authored_prs::AuthoredPrActions>>,
     /// Perri's review decisions and their posting engine; `None` until wired.
     perri_decisions: Option<Arc<crate::data::perri_decisions::Engine>>,
+    /// Perri's auto mode, when wired (`docs/perri-auto-mode.md`).
+    perri_auto: Option<Arc<crate::perri_auto::PerriAuto>>,
     /// Perri's headless queue review; `None` until wired.
     perri_run: Option<Arc<crate::perri_run::PerriRunner>>,
     /// The Perri queue's manual states (defer, ignore, hold); `None` unless
@@ -1035,6 +1037,7 @@ impl SessionManager {
             authored_prs: None,
             authored_pr_actions: None,
             perri_decisions: None,
+            perri_auto: None,
             perri_run: None,
             perri_queue_handle: None,
             activity: ActivityBook::default(),
@@ -3393,6 +3396,16 @@ impl SessionManager {
     /// Perri's review decisions and their posting engine, when wired.
     pub fn perri_decisions(&self) -> Option<Arc<crate::data::perri_decisions::Engine>> {
         self.perri_decisions.clone()
+    }
+
+    /// Wire Perri's auto mode (advertised as `perri_auto_v1`).
+    pub fn configure_perri_auto(&mut self, auto: Arc<crate::perri_auto::PerriAuto>) {
+        self.perri_auto = Some(auto);
+    }
+
+    /// Perri's auto mode, when wired.
+    pub fn perri_auto(&self) -> Option<Arc<crate::perri_auto::PerriAuto>> {
+        self.perri_auto.clone()
     }
 
     /// Wire Perri's headless queue review (advertised as `perri_run_v1`).

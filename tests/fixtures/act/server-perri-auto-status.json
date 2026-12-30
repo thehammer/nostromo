@@ -1,0 +1,534 @@
+{
+  "personal_lapsed_identity_changed": {
+    "auto": {
+      "armed_by": {
+        "kind": "mac",
+        "name": "mac-b"
+      },
+      "confirmed_min": 1794999960000,
+      "device_arm": "allowed",
+      "ended_by": {
+        "kind": "lapse",
+        "name": ""
+      },
+      "ended_min": 1795086360000,
+      "lapse": "identity_changed",
+      "last_post_min": 1795003560000,
+      "posts_since_armed": 3,
+      "rules_version": 1,
+      "scope_digest": "k5nVUsVTtgA7Q3sFJnhrx8mGjVkMF2wyDbI9jXzH8_M",
+      "since_min": 1794999960000,
+      "state": "lapsed"
+    },
+    "host": "mac-b",
+    "type": "perri_auto_status"
+  },
+  "personal_lapsed_not_reconfirmed": {
+    "auto": {
+      "armed_by": {
+        "kind": "mac",
+        "name": "mac-b"
+      },
+      "confirmed_min": 1794999960000,
+      "device_arm": "allowed",
+      "ended_by": {
+        "kind": "lapse",
+        "name": ""
+      },
+      "ended_min": 1795086360000,
+      "lapse": "not_reconfirmed",
+      "last_post_min": 1795003560000,
+      "posts_since_armed": 3,
+      "rules_version": 1,
+      "scope_digest": "k5nVUsVTtgA7Q3sFJnhrx8mGjVkMF2wyDbI9jXzH8_M",
+      "since_min": 1794999960000,
+      "state": "lapsed"
+    },
+    "host": "mac-b",
+    "type": "perri_auto_status"
+  },
+  "personal_lapsed_rules_changed": {
+    "auto": {
+      "armed_by": {
+        "kind": "mac",
+        "name": "mac-b"
+      },
+      "confirmed_min": 1794999960000,
+      "device_arm": "allowed",
+      "ended_by": {
+        "kind": "lapse",
+        "name": ""
+      },
+      "ended_min": 1795086360000,
+      "lapse": "rules_changed",
+      "last_post_min": 1795003560000,
+      "posts_since_armed": 3,
+      "rules_version": 1,
+      "scope_digest": "k5nVUsVTtgA7Q3sFJnhrx8mGjVkMF2wyDbI9jXzH8_M",
+      "since_min": 1794999960000,
+      "state": "lapsed"
+    },
+    "host": "mac-b",
+    "type": "perri_auto_status"
+  },
+  "personal_off": {
+    "auto": {
+      "device_arm": "not_configured_at_mac",
+      "posts_since_armed": 0,
+      "rules_version": 1,
+      "scope_digest": "k5nVUsVTtgA7Q3sFJnhrx8mGjVkMF2wyDbI9jXzH8_M",
+      "state": "off"
+    },
+    "host": "mac-b",
+    "type": "perri_auto_status"
+  },
+  "personal_off_by_device": {
+    "auto": {
+      "armed_by": {
+        "kind": "mac",
+        "name": "mac-b"
+      },
+      "confirmed_min": 1794999960000,
+      "device_arm": "allowed",
+      "ended_by": {
+        "kind": "device",
+        "name": "Sample iPhone"
+      },
+      "ended_min": 1795086360000,
+      "last_post_min": 1795003560000,
+      "posts_since_armed": 3,
+      "rules_version": 1,
+      "scope_digest": "k5nVUsVTtgA7Q3sFJnhrx8mGjVkMF2wyDbI9jXzH8_M",
+      "since_min": 1794999960000,
+      "state": "off"
+    },
+    "host": "mac-b",
+    "type": "perri_auto_status"
+  },
+  "personal_on": {
+    "auto": {
+      "armed_by": {
+        "kind": "mac",
+        "name": "mac-b"
+      },
+      "confirmed_min": 1794999960000,
+      "device_arm": "allowed",
+      "lapses_min": 1795863960000,
+      "last_post_min": 1795003560000,
+      "posts_since_armed": 3,
+      "reconfirm_due_min": 1795604760000,
+      "rules_version": 1,
+      "scope_digest": "k5nVUsVTtgA7Q3sFJnhrx8mGjVkMF2wyDbI9jXzH8_M",
+      "since_min": 1794999960000,
+      "state": "on"
+    },
+    "host": "mac-b",
+    "type": "perri_auto_status"
+  },
+  "personal_reconfirm_due": {
+    "auto": {
+      "armed_by": {
+        "kind": "mac",
+        "name": "mac-b"
+      },
+      "confirmed_min": 1794999960000,
+      "device_arm": "allowed",
+      "lapses_min": 1795863960000,
+      "last_post_min": 1795003560000,
+      "posts_since_armed": 3,
+      "reconfirm_due_min": 1795604760000,
+      "rules_version": 1,
+      "scope_digest": "k5nVUsVTtgA7Q3sFJnhrx8mGjVkMF2wyDbI9jXzH8_M",
+      "since_min": 1794999960000,
+      "state": "reconfirm_due"
+    },
+    "host": "mac-b",
+    "type": "perri_auto_status"
+  },
+  "personal_tripped_github_rate_limited": {
+    "auto": {
+      "armed_by": {
+        "kind": "mac",
+        "name": "mac-b"
+      },
+      "confirmed_min": 1794999960000,
+      "device_arm": "allowed",
+      "ended_by": {
+        "kind": "trip",
+        "name": ""
+      },
+      "ended_min": 1795086360000,
+      "last_post_min": 1795003560000,
+      "posts_since_armed": 3,
+      "rules_version": 1,
+      "scope_digest": "k5nVUsVTtgA7Q3sFJnhrx8mGjVkMF2wyDbI9jXzH8_M",
+      "since_min": 1794999960000,
+      "state": "tripped",
+      "trip": "github_rate_limited"
+    },
+    "host": "mac-b",
+    "type": "perri_auto_status"
+  },
+  "personal_tripped_github_refused": {
+    "auto": {
+      "armed_by": {
+        "kind": "mac",
+        "name": "mac-b"
+      },
+      "confirmed_min": 1794999960000,
+      "device_arm": "allowed",
+      "ended_by": {
+        "kind": "trip",
+        "name": ""
+      },
+      "ended_min": 1795086360000,
+      "last_post_min": 1795003560000,
+      "posts_since_armed": 3,
+      "rules_version": 1,
+      "scope_digest": "k5nVUsVTtgA7Q3sFJnhrx8mGjVkMF2wyDbI9jXzH8_M",
+      "since_min": 1794999960000,
+      "state": "tripped",
+      "trip": "github_refused"
+    },
+    "host": "mac-b",
+    "type": "perri_auto_status"
+  },
+  "personal_tripped_outcome_unknown": {
+    "auto": {
+      "armed_by": {
+        "kind": "mac",
+        "name": "mac-b"
+      },
+      "confirmed_min": 1794999960000,
+      "device_arm": "allowed",
+      "ended_by": {
+        "kind": "trip",
+        "name": ""
+      },
+      "ended_min": 1795086360000,
+      "last_post_min": 1795003560000,
+      "posts_since_armed": 3,
+      "rules_version": 1,
+      "scope_digest": "k5nVUsVTtgA7Q3sFJnhrx8mGjVkMF2wyDbI9jXzH8_M",
+      "since_min": 1794999960000,
+      "state": "tripped",
+      "trip": "outcome_unknown"
+    },
+    "host": "mac-b",
+    "type": "perri_auto_status"
+  },
+  "personal_tripped_repeated_failures": {
+    "auto": {
+      "armed_by": {
+        "kind": "mac",
+        "name": "mac-b"
+      },
+      "confirmed_min": 1794999960000,
+      "device_arm": "allowed",
+      "ended_by": {
+        "kind": "trip",
+        "name": ""
+      },
+      "ended_min": 1795086360000,
+      "last_post_min": 1795003560000,
+      "posts_since_armed": 3,
+      "rules_version": 1,
+      "scope_digest": "k5nVUsVTtgA7Q3sFJnhrx8mGjVkMF2wyDbI9jXzH8_M",
+      "since_min": 1794999960000,
+      "state": "tripped",
+      "trip": "repeated_failures"
+    },
+    "host": "mac-b",
+    "type": "perri_auto_status"
+  },
+  "personal_unavailable_no_login": {
+    "auto": {
+      "device_arm": "not_configured_at_mac",
+      "posts_since_armed": 0,
+      "rules_version": 1,
+      "scope_digest": "k5nVUsVTtgA7Q3sFJnhrx8mGjVkMF2wyDbI9jXzH8_M",
+      "state": "unavailable",
+      "why_unavailable": "no_login"
+    },
+    "host": "mac-b",
+    "type": "perri_auto_status"
+  },
+  "personal_unavailable_perri_disabled": {
+    "auto": {
+      "device_arm": "not_configured_at_mac",
+      "posts_since_armed": 0,
+      "rules_version": 1,
+      "scope_digest": "k5nVUsVTtgA7Q3sFJnhrx8mGjVkMF2wyDbI9jXzH8_M",
+      "state": "unavailable",
+      "why_unavailable": "perri_disabled"
+    },
+    "host": "mac-b",
+    "type": "perri_auto_status"
+  },
+  "work_lapsed_identity_changed": {
+    "auto": {
+      "armed_by": {
+        "kind": "mac",
+        "name": ""
+      },
+      "confirmed_min": 1794999960000,
+      "device_arm": "at_mac_only",
+      "ended_by": {
+        "kind": "lapse",
+        "name": ""
+      },
+      "ended_min": 1795086360000,
+      "lapse": "identity_changed",
+      "last_post_min": 1795003560000,
+      "posts_since_armed": 3,
+      "rules_version": 1,
+      "scope_digest": "k5nVUsVTtgA7Q3sFJnhrx8mGjVkMF2wyDbI9jXzH8_M",
+      "since_min": 1794999960000,
+      "state": "lapsed"
+    },
+    "host": "mac-b",
+    "type": "perri_auto_status"
+  },
+  "work_lapsed_not_reconfirmed": {
+    "auto": {
+      "armed_by": {
+        "kind": "mac",
+        "name": ""
+      },
+      "confirmed_min": 1794999960000,
+      "device_arm": "at_mac_only",
+      "ended_by": {
+        "kind": "lapse",
+        "name": ""
+      },
+      "ended_min": 1795086360000,
+      "lapse": "not_reconfirmed",
+      "last_post_min": 1795003560000,
+      "posts_since_armed": 3,
+      "rules_version": 1,
+      "scope_digest": "k5nVUsVTtgA7Q3sFJnhrx8mGjVkMF2wyDbI9jXzH8_M",
+      "since_min": 1794999960000,
+      "state": "lapsed"
+    },
+    "host": "mac-b",
+    "type": "perri_auto_status"
+  },
+  "work_lapsed_rules_changed": {
+    "auto": {
+      "armed_by": {
+        "kind": "mac",
+        "name": ""
+      },
+      "confirmed_min": 1794999960000,
+      "device_arm": "at_mac_only",
+      "ended_by": {
+        "kind": "lapse",
+        "name": ""
+      },
+      "ended_min": 1795086360000,
+      "lapse": "rules_changed",
+      "last_post_min": 1795003560000,
+      "posts_since_armed": 3,
+      "rules_version": 1,
+      "scope_digest": "k5nVUsVTtgA7Q3sFJnhrx8mGjVkMF2wyDbI9jXzH8_M",
+      "since_min": 1794999960000,
+      "state": "lapsed"
+    },
+    "host": "mac-b",
+    "type": "perri_auto_status"
+  },
+  "work_off": {
+    "auto": {
+      "device_arm": "at_mac_only",
+      "posts_since_armed": 0,
+      "rules_version": 1,
+      "scope_digest": "k5nVUsVTtgA7Q3sFJnhrx8mGjVkMF2wyDbI9jXzH8_M",
+      "state": "off"
+    },
+    "host": "mac-b",
+    "type": "perri_auto_status"
+  },
+  "work_off_by_device": {
+    "auto": {
+      "armed_by": {
+        "kind": "mac",
+        "name": ""
+      },
+      "confirmed_min": 1794999960000,
+      "device_arm": "at_mac_only",
+      "ended_by": {
+        "kind": "device",
+        "name": ""
+      },
+      "ended_min": 1795086360000,
+      "last_post_min": 1795003560000,
+      "posts_since_armed": 3,
+      "rules_version": 1,
+      "scope_digest": "k5nVUsVTtgA7Q3sFJnhrx8mGjVkMF2wyDbI9jXzH8_M",
+      "since_min": 1794999960000,
+      "state": "off"
+    },
+    "host": "mac-b",
+    "type": "perri_auto_status"
+  },
+  "work_on": {
+    "auto": {
+      "armed_by": {
+        "kind": "mac",
+        "name": ""
+      },
+      "confirmed_min": 1794999960000,
+      "device_arm": "at_mac_only",
+      "lapses_min": 1795863960000,
+      "last_post_min": 1795003560000,
+      "posts_since_armed": 3,
+      "reconfirm_due_min": 1795604760000,
+      "rules_version": 1,
+      "scope_digest": "k5nVUsVTtgA7Q3sFJnhrx8mGjVkMF2wyDbI9jXzH8_M",
+      "since_min": 1794999960000,
+      "state": "on"
+    },
+    "host": "mac-b",
+    "type": "perri_auto_status"
+  },
+  "work_reconfirm_due": {
+    "auto": {
+      "armed_by": {
+        "kind": "mac",
+        "name": ""
+      },
+      "confirmed_min": 1794999960000,
+      "device_arm": "at_mac_only",
+      "lapses_min": 1795863960000,
+      "last_post_min": 1795003560000,
+      "posts_since_armed": 3,
+      "reconfirm_due_min": 1795604760000,
+      "rules_version": 1,
+      "scope_digest": "k5nVUsVTtgA7Q3sFJnhrx8mGjVkMF2wyDbI9jXzH8_M",
+      "since_min": 1794999960000,
+      "state": "reconfirm_due"
+    },
+    "host": "mac-b",
+    "type": "perri_auto_status"
+  },
+  "work_tripped_github_rate_limited": {
+    "auto": {
+      "armed_by": {
+        "kind": "mac",
+        "name": ""
+      },
+      "confirmed_min": 1794999960000,
+      "device_arm": "at_mac_only",
+      "ended_by": {
+        "kind": "trip",
+        "name": ""
+      },
+      "ended_min": 1795086360000,
+      "last_post_min": 1795003560000,
+      "posts_since_armed": 3,
+      "rules_version": 1,
+      "scope_digest": "k5nVUsVTtgA7Q3sFJnhrx8mGjVkMF2wyDbI9jXzH8_M",
+      "since_min": 1794999960000,
+      "state": "tripped",
+      "trip": "github_rate_limited"
+    },
+    "host": "mac-b",
+    "type": "perri_auto_status"
+  },
+  "work_tripped_github_refused": {
+    "auto": {
+      "armed_by": {
+        "kind": "mac",
+        "name": ""
+      },
+      "confirmed_min": 1794999960000,
+      "device_arm": "at_mac_only",
+      "ended_by": {
+        "kind": "trip",
+        "name": ""
+      },
+      "ended_min": 1795086360000,
+      "last_post_min": 1795003560000,
+      "posts_since_armed": 3,
+      "rules_version": 1,
+      "scope_digest": "k5nVUsVTtgA7Q3sFJnhrx8mGjVkMF2wyDbI9jXzH8_M",
+      "since_min": 1794999960000,
+      "state": "tripped",
+      "trip": "github_refused"
+    },
+    "host": "mac-b",
+    "type": "perri_auto_status"
+  },
+  "work_tripped_outcome_unknown": {
+    "auto": {
+      "armed_by": {
+        "kind": "mac",
+        "name": ""
+      },
+      "confirmed_min": 1794999960000,
+      "device_arm": "at_mac_only",
+      "ended_by": {
+        "kind": "trip",
+        "name": ""
+      },
+      "ended_min": 1795086360000,
+      "last_post_min": 1795003560000,
+      "posts_since_armed": 3,
+      "rules_version": 1,
+      "scope_digest": "k5nVUsVTtgA7Q3sFJnhrx8mGjVkMF2wyDbI9jXzH8_M",
+      "since_min": 1794999960000,
+      "state": "tripped",
+      "trip": "outcome_unknown"
+    },
+    "host": "mac-b",
+    "type": "perri_auto_status"
+  },
+  "work_tripped_repeated_failures": {
+    "auto": {
+      "armed_by": {
+        "kind": "mac",
+        "name": ""
+      },
+      "confirmed_min": 1794999960000,
+      "device_arm": "at_mac_only",
+      "ended_by": {
+        "kind": "trip",
+        "name": ""
+      },
+      "ended_min": 1795086360000,
+      "last_post_min": 1795003560000,
+      "posts_since_armed": 3,
+      "rules_version": 1,
+      "scope_digest": "k5nVUsVTtgA7Q3sFJnhrx8mGjVkMF2wyDbI9jXzH8_M",
+      "since_min": 1794999960000,
+      "state": "tripped",
+      "trip": "repeated_failures"
+    },
+    "host": "mac-b",
+    "type": "perri_auto_status"
+  },
+  "work_unavailable_no_login": {
+    "auto": {
+      "device_arm": "at_mac_only",
+      "posts_since_armed": 0,
+      "rules_version": 1,
+      "scope_digest": "k5nVUsVTtgA7Q3sFJnhrx8mGjVkMF2wyDbI9jXzH8_M",
+      "state": "unavailable",
+      "why_unavailable": "no_login"
+    },
+    "host": "mac-b",
+    "type": "perri_auto_status"
+  },
+  "work_unavailable_perri_disabled": {
+    "auto": {
+      "device_arm": "at_mac_only",
+      "posts_since_armed": 0,
+      "rules_version": 1,
+      "scope_digest": "k5nVUsVTtgA7Q3sFJnhrx8mGjVkMF2wyDbI9jXzH8_M",
+      "state": "unavailable",
+      "why_unavailable": "perri_disabled"
+    },
+    "host": "mac-b",
+    "type": "perri_auto_status"
+  }
+}

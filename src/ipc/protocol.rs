@@ -1409,6 +1409,16 @@ pub const FEATURE_PERRI_DECISIONS: &str = "perri_decisions_v1";
 /// Advertised to local peers only.
 pub const FEATURE_PERRI_RUN: &str = "perri_run_v1";
 
+/// The daemon takes `perri_auto_get` / `perri_auto_set` / `perri_auto_log` and
+/// sends `perri_auto_state` / `perri_auto_log_rows`: Perri's auto mode on this
+/// Mac (`docs/perri-auto-mode.md`). Advertised to local peers only.
+pub const FEATURE_PERRI_AUTO: &str = "perri_auto_v1";
+
+/// The primary sends paired iPhones and iPads each Mac's auto-mode status card
+/// (`perri_auto_status`) and takes `device_perri_auto_off` and
+/// `device_act_perri_auto`. Advertised to network peers.
+pub const FEATURE_PERRI_AUTO_STATUS: &str = "perri_auto_status_v1";
+
 /// The primary answers a decision of its own sessions for an accepted Act
 /// iPhone or iPad (`device_act_decide` with `host` = `Welcome.host`) and tells
 /// each device whether it may (`decision_request.you_may_answer`). The phone
@@ -3842,6 +3852,64 @@ pub enum ClientMsg {
         answer: crate::data::perri_decisions::Answer,
         proof: crate::ipc::act::ActProof,
     },
+    /// An Act iPhone or iPad turns Perri's auto mode on again, or keeps it on,
+    /// on a **personal** satellite (kind `perri_auto`, tag `"perri"`, body
+    /// `"{op}\n{scope_digest}"`, 60 s; `docs/perri-auto-mode.md`). The digest is
+    /// of the rules the device showed. A work satellite never runs it. Answered
+    /// `device_act_result` (`answered` with choice `on` / `reconfirmed`, or
+    /// `refused`).
+    DeviceActPerriAuto {
+        host: String,
+        op: crate::perri_auto::AutoOp,
+        scope_digest: String,
+        proof: crate::ipc::act::ActProof,
+        /// Fields this verb does not have. Any makes it `malformed`; none is
+        /// ever forwarded.
+        #[serde(flatten, skip_serializing)]
+        extra: std::collections::BTreeMap<String, serde_json::Value>,
+    },
+    /// A paired iPhone or iPad, View or Act, turns Perri's auto mode **off** on
+    /// a personal or a work satellite. The one unsigned device verb that
+    /// changes a satellite: it can only turn auto mode off, so a stranger with
+    /// a paired device's token can stop posting and nothing else. No proof, no
+    /// acceptance, idempotent. Answered `device_act_result` for `action_id`
+    /// (`answered` with choice `off`, or `refused`).
+    DevicePerriAutoOff {
+        host: String,
+        action_id: String,
+        /// Filled in by the primary from its own device list as it forwards
+        /// (a device's own word is overwritten): a satellite knows no View
+        /// device by name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device_name: Option<String>,
+    },
+    /// Ask for auto mode's state on this Mac (any local peer). Answered
+    /// `PerriAutoState`; an operator-app connection then follows it.
+    PerriAutoGet {
+        request_id: String,
+    },
+    /// Turn auto mode on (`enabled`), keep it on (`enabled` and `reconfirm`) or
+    /// off (`enabled: false`, whatever `reconfirm` says). On and keep-on are for
+    /// the operator app only, with the connection's nonce and the digest of the
+    /// rules it showed; off is for any local peer. Answered `PerriAutoState`.
+    PerriAutoSet {
+        request_id: String,
+        enabled: bool,
+        #[serde(default)]
+        reconfirm: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope_digest: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operator_nonce: Option<String>,
+    },
+    /// Ask for the newest `limit` (at most 200) rows of auto mode's audit at or
+    /// after `since_ms` (any local peer). Answered `PerriAutoLogRows`.
+    PerriAutoLog {
+        request_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since_ms: Option<i64>,
+        limit: u16,
+    },
     /// An accepted Act device asks to read one open decision's full drafted
     /// review on a personal satellite. Answered `perri_review_text` to that
     /// connection only; never broadcast, never retained.
@@ -6242,6 +6310,33 @@ pub enum ServerMsg {
         run: Option<crate::data::perri_decisions::device::PerriDeviceRun>,
         decisions: Vec<crate::data::perri_decisions::device::PerriDecisionCard>,
         updated_at_ms: i64,
+    },
+    /// Perri's auto mode on this Mac, in full: in reply to `perri_auto_get` /
+    /// `_set` and to every following operator-app connection on a change.
+    /// `LocalOnly`: it names the GitHub account.
+    PerriAutoState {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        /// Omitted when an arm was refused `not_operator_app`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auto: Option<crate::perri_auto::AutoState>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<crate::perri_auto::AutoSetError>,
+    },
+    /// The answer to `perri_auto_log`, oldest first. `LocalOnly`: it names
+    /// repositories and PRs.
+    PerriAutoLogRows {
+        request_id: String,
+        rows: Vec<crate::perri_auto::AuditRow>,
+    },
+    /// One Mac's auto-mode status card, for paired iPhones and iPads: closed
+    /// words, minute-rounded times and one count (`docs/perri-auto-mode.md`).
+    /// The only thing about auto mode that leaves a Mac. A work satellite's
+    /// carries no name either (`uplink_redact`).
+    PerriAutoStatus {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
+        auto: crate::perri_auto::AutoCard,
     },
     /// One open decision's drafted review, byte for byte, to the one accepted
     /// Act device that asked (`perri_review_read`), or why not. Moves only

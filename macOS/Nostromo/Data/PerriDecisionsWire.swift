@@ -523,6 +523,151 @@ struct PerriRunStartResultWire: Decodable, Equatable {
     }
 }
 
+// MARK: - Auto mode (`perri_auto_v1`; `docs/perri-auto-mode.md`)
+
+/// Where Perri's auto mode stands on a Mac.
+enum PerriAutoStatus: String, PerriWireWord, Equatable {
+    case off, on, reconfirmDue = "reconfirm_due", tripped, lapsed, unavailable, unknown
+    static var fallback: PerriAutoStatus { .unknown }
+}
+
+enum PerriAutoUnavailable: String, PerriWireWord, Equatable {
+    case perriDisabled = "perri_disabled", noLogin = "no_login", unknown
+    static var fallback: PerriAutoUnavailable { .unknown }
+}
+
+/// Why it turned itself off.
+enum PerriAutoTrip: String, PerriWireWord, Equatable {
+    case githubRefused = "github_refused", githubRateLimited = "github_rate_limited"
+    case outcomeUnknown = "outcome_unknown", repeatedFailures = "repeated_failures", unknown
+    static var fallback: PerriAutoTrip { .unknown }
+}
+
+enum PerriAutoLapse: String, PerriWireWord, Equatable {
+    case notReconfirmed = "not_reconfirmed", identityChanged = "identity_changed", rulesChanged = "rules_changed"
+    case unknown
+    static var fallback: PerriAutoLapse { .unknown }
+}
+
+enum PerriAutoHostEgress: String, PerriWireWord, Equatable {
+    case personal, work, standalone, unknown
+    static var fallback: PerriAutoHostEgress { .unknown }
+}
+
+/// Whether an accepted Act iPhone or iPad could turn it on there, and if not why not.
+enum PerriAutoDeviceArm: String, PerriWireWord, Equatable {
+    case allowed, atMacOnly = "at_mac_only", switchedOff = "switched_off", perriOff = "perri_off"
+    case notConfiguredAtMac = "not_configured_at_mac", unavailable, unknown
+    static var fallback: PerriAutoDeviceArm { .unknown }
+}
+
+enum PerriAutoSetError: String, PerriWireWord, Equatable {
+    case notOperatorApp = "not_operator_app", scopeChanged = "scope_changed", unavailable
+    case saveFailed = "save_failed", unknown
+    static var fallback: PerriAutoSetError { .unknown }
+}
+
+enum PerriAutoByKind: String, PerriWireWord, Equatable {
+    case mac, device, local, trip, lapse, unknown
+    static var fallback: PerriAutoByKind { .unknown }
+}
+
+/// Who turned it on or off. A work Mac's card names nobody (`name` is empty).
+struct PerriAutoByWire: Decodable, Equatable {
+    let kind: PerriAutoByKind
+    let name: String
+}
+
+/// Auto mode on this Mac, in full.
+struct PerriAutoStateWire: Decodable, Equatable {
+    let state: PerriAutoStatus
+    let whyUnavailable: PerriAutoUnavailable?
+    let trip: PerriAutoTrip?
+    let lapse: PerriAutoLapse?
+    let armedAtMs, confirmedAtMs, reconfirmDueAtMs, lapsesAtMs, endedAtMs: Int64?
+    let armedBy, endedBy: PerriAutoByWire?
+    let postsSinceArmed: Int
+    let lastPostAtMs: Int64?
+    let rulesVersion: Int
+    let scopeDigest: String
+    let configuredAtMac: Bool
+    let account: String
+    let hostEgress: PerriAutoHostEgress
+    let deviceArm: PerriAutoDeviceArm
+
+    enum CodingKeys: String, CodingKey {
+        case state, whyUnavailable = "why_unavailable", trip, lapse, armedAtMs = "armed_at_ms"
+        case confirmedAtMs = "confirmed_at_ms", reconfirmDueAtMs = "reconfirm_due_at_ms", lapsesAtMs = "lapses_at_ms"
+        case endedAtMs = "ended_at_ms", armedBy = "armed_by", endedBy = "ended_by"
+        case postsSinceArmed = "posts_since_armed", lastPostAtMs = "last_post_at_ms", rulesVersion = "rules_version"
+        case scopeDigest = "scope_digest", configuredAtMac = "configured_at_mac", account
+        case hostEgress = "host_egress", deviceArm = "device_arm"
+    }
+}
+
+/// `perri_auto_state`: a reply (`requestId`), or a change.
+struct PerriAutoStateFrame: Decodable, Equatable {
+    let requestId: String?
+    let auto: PerriAutoStateWire?
+    let error: PerriAutoSetError?
+
+    enum CodingKeys: String, CodingKey { case requestId = "request_id", auto, error }
+}
+
+/// One line of what auto mode did. Which fields it has depends on `event`.
+struct PerriAutoLogRowWire: Decodable, Equatable {
+    let at: String
+    let event: String
+    let by: PerriAutoByWire?
+    let repo: String?
+    let number: Int?
+    let head: String?
+    let reviewId: Int64?
+    let code: String?
+    let reason: String?
+
+    enum CodingKeys: String, CodingKey {
+        case at, event, by, repo, number, head, reviewId = "review_id", code, reason
+    }
+}
+
+/// `perri_auto_log_rows`, oldest first.
+struct PerriAutoLogRowsFrame: Decodable, Equatable {
+    let requestId: String
+    let rows: [PerriAutoLogRowWire]
+
+    enum CodingKeys: String, CodingKey { case requestId = "request_id", rows }
+}
+
+/// One Mac's auto mode as a card. Every `...Min` is milliseconds, floored to the minute.
+struct PerriAutoCardWire: Decodable, Equatable {
+    let state: PerriAutoStatus
+    let whyUnavailable: PerriAutoUnavailable?
+    let trip: PerriAutoTrip?
+    let lapse: PerriAutoLapse?
+    let sinceMin, confirmedMin, reconfirmDueMin, lapsesMin, endedMin: Int64?
+    let armedBy, endedBy: PerriAutoByWire?
+    let postsSinceArmed: Int
+    let lastPostMin: Int64?
+    let rulesVersion: Int
+    let scopeDigest: String
+    let deviceArm: PerriAutoDeviceArm
+
+    enum CodingKeys: String, CodingKey {
+        case state, whyUnavailable = "why_unavailable", trip, lapse, sinceMin = "since_min"
+        case confirmedMin = "confirmed_min", reconfirmDueMin = "reconfirm_due_min", lapsesMin = "lapses_min"
+        case endedMin = "ended_min", armedBy = "armed_by", endedBy = "ended_by"
+        case postsSinceArmed = "posts_since_armed", lastPostMin = "last_post_min", rulesVersion = "rules_version"
+        case scopeDigest = "scope_digest", deviceArm = "device_arm"
+    }
+}
+
+/// `perri_auto_status`: the card of `host` (nil from this Mac's own daemon).
+struct PerriAutoStatusFrame: Decodable, Equatable {
+    let host: String?
+    let auto: PerriAutoCardWire
+}
+
 // MARK: - What the Mac writes
 
 struct ClientPerriDecisionsGet: Encodable {

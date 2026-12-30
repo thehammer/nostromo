@@ -624,6 +624,7 @@ READS_ONLY_OTHER_PATHS = {
     "tests/model_switch.rs": "lists temp store dirs",
     "tests/mother_origin.rs": "lists src/ipc/session_manager and temp backup dirs",
     "tests/pane_own_focus.rs": "lists src/",
+    "tests/perri_auto.rs": "lists a temp HOME's log dir",
     "tests/perri_decisions_store.rs": "lists a temp store dir",
     "tests/perri_decisions_wire.rs": "lists tests/fixtures/perri_decisions",
     "tests/phi_single_resolution.rs": "lists src/",

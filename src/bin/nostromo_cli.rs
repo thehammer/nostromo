@@ -46,6 +46,38 @@ enum Command {
     /// The plan tree (Lambert), for scripts.
     #[command(subcommand)]
     Lambert(Lambert),
+    /// Perri, the reviewer, on this Mac.
+    #[command(subcommand)]
+    Perri(Perri),
+}
+
+#[derive(Subcommand)]
+enum Perri {
+    /// Her auto mode: see it, turn it off, read what it did
+    /// (docs/perri-auto-mode.md). It is turned on in the Mac app only.
+    #[command(subcommand)]
+    Auto(PerriAuto),
+}
+
+#[derive(Subcommand)]
+enum PerriAuto {
+    /// Whether it is on, what it posted, and when it must be kept on.
+    Status,
+    /// Turn it off now. Nothing new is posted; a review already sent stands.
+    Off,
+    /// What it did, oldest first: time, event, PR, short head, review id.
+    Log {
+        /// Only the last while, such as 30m, 24h or 7d.
+        #[arg(long, value_parser = parse_since)]
+        since: Option<chrono::Duration>,
+        /// At most this many rows (200 is the most).
+        #[arg(long, default_value_t = 50)]
+        limit: u16,
+    },
+}
+
+fn parse_since(s: &str) -> Result<chrono::Duration, String> {
+    nostromo::perri_auto::cli::parse_since(s).map_err(|e| e.to_string())
 }
 
 #[derive(Subcommand)]
@@ -332,6 +364,7 @@ async fn main() {
         Some(Command::Policy(policy)) => run_policy(policy),
         Some(Command::Diag(diag)) => run_diag(diag).await,
         Some(Command::Lambert(lambert)) => Ok(run_lambert(lambert).await),
+        Some(Command::Perri(Perri::Auto(auto))) => run_perri_auto(auto).await,
         None => {
             use clap::CommandFactory;
             let _ = Cli::command().print_help();
@@ -526,6 +559,17 @@ async fn run_lambert(lambert: Lambert) -> i32 {
     .await
 }
 
+async fn run_perri_auto(auto: PerriAuto) -> anyhow::Result<i32> {
+    use nostromo::perri_auto::cli;
+    let client = device_cli::connect().await?;
+    let mut out = std::io::stdout();
+    match auto {
+        PerriAuto::Status => cli::status(&client, &mut out).await,
+        PerriAuto::Off => cli::off(&client, &mut out).await,
+        PerriAuto::Log { since, limit } => cli::log(&client, since, limit, &mut out).await,
+    }
+}
+
 async fn run_diag(diag: Diag) -> anyhow::Result<i32> {
     let Diag::Client {
         device,
@@ -599,6 +643,30 @@ mod tests {
         let help = device.render_long_help().to_string().to_lowercase();
         assert!(!help.contains("accept"), "{help}");
         assert!(help.contains("view"), "{help}");
+    }
+
+    /// The command line can stop auto mode and never start it.
+    #[test]
+    fn perri_auto_has_status_off_and_log_and_no_way_to_turn_it_on() {
+        let mut cli = Cli::command();
+        let auto = cli
+            .find_subcommand_mut("perri")
+            .and_then(|p| p.find_subcommand_mut("auto"))
+            .expect("perri auto group");
+        let names: Vec<String> = auto
+            .get_subcommands()
+            .map(|c| c.get_name().to_string())
+            .collect();
+        assert_eq!(names, ["status", "off", "log"]);
+        for verb in ["on", "enable", "arm", "reconfirm", "keep"] {
+            assert!(
+                Cli::try_parse_from(["nostromo", "perri", "auto", verb]).is_err(),
+                "{verb}"
+            );
+        }
+        assert!(
+            Cli::try_parse_from(["nostromo", "perri", "auto", "log", "--since", "24h"]).is_ok()
+        );
     }
 
     /// The old verb keeps working (hidden alias) and means the same command.

@@ -7,6 +7,8 @@ import Foundation
 
 public struct WidgetSummary: Codable, Equatable, Sendable {
     public static let fileName = "summary.json"
+    /// The watch app's and its complication's shared container.
+    public static let watchAppGroup = "group.com.hammer.nostromo.ios.watch"
 
     /// `nil` when unknown: draw no number, never "0".
     public let count: Int?

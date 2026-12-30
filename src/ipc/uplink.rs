@@ -474,9 +474,11 @@ fn cache_key(msg: &ServerMsg) -> Option<String> {
     let v = serde_json::to_value(msg).ok()?;
     let ty = v.get("type")?.as_str()?;
     match ty {
-        "mother_jobs" | "mother_statusline" | "focus_registry_updated" | "perri_device_state" => {
-            Some(ty.to_string())
-        }
+        "mother_jobs"
+        | "mother_statusline"
+        | "focus_registry_updated"
+        | "perri_device_state"
+        | "perri_auto_status" => Some(ty.to_string()),
         // An open decision is retained by request id (until it resolves), so a
         // reconnect sends it again and a change of what may be said of it is
         // judged against the frame as the daemon broadcast it.
@@ -1265,6 +1267,8 @@ pub struct UplinkRelay {
     /// Perri's headless run (and through it her decisions), when this Mac has
     /// Perri wired.
     perri_runner: std::sync::OnceLock<Arc<crate::perri_run::PerriRunner>>,
+    /// This Mac's auto mode (the status card, and a device's arm and off).
+    perri_auto: std::sync::OnceLock<Arc<crate::perri_auto::PerriAuto>>,
     /// This Mac's raw sensitive-tag registry, for Perri's focus (unset: Perri
     /// from devices stays closed).
     perri_tags: std::sync::OnceLock<SensitiveTags>,
@@ -1492,6 +1496,7 @@ impl UplinkRelay {
             decisions: Mutex::new(Arc::default()),
             perri: Mutex::new(Arc::default()),
             perri_runner: std::sync::OnceLock::new(),
+            perri_auto: std::sync::OnceLock::new(),
             perri_tags: std::sync::OnceLock::new(),
             offers: Mutex::new(HashMap::new()),
             attach_seq: std::sync::atomic::AtomicU64::new(0),
@@ -1721,6 +1726,16 @@ impl UplinkRelay {
         let _ = self.perri_runner.set(runner);
     }
 
+    /// Use this Mac's auto mode (once, at start-up).
+    pub fn use_perri_auto(&self, auto: Arc<crate::perri_auto::PerriAuto>) {
+        let _ = self.perri_auto.set(auto);
+    }
+
+    /// This Mac's auto mode, when Perri is wired here.
+    pub fn perri_auto(&self) -> Option<&Arc<crate::perri_auto::PerriAuto>> {
+        self.perri_auto.get()
+    }
+
     /// This Mac's raw sensitive-tag registry (once, at start-up), which
     /// decides whether Perri's focus is closed to devices.
     pub fn use_perri_tags(&self, raw: SensitiveTags) {
@@ -1771,12 +1786,14 @@ impl UplinkRelay {
                 let _ = tx.send(view.clone());
             }
         }
-        drop(a);
+        // Sent before the lock is let go, like `on_roster`'s: a report overtaken
+        // by an older one would leave the primary believing the older.
         if saved_in_memory {
             if let Some(up) = up {
                 send_cancel(&up, UplinkFrame::Client { msg: report });
             }
         }
+        drop(a);
         done.map_err(|e| e.reason())
     }
 
@@ -1937,10 +1954,11 @@ impl UplinkRelay {
         for tx in a.followers.values() {
             let _ = tx.send(view.clone());
         }
-        drop(a);
+        // Before the lock is let go (see `accept_device`).
         if let Some(up) = up {
             send_cancel(&up, UplinkFrame::Client { msg: report });
         }
+        drop(a);
     }
 
     /// The uplink is gone: nothing is accepted until the next roster.
@@ -2921,7 +2939,7 @@ fn spawn_with_clock(env: Env, clock: Clock) {
         env.setup.host.clone(),
         env.setup.uplink.egress,
         Arc::new(crate::ipc::act::clock::ActClock::default()),
-        log,
+        Arc::clone(&log),
         target,
     );
     executor.spawn_outcomes(outcomes);
@@ -2949,6 +2967,16 @@ fn spawn_with_clock(env: Env, clock: Clock) {
         Arc::clone(&env.relay),
         env.tx.clone(),
     ));
+    // The auto-mode status card, from a work host too: the filter rebuilds it as
+    // the metadata a work host may publish.
+    if let Some(auto) = env.relay.perri_auto() {
+        auto.attach_activity(log);
+        tokio::spawn(crate::ipc::perri_auto_verbs::publish_card(
+            Arc::clone(auto),
+            None,
+            env.tx.clone(),
+        ));
+    }
     tokio::spawn(approval_recheck_task(
         Arc::clone(&shared),
         env.dispatch.clone(),
@@ -4273,6 +4301,32 @@ impl ActTarget for SatelliteTarget {
             crate::data::perri_decisions::DeviceAnswerResult::SaveFailed,
             |r| perri_device::decide(&r, req),
         )
+    }
+
+    fn perri_auto_arm(
+        &self,
+        op: crate::perri_auto::AutoOp,
+        scope_digest: &str,
+        device_name: &str,
+    ) -> Result<(), crate::ipc::act::ActRefusal> {
+        let relay = self
+            .relay
+            .upgrade()
+            .ok_or(crate::ipc::act::ActRefusal::AutoUnavailable)?;
+        crate::ipc::perri_auto_verbs::arm_from_device(
+            relay.perri_auto(),
+            op,
+            scope_digest,
+            device_name,
+        )
+    }
+
+    fn perri_auto_off(&self, device_name: &str) -> Result<bool, crate::ipc::act::ActRefusal> {
+        let relay = self
+            .relay
+            .upgrade()
+            .ok_or(crate::ipc::act::ActRefusal::AutoUnavailable)?;
+        crate::ipc::perri_auto_verbs::off_from_device(relay.perri_auto(), device_name)
     }
 
     fn perri_focus_label(&self, decision_id: &str) -> Option<String> {
