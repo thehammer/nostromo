@@ -10,13 +10,13 @@
 //
 // It builds, signs and sends:
 //   * the grant's confirmation (once, with the key just made);
-//   * send, stop and answer (signed with the Act session's signer);
+//   * send, stop, answer and Start review (signed with the Act session's signer);
 //   * a status read for actions that may be in doubt (not signed, not an action);
 //   * a request for a code to pair this phone's Apple Watch (signed, `pair_watch`; its own fresh Face ID).
 //
 // And only when: the app is in the foreground (`scenePhase == .active`), the transport is
-// connected, and the primary's Welcome lists `"act"`. Send, stop and answer also need the Act
-// session unlocked. A refusal here sends nothing at all. The client never sends on its own: every
+// connected, and the primary's Welcome lists `"act"`. Send, stop, answer and Start review also
+// need the Act session unlocked. A refusal here sends nothing at all. The client never sends on its own: every
 // call is the consequence of an operator's tap (or a Retry tap) in the caller.
 
 import Foundation
@@ -166,6 +166,15 @@ public final class DeviceActClient {
                            createdAtMs: at, message: .perriQueue(message))
     }
 
+    /// A start of Perri's review on `host`, a personal satellite. It names nothing but the Mac.
+    func signPerriStart(host: String, signer: any ActSigner) throws -> ActEnvelope {
+        let tag = ActProof.perriQueueTag
+        let (id, at, sig) = try sign(.perriStart, host: host, tag: tag, body: ActProof.perriStartBody(), signer: signer)
+        let proof = ActProofWire(actionId: id, createdAtMs: at, sig: sig)
+        return ActEnvelope(kind: .perriStart, host: host, tag: tag, actionId: id, createdAtMs: at,
+                           message: .perriStart(ClientDeviceActPerriStart(host: host, proof: proof)))
+    }
+
     /// A request for a code to pair this phone's Apple Watch: kind `pair_watch`, empty host and tag, body =
     /// `nonce` (16 or more random bytes, base64url). The only builder of `device_act_pair_watch`.
     func signPairWatch(nonce: String, signer: any ActSigner) throws -> ClientDeviceActPairWatch {
@@ -199,6 +208,7 @@ public final class DeviceActClient {
         case .approve(let message):  transport.send(message)
         case .decide(let message):   transport.send(message)
         case .perriQueue(let message): transport.send(message)
+        case .perriStart(let message): transport.send(message)
         }
         return nil
     }
