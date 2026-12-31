@@ -27,10 +27,35 @@ struct PerriDecisionSections: View {
     let onRead: (DecisionRef) -> Void
 
     @EnvironmentObject private var store: DaemonStore
+    @EnvironmentObject private var session: AppSession
 
     var body: some View {
         let cards = store.perriDecisionCards(host: host)
         let first = cards.first { !$0.buttons.isEmpty }?.ref
+        let done = cards.filter(\.isDone)
+        let isOpen = session.perriDoneOpen.contains(host)
+        sections(cards.filter { !$0.isDone }, first: first)
+        if !done.isEmpty {
+            Section {
+                Button {
+                    withAnimation { session.perriDoneOpen.formSymmetricDifference([host]) }
+                } label: {
+                    HStack {
+                        Text(verbatim: "Done (\(done.count))").font(.headline)
+                        Spacer()
+                        Image(systemName: isOpen ? "chevron.down" : "chevron.right")
+                            .foregroundStyle(.secondary)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityValue(isOpen ? "Expanded" : "Collapsed")
+            }
+            if isOpen { sections(done, first: first) }
+        }
+    }
+
+    private func sections(_ cards: [PerriDecisionCardModel], first: DecisionRef?) -> some View {
         ForEach(cards, id: \.ref.id) { card in
             Section {
                 PerriDecisionCardView(card: card, answers: answers, isDefault: takesReturn && card.ref == first,

@@ -120,6 +120,46 @@ final class PerriRunCardModelTests: XCTestCase {
         XCTAssertEqual(runModel(nil, waiting: 1).headline, "Perri on kobe · 1 PR waiting")
     }
 
+    func testWithNothingWaitingItSaysSoAndOffersNoStart() {
+        let m = runModel(nil, waiting: 0)
+        XCTAssertEqual(m.headline, "Perri on kobe · Nothing waiting")
+        XCTAssertNil(m.detail)
+        XCTAssertFalse(m.showsStart)
+        XCTAssertFalse(m.showsStop)
+        XCTAssertNil(m.progress)
+    }
+
+    func testAnEndedRunWithNothingWaitingSaysSoKeepsWhatItDidAndOffersNoStart() {
+        let cases: [(PerriRunWire, String)] = [
+            (runWire(.done, endedAt: ms(7, 42), decided: 21, left: 6, waiting: 0),
+             "Last review: Done · 21 decided, 6 left for kobe · 7:42 am"),
+            (runWire(.failed, failure: .githubUnreachable, endedAt: ms(7, 42)),
+             "Last review failed: GitHub is not reachable from kobe · 7:42 am"),
+        ]
+        for (run, detail) in cases {
+            let m = runModel(run, waiting: 0)
+            XCTAssertEqual(m.headline, "Perri on kobe · Nothing waiting", detail)
+            XCTAssertEqual(m.detail, detail)
+            XCTAssertFalse(m.showsStart, detail)
+            XCTAssertFalse(m.showsStop, detail)
+        }
+    }
+
+    func testWithNothingWaitingAnUnverifiedBuildOffersNoStartEither() {
+        for run in [nil, runWire(.done, endedAt: ms(7, 42))] {
+            let m = runModel(run, waiting: 0, verified: false)
+            XCTAssertEqual(m.headline, "Perri on kobe · Nothing waiting")
+            XCTAssertFalse(m.showsStart)
+        }
+    }
+
+    func testWithNothingWaitingAnUnknownRunStateReadsAsItDidBefore() {
+        let m = runModel(runWire(.unknown, endedAt: ms(7, 42)), waiting: 0)
+        XCTAssertEqual(m.headline, "Unknown state on kobe")
+        XCTAssertTrue(m.showsStart)
+        XCTAssertFalse(m.startEnabled)
+    }
+
     // MARK: A run that ended
 
     func testADoneRunSaysWhatItDecidedAndWhatItLeftForTheHostAndWhen() {

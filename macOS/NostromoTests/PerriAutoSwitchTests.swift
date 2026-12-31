@@ -840,7 +840,7 @@ final class PerriAutoPlacementTests: MouseQueueTestCase {
         let decisions = PerriDecisionsStore(transport: nil)
         decisions.connectionChanged(connected: true, decisionsSupported: true, runSupported: true)
         let pane = PerriDecisionsPaneView(store: decisions, autoStore: auto, gate: PersonGate(), host: "kobe",
-                                          queueWaiting: 3, timeZone: utc)
+                                          queueWaiting: 3, timeZone: utc, doneExpanded: PerriDoneExpanded())
         DSS.host(pane, in: window())
         DSS.pump()
         return pane

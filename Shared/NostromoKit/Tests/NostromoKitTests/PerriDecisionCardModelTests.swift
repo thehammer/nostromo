@@ -7,7 +7,8 @@
 //   * which answers are offered, marked and enabled; each condition alone disables, Leave included;
 //   * a protected, discuss or withheld card offers no more than it may, whatever the Mac sent;
 //   * an answer that posts Perri's text is possible only once that text was read;
-//   * only this phone's own answer reads as this phone's.
+//   * only this phone's own answer reads as this phone's;
+//   * only a finished decision, with nothing this phone still has to say about it, folds into "Done".
 
 import XCTest
 @testable import NostromoKit
@@ -826,5 +827,79 @@ final class PerriDecisionCardModelTests: XCTestCase {
 
         XCTAssertEqual(shown(cards, updatedAtMs: nowMs - 23 * hour), ["stale"])
         XCTAssertEqual(shown(cards, updatedAtMs: nowMs - 25 * hour), [])
+    }
+
+    // MARK: - What is done, and folds away
+
+    private let doneStates: [(PerriDeviceDecisionState, String)] = [
+        (.posted, "posted"), (.answeredOnGithub, "answered_on_github"), (.stale, "stale"),
+    ]
+    private let notDoneStates: [(PerriDeviceDecisionState, String)] = [
+        (.open, "open"), (.posting, "posting"), (.notPosted, "not_posted"), (.left, "left"), (.unknown, "unknown"),
+    ]
+
+    func testPostedAnsweredOnGithubAndStaleDecisionsAreDone() {
+        for (state, word) in doneStates {
+            XCTAssertTrue(PerriDecisionFold.isDone(state), word)
+            XCTAssertTrue(PerriDecisionFold.isDone(stateWord: word), word)
+        }
+    }
+
+    func testDecisionsThatStillWantSomethingAreNotDone() {
+        for (state, word) in notDoneStates {
+            XCTAssertFalse(PerriDecisionFold.isDone(state), word)
+            XCTAssertFalse(PerriDecisionFold.isDone(stateWord: word), word)
+        }
+    }
+
+    func testAStateWordThisBuildDoesNotKnowIsNotDone() {
+        for word in ["floating", "", "Posted", "answeredOnGithub"] {
+            XCTAssertFalse(PerriDecisionFold.isDone(stateWord: word), word)
+        }
+    }
+
+    func testACardIsDoneExactlyWhenItsStateIs() throws {
+        for (_, word) in doneStates {
+            XCTAssertTrue(try model { $0["state"] = word }.isDone, word)
+        }
+        for word in notDoneStates.map(\.1) + ["floating"] {
+            XCTAssertFalse(try model { $0["state"] = word }.isDone, word)
+        }
+    }
+
+    func testAFinishedCardStaysWhileThisPhonesAnswerForItIsUnresolved() throws {
+        let unresolved: [Phase] = [.authenticating, .sending, .refused(.rateLimited), .refused(nil), .expired]
+        for (_, word) in doneStates {
+            for phase in unresolved {
+                XCTAssertFalse(try model(attempt: attempt(phase)) { $0["state"] = word }.isDone, "\(word) \(phase)")
+            }
+        }
+    }
+
+    func testAFinishedCardFoldsOnceThisPhonesAnswerIsResolved() throws {
+        let resolved: [Phase] = [.accepted, .answeredElsewhere(by: "studio", answer: .approve)]
+        for (_, word) in doneStates {
+            for phase in resolved {
+                XCTAssertTrue(try model(attempt: attempt(phase)) { $0["state"] = word }.isDone, "\(word) \(phase)")
+            }
+        }
+    }
+
+    func testAnAttemptForAnOlderOfferDoesNotKeepAFinishedCardOut() throws {
+        let phases: [Phase] = [.authenticating, .sending, .refused(.rateLimited), .expired]
+        for phase in phases {
+            let m = try model(attempt: attempt(phase, nonce: "older-nonce")) { $0["state"] = "posted" }
+
+            XCTAssertTrue(m.isDone, "\(phase)")
+        }
+    }
+
+    func testAnUnfinishedCardIsNeverDoneWhateverThisPhoneDid() throws {
+        let phases: [Phase] = [.accepted, .answeredElsewhere(by: "studio", answer: .approve)]
+        for (_, word) in notDoneStates {
+            for phase in phases {
+                XCTAssertFalse(try model(attempt: attempt(phase)) { $0["state"] = word }.isDone, "\(word) \(phase)")
+            }
+        }
     }
 }

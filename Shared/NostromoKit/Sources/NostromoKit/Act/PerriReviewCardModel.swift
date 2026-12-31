@@ -8,7 +8,8 @@
 //   * a Mac that went away wins over the run it last reported;
 //   * the phone's own link being down is not the Mac being away: the review goes on, the card is "Last known";
 //   * after the Mac said a run started, the card never goes back to idle while the projection lags;
-//   * a gate that is not open comes with no queue count, so none is shown.
+//   * a gate that is not open comes with no queue count, so none is shown;
+//   * only a current frame may say nothing is waiting, and then there is no Start.
 
 import Foundation
 
@@ -165,6 +166,11 @@ public struct PerriReviewCardModel: Equatable {
             return (lines, .none)
         }
 
+        // A count of 0 in a frame that is not current says nothing about now.
+        let nothingWaiting = projection.gate == .open && projection.queueCount == 0 && input.isCurrent
+        // Only shown under an open gate: any other gate comes with no count.
+        let queueWords = nothingWaiting ? ActCopy.perriNothingWaiting(host)
+                                        : ActCopy.perriIdle(host, waiting: projection.queueCount)
         var card: Card
         switch shown {
         case .queued(let atMs):
@@ -175,13 +181,17 @@ public struct PerriReviewCardModel: Equatable {
                                                           since: time(ms: run.startedAtMs, input)))], .none)
             if run.waiting > 0 { card.lines.append(Line(.detail, ActCopy.perriDecisionsWaiting(run.waiting))) }
         case .ended(let run):
-            card = withStart(endedLines(run, input), projection: projection, input: input)
+            var lines = endedLines(run, input)
+            if nothingWaiting || (projection.gate == .open && projection.queueCount > 0) {
+                lines.append(Line(.detail, queueWords))
+            }
+            card = withStart(lines, nothingWaiting: nothingWaiting, projection: projection, input: input)
         case .unknown:
             card = ([Line(.status, ActCopy.perriOn(host)), Line(.blocked, ActCopy.perriStartOnHost(host))], .none)
         case .none:
-            let status = projection.gate == .open ? ActCopy.perriIdle(host, waiting: projection.queueCount)
-                                                  : ActCopy.perriOn(host)
-            card = withStart([Line(.status, status)], projection: projection, input: input)
+            let status = projection.gate == .open ? queueWords : ActCopy.perriOn(host)
+            card = withStart([Line(.status, status)], nothingWaiting: nothingWaiting, projection: projection,
+                             input: input)
         }
         if !input.isCurrent { card.lines.append(Line(.lastKnown, ActCopy.perriLastKnown)) }
         return card
@@ -221,11 +231,13 @@ public struct PerriReviewCardModel: Equatable {
     // MARK: - Start
 
     /// `lines` with what this device may do about them, and where its own last tap stands.
-    private static func withStart(_ lines: [Line], projection: PerriDeviceState, input: PerriReviewCardInput) -> Card {
+    private static func withStart(_ lines: [Line], nothingWaiting: Bool, projection: PerriDeviceState,
+                                  input: PerriReviewCardInput) -> Card {
         if input.attempt?.phase == .sending {
             return ([Line(.status, ActCopy.perriSending(host: input.host))], .starting)
         }
         if let blocker = blocker(projection, input) { return (lines + [Line(.blocked, blocker)], .none) }
+        if nothingWaiting { return (lines, .none) }
         let failure = input.attempt.flatMap {
             ActCopy.perriStartFailure($0.phase, host: input.host, device: input.device)
         }

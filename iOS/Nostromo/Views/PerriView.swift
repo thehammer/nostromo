@@ -253,6 +253,11 @@ struct PerriView: View {
     /// A decision's row in the Queue tab was tapped: shows its card.
     private func scrollToRequestedDecision(_ proxy: ScrollViewProxy) async {
         guard let asked = session.perriDecisionRequested else { return }
+        // A finished one is folded away: open its group first.
+        if let host = asked.host,
+           store.perriDecisionCards(host: host).contains(where: { $0.ref.id == asked.id && $0.isDone }) {
+            session.perriDoneOpen.insert(host)
+        }
         // The tab may have just appeared: the list needs a moment before it can scroll.
         try? await Task.sleep(for: .milliseconds(100))
         guard !Task.isCancelled else { return }

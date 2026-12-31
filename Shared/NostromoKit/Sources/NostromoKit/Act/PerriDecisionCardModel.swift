@@ -426,6 +426,35 @@ public struct PerriDecisionCardModel: Equatable {
     }
 }
 
+// MARK: - Which decisions are finished
+
+/// Which answers are finished and need nothing from the operator. Both clients fold these into "Done (N)".
+public enum PerriDecisionFold {
+    public static func isDone(_ state: PerriDeviceDecisionState) -> Bool {
+        switch state {
+        case .posted, .answeredOnGithub, .stale: return true
+        // `notPosted` failed and has to be seen, `left` still waits at the Mac, and an unknown one might too.
+        case .open, .posting, .notPosted, .left, .unknown: return false
+        }
+    }
+
+    /// The same rule for the wire's word, which the Mac decodes into its own type.
+    public static func isDone(stateWord: String) -> Bool {
+        PerriDeviceDecisionState(rawValue: stateWord).map { isDone($0) } ?? false
+    }
+}
+
+extension PerriDecisionCardModel {
+    /// Finished, with no answer of this phone's still unresolved.
+    public var isDone: Bool {
+        guard PerriDecisionFold.isDone(card.state) else { return false }
+        switch liveAttempt?.phase {
+        case .authenticating, .sending, .refused, .expired: return false
+        case .accepted, .answeredElsewhere, nil: return true
+        }
+    }
+}
+
 // MARK: - Which decisions are listed
 
 public enum PerriDecisionList {
