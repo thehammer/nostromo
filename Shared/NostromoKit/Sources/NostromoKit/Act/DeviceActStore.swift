@@ -112,6 +112,8 @@ public final class DeviceActStore: ObservableObject {
     /// while, and that is this device's own withdrawal, not another device's key.
     private var deletedOwnKeyId: String?
     private var confirming = false
+    /// The grant's confirmation is out: Face ID, signing or sending.
+    var isConfirming: Bool { confirming }
     /// Reads in a row that failed in a way only a broken key explains; one is a doubt, two a verdict.
     private var brokenReads = 0
 

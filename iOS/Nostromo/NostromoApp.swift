@@ -130,6 +130,9 @@ struct PushGate<Content: View>: View {
 struct ContentView: View {
     @EnvironmentObject var store: DaemonStore
     @EnvironmentObject var session: AppSession
+    /// Something the app presents (a sheet, a review being read, a confirmation) is up: the automatic
+    /// refresh after a gap waits for it.
+    @Environment(\.appCoverUp) private var appCoverUp
     /// Decisions the operator closed on this phone: closing hides the card here and sends nothing.
     @State private var locallyClosedDecisions: Set<String> = []
 
@@ -225,6 +228,7 @@ struct ContentView: View {
                                            promptUp: { screenshotPromptUp }, openChat: openSessionChat))
         .onAppear { DiagController.shared.link(to: store) }
         .onChange(of: store.connected) { _, _ in DiagController.shared.refreshLink() }
+        .onChange(of: appCoverUp, initial: true) { _, up in store.holdAutoRefresh("app-cover", up) }
         .onChange(of: scenePhase) { _, phase in
             if phase == .background { offerCenter.appBackgrounded() }
             deliverDeny()

@@ -354,6 +354,19 @@ final class HostedChatActionsTests: XCTestCase {
         XCTAssertEqual(try state(setup, id), .delivered)
     }
 
+    /// The automatic refresh after a gap waits for `awaitsHost`: an unanswered action must let go of
+    /// it once it can no longer be sent, or one lost result would hold the refresh for good.
+    func testAMessageWithNoResultIsAwaitedOnlyWhileItCanStillBeSent() async throws {
+        let setup = await makeSetup()
+        XCTAssertFalse(setup.actions.awaitsHost)
+
+        _ = try await sendOne(setup)
+        XCTAssertTrue(setup.actions.awaitsHost)
+
+        setup.rig.time.advance(seconds: 111)
+        XCTAssertFalse(setup.actions.awaitsHost)
+    }
+
     func testRetryAt109Point9SecondsStillSendsAndAt110DoesNot() async throws {
         let setup = await makeSetup()
         let id = try await sendOne(setup)

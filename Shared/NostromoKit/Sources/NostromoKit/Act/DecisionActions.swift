@@ -86,6 +86,12 @@ public final class DecisionActions: ObservableObject {
             .store(in: &cancellables)
     }
 
+    /// An answer is being signed, or was signed, has no result and can still be sent.
+    var awaitsHost: Bool {
+        progress.values.contains(.authenticating)
+            || sends.values.contains { clock.isWithinApproveWindow(since: $0.signedAt) }
+    }
+
     // MARK: - What the card needs to know
 
     public nonisolated static func key(host: String?, requestId: String) -> String { DecisionRef.key(host: host, requestId: requestId) }
