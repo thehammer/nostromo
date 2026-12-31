@@ -218,7 +218,30 @@ impl AcceptanceStore {
                 .cloned()
                 .collect(),
         );
+        self.follow_renames();
         Ok(())
+    }
+
+    /// A device renamed on the primary is called that here too. Only the label
+    /// moves, and only for the key that was accepted.
+    fn follow_renames(&mut self) {
+        let mut changed = false;
+        for rec in &mut self.file.accepted {
+            let entry = self
+                .roster
+                .iter()
+                .flatten()
+                .find(|e| e.device_id == rec.device_id && e.key_id == rec.key_id);
+            if let Some(e) = entry.filter(|e| e.name != rec.name) {
+                rec.name = e.name.clone();
+                changed = true;
+            }
+        }
+        if changed {
+            if let Err(e) = self.save() {
+                tracing::warn!("could not save a renamed accepted device: {e:?}");
+            }
+        }
     }
 
     /// The uplink is gone: nothing is accepted until the next roster.
@@ -997,5 +1020,67 @@ mod tests {
         let (pending, accepted) = halves(s.view(None));
         assert_eq!(pending.len(), 1);
         assert!(accepted.is_empty());
+    }
+
+    // ── a rename on the primary ──────────────────────────────────────────────
+
+    fn named_entry(id: &str, name: &str, key: &PublicKey) -> ActRosterEntry {
+        ActRosterEntry {
+            name: name.into(),
+            ..entry(id, key)
+        }
+    }
+
+    fn file_json(dir: &tempfile::TempDir) -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(dir.path().join("acc.json")).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn an_accepted_device_renamed_on_the_primary_is_known_by_the_new_name_after_a_restart_too() {
+        let k = TestKey::new().public();
+        let (d, mut s) = accepted_store(&k);
+        let mut expected = file_json(&d);
+        expected["accepted"][0]["name"] = "Work phone".into();
+
+        s.apply_roster("b1", 11, &[named_entry("d", "Work phone", &k)])
+            .unwrap();
+
+        assert_eq!(s.device_name("d").as_deref(), Some("Work phone"));
+        match s.standing("d") {
+            Standing::Accepted { name, key, .. } => {
+                assert_eq!(name, "Work phone");
+                assert_eq!(key, k);
+            }
+            other => panic!("a rename must not cost the acceptance: {other:?}"),
+        }
+        assert_eq!(file_json(&d), expected, "only the name changed on disk");
+        // Before any roster arrives, the stored record already says so.
+        let again = AcceptanceStore::load(d.path().join("acc.json")).unwrap();
+        assert_eq!(again.device_name("d").as_deref(), Some("Work phone"));
+    }
+
+    #[test]
+    fn a_roster_under_another_key_does_not_rename_the_accepted_record() {
+        let k = TestKey::new().public();
+        let (d, mut s) = accepted_store(&k);
+        let before = file_json(&d);
+        let other = TestKey::new().public();
+        s.apply_roster("b1", 11, &[named_entry("d", "Impostor", &other)])
+            .unwrap();
+        assert_eq!(s.device_name("d").as_deref(), Some("iPhone"));
+        assert_eq!(file_json(&d), before);
+    }
+
+    #[test]
+    fn a_stale_roster_does_not_bring_back_an_old_name() {
+        let k = TestKey::new().public();
+        let (_d, mut s) = accepted_store(&k);
+        s.apply_roster("b1", 11, &[named_entry("d", "Work phone", &k)])
+            .unwrap();
+        assert_eq!(
+            s.apply_roster("b1", 10, &[entry("d", &k)]),
+            Err(RosterRefused::Stale)
+        );
+        assert_eq!(s.device_name("d").as_deref(), Some("Work phone"));
     }
 }

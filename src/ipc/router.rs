@@ -404,6 +404,7 @@ pub fn server_msg_tag(msg: &ServerMsg) -> MsgTag<'_> {
         | ServerMsg::DeviceTvRequestsChanged { .. }
         | ServerMsg::Devices { .. }
         | ServerMsg::DeviceRevoked { .. }
+        | ServerMsg::DeviceRenamed { .. }
         | ServerMsg::DeviceAdminError { .. }
         | ServerMsg::DeviceActOffer { .. }
         | ServerMsg::DeviceActState { .. }

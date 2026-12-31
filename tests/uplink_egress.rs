@@ -1458,8 +1458,10 @@ fn every_server_msg_variant_is_named_in_the_uplink_redaction_match() {
         // then `fred_archive_result` (Sensitive, never published), then Perri's
         // auto mode's three (`perri_auto_state`, `perri_auto_log_rows`:
         // LocalOnly, dropped too; `perri_auto_status`: the one addition to what
-        // a work host publishes, its nameless card, approved as Q-W)
-        183,
+        // a work host publishes, its nameless card, approved as Q-W), then
+        // `device_renamed` (a reply to the primary's own admin client: never
+        // published)
+        184,
         "ServerMsg gained or lost a variant: decide whether it may leave a work host, \
          add it to redact_for_uplink_metadata, then update this count"
     );

@@ -640,6 +640,14 @@ async fn the_device_admin_verbs_are_refused_on_a_device_socket_and_change_nothin
             },
         ),
         (
+            "device_rename",
+            ClientMsg::DeviceRename {
+                request_id: "r6".into(),
+                device: victim.name.clone(),
+                name: "Taken over".into(),
+            },
+        ),
+        (
             "device_set_admin",
             ClientMsg::DeviceSetAdmin {
                 request_id: "r5".into(),
@@ -681,6 +689,7 @@ async fn the_device_admin_verbs_are_refused_on_a_device_socket_and_change_nothin
             ServerMsg::Devices { .. }
                 | ServerMsg::DevicePairing { .. }
                 | ServerMsg::DeviceRevoked { .. }
+                | ServerMsg::DeviceRenamed { .. }
                 | ServerMsg::DeviceAdminError { .. }
                 | ServerMsg::PairOffer { .. }
                 | ServerMsg::Paired { .. }
@@ -701,6 +710,7 @@ async fn the_device_admin_verbs_are_refused_on_a_device_socket_and_change_nothin
     let (devices, hosts) = admin.device_list().await;
     assert_eq!(devices.len(), 2, "{devices:?}");
     assert!(hosts.is_empty());
+    named(&devices, &victim.name);
 }
 
 // ── the device list is live ───────────────────────────────────────────────────
@@ -1803,4 +1813,95 @@ async fn device_list_and_device_revoke_print_what_happened_and_never_a_token() {
         .await
         .expect_err("revoking nobody fails");
     assert!(format!("{err:#}").contains("No such device"), "{err:#}");
+}
+
+// ── rename ────────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn renaming_a_connected_device_shows_in_the_live_list_and_leaves_it_connected() {
+    let rig = Rig::new().await;
+    let mut app = rig.unix(vec![Topic::Devices], true).await;
+    let phone = rig.mint_device("iPhone");
+    let mut ws = rig.device(&phone.token, &[], vec![]).await;
+    ws.sync().await;
+    app.sync().await;
+    app.take_all();
+
+    app.send(&ClientMsg::DeviceRename {
+        request_id: "n1".into(),
+        device: "iPhone".into(),
+        name: "Den phone".into(),
+    })
+    .await;
+    match app
+        .next_matching("DeviceRenamed", |m| {
+            matches!(m, ServerMsg::DeviceRenamed { .. })
+        })
+        .await
+    {
+        ServerMsg::DeviceRenamed {
+            device_id,
+            old_name,
+            name,
+            ..
+        } => {
+            assert_eq!(device_id, phone.device_id);
+            assert_eq!((old_name.as_str(), name.as_str()), ("iPhone", "Den phone"));
+        }
+        _ => unreachable!(),
+    }
+    app.next_matching("the list with the new name", |m| {
+        matches!(m, ServerMsg::Devices { devices, .. }
+            if devices.iter().any(|d| d.name == "Den phone" && d.connected))
+    })
+    .await;
+
+    ws.sync().await;
+    assert_eq!(ws.closed, None, "a rename disconnects nobody");
+    let mut again = rig.device(&phone.token, &[], vec![]).await;
+    again.sync().await;
+}
+
+#[tokio::test]
+async fn device_rename_prints_old_and_new_names_or_an_error_the_operator_can_read() {
+    let rig = Rig::new().await;
+    let phone = rig.mint_device("iPhone");
+    rig.mint_device("Work phone");
+    let client = DaemonClient::connect(&rig.socket_path).await.unwrap();
+
+    // By id, to a name that needs cleaning: the line has the names as stored.
+    let mut out = Shared::default();
+    assert_eq!(
+        device_cli::rename(&client, &phone.device_id, "  Den phone ", &mut out)
+            .await
+            .unwrap(),
+        device_cli::EXIT_OK
+    );
+    assert_eq!(out.text(), "Renamed iPhone to Den phone.\n");
+
+    for (who, new_name, reason) in [
+        ("nobody", "Attic", "unknown_device"),
+        ("Den phone", "work PHONE", "name_taken"),
+        ("Den phone", "   ", "name_empty"),
+    ] {
+        let mut out = Shared::default();
+        let err = device_cli::rename(&client, who, new_name, &mut out)
+            .await
+            .expect_err(reason);
+        assert!(
+            format!("{err:#}").contains(&device_cli::admin_error_text(reason)),
+            "{err:#}"
+        );
+        assert_eq!(out.text(), "", "nothing claims a rename happened");
+    }
+    for reason in [
+        "name_empty",
+        "name_taken",
+        "rename_satellite",
+        "rename_on_primary",
+    ] {
+        let text = device_cli::admin_error_text(reason);
+        assert!(!text.contains(reason), "no words for {reason}: {text}");
+    }
+    assert!(rig.registry.resolve("Den phone").is_ok());
 }

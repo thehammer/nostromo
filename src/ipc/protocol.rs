@@ -3659,6 +3659,13 @@ pub enum ClientMsg {
         request_id: String,
         device: String,
     },
+    /// Rename an active device, by id or name. The primary's local admin
+    /// clients only.
+    DeviceRename {
+        request_id: String,
+        device: String,
+        name: String,
+    },
     /// Change a satellite's device-admin level.
     DeviceSetAdmin {
         request_id: String,
@@ -6084,6 +6091,13 @@ pub enum ServerMsg {
         request_id: String,
         device_id: String,
         was_connected: bool,
+    },
+    /// To the one that asked (`DeviceRename`). `Devices` follows.
+    DeviceRenamed {
+        request_id: String,
+        device_id: String,
+        old_name: String,
+        name: String,
     },
     DeviceAdminError {
         request_id: String,

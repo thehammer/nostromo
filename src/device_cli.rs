@@ -372,6 +372,10 @@ pub fn admin_error_text(reason: &str) -> String {
         "already_act" => "That device already holds Act. Run `nostromo device view <name>` first to start over.".to_string(),
         "not_a_device" => "Only a paired phone, iPad or Apple Watch can hold Act.".to_string(),
         "not_permitted_on_this_mac" | "not_permitted" => "This Mac's device-admin level does not allow that.".to_string(),
+        "name_empty" => "That name is empty once control characters are removed.".to_string(),
+        "name_taken" => "Another device already has that name.".to_string(),
+        "rename_satellite" => "A satellite Mac can't be renamed: its name is its host name, which routing, Apple TV levels and accepted devices are keyed by.".to_string(),
+        "rename_on_primary" => "Rename devices on the primary.".to_string(),
         "not_saved" => "The change took effect now but could not be saved, so it will be undone when the daemon restarts. Check the disk and the daemon log, then repeat it.".to_string(),
         "devices_unavailable" => {
             "This daemon has no device listener. Set ws_addr (or unset NOSTROMD_WS_ADDR=off) and restart it.".to_string()
@@ -858,6 +862,33 @@ pub async fn revoke(client: &DaemonClient, who: &str, out: &mut impl Write) -> R
         .map(|d| d.name.clone())
         .unwrap_or_else(|| who.to_string());
     writeln!(out, "{}", revoke_line(&name, was_connected))?;
+    Ok(EXIT_OK)
+}
+
+pub async fn rename(
+    client: &DaemonClient,
+    who: &str,
+    new_name: &str,
+    out: &mut impl Write,
+) -> Result<i32> {
+    let mut rx = client.subscribe();
+    let request_id = new_request_id();
+    client.send(ClientMsg::DeviceRename {
+        request_id: request_id.clone(),
+        device: who.to_string(),
+        name: new_name.to_string(),
+    })?;
+    let (old, new) = await_reply(&mut rx, &request_id, |m| match m {
+        ServerMsg::DeviceRenamed {
+            request_id: id,
+            old_name,
+            name,
+            ..
+        } if id == request_id => Some((old_name, name)),
+        _ => None,
+    })
+    .await?;
+    writeln!(out, "Renamed {old} to {new}.")?;
     Ok(EXIT_OK)
 }
 
