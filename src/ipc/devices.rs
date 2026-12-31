@@ -870,6 +870,29 @@ pub enum RevokeError {
     NotSaved,
 }
 
+/// Why a rename was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenameError {
+    Unknown,
+    Ambiguous,
+    /// A satellite's name is its host name: routing, TV levels and acceptance
+    /// reports are keyed by it.
+    Satellite,
+    Empty,
+    /// Another active device has it.
+    Taken,
+    /// In effect now, but not on disk.
+    NotSaved,
+}
+
+/// A device that was renamed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Renamed {
+    pub id: String,
+    pub old_name: String,
+    pub name: String,
+}
+
 /// The device a revoke hit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Revoked {
@@ -1644,6 +1667,46 @@ impl DeviceRegistry {
                 Err(RevokeError::NotSaved)
             }
         }
+    }
+
+    /// Rename an active phone, iPad, watch or TV, by id or active name. The new
+    /// name is cleaned as a pairing's is; only the name changes.
+    pub fn rename(&self, selector: &str, new_name: &str) -> Result<Renamed, RenameError> {
+        let mut state = self.state.lock().unwrap();
+        let idx = Self::index_of(&state, selector).map_err(|e| match e {
+            RevokeError::Ambiguous => RenameError::Ambiguous,
+            _ => RenameError::Unknown,
+        })?;
+        let rec = &state.devices[idx];
+        if !rec.active() {
+            return Err(RenameError::Unknown);
+        }
+        if rec.kind.is_satellite() {
+            return Err(RenameError::Satellite);
+        }
+        let name = clean_device_name(new_name);
+        if name.is_empty() {
+            return Err(RenameError::Empty);
+        }
+        if state
+            .devices
+            .iter()
+            .enumerate()
+            .any(|(i, d)| i != idx && d.active() && d.name.eq_ignore_ascii_case(&name))
+        {
+            return Err(RenameError::Taken);
+        }
+        let rec = &mut state.devices[idx];
+        let done = Renamed {
+            id: rec.id.clone(),
+            old_name: std::mem::replace(&mut rec.name, name.clone()),
+            name,
+        };
+        if let Err(e) = self.save(&state) {
+            tracing::error!("could not save the device registry; a rename is not durable: {e:#}");
+            return Err(RenameError::NotSaved);
+        }
+        Ok(done)
     }
 
     /// Set a satellite's device-admin level, by id or active name.
@@ -3551,5 +3614,209 @@ mod tests {
             reg.standing("dev_new"),
             Some(DeviceStanding::Revoked(_))
         ));
+    }
+
+    // ── renaming ─────────────────────────────────────────────────────────────
+
+    /// The id and name a successful rename reports, or why it was refused.
+    fn renamed(
+        reg: &DeviceRegistry,
+        selector: &str,
+        new_name: &str,
+    ) -> Result<(String, String, String), RenameError> {
+        reg.rename(selector, new_name)
+            .map(|r| (r.id, r.old_name, r.name))
+    }
+
+    fn done(id: &str, old: &str, new: &str) -> Result<(String, String, String), RenameError> {
+        Ok((id.to_string(), old.to_string(), new.to_string()))
+    }
+
+    fn saved_json(dir: &tempfile::TempDir) -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(dir.path().join("devices.json")).unwrap()).unwrap()
+    }
+
+    fn saved_bytes(dir: &tempfile::TempDir) -> Vec<u8> {
+        std::fs::read(dir.path().join("devices.json")).unwrap()
+    }
+
+    fn name_of(reg: &DeviceRegistry, id: &str) -> String {
+        let (devices, hosts) = reg.summaries(|_| false);
+        devices
+            .into_iter()
+            .chain(hosts)
+            .find(|d| d.id == id)
+            .expect("the record is listed")
+            .name
+    }
+
+    #[test]
+    fn a_device_is_renamed_by_id_or_by_name_in_any_case_and_the_name_survives_a_reload() {
+        let (dir, reg) = registry();
+        let id = phone(&reg);
+        assert_eq!(
+            renamed(&reg, &id, "Work phone"),
+            done(&id, "iPhone", "Work phone")
+        );
+        assert_eq!(
+            renamed(&reg, "wORK PHONE", "Den phone"),
+            done(&id, "Work phone", "Den phone")
+        );
+        let again = DeviceRegistry::load(dir.path().join("devices.json")).unwrap();
+        assert_eq!(name_of(&again, &id), "Den phone");
+        // The new name is now how the device is selected; the old one is gone.
+        assert_eq!(again.resolve("den phone").map(|r| r.id), Ok(id));
+        assert!(again.resolve("iPhone").is_err());
+    }
+
+    #[test]
+    fn a_rename_changes_the_name_in_the_saved_record_and_nothing_else() {
+        let (dir, reg) = registry();
+        let id = phone(&reg);
+        let now = Instant::now();
+        let (_, raise) = reg.raise_act(&id, now).unwrap();
+        let (pk, sig) = signed(&id, &raise, &TestKey::new());
+        reg.confirm_act(&id, &raise.grant_id, &pk, &sig, now)
+            .unwrap();
+        let tv = reg.redeem_tv("Lobby TV", false).unwrap();
+        let mut profile = TvProfile::default();
+        profile.hosts.insert("kobe".into(), Level::Hidden);
+        reg.set_tv_profile(&tv.device_id, profile).unwrap();
+        reg.redeem("kobe", DeviceKind::Satellite, None, None)
+            .unwrap();
+
+        for (target, old, new) in [
+            (id.as_str(), "iPhone", "Work phone"),
+            (tv.device_id.as_str(), "Lobby TV", "Kitchen TV"),
+        ] {
+            let mut expected = saved_json(&dir);
+            let record = expected["devices"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|d| d["id"] == target)
+                .unwrap();
+            assert_eq!(record["name"], old, "set-up");
+            record["name"] = new.into();
+            assert_eq!(renamed(&reg, target, new), done(target, old, new));
+            assert_eq!(saved_json(&dir), expected);
+        }
+    }
+
+    #[test]
+    fn a_new_name_is_cleaned_the_way_a_pairing_name_is() {
+        let (_d, reg) = registry();
+        let id = phone(&reg);
+        assert_eq!(
+            renamed(&reg, &id, "  Den\u{202e} Pad\u{7}  "),
+            done(&id, "iPhone", "Den Pad")
+        );
+        let long = "x".repeat(200);
+        assert_eq!(
+            renamed(&reg, &id, &long),
+            done(&id, "Den Pad", &"x".repeat(64))
+        );
+    }
+
+    #[test]
+    fn a_device_may_change_only_the_case_of_its_own_name() {
+        let (_d, reg) = registry();
+        let id = phone(&reg);
+        assert_eq!(
+            renamed(&reg, "iphone", "IPHONE"),
+            done(&id, "iPhone", "IPHONE")
+        );
+        assert_eq!(name_of(&reg, &id), "IPHONE");
+    }
+
+    #[test]
+    fn a_name_left_behind_by_a_revoked_device_is_free_to_take() {
+        let (_d, reg) = registry();
+        let id = phone(&reg);
+        let old = reg
+            .redeem("Old iPad", DeviceKind::Ipad, None, None)
+            .unwrap();
+        reg.revoke(&old.device_id, RevokedBy::Operator).unwrap();
+        assert_eq!(
+            renamed(&reg, &id, "Old iPad"),
+            done(&id, "iPhone", "Old iPad")
+        );
+    }
+
+    #[test]
+    fn a_refused_rename_leaves_the_devices_file_unchanged() {
+        let (dir, reg) = registry();
+        let id = phone(&reg);
+        reg.redeem("iPad", DeviceKind::Ipad, None, None).unwrap();
+        let sat = reg
+            .redeem("kobe", DeviceKind::Satellite, None, None)
+            .unwrap();
+        let gone = reg
+            .redeem("Old iPad", DeviceKind::Ipad, None, None)
+            .unwrap();
+        reg.revoke(&gone.device_id, RevokedBy::Operator).unwrap();
+        let before = saved_bytes(&dir);
+
+        for (selector, new_name, why) in [
+            ("nobody", "Den", RenameError::Unknown),
+            ("Old iPad", "Den", RenameError::Unknown),
+            (gone.device_id.as_str(), "Den", RenameError::Unknown),
+            (id.as_str(), "", RenameError::Empty),
+            (id.as_str(), "  \u{1b}\u{202e}  ", RenameError::Empty),
+            (id.as_str(), "IPAD", RenameError::Taken),
+            (id.as_str(), " iPad\u{7} ", RenameError::Taken),
+            (id.as_str(), "Kobe", RenameError::Taken),
+            ("kobe", "sendai", RenameError::Satellite),
+            (sat.device_id.as_str(), "sendai", RenameError::Satellite),
+        ] {
+            assert_eq!(
+                renamed(&reg, selector, new_name),
+                Err(why),
+                "rename {selector:?} to {new_name:?}"
+            );
+            assert_eq!(saved_bytes(&dir), before, "{selector:?} to {new_name:?}");
+        }
+        assert_eq!(name_of(&reg, &id), "iPhone");
+        assert_eq!(name_of(&reg, &sat.device_id), "kobe");
+    }
+
+    #[test]
+    fn a_name_held_by_two_active_devices_is_ambiguous_until_one_is_picked_by_id() {
+        // Pairing never makes this; a hand-edited file can.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("devices.json");
+        let record = |id: &str| {
+            serde_json::json!({
+                "id": id,
+                "name": "iPad",
+                "kind": "ipad",
+                "token_hash": hash_token(id),
+                "paired_at": "2026-01-01T00:00:00Z",
+            })
+        };
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&serde_json::json!({
+                "server_id": "s",
+                "devices": [record("dev_a"), record("dev_b")],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let reg = DeviceRegistry::load(&path).unwrap();
+        let before = saved_bytes(&dir);
+        assert_eq!(renamed(&reg, "ipad", "Den"), Err(RenameError::Ambiguous));
+        assert_eq!(saved_bytes(&dir), before);
+        assert_eq!(renamed(&reg, "dev_b", "Den"), done("dev_b", "iPad", "Den"));
+        assert_eq!(name_of(&reg, "dev_a"), "iPad");
+    }
+
+    #[test]
+    fn a_rename_that_cannot_be_saved_is_reported_but_stays_in_effect() {
+        let (dir, reg) = registry();
+        let id = phone(&reg);
+        std::fs::create_dir(dir.path().join("devices.json.tmp")).unwrap();
+        assert_eq!(renamed(&reg, &id, "Den"), Err(RenameError::NotSaved));
+        assert_eq!(name_of(&reg, &id), "Den");
     }
 }

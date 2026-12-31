@@ -329,6 +329,13 @@ enum Device {
     },
     /// Revoke a device by name or id.
     Revoke { device: String },
+    /// Rename a paired device; it stays paired. Not for satellite Macs.
+    Rename {
+        /// The device's name or id.
+        device: String,
+        /// The new name.
+        new_name: String,
+    },
     /// Raise a phone or iPad to Act, then wait for it to confirm on the device
     /// (10 minutes). Changes nothing until the device confirms.
     Act { device: String },
@@ -433,6 +440,9 @@ async fn run(device: Device) -> anyhow::Result<i32> {
         } => device_cli::tv_level(&client, &device, &target, &level, &mut out).await,
         Device::TvProfile { device } => device_cli::tv_profile(&client, &device, &mut out).await,
         Device::Revoke { device } => device_cli::revoke(&client, &device, &mut out).await,
+        Device::Rename { device, new_name } => {
+            device_cli::rename(&client, &device, &new_name, &mut out).await
+        }
         Device::Act { device } => device_cli::act(&client, &device, &mut out).await,
         Device::View { device } => device_cli::watch(&client, &device, &mut out).await,
         Device::Admin { host, level } => {

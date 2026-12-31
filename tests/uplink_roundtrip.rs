@@ -612,6 +612,42 @@ async fn a_revoke_from_a_satellite_takes_effect_on_the_primary_and_devices_updat
     .await;
 }
 
+// Bites: a satellite relaying a rename up, or refusing it with a reason that
+// does not say where to run it.
+#[tokio::test]
+async fn a_rename_asked_of_a_satellite_is_answered_rename_on_primary_and_changes_nothing() {
+    let primary = Rig::new().await;
+    let _phone = primary.mint_device("Phone");
+    let sat = join(
+        &primary,
+        "sat",
+        Egress::Personal,
+        SatelliteAdmin::Full,
+        SatelliteAdmin::Full,
+    )
+    .await;
+    let mut a = follower(&sat).await;
+    let rid = request_id();
+    a.send(&ClientMsg::DeviceRename {
+        request_id: rid.clone(),
+        device: "Phone".into(),
+        name: "Den".into(),
+    })
+    .await;
+    match a
+        .next_matching(
+            "a refusal",
+            |m| matches!(m, ServerMsg::DeviceAdminError { request_id, .. } if *request_id == rid),
+        )
+        .await
+    {
+        ServerMsg::DeviceAdminError { reason, .. } => assert_eq!(reason, "rename_on_primary"),
+        _ => unreachable!(),
+    }
+    assert!(primary.registry.resolve("Phone").is_ok());
+    assert!(primary.registry.resolve("Den").is_err());
+}
+
 #[tokio::test]
 async fn the_primarys_level_and_the_local_narrowing_decide_which_verbs_run() {
     let primary = Rig::new().await;

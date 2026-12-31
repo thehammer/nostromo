@@ -810,6 +810,7 @@ pub fn redact_for_uplink_metadata(
         | ServerMsg::DeviceTvRequestsChanged { .. }
         | ServerMsg::Devices { .. }
         | ServerMsg::DeviceRevoked { .. }
+        | ServerMsg::DeviceRenamed { .. }
         | ServerMsg::DeviceAdminError { .. }
         // The Act tier never goes to the work path: a work satellite is sent no
         // roster and its acceptance reports are dropped.

@@ -18,7 +18,8 @@ use tracing::{info, warn};
 use super::act::{ActAlert, ActTierChange};
 use super::devices::{
     ActGrantError, ConfirmOutcome, DeviceKind, DeviceRegistry, Egress, KindTransport, Level,
-    PairRefusedReason, RevokeError, RevokedBy, SatelliteAdmin, Secret, TvProfile, TvProfileError,
+    PairRefusedReason, RenameError, RevokeError, RevokedBy, SatelliteAdmin, Secret, TvProfile,
+    TvProfileError,
 };
 use super::pairing::{
     CheckAnswer, PairingTable, RotationClass, RotationRefused, TvDecisionError, TvPoll, TvStarted,
@@ -1266,6 +1267,7 @@ impl DeviceHub {
             ClientMsg::DeviceList { .. } => "device_list",
             ClientMsg::DeviceRevoke { .. } => "device_revoke",
             ClientMsg::DeviceSetAdmin { .. } => "device_set_admin",
+            ClientMsg::DeviceRename { .. } => "device_rename",
             ClientMsg::DeviceSetTier { .. } => "device_set_tier",
             ClientMsg::DeviceTvRequests { .. } => "device_tv_requests",
             ClientMsg::DeviceTvApprove { .. } => "device_tv_approve",
@@ -1365,6 +1367,34 @@ impl DeviceHub {
                     }
                 }
             },
+            ClientMsg::DeviceRename {
+                request_id,
+                device,
+                name,
+            } => {
+                match self.registry.rename(device, name) {
+                    Ok(done) => {
+                        self.send_rosters();
+                        // The asker's answer goes first, then the new list.
+                        let _ = reply.send(ServerMsg::DeviceRenamed {
+                            request_id: request_id.clone(),
+                            device_id: done.id,
+                            old_name: done.old_name,
+                            name: done.name,
+                        });
+                        self.broadcast_devices();
+                        return Dispatched::Handled;
+                    }
+                    Err(e) => {
+                        // In effect even when `NotSaved`: everyone is told.
+                        if e == RenameError::NotSaved {
+                            self.send_rosters();
+                            self.broadcast_devices();
+                        }
+                        admin_error(request_id, rename_reason(e))
+                    }
+                }
+            }
             ClientMsg::DeviceSetAdmin {
                 request_id,
                 host,
@@ -2457,6 +2487,17 @@ fn revoke_reason(e: RevokeError) -> &'static str {
     }
 }
 
+fn rename_reason(e: RenameError) -> &'static str {
+    match e {
+        RenameError::Unknown => "unknown_device",
+        RenameError::Ambiguous => "ambiguous_name",
+        RenameError::Satellite => "rename_satellite",
+        RenameError::Empty => "name_empty",
+        RenameError::Taken => "name_taken",
+        RenameError::NotSaved => "not_saved",
+    }
+}
+
 fn tv_profile_reason(e: TvProfileError) -> &'static str {
     match e {
         TvProfileError::NotFound => "not_found",
@@ -3488,6 +3529,116 @@ mod tests {
                 assert_eq!(outcome, crate::ipc::devices::PairOutcomeKind::Failed);
             }
             other => panic!("the issuer heard {other:?}"),
+        }
+    }
+
+    fn rename_msg(device: &str, name: &str) -> ClientMsg {
+        ClientMsg::DeviceRename {
+            request_id: "n1".into(),
+            device: device.into(),
+            name: name.into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rename_answers_the_asker_and_then_broadcasts_the_new_list() {
+        let (_d, hub, id, mut broadcasts) = hub_with_phone();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let handled = hub.dispatch(
+            &rename_msg("iphone", "Den phone"),
+            PeerTrust::LocalOther,
+            None,
+            "admin",
+            &tx,
+        );
+        assert_eq!(handled, Dispatched::Handled);
+        match rx.try_recv().expect("an answer") {
+            ServerMsg::DeviceRenamed {
+                request_id,
+                device_id,
+                old_name,
+                name,
+            } => assert_eq!(
+                (request_id, device_id, old_name, name),
+                (
+                    "n1".to_string(),
+                    id.clone(),
+                    "iPhone".to_string(),
+                    "Den phone".to_string()
+                )
+            ),
+            other => panic!("{other:?}"),
+        }
+        let mut listed = None;
+        while let Ok(m) = broadcasts.try_recv() {
+            if let ServerMsg::Devices { devices, .. } = m {
+                listed = devices.into_iter().find(|d| d.id == id).map(|d| d.name);
+            }
+        }
+        assert_eq!(listed.as_deref(), Some("Den phone"));
+    }
+
+    #[tokio::test]
+    async fn each_refused_rename_says_why() {
+        let (dir, hub) = hub();
+        let reg = hub.registry();
+        for (name, kind) in [
+            ("iPhone", DeviceKind::Iphone),
+            ("iPad", DeviceKind::Ipad),
+            ("kobe", DeviceKind::Satellite),
+        ] {
+            reg.redeem(name, kind, None, None).unwrap();
+        }
+        let ask = |device: &str, name: &str| {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            hub.dispatch(
+                &rename_msg(device, name),
+                PeerTrust::LocalOther,
+                None,
+                "admin",
+                &tx,
+            );
+            match rx.try_recv().expect("an answer") {
+                ServerMsg::DeviceAdminError { request_id, reason } => {
+                    assert_eq!(request_id, "n1");
+                    reason
+                }
+                other => panic!("{device:?} to {name:?}: {other:?}"),
+            }
+        };
+        assert_eq!(ask("nobody", "Den"), "unknown_device");
+        assert_eq!(ask("iPhone", " "), "name_empty");
+        assert_eq!(ask("iPhone", "ipad"), "name_taken");
+        assert_eq!(ask("kobe", "sendai"), "rename_satellite");
+        std::fs::create_dir(dir.path().join("devices.json.tmp")).unwrap();
+        assert_eq!(ask("iPhone", "Den"), "not_saved");
+    }
+
+    #[tokio::test]
+    async fn a_satellite_renames_nothing_whatever_its_level() {
+        for level in [
+            SatelliteAdmin::ReadOnly,
+            SatelliteAdmin::RevokeOnly,
+            SatelliteAdmin::Full,
+        ] {
+            let (_d, hub, id, _broadcasts) = hub_with_phone();
+            let sat = hub
+                .registry()
+                .redeem("kobe", DeviceKind::Satellite, Some(level), None)
+                .unwrap();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            hub.dispatch(
+                &rename_msg(&id, "Taken over"),
+                PeerTrust::Satellite { admin: level },
+                Some(&sat.device_id),
+                "uplink",
+                &tx,
+            );
+            while let Ok(m) = rx.try_recv() {
+                assert!(!matches!(m, ServerMsg::DeviceRenamed { .. }), "{m:?}");
+            }
+            assert!(hub.registry().resolve("iPhone").is_ok(), "{level:?}");
+            assert!(hub.registry().resolve("Taken over").is_err(), "{level:?}");
         }
     }
 }

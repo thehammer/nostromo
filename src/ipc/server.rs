@@ -3050,6 +3050,14 @@ where
                                 });
                                 continue;
                             }
+                            // Names are the primary's: never relayed up the uplink.
+                            None if !trust.is_network() && matches!(msg, ClientMsg::DeviceRename { .. }) => {
+                                let _ = targeted_tx.send(ServerMsg::DeviceAdminError {
+                                    request_id: device_admin_request_id(&msg),
+                                    reason: "rename_on_primary".to_string(),
+                                });
+                                continue;
+                            }
                             None if !trust.is_network() && is_device_admin_verb(&msg) => {
                                 match hub.relay() {
                                     Some(relay) => relay.relay_verb(msg, &conn_key, &targeted_tx),
@@ -5958,6 +5966,7 @@ fn handle_client_msg(
         | ClientMsg::DevicePairCancel { .. }
         | ClientMsg::DeviceList { .. }
         | ClientMsg::DeviceRevoke { .. }
+        | ClientMsg::DeviceRename { .. }
         | ClientMsg::DeviceSetAdmin { .. }
         | ClientMsg::DeviceTvRequests { .. }
         | ClientMsg::DeviceTvApprove { .. }
@@ -7328,6 +7337,7 @@ fn device_admin_request_id(msg: &ClientMsg) -> String {
         | ClientMsg::DevicePairCancel { request_id, .. }
         | ClientMsg::DeviceList { request_id }
         | ClientMsg::DeviceRevoke { request_id, .. }
+        | ClientMsg::DeviceRename { request_id, .. }
         | ClientMsg::DeviceSetTier { request_id, .. }
         | ClientMsg::DeviceSetAdmin { request_id, .. } => request_id.clone(),
         _ => String::new(),
@@ -9056,6 +9066,7 @@ pub(super) fn message_matches_topics(msg: &ServerMsg, topics: &[Topic]) -> bool 
         ServerMsg::DevicePairing { .. }
         | ServerMsg::DevicePairOutcome { .. }
         | ServerMsg::DeviceRevoked { .. }
+        | ServerMsg::DeviceRenamed { .. }
         | ServerMsg::DeviceAdminLevel { .. }
         | ServerMsg::HostUnavailable { .. }
         // The Act tier's frames are targeted: to one device, to one personal

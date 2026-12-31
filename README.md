@@ -136,11 +136,17 @@ it talks to the local daemon over the Unix socket):
 ```bash
 nostromo device pair "Kitchen iPad"   # shows the server, a code like 123 456 and a QR; waits
 nostromo device list                  # paired devices, last seen; revoked ones in their own group
+nostromo device rename "Kitchen iPad" "Hall iPad" # by name or id; on the primary; stays paired
 nostromo device revoke "Kitchen iPad" # by name or id; closes its connection at once
 nostromo device pair --satellite Tokyo --admin revoke-only   # enrol a satellite Mac
 nostromo device list --all            # include satellite Macs and their device-admin level
 nostromo device admin Tokyo full      # change a satellite's device-admin level
 ```
+
+`device rename` changes only the name, at once: the device keeps its pairing, level, TV
+profile and notifications, and past log entries keep the old name. The new name is cleaned like
+a pairing name, and one another device holds is refused. Satellite Macs can't be renamed:
+a satellite's name is its host name.
 
 Walkthrough: run `nostromo device pair`; on the phone choose "Add a server" and
 scan the QR (or type the code). The command stays running and prints

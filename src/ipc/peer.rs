@@ -1444,7 +1444,8 @@ pub fn classify_server_msg(msg: &ServerMsg) -> ServerClass<'_> {
         ServerMsg::DevicePairing { .. }
         | ServerMsg::DevicePairOutcome { .. }
         | ServerMsg::Devices { .. }
-        | ServerMsg::DeviceRevoked { .. } => ServerClass::Admin,
+        | ServerMsg::DeviceRevoked { .. }
+        | ServerMsg::DeviceRenamed { .. } => ServerClass::Admin,
 
         // A satellite's level and its refusals: see `ServerClass::SatelliteControl`.
         ServerMsg::DeviceAdminLevel { .. } | ServerMsg::DeviceAdminError { .. } => {
@@ -2083,6 +2084,7 @@ pub fn network_policy(msg: &ClientMsg) -> NetworkPolicy {
         | ClientMsg::DevicePairCancel { .. }
         | ClientMsg::DeviceList { .. }
         | ClientMsg::DeviceRevoke { .. }
+        | ClientMsg::DeviceRename { .. }
         | ClientMsg::DeviceSetAdmin { .. }
         | ClientMsg::DeviceTvRequests { .. }
         | ClientMsg::DeviceTvApprove { .. }
@@ -2250,6 +2252,7 @@ pub fn targets_sensitive_session(msg: &ClientMsg, tags: &SensitiveTags) -> bool 
         | ClientMsg::DevicePairCancel { .. }
         | ClientMsg::DeviceList { .. }
         | ClientMsg::DeviceRevoke { .. }
+        | ClientMsg::DeviceRename { .. }
         | ClientMsg::DeviceSetAdmin { .. }
         | ClientMsg::DeviceTvRequests { .. }
         | ClientMsg::DeviceTvApprove { .. }
@@ -4554,6 +4557,11 @@ mod tests {
                 host: "h".into(),
                 admin: crate::ipc::devices::SatelliteAdmin::Full,
             },
+            ClientMsg::DeviceRename {
+                request_id: "r".into(),
+                device: "d".into(),
+                name: "n".into(),
+            },
             ClientMsg::DeviceTvRequests {
                 request_id: "r".into(),
             },
@@ -5153,7 +5161,7 @@ mod tests {
     /// number, bump this, and add a fixture to `every_client_msg()`; the test below fails
     /// otherwise, so a verb can't be added to the Allowed arm of `network_policy` without the
     /// fixture list (and so the exactness test) covering it.
-    const CLIENT_MSG_VARIANTS: usize = 183;
+    const CLIENT_MSG_VARIANTS: usize = 184;
 
     /// Wildcard-free: a new `ClientMsg` variant does not compile until it gets an ordinal.
     fn ordinal(msg: &ClientMsg) -> usize {
@@ -5344,6 +5352,7 @@ mod tests {
             ClientMsg::PerriAutoGet { .. } => 180,
             ClientMsg::PerriAutoSet { .. } => 181,
             ClientMsg::PerriAutoLog { .. } => 182,
+            ClientMsg::DeviceRename { .. } => 183,
         }
     }
 
@@ -5423,8 +5432,9 @@ mod tests {
         // 178 with `FredArchiveConsent` (the verified operator app's alone).
         // 183 with Perri's auto mode: the signed arm and the unsigned off (the Act hook's
         // alone) and the three local verbs.
-        assert_eq!(CLIENT_MSG_VARIANTS, 183);
-        assert_eq!(every_client_msg().len(), 183);
+        // 184 with `DeviceRename` (local admin clients of the primary only).
+        assert_eq!(CLIENT_MSG_VARIANTS, 184);
+        assert_eq!(every_client_msg().len(), 184);
     }
 
     #[test]
@@ -5622,6 +5632,7 @@ mod tests {
         "DeviceActPairWatch",
         "DeviceActAccept",
         "DeviceRevoke",
+        "DeviceRename",
         "DeviceList",
         "DeviceSetTier",
         "DeviceSetAdmin",
