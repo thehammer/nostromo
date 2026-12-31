@@ -25,6 +25,8 @@ struct FredSurfaceModel {
     var archiveCapability: FredArchiveCapability
     /// The device-code prompt of an archive grant in progress. Shown in the consent sheet only, never in a pane.
     var archivePrompt: DeviceFlowPrompt?
+    /// Why the archive grant failed, in the daemon's words. Shown in the consent sheet only.
+    var archiveMessage: String?
     /// The daemon's per-message archive states.
     var archiveRows: [FredArchiveRow]
 
@@ -32,7 +34,8 @@ struct FredSurfaceModel {
          needsYou: FredNeedsYouSnapshot? = nil, sources: [FredSourceStatus] = [],
          needsYouIsCurrent: Bool = true, slackState: SlackState? = nil,
          archiveCapability: FredArchiveCapability = .unsupported, archivePrompt: DeviceFlowPrompt? = nil,
-         archiveRows: [FredArchiveRow] = []) {
+         archiveMessage: String? = nil, archiveRows: [FredArchiveRow] = []) {
+        self.archiveMessage = archiveMessage
         self.archiveRows = archiveRows
         self.archiveCapability = archiveCapability
         self.archivePrompt = archivePrompt
@@ -616,7 +619,8 @@ final class FredSurfaceView: NSView {
 
     private func updateArchiveConsent() {
         archiveConsentController?.update(capability: model.archiveCapability, isConnected: model.isConnected,
-                                         prompt: model.archivePrompt, now: clock())
+                                         prompt: model.archivePrompt, message: model.archiveMessage,
+                                         now: clock())
     }
 
     private func endArchiveConsent() {
@@ -1593,7 +1597,7 @@ private final class FredPane: NSView {
         statusRetry.frame = NSRect(x: max(10, w - retryWidth - 10), y: 2, width: retryWidth, height: 22)
         statusLabel.frame = NSRect(x: 10, y: 5, width: max(0, w - 20 - retryWidth - (retryWidth > 0 ? 6 : 0)), height: 16)
         place(banner, height: FredSurfaceView.bannerHeight)
-        place(signIn, height: Self.signInHeight)
+        place(signIn, height: signIn.height(forWidth: w, base: Self.signInHeight))
         // The empty message sits where the rows would.
         emptyLabel.frame = NSRect(x: 10, y: y + 10, width: max(0, w - 20), height: 16)
         if !emptyLabel.isHidden { y += Self.emptyHeight }
@@ -1640,9 +1644,10 @@ private final class FredPane: NSView {
 // MARK: - Sign-in group
 
 /// The sign-in prompt. Device code (Microsoft): verification URL (a link), the
-/// one-time code, a Copy code button and the code's expiry. Browser (Google
-/// loopback): an "Open Google sign-in" button and the link's expiry; the long
-/// auth URL is never shown and there is no code.
+/// one-time code, a Copy code button and the code's expiry. Browser (Microsoft
+/// or Google loopback): an "Open ... sign-in" button and the link's expiry; the
+/// long auth URL is never shown and there is no code. Either way, why the last
+/// sign-in failed when the daemon says.
 final class FredSignInView: NSView {
 
     typealias GesturePermit = (NSView) -> HumanGestureVerdict
@@ -1654,10 +1659,13 @@ final class FredSignInView: NSView {
     private let codeLabel = NSTextField(labelWithString: "")
     private let copyButton = NSButton(title: "Copy code", target: nil, action: nil)
     private let expiryLabel = NSTextField(labelWithString: "")
+    private let hintLabel = NSTextField(labelWithString: "Finish signing in with the browser on this Mac.")
+    private let noticeLabel = NSTextField(wrappingLabelWithString: "")
     private let codeRow: NSStackView
     private var url: URL?
     private var code = ""
     private var isBrowser = false
+    private var isMicrosoft = false
     private var usesFixedColors = false
     private let permit: GesturePermit
     private let opener: (URL) -> Void
@@ -1700,11 +1708,24 @@ final class FredSignInView: NSView {
         expiryLabel.maximumNumberOfLines = 1
         expiryLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
+        hintLabel.font = .systemFont(ofSize: 10)
+        hintLabel.textColor = Theme.fgMuted
+        hintLabel.lineBreakMode = .byTruncatingTail
+        hintLabel.maximumNumberOfLines = 1
+        hintLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        hintLabel.isHidden = true
+
+        noticeLabel.font = .systemFont(ofSize: 11)
+        noticeLabel.textColor = Theme.fg
+        noticeLabel.isSelectable = false
+        noticeLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        noticeLabel.isHidden = true
+
         codeRow.orientation = .horizontal
         codeRow.spacing = 10
         codeRow.alignment = .centerY
 
-        let stack = NSStackView(views: [intro, urlButton, codeRow, expiryLabel])
+        let stack = NSStackView(views: [intro, noticeLabel, urlButton, codeRow, expiryLabel, hintLabel])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 4
@@ -1728,6 +1749,18 @@ final class FredSignInView: NSView {
         codeLabel.setAccessibilityIdentifier("\(prefix).code")
         copyButton.setAccessibilityIdentifier("\(prefix).copy")
         expiryLabel.setAccessibilityIdentifier("\(prefix).expiry")
+        hintLabel.setAccessibilityIdentifier("\(prefix).hint")
+        noticeLabel.setAccessibilityIdentifier("\(prefix).notice")
+    }
+
+    /// The height to give this view at `width`: `base`, plus the wrapped notice when there is one.
+    func height(forWidth width: CGFloat, base: CGFloat) -> CGFloat {
+        guard !noticeLabel.isHidden else { return base }
+        let textWidth = max(0, width - 20)   // the stack's side insets
+        noticeLabel.preferredMaxLayoutWidth = textWidth
+        let bounds = NSRect(x: 0, y: 0, width: textWidth, height: .greatestFiniteMagnitude)
+        let textHeight = noticeLabel.cell?.cellSize(forBounds: bounds).height ?? 0
+        return base + textHeight.rounded(.up) + 4
     }
 
     /// For a sheet: no system bezel (it dims in a window that isn't key) and no link styling (it takes the
@@ -1747,6 +1780,10 @@ final class FredSignInView: NSView {
     /// Every field is set on each call, so switching between the two kinds leaves nothing behind.
     func show(prompt: DeviceFlowPrompt, now: Date, zone: TimeZone) {
         isBrowser = prompt.isBrowserSignIn
+        isMicrosoft = prompt.provider == "microsoft"
+        noticeLabel.stringValue = prompt.notice ?? ""
+        noticeLabel.isHidden = (prompt.notice ?? "").isEmpty
+        hintLabel.isHidden = !(isBrowser && isMicrosoft)
         url = URL(string: prompt.verificationUri)
         code = isBrowser ? "" : prompt.userCode
         var attributes: [NSAttributedString.Key: Any] = [
@@ -1758,9 +1795,11 @@ final class FredSignInView: NSView {
         let when = FredPresentation.clockText(prompt.expiresAt, in: zone)
         let live = prompt.expiresAt > now
         if isBrowser {
-            intro.stringValue = prompt.account.map { "Sign in to Google (\($0))" } ?? "Sign in to Google"
-            urlButton.attributedTitle = NSAttributedString(string: "Open Google sign-in", attributes: attributes)
-            urlButton.setAccessibilityLabel("Open the Google sign-in page")
+            let service = isMicrosoft ? "Microsoft 365" : "Google"
+            let provider = isMicrosoft ? "Microsoft" : "Google"
+            intro.stringValue = "Sign in to \(service)" + (prompt.account.map { " (\($0))" } ?? "")
+            urlButton.attributedTitle = NSAttributedString(string: "Open \(provider) sign-in", attributes: attributes)
+            urlButton.setAccessibilityLabel("Open the \(provider) sign-in page")
             codeLabel.stringValue = ""
             expiryLabel.stringValue = live
                 ? "Link expires at \(when)"
@@ -1777,10 +1816,10 @@ final class FredSignInView: NSView {
 
     @objc func openURL() {
         guard let url else { return }
-        // The browser sign-in URL comes from the daemon: only Google's own sign-in page may open,
-        // and only for a person (an app-control or AXPress press is refused).
+        // The browser sign-in URL comes from the daemon: only the named provider's own sign-in page may
+        // open, and only for a person (an app-control or AXPress press is refused).
         if isBrowser {
-            guard FredWebLink.isGoogleSignIn(url) else { return }
+            guard isMicrosoft ? FredWebLink.isMicrosoftSignIn(url) : FredWebLink.isGoogleSignIn(url) else { return }
             guard case .human = permit(urlButton) else { return }
         }
         opener(url)
@@ -1830,6 +1869,9 @@ final class FredArchiveConsentController: NSObject {
     private var model: FredArchiveConsentModel
     private var isConnected = true
     private var prompt: DeviceFlowPrompt?
+    /// The daemon ended the wait with a failure; "Not now" and Cancel are not one.
+    private var signInFailed = false
+    private var failureMessage: String?
     private var now = Date()
     private let actions: FredArchiveConsentActions
     private let gate: PersonGate
@@ -1849,11 +1891,15 @@ final class FredArchiveConsentController: NSObject {
         buildContent()
     }
 
-    func update(capability: FredArchiveCapability, isConnected: Bool, prompt: DeviceFlowPrompt?, now: Date) {
+    func update(capability: FredArchiveCapability, isConnected: Bool, prompt: DeviceFlowPrompt?, message: String?,
+                now: Date) {
         self.isConnected = isConnected
         self.prompt = prompt
         self.now = now
+        failureMessage = message
+        let wasWaiting = model.phase == .waiting
         model.update(capability: capability)
+        if wasWaiting, model.phase == .staysOff { signInFailed = true }
         if model.phase == .granted {
             onClose?()
         } else {
@@ -1946,7 +1992,9 @@ final class FredArchiveConsentController: NSObject {
         let waiting = phase == .waiting
         let words: String?
         switch phase {
-        case .staysOff: words = FredArchiveWording.staysOff
+        case .staysOff:
+            words = [signInFailed ? failureMessage : nil, FredArchiveWording.staysOff]
+                .compactMap { $0 }.joined(separator: "\n\n")
         case .needsAdmin: words = FredArchiveWording.needsAdmin
         case .asking, .waiting, .granted: words = nil
         }
@@ -1996,7 +2044,7 @@ final class FredArchiveConsentController: NSObject {
             spinner.frame = NSRect(x: Self.inset, y: y, width: 16, height: 16)
             y += 16 + Self.spacing
         }
-        place(signIn, height: Self.signInHeight)
+        place(signIn, height: signIn.height(forWidth: width, base: Self.signInHeight))
         place(disconnectedLabel, height: textHeight(disconnectedLabel))
 
         var right = Self.width - Self.inset

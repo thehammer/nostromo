@@ -32,7 +32,7 @@ use nostromo::data::fred_calendar::{CalendarEvent, CalendarSnapshot};
 use nostromo::data::fred_calendar_native::{read_window, today_window, FredCalendarNativeSource};
 use nostromo::data::fred_mailbox::{MailboxItem, MailboxSnapshot};
 use nostromo::data::fred_mailbox_native::{FredMailboxNativeSource, FredTiming};
-use nostromo::data::graph_client::{DeviceFlowPrompt, GraphClient, GraphOptions};
+use nostromo::data::graph_client::{DeviceFlowPrompt, GraphClient, GraphOptions, SignInMethod};
 use nostromo::data::work::model::SourceState;
 use nostromo::ipc::protocol::ServerMsg;
 use nostromo::mcp::state::McpSharedState;
@@ -114,6 +114,7 @@ async fn env(signed_in: bool, vip_senders: &[&str]) -> Env {
             graph_base: server.uri(),
             login_base: server.uri(),
             use_m365_cli: false,
+            sign_in_method: SignInMethod::DeviceCode,
             min_device_poll: Duration::from_millis(100),
             ..GraphOptions::default()
         },
@@ -1733,6 +1734,7 @@ fn a_prompt() -> DeviceFlowPrompt {
         kind: "device_code".into(),
         account: None,
         provider: None,
+        notice: None,
     }
 }
 

@@ -81,7 +81,7 @@ class TodaysConstantsTests(unittest.TestCase):
             ["cargo", "test", "--bin", "nostromd", "--no-fail-fast"],
             ["cargo", "test", "--no-fail-fast", "--test", "peer_code_identity_macos", "--", "--show-output"],
             ["cargo", "test", "--no-fail-fast", "--test", "agent_visuals_encode", "--test", "env_access_watcher",
-             "--test", "run_orphan_sweep"],
+             "--test", "graph_browser_sign_in", "--test", "run_orphan_sweep"],
         ])
 
     def test_the_tunnel_watcher_integration_tests_run_on_macos(self):

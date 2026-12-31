@@ -34,7 +34,9 @@ use crate::{
         fred_detail::GraphFredDetail,
         fred_mailbox::{MailboxItem, MailboxSnapshot},
         fred_supervisor::{self, Heartbeat, LogEvery, Supervision},
-        graph_client::{failure_class, failure_reason, io_kind, GraphClient, ThrottleBackoff},
+        graph_client::{
+            failure_class, failure_reason, io_kind, GraphClient, GraphOptions, ThrottleBackoff,
+        },
         http_backoff::BACKOFF_BASE,
         work::model::SourceState,
         work::service::install_fred_detail_service,
@@ -590,7 +592,11 @@ pub(crate) async fn shared_graph_client(config: &Config) -> Result<GraphClient, 
     if let Some(parent) = cache_path.parent() {
         let _ = tokio::fs::create_dir_all(parent).await;
     }
-    GraphClient::shared(client_id, tenant, cache_path)
+    let opts = GraphOptions {
+        sign_in_method: config.graph_sign_in_method(),
+        ..GraphOptions::default()
+    };
+    GraphClient::shared(client_id, tenant, cache_path, opts)
         .await
         .map_err(|e| UnavailableGraph::Failed(format!("{e:#}")))
 }

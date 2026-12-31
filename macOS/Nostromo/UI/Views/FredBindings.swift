@@ -15,6 +15,7 @@ enum FredBindings {
             isConnected: store.client.connected.value,
             needsYou: store.fredNeedsYou, sources: store.fredSources, slackState: store.slackState,
             archiveCapability: store.fredArchiveCapability, archivePrompt: store.fredArchivePrompt,
+            archiveMessage: store.fredArchiveMessage,
             archiveRows: store.fredArchiveRows),
             detail: detailActions(store),
             slack: slackActions(store),
@@ -41,7 +42,8 @@ enum FredBindings {
             Publishers.CombineLatest(
                 Publishers.CombineLatest4(store.$fredNeedsYou, store.$fredSources, store.$fredNeedsYouIsCurrent,
                                           store.$slackState),
-                Publishers.CombineLatest(store.$fredArchiveCapability, store.$fredArchivePrompt)))
+                Publishers.CombineLatest3(store.$fredArchiveCapability, store.$fredArchivePrompt,
+                                          store.$fredArchiveMessage)))
             .receive(on: DispatchQueue.main)
             .sink { [weak surface] base, rest in
                 let (needs, consent) = rest
@@ -49,7 +51,7 @@ enum FredBindings {
                                                   needsYou: needs.0, sources: needs.1, needsYouIsCurrent: needs.2,
                                                   slackState: needs.3,
                                                   archiveCapability: consent.0, archivePrompt: consent.1,
-                                                  archiveRows: base.3)
+                                                  archiveMessage: consent.2, archiveRows: base.3)
             }
             .store(in: &surface.subscriptions)
         return surface

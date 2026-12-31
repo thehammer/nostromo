@@ -10,6 +10,8 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::data::graph_client::SignInMethod;
+
 pub mod edit;
 
 /// Environment variable that overrides the TCP listen address.
@@ -739,6 +741,10 @@ pub struct Config {
     /// Path where the Graph OAuth2 token is cached.
     /// Default: `$HOME/.cache/nostromo/graph-token.json`.
     pub graph_token_cache: Option<PathBuf>,
+    /// Sign in to Microsoft with a device code instead of the browser, for both
+    /// the read sign-in and the archive grant. For headless hosts, where no
+    /// browser can reach the daemon's loopback address. Default: `false`.
+    pub graph_device_code: bool,
 
     // ── Phase 4: GitHub (native PR queue/diff) ──────────────────────────────
     /// Path to the gh CLI `hosts.yml` used to resolve a GitHub token when
@@ -1026,6 +1032,7 @@ impl Default for Config {
             graph_client_id: None,
             graph_tenant: None,
             graph_token_cache: None,
+            graph_device_code: false,
             github_token_path: None,
             relay_url: None,
             relay_token: None,
@@ -1416,6 +1423,15 @@ impl Config {
     }
 
     /// Resolved Graph OAuth2 token cache path.
+    /// How Microsoft sign-ins are done; see [`Config::graph_device_code`].
+    pub fn graph_sign_in_method(&self) -> SignInMethod {
+        if self.graph_device_code {
+            SignInMethod::DeviceCode
+        } else {
+            SignInMethod::Browser
+        }
+    }
+
     pub fn graph_token_cache_path(&self) -> PathBuf {
         self.graph_token_cache.clone().unwrap_or_else(|| {
             home_dir()

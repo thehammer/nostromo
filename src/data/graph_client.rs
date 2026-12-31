@@ -3,10 +3,16 @@
 //! # Auth lifecycle
 //! On first use (or after token expiry + failed refresh) `ensure_authed` first
 //! tries shelling out to `m365 util accesstoken get` (cli-microsoft365) if that
-//! binary is on PATH — this reuses an existing browser-authenticated session and
-//! avoids Conditional Access restrictions on the device-code flow.  If `m365`
-//! is unavailable or fails, the classic device-code flow is started instead and
-//! a `DeviceFlowPrompt` is returned for the TUI to render.
+//! binary is on PATH, which reuses an existing browser-authenticated session. If
+//! `m365` is unavailable or fails, an interactive sign-in is started and a
+//! `DeviceFlowPrompt` is returned for the app to render.
+//!
+//! The interactive sign-in is the authorization code flow with PKCE and a
+//! loopback redirect ([`SignInMethod::Browser`]): a person opens the prompt's
+//! URL on the daemon's machine. The device-code flow
+//! ([`SignInMethod::DeviceCode`]) is used only when configured, for headless
+//! hosts; a failed browser sign-in never falls back to it. The daemon never
+//! opens a browser.
 //!
 //! The resulting token is cached to `~/.cache/nostromo/graph-token.json`
 //! (mode 0600, parent dir 0700).
@@ -24,6 +30,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::Mutex as StdMutex;
 
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -32,6 +39,7 @@ use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
 
 use crate::data::google_client::encode_segment;
+use crate::data::oauth_loopback::{Answer, Loopback, Redirect, Reply};
 use crate::env_access::policy::InstanceFacts;
 
 const GRAPH_BASE: &str = "https://graph.microsoft.com/v1.0";
@@ -39,6 +47,8 @@ const LOGIN_BASE: &str = "https://login.microsoftonline.com";
 /// Graph's minimum device-code polling interval.
 const MIN_DEVICE_POLL: std::time::Duration = std::time::Duration::from_secs(5);
 const SCOPES: &str = "Mail.Read Calendars.Read offline_access";
+/// How long a browser sign-in link stays usable.
+const LOOPBACK_TTL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 /// Scopes of the separate, opt-in grant that lets Fred archive mail.
 pub const WRITE_SCOPES: &str = "Mail.ReadWrite Mail.Read Calendars.Read offline_access";
 
@@ -74,10 +84,38 @@ pub struct DeviceFlowPrompt {
     /// "microsoft" | "google".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
+    /// Why the last sign-in failed, in plain English and safe to show.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
+}
+
+impl DeviceFlowPrompt {
+    /// Why a source is signed out: the last failure, else `ask`, which for a
+    /// browser prompt also says where the link works.
+    pub fn signed_out_reason(&self, ask: &str) -> String {
+        match &self.notice {
+            Some(notice) => notice.clone(),
+            None if self.kind == "browser" => {
+                format!("{ask}, from Nostromo on the Mac that runs it")
+            }
+            None => ask.to_owned(),
+        }
+    }
 }
 
 fn device_code_kind() -> String {
     "device_code".to_owned()
+}
+
+/// How a person signs in interactively.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SignInMethod {
+    /// Authorization code + PKCE in a browser on this machine.
+    #[default]
+    Browser,
+    /// A code typed into a Microsoft page on any device. For headless hosts;
+    /// a tenant may block it.
+    DeviceCode,
 }
 
 /// Where the client talks to and how it signs in. `Default` is production;
@@ -88,8 +126,11 @@ pub struct GraphOptions {
     pub graph_base: String,
     /// Base for the OAuth endpoints (replaces `https://login.microsoftonline.com`).
     pub login_base: String,
-    /// Borrow a token from the `m365` CLI before starting the device flow.
+    /// Borrow a token from the `m365` CLI before signing in interactively.
     pub use_m365_cli: bool,
+    pub sign_in_method: SignInMethod,
+    /// How long a [`SignInMethod::Browser`] sign-in link stays usable.
+    pub loopback_ttl: std::time::Duration,
     /// Floor for the device-code polling interval.
     pub min_device_poll: std::time::Duration,
     /// See [`CONNECT_TIMEOUT`].
@@ -109,6 +150,8 @@ impl Default for GraphOptions {
             graph_base: GRAPH_BASE.to_owned(),
             login_base: LOGIN_BASE.to_owned(),
             use_m365_cli: true,
+            sign_in_method: SignInMethod::default(),
+            loopback_ttl: LOOPBACK_TTL,
             min_device_poll: MIN_DEVICE_POLL,
             connect_timeout: CONNECT_TIMEOUT,
             request_timeout: REQUEST_TIMEOUT,
@@ -442,9 +485,101 @@ pub enum WriteSignInEnd {
     Granted(WriteGrant),
     Declined,
     AdminApprovalRequired,
-    Expired,
-    Failed,
+    /// The text of a browser sign-in's failure; `None` on the device-code path.
+    Expired(Option<String>),
+    Failed(Option<String>),
 }
+
+/// Why a browser sign-in failed. Holds only Microsoft's numeric AADSTS code,
+/// never the rest of its answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SignInFailure {
+    AdminApprovalRequired,
+    Declined,
+    RedirectNotRegistered,
+    BlockedByPolicy,
+    Refused(Option<i64>),
+    Unreachable,
+    ScopeMissing,
+    Expired,
+}
+
+impl SignInFailure {
+    /// Classify an OAuth error answer, from the callback or the token endpoint.
+    /// The AADSTS codes are more specific than `error`, so they go first.
+    fn classify(error: Option<&str>, description: Option<&str>, codes: &[i64]) -> Self {
+        let mut codes = codes.to_vec();
+        codes.extend(description.map(aadsts_codes).unwrap_or_default());
+        let has = |code| codes.contains(&code);
+        if has(90094) || has(90095) {
+            Self::AdminApprovalRequired
+        } else if has(65004) {
+            Self::Declined
+        } else if has(50011) {
+            Self::RedirectNotRegistered
+        } else if has(53003) {
+            Self::BlockedByPolicy
+        } else if error == Some("consent_required") {
+            Self::AdminApprovalRequired
+        } else if error == Some("access_denied") {
+            Self::Declined
+        } else {
+            Self::Refused(codes.first().copied())
+        }
+    }
+
+    /// Plain English, safe to show: no URLs from the answer, response text or
+    /// tokens.
+    fn message(self) -> String {
+        let fixed = match self {
+            Self::AdminApprovalRequired => {
+                "Your Microsoft 365 admin has to approve Nostromo before you can sign in."
+            }
+            Self::Declined => "The Microsoft sign-in was declined.",
+            Self::RedirectNotRegistered => {
+                "Microsoft does not have this redirect address registered (AADSTS50011). Add \
+                 http://localhost to the app registration under \"Mobile and desktop \
+                 applications\"."
+            }
+            Self::BlockedByPolicy => {
+                "Your organisation's sign-in policy blocked this sign-in (AADSTS53003). Ask your \
+                 Microsoft 365 admin."
+            }
+            Self::Refused(Some(code)) => {
+                return format!("Microsoft refused the sign-in (AADSTS{code}).")
+            }
+            Self::Refused(None) => "Microsoft refused the sign-in.",
+            Self::Unreachable => "Could not reach Microsoft. Please try again.",
+            Self::ScopeMissing => {
+                "Permission to change mail was not included in the sign-in, so it was not saved."
+            }
+            Self::Expired => {
+                "The sign-in link expired. If Microsoft's page showed AADSTS50011, add \
+                 http://localhost to the app registration."
+            }
+        };
+        fixed.to_owned()
+    }
+}
+
+/// Every `AADSTS<digits>` number in `text`.
+fn aadsts_codes(text: &str) -> Vec<i64> {
+    text.split("AADSTS")
+        .skip(1)
+        .filter_map(|rest| {
+            let end = rest
+                .find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(rest.len());
+            rest[..end].parse().ok()
+        })
+        .collect()
+}
+
+/// Microsoft answered that the read sign-in cannot be refreshed (or there is
+/// nothing to refresh it with): only signing in again helps.
+#[derive(Debug, thiserror::Error)]
+#[error("token refresh error: {0}")]
+struct RefreshRejected(String);
 
 /// Why a write grant could not be refreshed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -462,8 +597,15 @@ pub enum WriteRefreshError {
 pub struct WriteSignIn {
     client: GraphClient,
     prompt: DeviceFlowPrompt,
-    device_code: String,
-    interval: std::time::Duration,
+    flow: WriteFlow,
+}
+
+enum WriteFlow {
+    Browser(Loopback),
+    DeviceCode {
+        device_code: String,
+        interval: std::time::Duration,
+    },
 }
 
 impl std::fmt::Debug for WriteSignIn {
@@ -477,18 +619,72 @@ impl WriteSignIn {
         &self.prompt
     }
 
-    /// Poll the token endpoint until the sign-in ends.
+    /// Wait until the sign-in ends.
     pub async fn wait(self) -> WriteSignInEnd {
-        let params = device_code_grant(&self.device_code);
+        match self.flow {
+            WriteFlow::Browser(loopback) => self.client.finish_write_in_browser(loopback).await,
+            WriteFlow::DeviceCode {
+                device_code,
+                interval,
+            } => {
+                let expires_at = self.prompt.expires_at;
+                self.client
+                    .poll_write_device_code(&device_code, interval, expires_at)
+                    .await
+            }
+        }
+    }
+}
+
+impl GraphClient {
+    async fn finish_write_in_browser(&self, loopback: Loopback) -> WriteSignInEnd {
+        let failed = |failure: SignInFailure| match failure {
+            SignInFailure::AdminApprovalRequired => WriteSignInEnd::AdminApprovalRequired,
+            SignInFailure::Declined => WriteSignInEnd::Declined,
+            SignInFailure::Expired => WriteSignInEnd::Expired(Some(failure.message())),
+            _ => WriteSignInEnd::Failed(Some(failure.message())),
+        };
+        let (resp, access_token, reply) = match self.finish_browser(loopback, WRITE_SCOPES).await {
+            Ok(signed_in) => signed_in,
+            Err((failure, reply)) => {
+                warn!(failure = ?failure, "write sign-in failed");
+                if let Some(reply) = reply {
+                    reply.send(&failure.message()).await;
+                }
+                return failed(failure);
+            }
+        };
+        let scope = resp.scope.unwrap_or_default();
+        if !has_mail_read_write(&scope) {
+            warn!(class = "scope_missing", "write sign-in failed");
+            reply.send(&SignInFailure::ScopeMissing.message()).await;
+            return failed(SignInFailure::ScopeMissing);
+        }
+        reply.send(SIGNED_IN_PAGE).await;
+        WriteSignInEnd::Granted(WriteGrant {
+            access_token,
+            refresh_token: resp.refresh_token,
+            expires_at: expiry_in(resp.expires_in),
+            scope,
+        })
+    }
+
+    async fn poll_write_device_code(
+        &self,
+        device_code: &str,
+        interval: std::time::Duration,
+        expires_at: DateTime<Utc>,
+    ) -> WriteSignInEnd {
+        let params = device_code_grant(device_code);
         loop {
-            tokio::time::sleep(self.interval).await;
-            if Utc::now() > self.prompt.expires_at {
-                return WriteSignInEnd::Expired;
+            tokio::time::sleep(interval).await;
+            if Utc::now() > expires_at {
+                return WriteSignInEnd::Expired(None);
             }
 
             // Network trouble, a 5xx, throttling or an unreadable answer: poll
             // again until the deadline.
-            let resp = match self.client.post_token(&params).await {
+            let resp = match self.post_token(&params).await {
                 Ok(r) if is_transient(r.status()) => {
                     warn!(class = "http_transient", "write sign-in poll failed");
                     continue;
@@ -518,7 +714,7 @@ impl WriteSignIn {
                 Some("authorization_declined" | "access_denied") => {
                     return WriteSignInEnd::Declined
                 }
-                Some("expired_token") => return WriteSignInEnd::Expired,
+                Some("expired_token") => return WriteSignInEnd::Expired(None),
                 Some("authorization_pending") => continue,
                 Some("slow_down") => {
                     tokio::time::sleep(std::time::Duration::from_secs(5)).await;
@@ -526,7 +722,7 @@ impl WriteSignIn {
                 }
                 Some(_) => {
                     warn!(class = "oauth_error", "write sign-in failed");
-                    return WriteSignInEnd::Failed;
+                    return WriteSignInEnd::Failed(None);
                 }
                 None => {}
             }
@@ -535,7 +731,7 @@ impl WriteSignIn {
                 let scope = resp.scope.unwrap_or_default();
                 if !has_mail_read_write(&scope) {
                     warn!(class = "scope_missing", "write sign-in failed");
-                    return WriteSignInEnd::Failed;
+                    return WriteSignInEnd::Failed(None);
                 }
                 return WriteSignInEnd::Granted(WriteGrant {
                     access_token,
@@ -547,6 +743,9 @@ impl WriteSignIn {
         }
     }
 }
+
+/// The browser tab's page after a successful sign-in.
+const SIGNED_IN_PAGE: &str = "Nostromo is signed in to Microsoft 365. You can close this tab.";
 
 // ── OAuth request fields ──────────────────────────────────────────────────────
 
@@ -607,6 +806,8 @@ struct TokenResponse {
     error: Option<String>,
     #[serde(default)]
     error_codes: Vec<i64>,
+    /// Read only for its `AADSTS` number; never kept, shown or logged.
+    error_description: Option<String>,
     scope: Option<String>,
 }
 
@@ -632,6 +833,8 @@ pub struct GraphClient {
     /// The prompt of the device flow in flight (cleared when it ends), so every
     /// caller sharing this client shows the same code instead of starting its own.
     pending_prompt: Arc<Mutex<Option<DeviceFlowPrompt>>>,
+    /// Why the last interactive read sign-in failed; the next prompt says so.
+    last_failure: Arc<StdMutex<Option<SignInFailure>>>,
     opts: GraphOptions,
 }
 
@@ -643,8 +846,14 @@ impl GraphClient {
 
     /// The process-wide client for `(client_id, tenant, cache_path)`. The Fred
     /// mailbox and calendar sources both call this so they share one token and
-    /// one device flow (two clients would issue two sign-in codes).
-    pub async fn shared(client_id: String, tenant: String, cache_path: PathBuf) -> Result<Self> {
+    /// one sign-in (two clients would ask for two). The first caller's `opts`
+    /// are the ones used.
+    pub async fn shared(
+        client_id: String,
+        tenant: String,
+        cache_path: PathBuf,
+        opts: GraphOptions,
+    ) -> Result<Self> {
         type Key = (String, String, PathBuf);
         static REGISTRY: std::sync::OnceLock<
             std::sync::Mutex<std::collections::HashMap<Key, GraphClient>>,
@@ -654,7 +863,7 @@ impl GraphClient {
         if let Some(existing) = registry.lock().expect("graph registry").get(&key) {
             return Ok(existing.clone());
         }
-        let client = Self::new(client_id, tenant, cache_path).await?;
+        let client = Self::with_options(client_id, tenant, cache_path, opts).await?;
         Ok(registry
             .lock()
             .expect("graph registry")
@@ -688,6 +897,7 @@ impl GraphClient {
             device_flow_active: Arc::new(AtomicBool::new(false)),
             progress: Arc::new(AtomicU64::new(0)),
             pending_prompt: Arc::new(Mutex::new(None)),
+            last_failure: Arc::new(StdMutex::new(None)),
             opts,
         })
     }
@@ -727,8 +937,11 @@ impl GraphClient {
         // Read the token under the lock, then let go before any I/O.
         let current = self.token.lock().await.clone();
 
+        // A refresh that got no answer; see `refresh_is_final`.
+        let mut unanswered = None;
         if let Some(tok) = current {
             if !tok.is_expired() {
+                self.signed_in();
                 return Ok(None);
             }
             // Try refreshing.
@@ -737,6 +950,7 @@ impl GraphClient {
                     Ok(new_tok) => {
                         persist_token(&self.cache_path, &new_tok)?;
                         *self.token.lock().await = Some(new_tok);
+                        self.signed_in();
                         return Ok(None);
                     }
                     Err(e) => {
@@ -746,14 +960,17 @@ impl GraphClient {
                         }
                         warn!(
                             class = failure_class(&e),
-                            "token refresh failed, falling through to device flow"
+                            "token refresh failed, falling through to sign-in"
                         );
+                        if !self.refresh_is_final(&e) {
+                            unanswered = Some(e);
+                        }
                     }
                 }
             }
         }
 
-        // No valid token — try m365 CLI first, fall back to device flow.
+        // No valid token — try m365 CLI first, fall back to signing in.
         if self.opts.use_m365_cli {
             if let Some(tok) = try_m365_token(&self.opts.m365_program, self.opts.m365_timeout).await
             {
@@ -761,7 +978,16 @@ impl GraphClient {
                 self.progress.fetch_add(1, Ordering::Relaxed);
                 persist_token(&self.cache_path, &tok)?;
                 *self.token.lock().await = Some(tok);
+                self.signed_in();
                 return Ok(None);
+            }
+        }
+
+        // Offline or Microsoft is down: keep what we have and try again,
+        // unless a sign-in is already known to be needed.
+        if let Some(e) = unanswered {
+            if self.pending_prompt().await.is_none() {
+                return Err(e);
             }
         }
 
@@ -782,7 +1008,10 @@ impl GraphClient {
             }
             bail!("sign-in is starting");
         };
-        let prompt = self.start_device_flow().await?;
+        let prompt = match self.opts.sign_in_method {
+            SignInMethod::Browser => self.start_browser_flow().await?,
+            SignInMethod::DeviceCode => self.start_device_flow().await?,
+        };
         // The poll task now owns the flag and clears it when the flow ends.
         claim.hand_to_poll_task();
         Ok(Some(prompt))
@@ -791,12 +1020,24 @@ impl GraphClient {
     /// Start the opt-in sign-in that adds `Mail.ReadWrite`. The caller owns
     /// the returned handle and its polling; nothing is spawned or stored.
     pub async fn begin_write_sign_in(&self) -> Result<WriteSignIn> {
-        let (dc, prompt) = self.request_device_code(WRITE_SCOPES).await?;
+        let (flow, prompt) = match self.opts.sign_in_method {
+            SignInMethod::Browser => {
+                let (loopback, prompt) = self.bind_browser_sign_in(WRITE_SCOPES).await?;
+                (WriteFlow::Browser(loopback), prompt)
+            }
+            SignInMethod::DeviceCode => {
+                let (dc, prompt) = self.request_device_code(WRITE_SCOPES).await?;
+                let flow = WriteFlow::DeviceCode {
+                    interval: self.poll_interval(dc.interval),
+                    device_code: dc.device_code,
+                };
+                (flow, prompt)
+            }
+        };
         Ok(WriteSignIn {
             client: self.clone(),
             prompt,
-            interval: self.poll_interval(dc.interval),
-            device_code: dc.device_code,
+            flow,
         })
     }
 
@@ -954,7 +1195,9 @@ impl GraphClient {
             // it so the next `ensure_authed` borrows a new one or starts the
             // device flow.
             if let Err(e) = self.refresh_once().await {
-                *self.token.lock().await = None;
+                if self.refresh_is_final(&e) {
+                    *self.token.lock().await = None;
+                }
                 return Err(e.context(GraphHttpError {
                     status: reqwest::StatusCode::UNAUTHORIZED,
                     url,
@@ -1111,7 +1354,7 @@ impl GraphClient {
             guard
                 .as_ref()
                 .and_then(|t| t.refresh_token.clone())
-                .ok_or_else(|| anyhow::anyhow!("no refresh token available"))?
+                .ok_or_else(|| RefreshRejected("no refresh token available".to_owned()))?
         };
 
         let new_tok = self.do_refresh(&refresh_token).await?;
@@ -1121,17 +1364,33 @@ impl GraphClient {
         Ok(())
     }
 
+    /// Whether a failed refresh means signing in again. A device code cannot
+    /// be issued without Microsoft answering, so that path always moves on. A
+    /// browser link is built locally: offering one while Microsoft cannot be
+    /// reached would replace good data with "signed out".
+    fn refresh_is_final(&self, e: &anyhow::Error) -> bool {
+        self.opts.sign_in_method == SignInMethod::DeviceCode
+            || e.downcast_ref::<RefreshRejected>().is_some()
+    }
+
     async fn do_refresh(&self, refresh_token: &str) -> Result<TokenState> {
-        let resp: TokenResponse = self
+        let resp = self
             .post_token(&refresh_grant(refresh_token, SCOPES))
             .await
-            .context("refresh token request")?
-            .json()
-            .await
-            .context("parsing refresh response")?;
+            .context("refresh token request")?;
+        if is_transient(resp.status()) {
+            return Err(GraphHttpError {
+                status: resp.status(),
+                url: "token endpoint".to_owned(),
+                body: String::new(),
+                retry_after: retry_after_of(&resp),
+            }
+            .into());
+        }
+        let resp: TokenResponse = resp.json().await.context("parsing refresh response")?;
 
         if let Some(err) = resp.error {
-            bail!("token refresh error: {err}");
+            return Err(RefreshRejected(err).into());
         }
 
         let access_token = resp
@@ -1182,6 +1441,7 @@ impl GraphClient {
             kind: device_code_kind(),
             account: None,
             provider: None,
+            notice: None,
         };
         Ok((dc, prompt))
     }
@@ -1189,6 +1449,162 @@ impl GraphClient {
     fn poll_interval(&self, seconds: u64) -> std::time::Duration {
         std::time::Duration::from_secs(seconds).max(self.opts.min_device_poll)
     }
+
+    // ── Browser sign-in ───────────────────────────────────────────────────────
+
+    /// Bind the loopback listener and build the prompt whose URL leads back
+    /// to it.
+    async fn bind_browser_sign_in(&self, scope: &str) -> Result<(Loopback, DeviceFlowPrompt)> {
+        let loopback = Loopback::bind(Redirect::Localhost, self.opts.loopback_ttl)
+            .await
+            .context("binding loopback listener")?;
+        let authorize = format!(
+            "{}/{}/oauth2/v2.0/authorize",
+            self.opts.login_base, self.tenant
+        );
+        let url = url::Url::parse_with_params(
+            &authorize,
+            [
+                ("client_id", self.client_id.as_str()),
+                ("response_type", "code"),
+                ("redirect_uri", loopback.redirect_uri()),
+                ("response_mode", "query"),
+                ("scope", scope),
+                ("state", loopback.state()),
+                ("code_challenge", loopback.challenge()),
+                ("code_challenge_method", "S256"),
+                // Not `consent`, which asks the user to consent even to an
+                // app an admin has already approved.
+                ("prompt", "select_account"),
+            ],
+        )
+        .context("building the Microsoft sign-in URL")?;
+        let ttl = ChronoDuration::from_std(self.opts.loopback_ttl).unwrap_or_default();
+        let prompt = DeviceFlowPrompt {
+            verification_uri: url.to_string(),
+            user_code: String::new(),
+            expires_at: Utc::now() + ttl,
+            kind: "browser".to_owned(),
+            account: None,
+            provider: Some("microsoft".to_owned()),
+            notice: None,
+        };
+        Ok((loopback, prompt))
+    }
+
+    /// Wait for the redirect and exchange its code, once (a code is single
+    /// use). The caller answers the returned browser tab; a failure has one
+    /// unless the link expired.
+    async fn finish_browser(
+        &self,
+        loopback: Loopback,
+        scope: &str,
+    ) -> Result<(TokenResponse, String, Reply), (SignInFailure, Option<Reply>)> {
+        let Some(callback) = loopback.wait().await else {
+            return Err((SignInFailure::Expired, None));
+        };
+        let code = match callback.answer {
+            Answer::Code(code) => code,
+            Answer::Error { error, description } => {
+                let failure = SignInFailure::classify(Some(&error), description.as_deref(), &[]);
+                return Err((failure, Some(callback.reply)));
+            }
+        };
+        let grant = [
+            ("grant_type", "authorization_code"),
+            ("code", code.as_str()),
+            ("redirect_uri", callback.redirect_uri.as_str()),
+            ("code_verifier", callback.verifier.as_str()),
+            ("scope", scope),
+        ];
+        let answer = match self.post_token(&grant).await {
+            Ok(r) if !is_transient(r.status()) => r.json::<TokenResponse>().await.ok(),
+            _ => None,
+        };
+        let failure = match answer {
+            Some(mut resp) if resp.error.is_none() && resp.error_codes.is_empty() => {
+                match resp.access_token.take() {
+                    Some(access_token) => return Ok((resp, access_token, callback.reply)),
+                    None => SignInFailure::Unreachable,
+                }
+            }
+            Some(resp) => SignInFailure::classify(
+                resp.error.as_deref(),
+                resp.error_description.as_deref(),
+                &resp.error_codes,
+            ),
+            None => SignInFailure::Unreachable,
+        };
+        Err((failure, Some(callback.reply)))
+    }
+
+    /// Publish a browser prompt and spawn the task that completes it.
+    async fn start_browser_flow(&self) -> Result<DeviceFlowPrompt> {
+        let (loopback, mut prompt) = self.bind_browser_sign_in(SCOPES).await?;
+        prompt.notice = self.last_failure().map(SignInFailure::message);
+
+        *self.pending_prompt.lock().await = Some(prompt.clone());
+
+        // No await from here to the return: once the prompt is published the
+        // task is always spawned, and the caller hands it the claim.
+        let client = self.clone();
+        tokio::spawn(async move { client.complete_browser_flow(loopback).await });
+
+        Ok(prompt)
+    }
+
+    async fn complete_browser_flow(&self, loopback: Loopback) {
+        let (page, reply) = match self.finish_browser(loopback, SCOPES).await {
+            Ok((resp, access_token, reply)) => {
+                self.signed_in();
+                self.store_interactive_token(TokenState {
+                    access_token,
+                    refresh_token: resp.refresh_token,
+                    expires_at: expiry_in(resp.expires_in),
+                })
+                .await;
+                (SIGNED_IN_PAGE.to_owned(), Some(reply))
+            }
+            Err((failure, reply)) => {
+                warn!(failure = ?failure, "browser sign-in failed");
+                *self.last_failure.lock().unwrap_or_else(|e| e.into_inner()) = Some(failure);
+                (failure.message(), reply)
+            }
+        };
+        // The outcome is already recorded: clear the prompt only now.
+        self.end_interactive_flow().await;
+        if let Some(reply) = reply {
+            reply.send(&page).await;
+        }
+    }
+
+    fn last_failure(&self) -> Option<SignInFailure> {
+        *self.last_failure.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A token arrived: the last sign-in failure is history.
+    fn signed_in(&self) {
+        *self.last_failure.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    async fn store_interactive_token(&self, tok: TokenState) {
+        match persist_token(&self.cache_path, &tok) {
+            Ok(_) => info!("graph token persisted to {}", self.cache_path.display()),
+            Err(e) => warn!(
+                class = failure_class(&e),
+                io_kind = ?io_kind(&e),
+                "could not persist graph token"
+            ),
+        }
+        *self.token.lock().await = Some(tok);
+    }
+
+    async fn end_interactive_flow(&self) {
+        *self.pending_prompt.lock().await = None;
+        self.device_flow_active.store(false, Ordering::Release);
+    }
+
+    // ── Device-code sign-in ───────────────────────────────────────────────────
 
     async fn start_device_flow(&self) -> Result<DeviceFlowPrompt> {
         let (dc, prompt) = self.request_device_code(SCOPES).await?;
@@ -1264,21 +1680,13 @@ impl GraphClient {
                     expires_at: expiry_in(resp.expires_in),
                 };
 
-                match persist_token(&self.cache_path, &tok) {
-                    Ok(_) => info!("graph token persisted to {}", self.cache_path.display()),
-                    Err(e) => warn!(
-                        class = failure_class(&e),
-                        io_kind = ?io_kind(&e),
-                        "could not persist graph token"
-                    ),
-                }
-                *self.token.lock().await = Some(tok);
+                self.signed_in();
+                self.store_interactive_token(tok).await;
                 break;
             }
         }
         // The token (on success) is already stored: clear the prompt only now.
-        *self.pending_prompt.lock().await = None;
-        self.device_flow_active.store(false, Ordering::Release);
+        self.end_interactive_flow().await;
     }
 }
 

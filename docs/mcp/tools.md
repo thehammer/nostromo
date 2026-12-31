@@ -273,7 +273,7 @@ same empty list. Each response carries:
 | `state` | `loading` (no snapshot yet), `fresh`, `empty` (loaded, nothing there), `stale` (serving old data after a failed refresh), `error` (failed, no data), `unauthenticated` (Fred needs Microsoft sign-in), `not_configured` (Teri has no database yet — an empty state, not a failure) |
 | `updated_at` | When the data was produced (ISO-8601 UTC), or `null` while `loading` |
 | `reason` | Why, for `stale` / `error` / `not_configured` / `unauthenticated` (never a filesystem path or token) |
-| `auth` | Only when `state` is `unauthenticated`: `{ verification_uri, user_code, expires_at }` — the device-code prompt, never a token |
+| `auth` | Only when `state` is `unauthenticated`. A browser sign-in (the default): `{ kind: "browser", expires_at, account? }`, with no URL; sign in from Nostromo on the Mac that runs the daemon. A device-code sign-in: `{ verification_uri, user_code, expires_at }`. Never a token |
 
 ---
 

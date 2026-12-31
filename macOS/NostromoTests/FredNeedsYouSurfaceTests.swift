@@ -760,19 +760,20 @@ private let archivePromptJSON = """
 "expires_at":"2026-12-10T21:15:00Z","kind":"device_code","account":"work","provider":"microsoft"}
 """
 
-private func archiveJSON(_ status: String, prompt: Bool = false) -> String {
-    #"{"status":"\#(status)""# + (prompt ? #","prompt":\#(archivePromptJSON)"# : "") + "}"
+private func archiveJSON(_ status: String, prompt: Bool = false, message: String? = nil) -> String {
+    #"{"status":"\#(status)""# + (prompt ? #","prompt":\#(archivePromptJSON)"# : "")
+        + (message.map { #","message":"\#($0)""# } ?? "") + "}"
 }
 
 final class FredArchiveGrantTrackerTests: XCTestCase {
 
     private var tracker = FredArchiveGrantTracker()
 
-    private func wire(_ status: String, prompt: Bool = false) throws -> FredArchiveConsentState {
+    private func wire(_ status: String, prompt: Bool = false, message: String? = nil) throws -> FredArchiveConsentState {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         return try decoder.decode(FredArchiveConsentState.self,
-                                  from: Data(archiveJSON(status, prompt: prompt).utf8))
+                                  from: Data(archiveJSON(status, prompt: prompt, message: message).utf8))
     }
 
     private func frame(_ status: String, prompt: Bool = false) throws {
@@ -986,6 +987,30 @@ final class FredArchiveGrantTrackerTests: XCTestCase {
         assertPublished(.off, "the old failure does not come back")
     }
 
+    // MARK: Why it failed
+
+    func testAConsentStateDecodesItsMessageAndAnOlderOneHasNone() throws {
+        XCTAssertEqual(try wire("needs_consent", message: "why").message, "why")
+        XCTAssertNil(try wire("needs_consent").message)
+    }
+
+    func testTheDaemonsMessageIsPublishedOnlyWhileTheCapabilityIsFailed() throws {
+        _ = try waiting()
+        try frame("needs_consent", prompt: true)
+        XCTAssertNil(tracker.message, "signing in")
+
+        tracker.frame(try wire("needs_consent", message: "why"))
+        assertPublished(.failed)
+        XCTAssertEqual(tracker.message, "why")
+
+        tracker.frame(try wire("granted", message: "saved nowhere"))
+        XCTAssertNil(tracker.message, "on")
+
+        tracker = FredArchiveGrantTracker()
+        tracker.frame(try wire("needs_consent", message: "why"))
+        XCTAssertNil(tracker.message, "off, with nothing failed")
+    }
+
     // MARK: Turn off
 
     func testTurningOffNeverShowsOffBeforeTheDaemonSaysSo() throws {
@@ -1056,11 +1081,12 @@ final class FredArchiveGrantTrackerTests: XCTestCase {
 extension FredNeedsYouSurfaceTests {
 
     /// The golden frame's mailbox and calendar with `archive` set and no sign-in prompts of their own.
-    private func applyArchiveFrame(_ status: String, prompt: Bool = false) throws {
+    private func applyArchiveFrame(_ status: String, prompt: Bool = false, message: String? = nil) throws {
         let obj = try fixtureObject()
         var mail = try XCTUnwrap(obj["mailbox"] as? [String: Any])
         mail["auth_prompt"] = nil
-        mail["archive"] = try JSONSerialization.jsonObject(with: Data(archiveJSON(status, prompt: prompt).utf8))
+        let archive = archiveJSON(status, prompt: prompt, message: message)
+        mail["archive"] = try JSONSerialization.jsonObject(with: Data(archive.utf8))
         var cal = try XCTUnwrap(obj["calendar"] as? [String: Any])
         cal["auth_prompt"] = nil
         AppStore.shared.applyForTesting(.fredState(
@@ -1085,6 +1111,27 @@ extension FredNeedsYouSurfaceTests {
         try applyArchiveFrame("granted")
         XCTAssertEqual(store.fredArchiveCapability, .on)
         XCTAssertNil(store.fredArchivePrompt)
+    }
+
+    func testTheStorePublishesTheFailureMessageBeforeTheFailedCapability() throws {
+        let store = AppStore.shared
+        store.resetFredArchiveForTesting()
+        defer { store.resetFredArchiveForTesting() }
+        try applyArchiveFrame("needs_consent", prompt: true)
+        XCTAssertNil(store.fredArchiveMessage)
+
+        var seenWhenFailed: [String?] = []
+        let watching = store.$fredArchiveCapability.sink { capability in
+            if capability == .failed { seenWhenFailed.append(store.fredArchiveMessage) }
+        }
+        defer { watching.cancel() }
+        try applyArchiveFrame("needs_consent", message: "why")
+
+        XCTAssertEqual(seenWhenFailed, ["why"])
+        XCTAssertEqual(store.fredArchiveMessage, "why")
+
+        try applyArchiveFrame("granted")
+        XCTAssertNil(store.fredArchiveMessage)
     }
 
     func testAGrantWhileDisconnectedFails() throws {

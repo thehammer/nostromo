@@ -101,6 +101,7 @@ fn prompt(kind: &str) -> DeviceFlowPrompt {
         kind: kind.to_owned(),
         account: None,
         provider: None,
+        notice: None,
     }
 }
 

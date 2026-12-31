@@ -424,8 +424,14 @@ async fn sign_in(
         WriteSignInEnd::AdminApprovalRequired => {
             shared.publish(Status::AdminApprovalRequired, None)
         }
-        WriteSignInEnd::Expired => shared.publish(Status::NeedsConsent, Some(SIGN_IN_EXPIRED)),
-        WriteSignInEnd::Failed => shared.publish(Status::NeedsConsent, Some(SIGN_IN_FAILED)),
+        WriteSignInEnd::Expired(why) => shared.publish(
+            Status::NeedsConsent,
+            Some(why.as_deref().unwrap_or(SIGN_IN_EXPIRED)),
+        ),
+        WriteSignInEnd::Failed(why) => shared.publish(
+            Status::NeedsConsent,
+            Some(why.as_deref().unwrap_or(SIGN_IN_FAILED)),
+        ),
     }
 }
 
@@ -458,7 +464,7 @@ mod tests {
 
     use super::*;
     use crate::config::Config;
-    use crate::data::graph_client::{GraphClient, GraphOptions};
+    use crate::data::graph_client::{GraphClient, GraphOptions, SignInMethod};
 
     const DEVICE: &str = "/contoso-tenant/oauth2/v2.0/devicecode";
     const TOKEN: &str = "/contoso-tenant/oauth2/v2.0/token";
@@ -494,6 +500,7 @@ mod tests {
                 self.dir.path().join("graph-token.json"),
                 GraphOptions {
                     use_m365_cli: false,
+                    sign_in_method: SignInMethod::DeviceCode,
                     login_base: self.server.uri(),
                     min_device_poll: Duration::from_millis(10),
                     ..Default::default()

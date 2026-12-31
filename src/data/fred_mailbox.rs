@@ -149,10 +149,8 @@ impl MailboxSnapshot {
     /// The snapshot to publish while the user must sign in: no data, the
     /// device-flow prompt, and a plain-English reason. Carries no token.
     pub fn unauthenticated(prompt: DeviceFlowPrompt) -> MailboxSnapshot {
-        Self::unauthenticated_with(
-            prompt,
-            "Sign in to Microsoft 365 to see your mail".to_owned(),
-        )
+        let reason = prompt.signed_out_reason("Sign in to Microsoft 365 to see your mail");
+        Self::unauthenticated_with(prompt, reason)
     }
 
     /// [`unauthenticated`](Self::unauthenticated) with a provider-specific reason.

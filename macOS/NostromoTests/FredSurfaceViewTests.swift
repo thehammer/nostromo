@@ -205,6 +205,7 @@ final class FredSurfaceViewTests: XCTestCase {
         var kind: String?
         var account: String?
         var provider: String?
+        var notice: String?
     }
 
     private func promptJSON(_ p: Prompt) -> [String: Any] {
@@ -212,6 +213,7 @@ final class FredSurfaceViewTests: XCTestCase {
         if let kind = p.kind { o["kind"] = kind }
         if let account = p.account { o["account"] = account }
         if let provider = p.provider { o["provider"] = provider }
+        if let notice = p.notice { o["notice"] = notice }
         return o
     }
 
@@ -5509,10 +5511,12 @@ extension FredSurfaceViewTests {
         return try XCTUnwrap(sut.archiveConsentController, "the sheet should be open", file: file, line: line)
     }
 
-    private func consentUpdate(_ capability: FredArchiveCapability, prompt: DeviceFlowPrompt? = nil) {
+    private func consentUpdate(_ capability: FredArchiveCapability, prompt: DeviceFlowPrompt? = nil,
+                               message: String? = nil) {
         var model = sut.model
         model.archiveCapability = capability
         model.archivePrompt = prompt
+        model.archiveMessage = message
         sut.model = model
         consentPump()
     }
@@ -6605,5 +6609,167 @@ extension FredSurfaceViewTests {
         XCTAssertTrue(sheet.window.sheetParent === window)
         XCTAssertEqual(sent.ids, [], "nothing is archived")
         XCTAssertEqual(consent.grants, 0)
+    }
+}
+
+// MARK: - Sign-in (Microsoft browser flow)
+
+@MainActor
+extension FredSurfaceViewTests {
+
+    private static let microsoftAuthURL = "https://login.microsoftonline.com/common/oauth2/v2.0/authorize"
+        + "?client_id=abc&response_type=code&redirect_uri=http%3A%2F%2Flocalhost%3A53682&state=xyz"
+
+    private func microsoftPrompt(account: String? = nil, notice: String? = nil) -> Prompt {
+        Prompt(uri: Self.microsoftAuthURL, code: "", expires: at("09:42"),
+               kind: "browser", account: account, provider: "microsoft", notice: notice)
+    }
+
+    func testAMicrosoftBrowserPromptOffersASignInButtonAndNoCode() throws {
+        for (account, intro) in [(nil, "Sign in to Microsoft 365"),
+                                 ("work", "Sign in to Microsoft 365 (work)")] as [(String?, String)] {
+            let (m, c) = try unauthenticated(microsoftPrompt(account: account))
+            makeView(mailbox: m, calendar: c)
+
+            for pane in ["inbox", "today"] {
+                let id = "fred.\(pane).signin"
+                XCTAssertTrue(isShown(id), pane)
+                XCTAssertEqual(try text("\(id).intro"), intro)
+                let button: NSButton = try requireView("\(id).url")
+                XCTAssertEqual(button.attributedTitle.string, "Open Microsoft sign-in")
+                XCTAssertEqual(try text("\(id).expiry"), "Link expires at 9:42 am")
+                XCTAssertTrue(isShown("\(id).hint"))
+                XCTAssertEqual(try text("\(id).hint"), "Finish signing in with the browser on this Mac.")
+                XCTAssertFalse(isShown("\(id).code"))
+                XCTAssertFalse(isShown("\(id).copy"))
+                XCTAssertFalse(isShown("\(id).notice"))
+            }
+            XCTAssertFalse(allText().contains { $0.contains("login.microsoftonline.com") }, "the URL is not shown")
+        }
+    }
+
+    func testTheSignInHintIsForMicrosoftBrowserPromptsOnly() throws {
+        for prompt in [browserPrompt(), signInPrompt()] {
+            let (m, c) = try unauthenticated(prompt)
+            makeView(mailbox: m, calendar: c)
+            XCTAssertFalse(isShown("fred.inbox.signin.hint"), prompt.kind ?? "device code")
+        }
+    }
+
+    func testThePaneShowsWhyTheLastSignInFailed() throws {
+        let why = "Microsoft refused the sign-in (AADSTS700016)"
+        let (m, c) = try unauthenticated(microsoftPrompt(notice: why))
+        makeView(mailbox: m, calendar: c)
+
+        for pane in ["inbox", "today"] {
+            XCTAssertTrue(isShown("fred.\(pane).signin.notice"), pane)
+            XCTAssertEqual(try text("fred.\(pane).signin.notice"), why)
+        }
+
+        let (m2, c2) = try unauthenticated(microsoftPrompt())
+        render(mailbox: m2, calendar: c2)
+        XCTAssertFalse(isShown("fred.inbox.signin.notice"), "gone once the daemon stops sending it")
+    }
+
+    func testAPromptDecodesItsNoticeAndAnOlderOneHasNone() throws {
+        let with = try decode(DeviceFlowPrompt.self, promptJSON(microsoftPrompt(notice: "why")))
+        let without = try decode(DeviceFlowPrompt.self, promptJSON(microsoftPrompt()))
+        XCTAssertEqual(with.notice, "why")
+        XCTAssertNil(without.notice)
+    }
+
+    func testAHumanGestureOpensTheMicrosoftSignInPageOnce() throws {
+        let v = try signInView(uri: Self.microsoftAuthURL, provider: "microsoft", verdict: human)
+        v.view.openURL()
+        XCTAssertEqual(v.opened(), [URL(string: Self.microsoftAuthURL)!])
+    }
+
+    func testARefusedGestureOpensNothingFromTheMicrosoftSignInButton() throws {
+        for reason in [HumanGestureRefusal.appControl, .accessibilityPress] {
+            let v = try signInView(uri: Self.microsoftAuthURL, provider: "microsoft",
+                                   verdict: .refused(reason: reason))
+            v.view.openURL()
+            XCTAssertEqual(v.opened(), [], "\(reason)")
+            XCTAssertEqual(v.permitted(), 1, "the gesture check ran")
+        }
+    }
+
+    func testEachProvidersPromptOpensOnlyThatProvidersSignInPage() throws {
+        let cases: [(provider: String, uri: String)] = [
+            ("google", Self.microsoftAuthURL),
+            ("microsoft", Self.googleAuthURL),
+            ("microsoft", "https://login.microsoftonline.com.evil.example/common"),
+        ]
+        for c in cases {
+            let v = try signInView(uri: c.uri, provider: c.provider, verdict: human)
+            v.view.openURL()
+            XCTAssertEqual(v.opened(), [], "\(c.provider): \(c.uri)")
+        }
+    }
+
+    func testTheMicrosoftSignInHostCheck() throws {
+        let accepted = [Self.microsoftAuthURL, "HTTPS://LOGIN.MICROSOFTONLINE.COM/common",
+                        "https://login.microsoftonline.com:443/common"]
+        for s in accepted {
+            XCTAssertTrue(FredWebLink.isMicrosoftSignIn(try XCTUnwrap(URL(string: s))), "should accept \(s)")
+        }
+        let rejected = ["http://login.microsoftonline.com/common",
+                        "https://login.microsoftonline.com.evil.example/common",
+                        "https://login-microsoftonline.com/common",
+                        "https://sub.login.microsoftonline.com/",
+                        "https://microsoftonline.com/",
+                        "https://user@login.microsoftonline.com/",
+                        "https://user:pw@login.microsoftonline.com/",
+                        "https://login.microsoftonline.com:8443/",
+                        "https://evil.example/login.microsoftonline.com",
+                        "file:///etc/passwd", "javascript:alert(1)"]
+        for s in rejected {
+            if let url = URL(string: s) {
+                XCTAssertFalse(FredWebLink.isMicrosoftSignIn(url), "should reject \(s)")
+            }
+        }
+    }
+
+    // MARK: Consent sheet
+
+    private func microsoftDecoded() throws -> DeviceFlowPrompt {
+        try decode(DeviceFlowPrompt.self, promptJSON(microsoftPrompt()))
+    }
+
+    func testTheConsentSheetOffersTheMicrosoftSignInButtonWithoutACode() throws {
+        consentSurface(.signingIn, prompt: try microsoftDecoded(), log: ConsentLog())
+        let c = try openConsent()
+
+        let button: NSButton = try sheetView("signin.url", in: c)
+        XCTAssertEqual(button.attributedTitle.string, "Open Microsoft sign-in")
+        XCTAssertTrue(sheetShows("signin.hint", in: c))
+        XCTAssertFalse(sheetShows("signin.code", in: c))
+    }
+
+    func testTheConsentSheetSaysWhyTheSignInFailedAndThatArchiveStaysOff() throws {
+        let why = "Could not reach Microsoft. Please try again."
+        let c = try grantAndSignIn(ConsentLog())
+
+        consentUpdate(.failed, message: why)
+
+        let message: NSTextField = try sheetView("message", in: c)
+        XCTAssertTrue(visible(message))
+        XCTAssertTrue(message.stringValue.hasPrefix(why), message.stringValue)
+        XCTAssertTrue(message.stringValue.hasSuffix(FredArchiveWording.staysOff), message.stringValue)
+    }
+
+    func testNotNowAndCancelShowOnlyThatArchiveStaysOff() throws {
+        consentSurface(log: ConsentLog())
+        let notNow = try openConsent()
+        consentUpdate(.off, message: "an earlier failure")
+        press(notNow.notNowButton)
+        try assertMessage(FredArchiveWording.staysOff, in: notNow)
+        press(notNow.closeButton)
+        consentPump()
+
+        let cancelled = try grantAndSignIn(ConsentLog())
+        consentUpdate(.signingIn, prompt: try microsoftDecoded(), message: "an earlier failure")
+        press(cancelled.cancelButton)
+        try assertMessage(FredArchiveWording.staysOff, in: cancelled)
     }
 }
