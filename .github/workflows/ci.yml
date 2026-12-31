@@ -1005,7 +1005,8 @@ jobs:
     if: ${{ !cancelled() && needs.changes.result == 'success' && (github.event_name != 'workflow_dispatch' || contains(fromJSON('["all","swift","mac"]'), inputs.only)) }}
     name: ${{ github.event_name == 'workflow_dispatch' && 'Distributed app bundle (dispatch)' || 'Distributed app bundle' }}
     runs-on: ${{ needs.changes.outputs.bundle == 'true' && needs.rust-fmt.result != 'failure' && (needs.changes.outputs.sh_rest == 'true' && 'nostromo-macos-vm' || 'macos-26') || 'ubuntu-24.04' }}
-    timeout-minutes: 60
+    # The build alone takes 50 to 60 minutes on a hosted runner.
+    timeout-minutes: 90
     concurrency:
       group: mac-bundle-check-${{ github.event_name }}-${{ github.ref }}
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
