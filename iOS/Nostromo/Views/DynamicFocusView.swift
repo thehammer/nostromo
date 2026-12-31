@@ -144,6 +144,8 @@ struct FocusScreenFrame<Header: View, PaneSurface: View, Chat: View>: View {
 
     @Environment(\.scenePhase) private var scenePhase
     @EnvironmentObject private var store: DaemonStore
+    /// Names this view's hold on the automatic refresh.
+    @State private var holdToken = UUID()
     /// Chat's dot: something arrived on Chat while another tab was in front.
     @State private var chatDot = ChatTabDot()
 
@@ -190,7 +192,8 @@ struct FocusScreenFrame<Header: View, PaneSurface: View, Chat: View>: View {
             ActivityStreamsSheet(model: activityModel)
         }
         .chatCover(showActivitySheet)
-        .onChange(of: showActivitySheet) { _, up in store.holdAutoRefresh("activity-sheet", up) }
+        .onChange(of: showActivitySheet) { _, up in store.holdAutoRefresh("activity-sheet-\(holdToken)", up) }
+        .onDisappear { store.holdAutoRefresh("activity-sheet-\(holdToken)", false) }
         // D8: published downward as a VALUE so a surface renderer never has to re-read the size class.
         .environment(\.nostromoWidthClass, width)
         // The app switcher's snapshot is taken after `.inactive`, so anything but `.active` covers.

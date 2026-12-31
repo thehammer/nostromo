@@ -406,6 +406,17 @@ final class DecisionActionsTests: XCTestCase {
         XCTAssertEqual(frames(setup).count, 1)
     }
 
+    func testAnAnswerWithNoResultIsAwaitedOnlyWhileItCanStillBeSent() async throws {
+        let setup = makeSetup()
+        XCTAssertFalse(setup.actions.awaitsHost)
+
+        _ = try await sendAndGetId(setup, makeCard())
+        XCTAssertTrue(setup.actions.awaitsHost)
+
+        setup.rig.time.advance(seconds: 61)
+        XCTAssertFalse(setup.actions.awaitsHost)
+    }
+
     func testAnAnswerWithNoResultAtAMinuteIsAskedAboutOnceNotResent() async throws {
         let setup = makeSetup()
         let card = makeCard()

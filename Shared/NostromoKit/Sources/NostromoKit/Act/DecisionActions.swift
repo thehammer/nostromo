@@ -86,8 +86,11 @@ public final class DecisionActions: ObservableObject {
             .store(in: &cancellables)
     }
 
-    /// An answer is being signed, or was signed and has no result yet.
-    var awaitsHost: Bool { progress.values.contains { $0.isInFlight } }
+    /// An answer is being signed, or was signed, has no result and can still be sent.
+    var awaitsHost: Bool {
+        progress.values.contains(.authenticating)
+            || sends.values.contains { clock.isWithinApproveWindow(since: $0.signedAt) }
+    }
 
     // MARK: - What the card needs to know
 
