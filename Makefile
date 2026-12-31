@@ -500,7 +500,7 @@ mac-release: $(if $(SKIP_DOCTOR),,doctor)
 ## Nostromo.app (ad hoc signed; the real identity is the release job's) and check the layout and signatures.
 ## Needs the Rust toolchain and Xcode, so it runs in CI / the release job, not on an agent's Mac.
 mac-bundle-check:
-	NOSTROMO_BUILD_FLAVOR=distributed cargo build --release --bin nostromd --bin nostromo-guard --bin nostromo-mcp-bridge --bin nostromo-activity-hook --bin nostromo
+	NOSTROMO_BUILD_FLAVOR=distributed cargo build --release --bin nostromd --bin nostromo-guard --bin nostromo-mcp-bridge --bin nostromo-activity-hook --bin nostromo-visual-encode --bin nostromo
 	@rm -rf "$(APP_RELEASE)"
 	set -o pipefail; cd macOS && NOSTROMO_BUNDLE_DAEMON=1 NOSTROMO_TARGET_DIR="$(abspath $(NOSTROMO_TARGET_DIR))" \
 	  xcodebuild -project Nostromo.xcodeproj -scheme Nostromo -configuration Release -derivedDataPath build \

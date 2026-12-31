@@ -91,6 +91,10 @@ class DaemonHelpersAreShipped(unittest.TestCase):
                 removals = "\n".join(l for l in recipe(target).splitlines() if "rm -f" in l)
                 self.assert_all_helpers(lambda b: f'/{b}"' in removals, target)
 
+    def test_the_bundle_check_builds_every_helper(self):
+        built = re.findall(r"--bin\s+([\w-]+)", recipe("mac-bundle-check"))
+        self.assert_all_helpers(lambda b: b in built, "`make mac-bundle-check`")
+
     def test_the_app_bundle_copies_and_verifies_every_helper(self):
         bundled = words(r'^BINARIES="([^"]*)"', read("macOS/scripts/bundle-daemon.sh"))
         self.assert_all_helpers(lambda b: b in bundled, "bundle-daemon.sh BINARIES")
