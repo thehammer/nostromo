@@ -66,15 +66,17 @@ struct PerriRunCardModel: Equatable {
             return
         }
         notice = startNotice.map { "Could not start: " + Self.noticeWords($0, host: host) }
-        let idle = "Perri on \(host) · \(Self.plural(queueWaiting, "PR")) waiting"
+        let nothingWaiting = queueWaiting == 0
+        let idle = "Perri on \(host) · "
+            + (nothingWaiting ? "Nothing waiting" : "\(Self.plural(queueWaiting, "PR")) waiting")
         guard operatorVerified else {
             headline = idle
             detail = "This Nostromo build is not verified as the operator, so it cannot start or answer reviews"
-            (progress, showsStart, showsStop) = (nil, true, false)
+            (progress, showsStart, showsStop) = (nil, !nothingWaiting, false)
             return
         }
         guard let run else {
-            (headline, detail, progress, showsStart, showsStop) = (idle, nil, nil, true, false)
+            (headline, detail, progress, showsStart, showsStop) = (idle, nil, nil, !nothingWaiting, false)
             return
         }
         switch run.state {
@@ -91,7 +93,7 @@ struct PerriRunCardModel: Equatable {
         case .unknown:
             (headline, detail, progress, showsStart, showsStop) = ("Unknown state on \(host)", nil, nil, true, false)
         case .done, .failed:
-            (headline, progress, showsStart, showsStop) = (idle, nil, true, false)
+            (headline, progress, showsStart, showsStop) = (idle, nil, !nothingWaiting, false)
             detail = "Last review" + Self.endedWords(run, host: host)
                 + " · " + PerriCardTime.text(ms: run.endedAtMs ?? run.updatedAtMs, in: timeZone)
         }

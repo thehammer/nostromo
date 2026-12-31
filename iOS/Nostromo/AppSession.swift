@@ -50,6 +50,8 @@ final class AppSession: ObservableObject, PairingSideEffects {
     @Published var decisionRequested: DecisionRef?
     /// One of Perri's decisions tapped in the Queue tab, until the Perri tab has scrolled to its card.
     @Published var perriDecisionRequested: DecisionRef?
+    /// The Macs whose "Done (N)" decisions are open in the Perri tab, while the app runs.
+    @Published var perriDoneOpen: Set<String> = []
     /// Bumped when a route is about to open: the app's own non-critical sheets close themselves.
     @Published var dismissSheetsTick = 0
     private var approvalWatch: AnyCancellable?

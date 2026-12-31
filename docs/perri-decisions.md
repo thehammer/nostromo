@@ -408,6 +408,7 @@ Code: `macOS/Nostromo/Data/PerriDecisionsWire.swift` (the wire, unknown words re
   (done, or why it failed, with the stop detail the Mac alone shows). Start needs a person: a `PersonPressButton`
   through `PersonGate`, so a synthetic or app-control event, a stale event and an Accessibility press with VoiceOver
   off send nothing. It has no confirmation step (it posts nothing). Stop is a tightening: no gesture, no confirmation.
+  With nothing waiting the card says "Perri on kobe · Nothing waiting" and has no Start.
 - **A card per decision** (open and left first, then posting, then the last 24 hours): the PR, her recommendation with
   counts, her reasoning, her **full draft** as plain text (selectable, monospaced, its own scroll; never markdown,
   never a link), and exactly the answers the daemon offers, minus Leave (Leave is the device's "answer it at the Mac";
@@ -424,6 +425,9 @@ Code: `macOS/Nostromo/Data/PerriDecisionsWire.swift` (the wire, unknown words re
   The card then shows the daemon's word, never its own click: "Posting…", then "Approved on this Mac · 7:42 am",
   "Approved from <device> · 7:42 am" (job 4 needs no Mac change), "Approved by auto mode · 7:42 am" with an "Auto" tag,
   "Answered on GitHub", or why it was not posted. A click that loses the race reads "Already approved from <who>".
+- **Done (N).** Finished cards (`posted`, `answered_on_github`, `stale`) sit below the others behind a "Done (N)" row,
+  closed until clicked and remembered while the app runs. Every other state stays shown, `not_posted`, `left` and a
+  state this build does not know included. The rule is `PerriDecisionFold` (NostromoKit).
 - Open decisions also say "Not posted by auto mode: <why>" (`auto_skip`), "Perri's confidence: medium|low" and "Perri
   could not check everything on this PR" when those fields say so.
 

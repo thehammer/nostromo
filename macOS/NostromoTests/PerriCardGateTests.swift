@@ -771,6 +771,17 @@ final class PerriReviewCardGateTests: MouseQueueTestCase {
         XCTAssertFalse(rig.card.noticeLabel.isHidden)
     }
 
+    func testWithNothingWaitingThereIsNoStartButtonUntilSomethingIs() {
+        let rig = makeRig(queueWaiting: 0)
+        XCTAssertEqual(rig.card.headlineLabel.stringValue, "Perri on kobe \u{00B7} Nothing waiting")
+        XCTAssertTrue(rig.card.startButton.isHidden)
+
+        rig.card.queueWaiting = 2
+        rig.card.render()
+        XCTAssertEqual(rig.card.headlineLabel.stringValue, "Perri on kobe \u{00B7} 2 PRs waiting")
+        XCTAssertFalse(rig.card.startButton.isHidden)
+    }
+
     // MARK: When it cannot start
 
     func testAVerifiedAppCanPressStart() {
@@ -1527,9 +1538,11 @@ final class PerriDecisionsPaneGateTests: MouseQueueTestCase {
         let transport: PerriFakeTransport
         let window: NSWindow
         let clock: DSSClock
+        let doneExpanded: PerriDoneExpanded
     }
 
-    private func makeRig(_ decisions: [PerriDecisionWire]) -> Rig {
+    private func makeRig(_ decisions: [PerriDecisionWire],
+                         doneExpanded: PerriDoneExpanded = PerriDoneExpanded()) -> Rig {
         let window = GestureFixtures.offscreenWindow(size: NSSize(width: 640, height: 900))
         windows.append(window)
         let transport = PerriFakeTransport()
@@ -1540,12 +1553,38 @@ final class PerriDecisionsPaneGateTests: MouseQueueTestCase {
         transport.clear()
         let clock = DSSClock()
         let pane = PerriDecisionsPaneView(store: store, gate: DSS.gate(clock: clock), host: "kobe", queueWaiting: 3,
-                                          timeZone: testZone)
+                                          timeZone: testZone, doneExpanded: doneExpanded)
         DSS.host(pane, in: window)
         pane.layoutSubtreeIfNeeded()
         DSS.pump()
         keepAlive += [transport, store]
-        return Rig(pane: pane, store: store, transport: transport, window: window, clock: clock)
+        return Rig(pane: pane, store: store, transport: transport, window: window, clock: clock,
+                   doneExpanded: doneExpanded)
+    }
+
+    /// The decisions whose cards can be seen in the pane, top to bottom.
+    private func onScreen(_ rig: Rig) -> [String] {
+        func cards(in view: NSView) -> [PerriDecisionCardView] {
+            if let card = view as? PerriDecisionCardView { return card.isHiddenOrHasHiddenAncestor ? [] : [card] }
+            let subviews = (view as? NSStackView)?.arrangedSubviews ?? view.subviews
+            return subviews.flatMap { cards(in: $0) }
+        }
+        return cards(in: rig.pane).map(\.decision.id)
+    }
+
+    private func clickDone(_ rig: Rig, file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertFalse(rig.pane.doneButton.isHiddenOrHasHiddenAncestor, "there is a Done button to click",
+                       file: file, line: line)
+        rig.pane.doneButton.performClick(nil)
+        DSS.pump()
+        rig.pane.layoutSubtreeIfNeeded()
+    }
+
+    /// One decision in each state that is finished.
+    private var finished: [PerriDecisionWire] {
+        [decisionOn("posted", 201, state: .posted, answers: []),
+         decisionOn("github", 202, state: .answeredOnGithub, answers: []),
+         decisionOn("stale", 203, state: .stale, answers: [])]
     }
 
     /// Two open decisions on different PRs, "a" (#101) and "b" (#102).
@@ -1599,9 +1638,98 @@ final class PerriDecisionsPaneGateTests: MouseQueueTestCase {
 
     func testThereIsACardPerDecisionInTheOrderShown() {
         let rig = makeRig([decisionOn("done", 100, state: .posted, answers: []), a, b])
+        clickDone(rig)
         XCTAssertEqual(rig.pane.decisionCards.map(\.decision.id), ["a", "b", "done"])
         list(rig, [b])
         XCTAssertEqual(rig.pane.decisionCards.map(\.decision.id), ["b"])
+    }
+
+    // MARK: Finished decisions fold into "Done (N)"
+
+    func testFinishedDecisionsStartFoldedBehindADoneButtonThatCountsThem() {
+        let rig = makeRig(finished + [a, b])
+
+        XCTAssertEqual(rig.pane.decisionCards.map(\.decision.id), ["a", "b"])
+        XCTAssertEqual(onScreen(rig), ["a", "b"])
+        XCTAssertFalse(rig.pane.doneButton.isHiddenOrHasHiddenAncestor)
+        XCTAssertTrue(rig.pane.doneButton.window === rig.window)
+        XCTAssertEqual(rig.pane.doneButton.title, "Done (3)")
+    }
+
+    func testWithOnlyFinishedDecisionsTheDoneButtonIsStillThere() {
+        let rig = makeRig(finished)
+
+        XCTAssertEqual(onScreen(rig), [])
+        XCTAssertFalse(rig.pane.doneButton.isHiddenOrHasHiddenAncestor)
+        XCTAssertEqual(rig.pane.doneButton.title, "Done (3)")
+    }
+
+    func testClickingDoneShowsTheFinishedCardsAfterTheOthersAndClickingAgainHidesThem() {
+        let rig = makeRig(finished + [a, b])
+        let done = rig.store.decisions.map(\.id).filter { $0 != "a" && $0 != "b" }
+
+        clickDone(rig)
+        XCTAssertEqual(rig.pane.decisionCards.map(\.decision.id), ["a", "b"] + done)
+        XCTAssertEqual(onScreen(rig), ["a", "b"] + done)
+        XCTAssertEqual(rig.pane.doneButton.title, "Done (3)")
+
+        clickDone(rig)
+        XCTAssertEqual(rig.pane.decisionCards.map(\.decision.id), ["a", "b"])
+        XCTAssertEqual(onScreen(rig), ["a", "b"])
+    }
+
+    func testWithNothingFinishedThereIsNoDoneButton() {
+        let rig = makeRig([a, b])
+        XCTAssertTrue(rig.pane.doneButton.isHidden)
+
+        list(rig, [a, decisionOn("b", 102, state: .posted, answers: [])])
+        XCTAssertFalse(rig.pane.doneButton.isHidden)
+        XCTAssertEqual(rig.pane.doneButton.title, "Done (1)")
+
+        list(rig, [a])
+        XCTAssertTrue(rig.pane.doneButton.isHidden)
+    }
+
+    func testDecisionsThatAreNotFinishedStayShown() {
+        let rig = makeRig([a, decisionOn("posting", 301, state: .posting, answers: []),
+                           decisionOn("notPosted", 302, state: .notPosted), decisionOn("left", 303, state: .left),
+                           decisionOn("unknown", 304, state: .unknown, answers: [])])
+
+        XCTAssertEqual(onScreen(rig), rig.store.decisions.map(\.id))
+        XCTAssertEqual(rig.pane.decisionCards.count, 5)
+        XCTAssertTrue(rig.pane.doneButton.isHidden)
+    }
+
+    func testADecisionThatFinishesFoldsAway() {
+        let rig = makeRig([a, b])
+        list(rig, [a, decisionOn("b", 102, state: .posted, answers: [])])
+
+        XCTAssertEqual(onScreen(rig), ["a"])
+        XCTAssertEqual(rig.pane.doneButton.title, "Done (1)")
+    }
+
+    func testDoneStaysOpenWhenTheListChanges() {
+        let rig = makeRig(finished + [a, b])
+        clickDone(rig)
+
+        list(rig, finished + [a, decisionOn("b", 102, state: .posted, answers: [])])
+
+        XCTAssertEqual(rig.pane.doneButton.title, "Done (4)")
+        XCTAssertEqual(rig.pane.decisionCards.count, 5)
+        XCTAssertEqual(onScreen(rig).count, 5)
+        XCTAssertEqual(onScreen(rig).first, "a")
+    }
+
+    func testAPaneMadeAgainOpensAsDoneWasLeft() {
+        let first = makeRig(finished + [a])
+        clickDone(first)
+
+        let second = makeRig(finished + [a], doneExpanded: first.doneExpanded)
+        XCTAssertEqual(onScreen(second).count, 4)
+
+        clickDone(second)
+        let third = makeRig(finished + [a], doneExpanded: first.doneExpanded)
+        XCTAssertEqual(onScreen(third), ["a"])
     }
 
     // MARK: A confirmation belongs to its decision
@@ -1623,6 +1751,7 @@ final class PerriDecisionsPaneGateTests: MouseQueueTestCase {
         let rig = makeRig([a, b])
         let stalePost = try openConfirmation(rig, "a")
         list(rig, [decisionOn("a", 101, state: .stale, answers: []), b])
+        clickDone(rig)
 
         let now = try card(rig, "a")
         XCTAssertNil(now.postButton)

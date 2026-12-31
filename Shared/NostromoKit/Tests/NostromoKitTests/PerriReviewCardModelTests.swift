@@ -6,6 +6,7 @@
 //     away is never shown as reviewing from a stale projection; then queued, running, done, failed, none;
 //   * Start is offered only on a quiet Mac, to a device that holds Act and was accepted, with the gate
 //     open, and is disabled while the link is down or Face ID is up;
+//   * with nothing waiting there is no Start, and the card says so; it says so only of a current frame;
 //   * after `started` the card never goes back to idle while the projection lags, however long it lags;
 //   * a start that did not happen says why, in words, and only where Start is offered again;
 //   * the link being down is "Last known", never "the Mac went to sleep".
@@ -83,17 +84,21 @@ final class PerriReviewCardModelTests: XCTestCase {
     private func blocked(_ text: String) -> Line { Line(.blocked, text) }
     private func notStarted(_ text: String) -> Line { Line(.notStarted, text) }
     private let lastKnown = PerriReviewCardModel.Line(.lastKnown, "Last known")
+    /// What an ended run adds while pull requests wait.
+    private let stillWaiting = PerriReviewCardModel.Line(.detail, "Perri on kobe · 27 PRs waiting")
+    private let nothingWaiting = "Perri on kobe · Nothing waiting"
 
     /// The rows that behave as idle (6 to 9), with the lines each one draws.
     private var idleRows: [(name: String, projection: PerriDeviceState, lines: [Line])] {
         [
             ("no run", projection(), [status("Perri on kobe · 27 PRs waiting")]),
             ("done", projection(makeRun(.done, endedAtMs: at205)),
-             [status("Done · 21 decided, 6 left for kobe · 2:05 pm")]),
+             [status("Done · 21 decided, 6 left for kobe · 2:05 pm"), stillWaiting]),
             ("done with decisions", projection(makeRun(.done, endedAtMs: at205, waiting: 3)),
-             [status("Waiting for you · 3 decisions"), detail("Done · 21 decided, 6 left for kobe · 2:05 pm")]),
+             [status("Waiting for you · 3 decisions"), detail("Done · 21 decided, 6 left for kobe · 2:05 pm"),
+              stillWaiting]),
             ("failed", projection(makeRun(.failed, failure: .perriStopped, endedAtMs: at205)),
-             [status("Failed · Perri stopped unexpectedly · 2:05 pm")]),
+             [status("Failed · Perri stopped unexpectedly · 2:05 pm"), stillWaiting]),
         ]
     }
 
@@ -201,32 +206,34 @@ final class PerriReviewCardModelTests: XCTestCase {
     func testADoneRunWithDecisionsSaysTheyWaitForYouAndOffersStart() {
         let done = makeRun(.done, endedAtMs: at205, waiting: 3)
         assertCard(input(projection(done)),
-                   [status("Waiting for you · 3 decisions"), detail("Done · 21 decided, 6 left for kobe · 2:05 pm")],
+                   [status("Waiting for you · 3 decisions"), detail("Done · 21 decided, 6 left for kobe · 2:05 pm"),
+                    stillWaiting],
                    enabled)
 
         let one = makeRun(.done, endedAtMs: at205, waiting: 1)
         assertCard(input(projection(one)),
-                   [status("Waiting for you · 1 decision"), detail("Done · 21 decided, 6 left for kobe · 2:05 pm")],
+                   [status("Waiting for you · 1 decision"), detail("Done · 21 decided, 6 left for kobe · 2:05 pm"),
+                    stillWaiting],
                    enabled, "singular at one")
     }
 
     func testADoneRunWithNothingWaitingSaysWhatWasDecidedAndOffersStart() {
         assertCard(input(projection(makeRun(.done, endedAtMs: at205))),
-                   [status("Done · 21 decided, 6 left for kobe · 2:05 pm")], enabled)
+                   [status("Done · 21 decided, 6 left for kobe · 2:05 pm"), stillWaiting], enabled)
     }
 
     func testADoneOrFailedRunIsTimedByWhenItEndedElseWhenItWasLastUpdated() {
         let later = at205 + 45 * minute
         let ended = makeRun(.done, updatedAtMs: later, endedAtMs: at205)
-        assertCard(input(projection(ended)), [status("Done · 21 decided, 6 left for kobe · 2:05 pm")], enabled)
+        assertCard(input(projection(ended)), [status("Done · 21 decided, 6 left for kobe · 2:05 pm"), stillWaiting], enabled)
 
         let unended = makeRun(.done, startedAtMs: at205 - 30 * minute, updatedAtMs: at205)
-        assertCard(input(projection(unended)), [status("Done · 21 decided, 6 left for kobe · 2:05 pm")], enabled)
+        assertCard(input(projection(unended)), [status("Done · 21 decided, 6 left for kobe · 2:05 pm"), stillWaiting], enabled)
 
         let failedUnended = makeRun(.failed, failure: .perriStopped, startedAtMs: at205 - 30 * minute,
                                     updatedAtMs: at205)
         assertCard(input(projection(failedUnended)),
-                   [status("Failed · Perri stopped unexpectedly · 2:05 pm")], enabled)
+                   [status("Failed · Perri stopped unexpectedly · 2:05 pm"), stillWaiting], enabled)
     }
 
     func testEveryFailureSaysWhatWentWrongInWordsAndOffersStart() {
@@ -240,7 +247,7 @@ final class PerriReviewCardModelTests: XCTestCase {
         ]
         for (failure, words) in cases {
             assertCard(input(projection(makeRun(.failed, failure: failure, endedAtMs: at205))),
-                       [status("Failed · \(words) · 2:05 pm")], enabled, "\(String(describing: failure))")
+                       [status("Failed · \(words) · 2:05 pm"), stillWaiting], enabled, "\(String(describing: failure))")
         }
     }
 
@@ -248,7 +255,6 @@ final class PerriReviewCardModelTests: XCTestCase {
         let cases: [(queue: Int, text: String)] = [
             (27, "Perri on kobe · 27 PRs waiting"),
             (1, "Perri on kobe · 1 PR waiting"),
-            (0, "Perri on kobe · 0 PRs waiting"),
         ]
         for c in cases {
             assertCard(input(projection(queue: c.queue)), [status(c.text)], enabled, "\(c.queue)")
@@ -294,9 +300,10 @@ final class PerriReviewCardModelTests: XCTestCase {
         ]
         for c in cases {
             let done = makeRun(.done, endedAtMs: at205)
+            let waiting = c.gate == .open ? [stillWaiting] : []
             assertCard(input(projection(done, gate: c.gate), holdsAct: c.holdsAct, isAccepted: c.isAccepted,
                              device: "iPad"),
-                       [status("Done · 21 decided, 6 left for kobe · 2:05 pm"), blocked(c.why)], noControl,
+                       [status("Done · 21 decided, 6 left for kobe · 2:05 pm")] + waiting + [blocked(c.why)], noControl,
                        "act \(c.holdsAct), accepted \(c.isAccepted), gate \(c.gate)")
         }
     }
@@ -308,6 +315,85 @@ final class PerriReviewCardModelTests: XCTestCase {
             assertCard(input(row.projection, isAccepted: false),
                        row.lines + [blocked("kobe has not accepted this iPhone")], noControl, row.name)
         }
+    }
+
+    // MARK: - Nothing to review
+
+    /// The idle rows with an empty queue: the lines each draws from a current frame, and from a last-known one
+    /// (which never claims that nothing is waiting).
+    private var emptyRows: [(name: String, projection: PerriDeviceState, current: [Line], stale: [Line])] {
+        let nothing = detail(nothingWaiting)
+        let done = [status("Done · 21 decided, 6 left for kobe · 2:05 pm")]
+        let decisions = [status("Waiting for you · 3 decisions"), detail("Done · 21 decided, 6 left for kobe · 2:05 pm")]
+        let failed = [status("Failed · Perri stopped unexpectedly · 2:05 pm")]
+        return [
+            ("no run", projection(queue: 0), [status(nothingWaiting)], [status("Perri on kobe · 0 PRs waiting")]),
+            ("done", projection(makeRun(.done, endedAtMs: at205), queue: 0), done + [nothing], done),
+            ("done with decisions", projection(makeRun(.done, endedAtMs: at205, waiting: 3), queue: 0),
+             decisions + [nothing], decisions),
+            ("failed", projection(makeRun(.failed, failure: .perriStopped, endedAtMs: at205), queue: 0),
+             failed + [nothing], failed),
+        ]
+    }
+
+    func testTheNothingWaitingWordsNameTheMac() {
+        XCTAssertEqual(ActCopy.perriNothingWaiting("kobe"), nothingWaiting)
+    }
+
+    func testWithNothingWaitingThereIsNoStartAndTheCardSaysSo() {
+        for row in emptyRows {
+            assertCard(input(row.projection), row.current, noControl, row.name)
+            var reconnecting = input(row.projection)
+            reconnecting.canSend = false
+            assertCard(reconnecting, row.current, noControl, "\(row.name), cannot send")
+        }
+    }
+
+    func testALastKnownEmptyQueueIsNotSaidToBeEmptyAndStartStaysDisabled() {
+        for row in emptyRows {
+            assertCard(input(row.projection, isCurrent: false), row.stale + [lastKnown], disabled, row.name)
+        }
+    }
+
+    func testWithNothingWaitingADeviceThatCannotStartIsStillToldWhy() {
+        for row in emptyRows {
+            assertCard(input(row.projection, holdsAct: false), row.current + [blocked("Start it on kobe")],
+                       noControl, row.name)
+            assertCard(input(row.projection, isAccepted: false),
+                       row.current + [blocked("kobe has not accepted this iPhone")], noControl, row.name)
+        }
+    }
+
+    func testWithNothingWaitingAnEarlierTapSaysNothing() {
+        let phases: [Phase] = [.authenticating, .refused(.rateLimited), .refused(.mayHaveReached), .notSent, .noAnswer]
+        for row in emptyRows {
+            for phase in phases {
+                assertCard(input(row.projection, attempt: phase), row.current, noControl, "\(row.name), \(phase)")
+            }
+        }
+    }
+
+    func testATapAlreadyInFlightStillShowsStartingWithNothingWaiting() {
+        for row in emptyRows {
+            assertCard(input(row.projection, attempt: .sending), [status("Starting on kobe…")], .starting, row.name)
+        }
+    }
+
+    func testAReviewThatCaughtUpAndLeftNothingSaysNothingIsWaiting() {
+        let done = makeRun(.done, id: "run-new", endedAtMs: at205)
+        assertCard(input(projection(done, queue: 0), attempt: started()),
+                   [status("Done · 21 decided, 6 left for kobe · 2:05 pm"), detail(nothingWaiting)], noControl)
+    }
+
+    func testAnEmptyQueueChangesNothingWhileAReviewIsUnderWayOrItsStateIsUnknown() {
+        assertCard(input(projection(makeRun(.queued), queue: 0)),
+                   [status("Queued · 2:05 pm"), detail("Perri is starting on kobe")], noControl, "queued")
+        assertCard(input(projection(makeRun(.running), queue: 0)),
+                   [status("Reviewing · 6 of 27 · since 2:05 pm")], noControl, "running")
+        assertCard(input(projection(makeRun(.unknown), queue: 0)),
+                   [status("Perri on kobe"), blocked("Start it on kobe")], noControl, "unknown")
+        assertCard(input(projection(queue: 0), isAway: true),
+                   [status("kobe is not reachable"), detail("Last seen 2:05 pm")], noControl, "away")
     }
 
     // MARK: - An attempt on an idle card
@@ -419,18 +505,19 @@ final class PerriReviewCardModelTests: XCTestCase {
 
         let done = makeRun(.done, id: "run-new", endedAtMs: at205)
         assertCard(input(projection(done, updatedAtMs: before), attempt: started()),
-                   [status("Done · 21 decided, 6 left for kobe · 2:05 pm")], enabled, "already done")
+                   [status("Done · 21 decided, 6 left for kobe · 2:05 pm"), stillWaiting], enabled, "already done")
 
         let failed = makeRun(.failed, id: "run-new", failure: .claudeUnavailable, endedAtMs: at205)
         assertCard(input(projection(failed, updatedAtMs: before), attempt: started()),
-                   [status("Failed · Claude is not available on kobe · 2:05 pm")], enabled, "already failed")
+                   [status("Failed · Claude is not available on kobe · 2:05 pm"), stillWaiting], enabled,
+                   "already failed")
     }
 
     func testANewerProjectionWithAnotherRunSupersedesTheAttempt() {
         let other = makeRun(.done, id: "run-other", endedAtMs: at205 + minute)
 
         assertCard(input(projection(other, updatedAtMs: at205 + minute), attempt: started()),
-                   [status("Done · 21 decided, 6 left for kobe · 2:06 pm")], enabled)
+                   [status("Done · 21 decided, 6 left for kobe · 2:06 pm"), stillWaiting], enabled)
     }
 
     func testANewerProjectionWithAShutGateSupersedesTheAttempt() {
@@ -493,7 +580,8 @@ final class PerriReviewCardModelTests: XCTestCase {
         ]
         for c in cases {
             assertCard(input(projection(makeRun(.done, endedAtMs: c.atMs)), timeZone: c.zone),
-                       [status("Done · 21 decided, 6 left for kobe · \(c.expected)")], enabled, c.name)
+                       [status("Done · 21 decided, 6 left for kobe · \(c.expected)"), stillWaiting], enabled,
+                       c.name)
         }
     }
 

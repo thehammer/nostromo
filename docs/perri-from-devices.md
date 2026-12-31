@@ -238,6 +238,8 @@ every word and the button; the view only draws it.
 - **Start** is offered only on a Mac with no review under way, to an Act device it accepted, with the gate `open`.
   Otherwise the card says what is missing. The phone's own link being down is not the Mac being away: the card stays
   as it was, says "Last known", and Start is disabled.
+- **The count.** With PRs waiting the card says how many, after an ended or failed run too. With none, a current card
+  says "Nothing waiting" and has no Start. A card that is not current never says that.
 - **One tap, one start.** Face ID only when no Act session is open; cancelling sends nothing. A start is never sent by
   a launch, a reconnect, a timer or in the background. A tap after "no answer" (30 s) sends the identical signed bytes
   while they are under 110 s old, so the Mac still runs it once; later, or after a refusal, a tap signs a new action.
@@ -252,6 +254,11 @@ Under a Mac's review card the Perri tab lists its decisions: open ones oldest fi
 what ended in the last 24 h. Left decisions and PRs she passed over are never listed. `PerriDecisionCardModel` decides
 every word and button, `PerriAnswerStore` what an answer does; the views (`PerriDecisionCardView`, `PerriReviewSheet`)
 only draw. No push notification exists for a decision, and nothing on the phone can merge.
+
+Finished decisions (`posted`, `answered_on_github`, `stale`; `PerriDecisionFold`) sit below a Mac's other cards behind
+a "Done (N)" row, closed until tapped and remembered while the app runs. A card with this phone's answer still
+unresolved (sending, refused, expired) is not folded. Asking for a finished card (a notification, a Queue tab row)
+opens the row and scrolls to it. Badges and counts are unchanged.
 
 - **A button is enabled only when all of these hold.** (1) The device holds Act, the Mac accepted it and the gate is
   `open`. (2) The decision is `open`. (3) The digest the phone computes from the card it drew equals `card_digest`; if

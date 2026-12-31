@@ -282,6 +282,7 @@ extension ActCopy {
     public static func perriIdle(_ host: String, waiting: Int) -> String {
         "Perri on \(host) · \(counted(waiting, "PR")) waiting"
     }
+    public static func perriNothingWaiting(_ host: String) -> String { "Perri on \(host) · Nothing waiting" }
     public static func perriQueued(at time: String) -> String { "Queued · \(time)" }
     public static func perriStartingOnHost(_ host: String) -> String { "Perri is starting on \(host)" }
     public static func perriReviewing(_ reviewed: Int, of total: Int, since time: String) -> String {
