@@ -1102,6 +1102,17 @@ pub(crate) fn remote_shell_marker_strict(text: &str) -> Option<String> {
     marker_of(text, false)
 }
 
+/// Does `text` show a production shell, as opposed to being held only because it
+/// cannot be read (it runs decoded text, its command word is built from
+/// expansions, or it is too large to scan)? Only words a card's reason: ask it of
+/// text [`remote_shell_marker_strict`] already holds, never to let anything through.
+pub(crate) fn names_remote_shell(text: &str) -> bool {
+    Analysis::of(text).is_ok_and(|analysis| {
+        inert::assigned_marker(&analysis.parsed, word_markers()).is_some()
+            || matches!(analysis.scan(), Marker::Blocked(_))
+    })
+}
+
 fn marker_of(text: &str, narrow: bool) -> Option<String> {
     match Analysis::of(text) {
         Err(TooLarge) => Some(TOO_LARGE_DETAIL.to_owned()),

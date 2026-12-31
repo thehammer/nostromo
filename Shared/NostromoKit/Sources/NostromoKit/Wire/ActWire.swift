@@ -273,6 +273,8 @@ public enum ApprovalsGate: Equatable {
 /// is `unknown`: Deny only, with neutral words.
 public enum ApprovalDenyOnly: Equatable {
     case remoteCommand
+    /// Nothing shows a remote command, but the host could not check all of what it runs.
+    case uncheckedCommand
     case staysOnHost
     case settingsWrite
     /// A request that names a protected item. The name is `nil` when the host sent none, or one
@@ -290,6 +292,7 @@ public enum ApprovalDenyOnly: Equatable {
         switch wire {
         case "protected_target":   self = .protectedTarget(protectedName)
         case "remote_command":     self = .remoteCommand
+        case "unchecked_command":  self = .uncheckedCommand
         case "stays_on_host":      self = .staysOnHost
         case "settings_write":     self = .settingsWrite
         case "hidden_characters":  self = .hiddenCharacters

@@ -54,8 +54,12 @@ pub const WATCH_ALLOWABLE_TOOLS: &[&str] = &["Bash"];
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DenyOnly {
-    /// A remote or production command, or one that hides what it runs.
+    /// A remote or production command.
     RemoteCommand,
+    /// Nothing shows a remote command, but part of what it runs cannot be
+    /// checked (inline code, a command word from a variable, a pipe into a
+    /// shell, ...).
+    UncheckedCommand,
     /// A guard prompt, a sandbox escape, or a prompt that needs Claude Code's
     /// own interface.
     StaysOnHost,
@@ -333,7 +337,7 @@ fn extras_redacted(extras: &[CardExtra]) -> Vec<CardExtra> {
 
 /// Why `req` is Deny-only from a device of `kind` (`None`: Allow once is
 /// offered too). Precedence: `too_long`, `hidden_characters`, `secret`,
-/// `settings_write` or `protected_target` (one check), `stays_on_host`, `remote_command`, then, for a watch only,
+/// `settings_write` or `protected_target` (one check), `stays_on_host`, `remote_command` or `unchecked_command`, then, for a watch only,
 /// `wrist_limit`. A request the phone would mark keeps that reason on a watch.
 ///
 /// **The one invariant.** `None` only when the digest covers the exact bytes
@@ -403,10 +407,10 @@ fn phone_deny_only(req: &ApprovalRequestWire, extras: &[CardExtra]) -> Option<De
     {
         return Some(DenyOnly::StaysOnHost);
     }
-    if rules::is_remote_command(req) {
-        return Some(DenyOnly::RemoteCommand);
-    }
-    None
+    rules::remote_rule(req).map(|found| match found {
+        rules::RemoteRule::Remote => DenyOnly::RemoteCommand,
+        rules::RemoteRule::Unchecked => DenyOnly::UncheckedCommand,
+    })
 }
 
 /// How a request that [`rules::touches_protected_target`] holds back is
