@@ -49,6 +49,9 @@ pub enum FredArchiveReason {
     SignInExpired,
     /// An undo gave up: the message is still in the Archive folder.
     InArchiveFolder,
+    /// Nothing could tell whether the message is in the Inbox or the Archive
+    /// folder. Its row is back until the Inbox is read again.
+    Unconfirmed,
     #[serde(other)]
     Unknown,
 }
@@ -120,7 +123,8 @@ pub struct FredArchiveRequest {
     pub client_time_ms: i64,
 }
 
-/// How a request ended. A duplicate archive is `ok` with no reason.
+/// How a request ended. For a request already being handled, `ok` only means
+/// that: see [`FredArchiveService`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FredArchiveOutcome {
     pub ok: bool,
@@ -129,13 +133,31 @@ pub struct FredArchiveOutcome {
 
 /// Moves mail to the Archive folder and back.
 ///
-/// The service audits every request it is given, whatever the outcome.
 /// `message_id` is the id shown in the pane, including its account label in
-/// merged mode. Each method returns the final outcome.
+/// merged mode.
+///
+/// The request that starts an archive or undo gets its final outcome. A repeat
+/// of one gets `ok` at once, meaning "accepted: this is already being handled",
+/// not "it worked":
+///
+/// - an archive of a message that is being archived, is archived, or was found
+///   to be gone;
+/// - an undo of a message that is already moving back.
+///
+/// The repeat is not told if the first request then fails. Every window learns
+/// that from `FredState.archive` and the rows of `FredState`: the row returns
+/// or stays hidden.
+///
+/// The service writes one audit entry per request, with two exceptions that
+/// write none: such a repeat, and an archive undone before anything was sent
+/// (only the undo is recorded, since no archive took place).
 #[async_trait::async_trait]
 pub trait FredArchiveService: Send + Sync {
+    /// Archive `message_id`; `ok` for a repeat (see above).
     async fn archive(&self, message_id: &str, committed_at_ms: i64) -> FredArchiveOutcome;
 
+    /// Undo the archive of `message_id`; `ok` for a repeat while the first is
+    /// in progress (see above). Once it has ended, a repeat is refused.
     async fn undo(&self, message_id: &str, requested_at_ms: i64) -> FredArchiveOutcome;
 }
 
@@ -335,6 +357,7 @@ mod tests {
             (Network, "network"),
             (SignInExpired, "sign_in_expired"),
             (InArchiveFolder, "in_archive_folder"),
+            (Unconfirmed, "unconfirmed"),
             (Unknown, "unknown"),
         ]);
         assert_eq!(parse::<FredArchiveReason>(json!("quota_exceeded")), Unknown);

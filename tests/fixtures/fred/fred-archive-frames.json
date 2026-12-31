@@ -127,6 +127,14 @@
     },
     {
       "type": "fred_archive_result",
+      "request_id": "req-refused-13",
+      "op": "archive",
+      "ok": false,
+      "reason": "unconfirmed",
+      "message_id": "AAMk-FAKE-0003"
+    },
+    {
+      "type": "fred_archive_result",
       "request_id": "req-invalid-1",
       "op": "archive",
       "ok": false,

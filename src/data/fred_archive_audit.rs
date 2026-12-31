@@ -39,6 +39,10 @@ pub enum ArchiveOutcome {
     NoArchiveFolder,
     UndoGone,
     UndoGaveUp,
+    /// The message may be in the Inbox or the Archive folder.
+    Unconfirmed,
+    /// The job died before it had sent anything.
+    JobFailed,
     // Refusals.
     NotReady,
     MalformedId,
@@ -47,6 +51,10 @@ pub enum ArchiveOutcome {
     /// The request's commit was too long ago to still be sent.
     CommitTooOld,
     UndoWindowClosed,
+    /// Nothing this daemon archived goes by that id.
+    UndoNotArchived,
+    /// An earlier undo of the message has already ended.
+    UndoAlreadyEnded,
     RefusedNetwork,
     NotOperatorApp,
 }
@@ -141,12 +149,16 @@ fn summary(action: ArchiveAction, outcome: ArchiveOutcome) -> String {
         ArchiveOutcome::NoArchiveFolder => "no archive folder",
         ArchiveOutcome::UndoGone => "archived message no longer there",
         ArchiveOutcome::UndoGaveUp => "gave up undoing",
+        ArchiveOutcome::Unconfirmed => "could not be confirmed",
+        ArchiveOutcome::JobFailed => "job failed",
         ArchiveOutcome::NotReady => "not ready",
         ArchiveOutcome::MalformedId => "malformed message id",
         ArchiveOutcome::NotInInbox => "message not in inbox",
         ArchiveOutcome::UnknownRequest => "unknown request",
         ArchiveOutcome::CommitTooOld => "request too old",
         ArchiveOutcome::UndoWindowClosed => "undo window closed",
+        ArchiveOutcome::UndoNotArchived => "not archived here",
+        ArchiveOutcome::UndoAlreadyEnded => "undo already ended",
         ArchiveOutcome::RefusedNetwork => "network caller not allowed",
         ArchiveOutcome::NotOperatorApp => "not the operator app",
     };
@@ -176,7 +188,7 @@ mod tests {
         (ArchiveAction::Refused, "refused"),
     ];
 
-    const OUTCOMES: [(ArchiveOutcome, &str); 18] = [
+    const OUTCOMES: [(ArchiveOutcome, &str); 22] = [
         (ArchiveOutcome::Ok, "ok"),
         (ArchiveOutcome::Permission, "permission"),
         (ArchiveOutcome::Gone, "gone"),
@@ -187,12 +199,16 @@ mod tests {
         (ArchiveOutcome::NoArchiveFolder, "no_archive_folder"),
         (ArchiveOutcome::UndoGone, "undo_gone"),
         (ArchiveOutcome::UndoGaveUp, "undo_gave_up"),
+        (ArchiveOutcome::Unconfirmed, "unconfirmed"),
+        (ArchiveOutcome::JobFailed, "job_failed"),
         (ArchiveOutcome::NotReady, "not_ready"),
         (ArchiveOutcome::MalformedId, "malformed_id"),
         (ArchiveOutcome::NotInInbox, "not_in_inbox"),
         (ArchiveOutcome::UnknownRequest, "unknown_request"),
         (ArchiveOutcome::CommitTooOld, "commit_too_old"),
         (ArchiveOutcome::UndoWindowClosed, "undo_window_closed"),
+        (ArchiveOutcome::UndoNotArchived, "undo_not_archived"),
+        (ArchiveOutcome::UndoAlreadyEnded, "undo_already_ended"),
         (ArchiveOutcome::RefusedNetwork, "refused_network"),
         (ArchiveOutcome::NotOperatorApp, "not_operator_app"),
     ];
