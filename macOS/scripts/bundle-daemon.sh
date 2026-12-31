@@ -17,7 +17,7 @@ set -eu
 
 [ "${NOSTROMO_BUNDLE_DAEMON:-}" = "1" ] || { echo "bundle-daemon: skipped (NOSTROMO_BUNDLE_DAEMON is not 1)"; exit 0; }
 
-BINARIES="nostromd nostromo-guard nostromo-mcp-bridge nostromo-activity-hook nostromo"
+BINARIES="nostromd nostromo-guard nostromo-mcp-bridge nostromo-activity-hook nostromo-visual-encode nostromo"
 root="${SRCROOT:?run from the Xcode build phase}/.."
 target="${NOSTROMO_TARGET_DIR:-${CARGO_TARGET_DIR:-$root/target}}"
 app="${TARGET_BUILD_DIR:?}/${FULL_PRODUCT_NAME:?}"
@@ -28,7 +28,7 @@ for b in $BINARIES; do
   [ -x "$target/release/$b" ] || missing="$missing $b"
 done
 if [ -n "$missing" ]; then
-  echo "error: bundle-daemon: missing in $target/release:$missing. Run: NOSTROMO_BUILD_FLAVOR=distributed cargo build --release --bin nostromd --bin nostromo-guard --bin nostromo-mcp-bridge --bin nostromo-activity-hook --bin nostromo" >&2
+  echo "error: bundle-daemon: missing in $target/release:$missing. Run: NOSTROMO_BUILD_FLAVOR=distributed cargo build --release --bin nostromd --bin nostromo-guard --bin nostromo-mcp-bridge --bin nostromo-activity-hook --bin nostromo-visual-encode --bin nostromo" >&2
   exit 1
 fi
 

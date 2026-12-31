@@ -349,7 +349,7 @@ make install-daemon-linux     # `make install-daemon` does the same on Linux
 loginctl enable-linger $USER  # one time, so it survives logout (the target tells you if needed)
 ```
 
-This builds and installs `nostromd`, `nostromo-guard` and `nostromo-mcp-bridge` to
+This builds and installs `nostromd`, `nostromo-guard`, `nostromo-mcp-bridge` and `nostromo-visual-encode` to
 `~/.local/bin` (same order and restart guard as macOS), renders
 `dist/systemd/nostromd.service` to `~/.config/systemd/user/nostromd.service`, then
 enables and **restarts** the service, so installing restarts a running daemon. The unit

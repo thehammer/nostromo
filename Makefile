@@ -185,7 +185,7 @@ daemon-restart-guard:
 
 ## Build the nostromd daemon binary, its production-shell guard, the MCP bridge and the nostromo CLI (release).
 daemon:
-	cargo build --release --bin nostromd --bin nostromo-guard --bin nostromo-mcp-bridge --bin nostromo
+	cargo build --release --bin nostromd --bin nostromo-guard --bin nostromo-mcp-bridge --bin nostromo-visual-encode --bin nostromo
 
 ## Install the daemon binary and register the launchd agent.
 ##
@@ -214,29 +214,35 @@ install-daemon: daemon
 	@# leave a new nostromd beside a missing or stale guard (missing, every agent tool call is
 	@# blocked). The guard is moved into place BEFORE nostromd, so there is never a new daemon
 	@# beside a stale guard.
+	@# The picture encoder (nostromo-visual-encode, run by nostromo.show_picture) is found the
+	@# same way as the guard, so it goes beside the real nostromd and is staged and moved with it.
 	@# The MCP bridge (what agent sessions spawn to reach the daemon) is installed the same way,
 	@# at the path ~/.local/bin/nostromo-mcp-bridge resolves to (a symlink into ~/.cargo/bin);
 	@# if that file is missing it goes beside nostromd and the symlink is created.
 	@dest="$(HOME)/.local/bin/nostromd"; real=$$(readlink "$$dest" 2>/dev/null || echo "$$dest"); \
 	  guard="$$(dirname "$$real")/nostromo-guard"; \
+	  encoder="$$(dirname "$$real")/nostromo-visual-encode"; \
 	  bdest="$(HOME)/.local/bin/nostromo-mcp-bridge"; bridge=$$(readlink "$$bdest" 2>/dev/null || true); \
 	  if [ -z "$$bridge" ]; then if [ -e "$$bdest" ]; then bridge="$$bdest"; else bridge="$$(dirname "$$real")/nostromo-mcp-bridge"; fi; fi; \
-	  stage_daemon="$$real.new.$$$$"; stage_guard="$$guard.new.$$$$"; stage_bridge="$$bridge.new.$$$$"; \
-	  rm -f "$$stage_daemon" "$$stage_guard" "$$stage_bridge"; \
+	  stage_daemon="$$real.new.$$$$"; stage_guard="$$guard.new.$$$$"; stage_bridge="$$bridge.new.$$$$"; stage_encoder="$$encoder.new.$$$$"; \
+	  rm -f "$$stage_daemon" "$$stage_guard" "$$stage_bridge" "$$stage_encoder"; \
 	  if cp "$(NOSTROMO_TARGET_DIR)/release/nostromd" "$$stage_daemon" && codesign --force -s "$(SIGN_IDENTITY)" $(SIGN_TIMESTAMP) --identifier nostromd "$$stage_daemon" \
 	      && cp "$(NOSTROMO_TARGET_DIR)/release/nostromo-guard" "$$stage_guard" && codesign --force -s "$(SIGN_IDENTITY)" $(SIGN_TIMESTAMP) --identifier nostromo-guard "$$stage_guard" \
-	      && cp "$(NOSTROMO_TARGET_DIR)/release/nostromo-mcp-bridge" "$$stage_bridge" && codesign --force -s "$(SIGN_IDENTITY)" $(SIGN_TIMESTAMP) --identifier nostromo-mcp-bridge "$$stage_bridge"; then :; \
+	      && cp "$(NOSTROMO_TARGET_DIR)/release/nostromo-mcp-bridge" "$$stage_bridge" && codesign --force -s "$(SIGN_IDENTITY)" $(SIGN_TIMESTAMP) --identifier nostromo-mcp-bridge "$$stage_bridge" \
+	      && cp "$(NOSTROMO_TARGET_DIR)/release/nostromo-visual-encode" "$$stage_encoder" && codesign --force -s "$(SIGN_IDENTITY)" $(SIGN_TIMESTAMP) --identifier nostromo-visual-encode "$$stage_encoder"; then :; \
 	  else \
-	    rm -f "$$stage_daemon" "$$stage_guard" "$$stage_bridge"; \
-	    echo "install-daemon: could not copy and sign nostromd, nostromo-guard and nostromo-mcp-bridge; nothing was replaced" >&2; exit 1; \
+	    rm -f "$$stage_daemon" "$$stage_guard" "$$stage_bridge" "$$stage_encoder"; \
+	    echo "install-daemon: could not copy and sign nostromd, nostromo-guard, nostromo-mcp-bridge and nostromo-visual-encode; nothing was replaced" >&2; exit 1; \
 	  fi; \
 	  if rm -f "$$bridge" && mv "$$stage_bridge" "$$bridge" && { [ -e "$$bdest" ] || [ -L "$$bdest" ] || ln -s "$$bridge" "$$bdest"; } \
+	      && rm -f "$$encoder" && mv "$$stage_encoder" "$$encoder" \
 	      && rm -f "$$guard" && mv "$$stage_guard" "$$guard" && rm -f "$$real" && mv "$$stage_daemon" "$$real"; then :; \
 	  else \
-	    rm -f "$$stage_daemon" "$$stage_guard" "$$stage_bridge"; \
+	    rm -f "$$stage_daemon" "$$stage_guard" "$$stage_bridge" "$$stage_encoder"; \
 	    echo "install-daemon: could not move the new binaries into place; reinstall with make install-daemon" >&2; exit 1; \
 	  fi; \
 	  echo "Installed nostromd to $$real"; echo "Installed nostromo-guard to $$guard"; \
+	  echo "Installed nostromo-visual-encode to $$encoder"; \
 	  echo "Installed nostromo-mcp-bridge to $$bridge"; \
 	  echo "Note: running agent sessions keep their old bridge until restarted; a session whose bridge is the new one reconnects across later daemon restarts."
 	@# The `nostromo` CLI (`nostromo device ...`) is a fourth, independent binary: nothing the daemon
@@ -288,7 +294,7 @@ uninstall-daemon:
 	launchctl bootout "gui/$$(id -u)/com.hammer.nostromd" 2>/dev/null || true
 	rm -f "$(HOME)/Library/LaunchAgents/com.hammer.nostromd.plist"
 	@dest="$(HOME)/.local/bin/nostromd"; real=$$(readlink "$$dest" 2>/dev/null || echo "$$dest"); \
-	  rm -f "$$(dirname "$$real")/nostromo-guard" "$$(dirname "$$real")/nostromo-mcp-bridge" "$$(dirname "$$real")/nostromo"; \
+	  rm -f "$$(dirname "$$real")/nostromo-guard" "$$(dirname "$$real")/nostromo-visual-encode" "$$(dirname "$$real")/nostromo-mcp-bridge" "$$(dirname "$$real")/nostromo"; \
 	  rm -f "$(HOME)/.local/bin/nostromo-mcp-bridge" "$(HOME)/.local/bin/nostromo"
 	rm -f "$(HOME)/.local/bin/nostromd"
 	@echo "nostromd uninstalled"
@@ -308,24 +314,28 @@ install-daemon-linux: daemon
 	@# guard moves before nostromd, so a new daemon never sits beside a stale guard.
 	@dest="$(HOME)/.local/bin/nostromd"; real=$$(readlink "$$dest" 2>/dev/null || echo "$$dest"); \
 	  guard="$$(dirname "$$real")/nostromo-guard"; \
+	  encoder="$$(dirname "$$real")/nostromo-visual-encode"; \
 	  bdest="$(HOME)/.local/bin/nostromo-mcp-bridge"; bridge=$$(readlink "$$bdest" 2>/dev/null || true); \
 	  if [ -z "$$bridge" ]; then if [ -e "$$bdest" ]; then bridge="$$bdest"; else bridge="$$(dirname "$$real")/nostromo-mcp-bridge"; fi; fi; \
-	  stage_daemon="$$real.new.$$$$"; stage_guard="$$guard.new.$$$$"; stage_bridge="$$bridge.new.$$$$"; \
-	  rm -f "$$stage_daemon" "$$stage_guard" "$$stage_bridge"; \
+	  stage_daemon="$$real.new.$$$$"; stage_guard="$$guard.new.$$$$"; stage_bridge="$$bridge.new.$$$$"; stage_encoder="$$encoder.new.$$$$"; \
+	  rm -f "$$stage_daemon" "$$stage_guard" "$$stage_bridge" "$$stage_encoder"; \
 	  if cp "$(NOSTROMO_TARGET_DIR)/release/nostromd" "$$stage_daemon" \
 	      && cp "$(NOSTROMO_TARGET_DIR)/release/nostromo-guard" "$$stage_guard" \
-	      && cp "$(NOSTROMO_TARGET_DIR)/release/nostromo-mcp-bridge" "$$stage_bridge"; then :; \
+	      && cp "$(NOSTROMO_TARGET_DIR)/release/nostromo-mcp-bridge" "$$stage_bridge" \
+	      && cp "$(NOSTROMO_TARGET_DIR)/release/nostromo-visual-encode" "$$stage_encoder"; then :; \
 	  else \
-	    rm -f "$$stage_daemon" "$$stage_guard" "$$stage_bridge"; \
-	    echo "install-daemon-linux: could not copy nostromd, nostromo-guard and nostromo-mcp-bridge; nothing was replaced" >&2; exit 1; \
+	    rm -f "$$stage_daemon" "$$stage_guard" "$$stage_bridge" "$$stage_encoder"; \
+	    echo "install-daemon-linux: could not copy nostromd, nostromo-guard, nostromo-mcp-bridge and nostromo-visual-encode; nothing was replaced" >&2; exit 1; \
 	  fi; \
 	  if rm -f "$$bridge" && mv "$$stage_bridge" "$$bridge" && { [ -e "$$bdest" ] || [ -L "$$bdest" ] || ln -s "$$bridge" "$$bdest"; } \
+	      && rm -f "$$encoder" && mv "$$stage_encoder" "$$encoder" \
 	      && rm -f "$$guard" && mv "$$stage_guard" "$$guard" && rm -f "$$real" && mv "$$stage_daemon" "$$real"; then :; \
 	  else \
-	    rm -f "$$stage_daemon" "$$stage_guard" "$$stage_bridge"; \
+	    rm -f "$$stage_daemon" "$$stage_guard" "$$stage_bridge" "$$stage_encoder"; \
 	    echo "install-daemon-linux: could not move the new binaries into place; reinstall with make install-daemon-linux" >&2; exit 1; \
 	  fi; \
 	  echo "Installed nostromd to $$real"; echo "Installed nostromo-guard to $$guard"; \
+	  echo "Installed nostromo-visual-encode to $$encoder"; \
 	  echo "Installed nostromo-mcp-bridge to $$bridge"
 	@# The `nostromo` CLI (`nostromo device ...`) is independent of the daemon, so it is not part of
 	@# the all-or-nothing swap above; a failed copy only warns and leaves the daemon installed.
@@ -362,7 +372,7 @@ uninstall-daemon-linux:
 	rm -f "$(HOME)/.config/systemd/user/nostromd.service"
 	systemctl --user daemon-reload 2>/dev/null || true
 	@dest="$(HOME)/.local/bin/nostromd"; real=$$(readlink "$$dest" 2>/dev/null || echo "$$dest"); \
-	  rm -f "$$(dirname "$$real")/nostromo-guard" "$$(dirname "$$real")/nostromo-mcp-bridge" "$$(dirname "$$real")/nostromo"; \
+	  rm -f "$$(dirname "$$real")/nostromo-guard" "$$(dirname "$$real")/nostromo-visual-encode" "$$(dirname "$$real")/nostromo-mcp-bridge" "$$(dirname "$$real")/nostromo"; \
 	  rm -f "$(HOME)/.local/bin/nostromo-mcp-bridge" "$(HOME)/.local/bin/nostromo"
 	rm -f "$(HOME)/.local/bin/nostromd"
 	@echo "nostromd uninstalled"

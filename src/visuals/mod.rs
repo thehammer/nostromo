@@ -122,6 +122,10 @@ pub const CANNOT_FIT: Refusal = r(
     "the picture does not fit in 1 MiB at 2048 pixels",
 );
 pub const DECODE_FAILED: Refusal = r("decode_failed", "the picture could not be decoded");
+pub const ENCODER_MISSING: Refusal = r(
+    "encoder_missing",
+    "nostromo-visual-encode is not installed beside nostromd; reinstall the daemon",
+);
 pub const TURN_LIMIT: Refusal = r("turn_limit", "4 pictures already shown in this turn");
 pub const HOUR_LIMIT: Refusal = r("hour_limit", "too many pictures this hour");
 pub const STORE_FULL: Refusal = r(
