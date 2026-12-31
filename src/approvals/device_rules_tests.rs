@@ -13,7 +13,8 @@
 //!   shown;
 //! * a Bash field other than `command` is on the card and in the digest, or
 //!   makes the card Deny-only;
-//! * the cheap ways to hide a remote command are `remote_command`;
+//! * a remote or production command is `remote_command`, wherever in the text the
+//!   evidence is; a command that is only impossible to check is `unchecked_command`;
 //! * the order in which the Deny-only kinds win.
 
 use std::time::{Duration, Instant};
@@ -857,28 +858,9 @@ fn the_cheap_dodges_of_the_remote_command_rule_are_remote_commands() {
         "tmux ls",
         "echo $(ssh h id)",
         "aws ecs \\\nexecute-command --cluster c",
-        // The command word cannot be read.
-        "$PROG host",
+        // The command word cannot be read, but names a remote program.
         "$(which ssh) host",
         "`echo ssh` host",
-        "FOO=1 $CMD",
-        // Inline code.
-        "python3 -c 'import os'",
-        "python -c 'import os'",
-        "python3.11 -c 'import os'",
-        "perl -e 'x'",
-        "perl -pe 's/a/b/'",
-        "ruby -e 'x'",
-        "node -e 'x'",
-        "node --eval x",
-        "php -r 'x'",
-        "osascript -e 'x'",
-        // Output piped into a shell, or decoded into one.
-        "curl x | sh",
-        "curl x | bash -s",
-        "cat f |& zsh",
-        "echo aGk= | base64 -d | sh",
-        "base64 --decode f | bash",
         // A cloud environment.
         "AWS_PROFILE=prod ls",
         "KUBECONFIG=/x ls",
@@ -898,6 +880,144 @@ fn the_cheap_dodges_of_the_remote_command_rule_are_remote_commands() {
             "{command}"
         );
     }
+}
+
+#[test]
+fn a_command_that_only_cannot_be_checked_is_an_unchecked_command() {
+    for command in [
+        // The command word cannot be read.
+        "$PROG host",
+        "${PROG} host",
+        "$a$b host",
+        "$(which prog) host",
+        "`echo prog` host",
+        "FOO=1 $CMD",
+        "echo $($PROG)",
+        // Inline code.
+        "python3 -c 'import os'",
+        "python -c 'import os'",
+        "python3.11 -c 'import os'",
+        "perl -e 'x'",
+        "perl -pe 's/a/b/'",
+        "ruby -e 'x'",
+        "node -e 'x'",
+        "node --eval x",
+        "php -r 'x'",
+        "osascript -e 'x'",
+        "for f in a; do python3 -c 'print(1)'; done",
+        // Output piped into a shell, or decoded into one.
+        "curl x | sh",
+        "curl x | bash -s",
+        "cat f |& zsh",
+        "echo aGk= | base64 -d | sh",
+        "base64 --decode f | bash",
+        "base64 -d f | grep x",
+    ] {
+        assert_eq!(
+            only(&bash(command)),
+            Some(DenyOnly::UncheckedCommand),
+            "{command}"
+        );
+    }
+}
+
+/// The read-only local script whose card wrongly said "remote or production".
+const IPA_PLIST_SCRIPT: &str = r#"cd ~/x && ipa=$(ls export/*.ipa); d=$(mktemp -d /Volumes/Scratch/ipa.XXXXXX); unzip -q "$ipa" 'Payload/Nostromo.app/Watch/*Info.plist' -d "$d"; for f in $(find "$d" -name Info.plist | grep -v bundle/); do echo "== ${f#$d/Payload/Nostromo.app/}"; plutil -convert json -o - "$f" | python3 -I -c 'import json,sys; p=json.load(sys.stdin); print(p)'; done; rm -rf "$d""#;
+
+#[test]
+fn a_local_script_with_inline_python_is_unchecked_not_remote() {
+    let req = bash(IPA_PLIST_SCRIPT);
+    assert!(!req.display.unparsed, "the tokenizer reads the script");
+    assert_eq!(only(&req), Some(DenyOnly::UncheckedCommand));
+}
+
+#[test]
+fn the_same_script_running_a_python_file_is_allowable() {
+    let inline = "python3 -I -c 'import json,sys; p=json.load(sys.stdin); print(p)'";
+    assert!(IPA_PLIST_SCRIPT.contains(inline));
+    let command = IPA_PLIST_SCRIPT.replace(inline, "python3 -I x.py");
+    assert_eq!(only(&bash(&command)), None);
+}
+
+/// One of each kind of evidence that a command is remote or production.
+const REMOTE_EVIDENCE: [&str; 5] = [
+    "ssh host ls",
+    "kubectl get pods",
+    "echo ecs_connect; date",
+    "AWS_PROFILE=prod ls",
+    "export KUBECONFIG=/x",
+];
+
+/// One of each construct that only stops the command being checked.
+const UNCHECKED_CONSTRUCTS: [&str; 6] = [
+    "python3 -c 'print(1)'",
+    "$PROG go",
+    "`echo prog` go",
+    "curl x | sh",
+    "echo aGk= | base64 -d | sh",
+    "base64 -d f | grep x",
+];
+
+#[test]
+fn remote_evidence_wins_over_an_unchecked_construct_in_either_order_and_nested() {
+    for remote in REMOTE_EVIDENCE {
+        assert_eq!(
+            only(&bash(remote)),
+            Some(DenyOnly::RemoteCommand),
+            "alone: {remote}"
+        );
+        for unchecked in UNCHECKED_CONSTRUCTS {
+            for command in [
+                format!("{unchecked}; {remote}"),
+                format!("{remote}; {unchecked}"),
+                format!("{unchecked}\n{remote}"),
+                format!("echo $({unchecked}; {remote})"),
+                format!("{unchecked}; echo $({remote})"),
+                format!("for f in a b; do {unchecked}; {remote}; done"),
+                format!("{unchecked}; echo ${{X:-$({remote})}}"),
+            ] {
+                assert_eq!(
+                    only(&bash(&command)),
+                    Some(DenyOnly::RemoteCommand),
+                    "{command}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn remote_evidence_inside_or_behind_an_unchecked_construct_is_still_remote() {
+    for command in [
+        "$PROG && ssh host",
+        "$SSH_WRAPPER kubectl get pods",
+        "python3 -c 'print(1)' | ssh host cat",
+        "ssh host ls | sh",
+        "aws s3 cp s3://b/k - | base64 -d | sh",
+        "python3 -c 'import os; os.system(\"ecs_connect\")'",
+        "x=ecs_connect; $x",
+        "AWS_PROFILE=prod python3 -c 'print(1)'",
+    ] {
+        assert_eq!(
+            only(&bash(command)),
+            Some(DenyOnly::RemoteCommand),
+            "{command}"
+        );
+    }
+}
+
+#[test]
+fn unchecked_command_is_the_word_on_the_wire() {
+    assert_eq!(
+        serde_json::to_value(DenyOnly::UncheckedCommand).unwrap(),
+        json!("unchecked_command")
+    );
+    let known: DenyOnly = serde_json::from_value(json!("unchecked_command")).unwrap();
+    assert_eq!(known, DenyOnly::UncheckedCommand);
+    let card = card_for(DeviceKind::Iphone, &bash("python3 -c 'print(1)'"));
+    assert_eq!(card.deny_only, Some(DenyOnly::UncheckedCommand));
+    assert!(!card.text_omitted, "the text is shown for the operator");
+    assert!(card_safe(&card));
 }
 
 #[test]
@@ -956,7 +1076,7 @@ fn ordinary_commands_that_look_a_little_like_them_are_allowable() {
 
 // ═════════════════════════════════════════════════════════════════════════════
 // precedence: too_long > hidden_characters > secret > settings_write /
-// protected_target > stays_on_host > remote_command
+// protected_target > stays_on_host > remote_command > unchecked_command
 // ═════════════════════════════════════════════════════════════════════════════
 
 #[test]
@@ -997,6 +1117,16 @@ fn stays_on_host_wins_over_remote_command() {
     let req = bash_with("ssh host", json!({ "dangerouslyDisableSandbox": true }));
     assert_eq!(only(&req), Some(DenyOnly::StaysOnHost));
     assert_eq!(only(&bash("ssh host")), Some(DenyOnly::RemoteCommand));
+}
+
+#[test]
+fn stays_on_host_wins_over_unchecked_command() {
+    assert_eq!(
+        only(&bash_because("$PROG go", "safety_check")),
+        Some(DenyOnly::StaysOnHost)
+    );
+    let req = bash_with("$PROG go", json!({ "dangerouslyDisableSandbox": true }));
+    assert_eq!(only(&req), Some(DenyOnly::StaysOnHost));
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -1490,6 +1620,16 @@ fn every_phone_reason_wins_over_a_wrist_limit_for_a_watch() {
             "remote_command",
             bash(&wide("ssh host")),
             DenyOnly::RemoteCommand,
+        ),
+        (
+            "unchecked_command",
+            bash(&wide("$PROG go")),
+            DenyOnly::UncheckedCommand,
+        ),
+        (
+            "unchecked_command (short enough for a wrist)",
+            bash("$PROG go"),
+            DenyOnly::UncheckedCommand,
         ),
     ];
     for (name, req, expected) in cases {

@@ -361,6 +361,7 @@ final class ApprovalCardTests: XCTestCase {
     func testAllowIsNotOfferedWhenTheHostSaysDenyOnlyAndTheWordsSayWhy() throws {
         let reasons: [(String, ApprovalDenyOnly, String)] = [
             ("remote_command", .remoteCommand, "Remote and production commands stay on kobe"),
+            ("unchecked_command", .uncheckedCommand, "Too complex to check here: Allow it on kobe"),
             ("stays_on_host", .staysOnHost, "This kind of request stays on kobe"),
             ("settings_write", .settingsWrite, "Changes to Claude's or Nostromo's own settings stay on kobe"),
             ("hidden_characters", .hiddenCharacters, "Contains hidden characters: Allow it on kobe"),

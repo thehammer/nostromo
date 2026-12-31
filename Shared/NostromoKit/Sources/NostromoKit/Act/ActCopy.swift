@@ -212,6 +212,7 @@ extension ActCopy {
     public static func denyOnly(_ why: ApprovalDenyOnly, host: String) -> String {
         switch why {
         case .remoteCommand:     return "Remote and production commands stay on \(host)"
+        case .uncheckedCommand:  return "Too complex to check here: Allow it on \(host)"
         case .staysOnHost:       return "This kind of request stays on \(host)"
         case .settingsWrite:     return "Changes to Claude's or Nostromo's own settings stay on \(host)"
         case .protectedTarget(let name):

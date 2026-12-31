@@ -1,6 +1,7 @@
 //! The checks behind [`super::device::deny_only_for`]: what a request acts on
 //! (for the size limits and for "was all of it shown"), which targets a phone
-//! may never write, and the best-effort remote-command rule.
+//! may never write, and the best-effort remote-command rule
+//! (which also holds what it cannot check).
 //!
 //! The governing rule: a phone may Allow only what it was shown in full, and
 //! nothing that changes what future prompts are needed. Everything here is a
@@ -578,64 +579,73 @@ fn runs_inline_code(words: &[shell::Word], at: usize) -> bool {
     })
 }
 
+/// What the remote-command rule holds a request for. Either way it is Deny-only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RemoteRule {
+    /// The request shows a remote or production command.
+    Remote,
+    /// Nothing shows one, but part of what it runs cannot be checked.
+    Unchecked,
+}
+
 /// Is `req` a remote or production command, or one that hides what it runs
 /// from the checks below? Covers the dodges that cost nothing (a variable or
 /// substitution as the command word, inline interpreter code, a pipe into a
 /// shell, a base64 decode into a pipe, a cloud environment assignment, the
-/// infrastructure tools).
-pub(super) fn is_remote_command(req: &ApprovalRequestWire) -> bool {
+/// infrastructure tools). Evidence of a remote command wins wherever it sits,
+/// so the whole command is searched before it is called unchecked.
+pub(super) fn remote_rule(req: &ApprovalRequestWire) -> Option<RemoteRule> {
     let remote_mcp = req.tool_name.to_lowercase().contains("remote_shell")
         || req
             .mcp
             .as_ref()
             .is_some_and(|m| m.tool.to_lowercase().contains("remote_shell"));
     if remote_mcp {
-        return true;
+        return Some(RemoteRule::Remote);
     }
     if req.tool_name != "Bash" {
-        return false;
+        return None;
     }
-    let Some(command) = req.input.get("command").and_then(Value::as_str) else {
-        return false;
-    };
+    let command = req.input.get("command").and_then(Value::as_str)?;
     // A continuation is no break to the shell: `aws ecs \` + newline +
     // `execute-command` is one command.
     let joined = command.replace("\\\n", "");
-    let marker = |t: &str| crate::approvals::guard::remote_shell_marker_strict(t).is_some();
-    if marker(&joined)
-        || marker(command)
-        || command.lines().any(marker)
-        || joined.lines().any(marker)
+    let mut unchecked = false;
+    for text in [joined.as_str(), command]
+        .into_iter()
+        .chain(command.lines())
+        .chain(joined.lines())
     {
-        return true;
+        if crate::approvals::guard::remote_shell_marker_strict(text).is_some() {
+            if crate::approvals::guard::names_remote_shell(text) {
+                return Some(RemoteRule::Remote);
+            }
+            unchecked = true;
+        }
     }
     for text in [joined.as_str(), command] {
-        if pipes_into_shell(text) || decodes_into_pipe(text) || sets_remote_environment(text) {
-            return true;
+        if sets_remote_environment(text) {
+            return Some(RemoteRule::Remote);
         }
+        unchecked |= pipes_into_shell(text) || decodes_into_pipe(text);
         let parsed = shell::parse(text);
         // A command the tokenizer cannot read whole may hide anything.
-        if parsed.unparsed {
-            return true;
-        }
+        unchecked |= parsed.unparsed;
         for c in &parsed.commands {
             if c.words
                 .iter()
                 .any(|w| REMOTE_PROGRAMS.contains(&basename_lc(&w.text).as_str()))
             {
-                return true;
+                return Some(RemoteRule::Remote);
             }
             if let Some(at) = shell::command_word_index(&c.words) {
                 let w = &c.words[at];
-                // `$prog args`, `$(which ssh) host`, `` `x` ``: not a name that can be read.
-                if w.text.starts_with('$') || w.text.starts_with('`') {
-                    return true;
-                }
-                if runs_inline_code(&c.words, at) {
-                    return true;
-                }
+                // `$prog args`, `$(which prog) host`, `` `x` ``: not a name that can be read.
+                unchecked |= w.text.starts_with('$')
+                    || w.text.starts_with('`')
+                    || runs_inline_code(&c.words, at);
             }
         }
     }
-    false
+    unchecked.then_some(RemoteRule::Unchecked)
 }

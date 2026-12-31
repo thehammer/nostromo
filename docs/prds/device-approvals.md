@@ -58,6 +58,7 @@ A prompt is answerable from a device only where the device can already **send** 
 | Prompt | Reason shown |
 |---|---|
 | A command the remote / production shell rules would refuse (an ECS exec, an SSH to a remote target, `tmux send-keys`, and the same with line continuations joined) | "Remote and production commands stay on <host>" |
+| A command that shows nothing remote but cannot be checked whole (inline interpreter code, a command named by a variable, a pipe into a shell) | "Too complex to check here: Allow it on <host>" |
 | A safety-check (guard) prompt, a write to the session's own settings or permissions, or a prompt that needs Claude Code's own interface | "This kind of request stays on <host>" |
 | Text with hidden characters (direction controls, zero-width, control characters, unusual spaces) | "Contains hidden characters: Allow it on <host>". The characters are drawn as `‹U+XXXX›` in place. |
 | Text longer than the device can show whole (phone: over 4,000 characters or 80 lines) | "Too long to check here: Allow it on <host>" |
