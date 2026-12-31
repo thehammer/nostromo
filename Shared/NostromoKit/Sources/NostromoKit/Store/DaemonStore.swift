@@ -1035,6 +1035,7 @@ public final class DaemonStore: ObservableObject {
             || hostedChat?.store.showsWaitingApprovalCard == true
             || hostedChat?.actions.awaitsHost == true || retainedActions.contains { $0.awaitsHost }
             || decisionActions.awaitsHost || perriAnswerStore.awaitsHost || perriStartStore.awaitsHost
+            || perriAutoStore.awaitsHost
             || perriQueueActions.inFlight
     }
 

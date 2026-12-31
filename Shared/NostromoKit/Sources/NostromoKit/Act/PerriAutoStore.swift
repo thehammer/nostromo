@@ -100,6 +100,9 @@ public final class PerriAutoStore: ObservableObject {
     /// When this phone's own Turn off was taken on `host`, by the Mac's clock.
     public func turnedOffHereAtMs(host: String) -> Int64? { turnedOffHere[host] }
 
+    /// A tap is at Face ID, or was sent and has no answer yet. Each ends by itself (`checkTimeouts`).
+    var awaitsHost: Bool { attempts.values.contains { $0.phase == .authenticating || $0.phase == .sending } }
+
     // MARK: - Off
 
     /// Turns it off on `host`. No Face ID, no Act: any paired phone may.

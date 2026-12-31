@@ -64,7 +64,12 @@ private final class RefreshFakeTransport: DaemonTransport {
     func stop() {}
     func refreshNow() { refreshes += 1 }
     func resetResume() {}
-    func send(_ msg: some Encodable) {}
+    private(set) var sent: [[String: Any]] = []
+    func send(_ msg: some Encodable) {
+        guard let data = try? JSONEncoder().encode(msg),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+        sent.append(object)
+    }
 }
 
 // MARK: - Tests
@@ -319,6 +324,25 @@ final class MissedUpdatesAutoRefreshTests: XCTestCase {
         assertNoNotice()
 
         chat.close()
+        await actPump()
+        await clock.advance(by: 5)
+        assertRefreshes(1)
+    }
+
+    func testATurnOffOfPerrisAutoModeOnItsWayHoldsTheRefreshUntilItIsAnswered() async throws {
+        await start()
+        transport.frames.send(try PerriAutoFixtures.hosted(try PerriAutoFixtures.frame("personal_on")))
+        await actPump()
+        store.perriAutoStore.turnOff(host: PerriAutoFixtures.host)
+        let off = try XCTUnwrap(transport.sent.last { $0["type"] as? String == "device_perri_auto_off" })
+        let actionId = try XCTUnwrap(off["action_id"] as? String)
+
+        await gap("mother_jobs")
+        await clock.advance(by: 120)
+        assertRefreshes(0)
+        assertNoNotice()
+
+        transport.frames.send(try PerriAutoFixtures.result("off", answering: actionId))
         await actPump()
         await clock.advance(by: 5)
         assertRefreshes(1)

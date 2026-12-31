@@ -427,6 +427,26 @@ final class PerriAutoClientTests: XCTestCase {
         XCTAssertEqual(after.phase, .expired)
     }
 
+    /// The automatic refresh after a gap waits for `awaitsHost`: a tap with no answer must let go of it.
+    func testATapIsAwaitedFromFaceIDUntilItsAnswerOrItsTimeIsUp() async throws {
+        let arm = try await armable()
+        XCTAssertFalse(arm.auto.awaitsHost)
+        try await arm.holdAtFaceID()
+        XCTAssertTrue(arm.auto.awaitsHost, "Face ID is up")
+        arm.passFaceID()
+        await actEventually("it is sent") { arm.arms.count == 1 }
+        XCTAssertTrue(arm.auto.awaitsHost, "on its way")
+        arm.pass(seconds: 61)
+        arm.pass(seconds: 11)
+        XCTAssertFalse(arm.auto.awaitsHost, "nobody answered")
+
+        let off = try await on()
+        let actionId = try await off.off()
+        XCTAssertTrue(off.auto.awaitsHost)
+        try await off.result("off", answering: actionId)
+        XCTAssertFalse(off.auto.awaitsHost, "answered")
+    }
+
     // MARK: Results
 
     func testEveryRefusalOfAnArmKeepsItsReason() async throws {
