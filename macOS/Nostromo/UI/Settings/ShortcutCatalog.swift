@@ -213,6 +213,7 @@ enum ShortcutCatalog {
         "UI/Views/LinkMismatchSheet.swift": sheetButtons,
         "UI/Mother/AuthoredPrMergeViews.swift": sheetButtons,
         "UI/Mother/AuthoredPrHandoffViews.swift": sheetButtons + " (the pickers also take Return on a row)",
+        "UI/Perri/PerriAutoModeSheet.swift": sheetButtons,
         "UI/Terminal/NewRemoteShellSheet.swift": sheetButtons,
         "UI/Terminal/PasteConfirmSheet.swift": sheetButtons,
         "UI/Terminal/RemoteShellConfirmSheet.swift": sheetButtons,

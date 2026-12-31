@@ -754,6 +754,30 @@ struct ClientDeviceActPerriDecide: Codable, Equatable {
     }
 }
 
+/// What a signed auto-mode verb asks for: turn it on, or keep it on for another week.
+public enum PerriAutoOp: String, Codable, Equatable {
+    case arm, reconfirm
+}
+
+/// Turns Perri's auto mode on on `host`, or keeps it on. It says what was agreed to by the digest of the rules
+/// this phone showed, and nothing else: the daemon refuses a frame with any other field.
+struct ClientDeviceActPerriAuto: Codable, Equatable {
+    var type_ = "device_act_perri_auto"
+    let host: String
+    let op: PerriAutoOp
+    let scopeDigest: String
+    let proof: ActProofWire
+    enum CodingKeys: String, CodingKey { case type_ = "type", host, op, scopeDigest = "scope_digest", proof }
+}
+
+/// Turns Perri's auto mode off on `host`. Any paired iPhone or iPad may: nothing is signed.
+struct ClientDevicePerriAutoOff: Codable, Equatable {
+    var type_ = "device_perri_auto_off"
+    let host: String
+    let actionId: String
+    enum CodingKeys: String, CodingKey { case type_ = "type", host, actionId = "action_id" }
+}
+
 /// Asks `host` for the drafted review of one decision. A read: nothing is signed.
 struct ClientPerriReviewRead: Codable, Equatable {
     var type_ = "perri_review_read"

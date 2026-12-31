@@ -5716,12 +5716,14 @@ mod tests {
         "DeviceActApprove",
         "DeviceActConfirm",
         "DeviceActDecide",
+        "DeviceActPerriAuto",
         "DeviceActPerriDecide",
         "DeviceActPerriQueue",
         "DeviceActPerriStart",
         "DeviceActSend",
         "DeviceActStatus",
         "DeviceActStop",
+        "DevicePerriAutoOff",
         "PerriReviewRead",
     ];
 
@@ -5729,13 +5731,9 @@ mod tests {
     /// moves each into [`ACT_DEVICE_VERBS`] (precedent: device approvals slice 1).
     const ACT_DEVICE_VERBS_AHEAD_OF_THE_PHONE: &[&str] = &["DeviceActPairWatch"];
 
-    /// Perri from devices: the auto mode verbs. The daemon takes them and no
-    /// phone lists them (`tests/ios_policy/test_ios_backplane_policy.py` holds both halves).
-    const ACT_DEVICE_VERBS_NO_PHONE_SENDS_YET: &[&str] = &[
-        // Perri's auto mode: job 7b adds both to the phone.
-        "DeviceActPerriAuto",
-        "DevicePerriAutoOff",
-    ];
+    /// Verbs the daemon takes that no phone lists (`tests/ios_policy/test_ios_backplane_policy.py`
+    /// holds both halves). None now.
+    const ACT_DEVICE_VERBS_NO_PHONE_SENDS_YET: &[&str] = &[];
 
     #[test]
     fn the_act_hook_takes_exactly_the_device_act_verbs_for_a_paired_device_only() {

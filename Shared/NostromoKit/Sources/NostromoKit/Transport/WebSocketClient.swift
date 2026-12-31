@@ -77,10 +77,11 @@ public enum OutboundPolicy {
     /// The Act verbs (phase 2): a paired device's, handled by the daemon's act pre-dispatch hook
     /// for a paired device only (like `pairedDeviceTypes`), never for a network peer in general. They
     /// are not network verbs, so they stay out of `allowedTypes` (which must equal `NETWORK_ALLOWED`).
-    /// Ten are signed with the device's Secure Enclave key and refused by the daemon unless the
-    /// Mac's human granted Act; `device_act_status` and `perri_review_read` are reads.
+    /// Eleven are signed with the device's Secure Enclave key and refused by the daemon unless the
+    /// Mac's human granted Act; `device_act_status` and `perri_review_read` are reads, and
+    /// `device_perri_auto_off` is the kill switch any paired iPhone or iPad may use.
     /// `device_act_pair_watch` asks for a code to pair this phone's Apple Watch
-    /// (`CompanionPairingModel`). Exactly these twelve;
+    /// (`CompanionPairingModel`). Exactly these fourteen;
     /// `tests/ios_policy` pins the set against the daemon's `ACT_DEVICE_VERBS` (and, until the daemon's
     /// table moves it, `ACT_DEVICE_VERBS_AHEAD_OF_THE_PHONE`).
     public static let actDeviceTypes: Set<String> = [
@@ -92,6 +93,8 @@ public enum OutboundPolicy {
         "device_act_perri_queue",
         "device_act_perri_start",
         "device_act_perri_decide",
+        "device_act_perri_auto",
+        "device_perri_auto_off",
         "device_act_pair_watch",
         "device_act_stop",
         "device_act_status",

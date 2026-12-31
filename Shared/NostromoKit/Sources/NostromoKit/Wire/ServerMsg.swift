@@ -237,6 +237,8 @@ public enum ServerMsg {
     case perriDeviceState(PerriDeviceState)
     /// The drafted review of one of Perri's decisions, sent only to the device that asked for it.
     case perriReviewText(PerriDeviceReviewTextFrame)
+    /// One Mac's auto mode, work Macs too. The host is the frame's own.
+    case perriAutoStatus(PerriDeviceAutoCard)
     /// The primary's answer to a `client_diagnostics_report` (matched by `seq`).
     case clientDiagnosticsResult(seq: UInt32, outcome: DiagReportOutcome)
 

@@ -50,15 +50,19 @@ final class DevicesSettingsViewController: NSViewController {
     let decisionsSection: DeviceDecisionsSettingsSection
     /// "Perri from devices", beside the approvals and decisions switches.
     let perriSection: DevicePerriSettingsSection
+    /// "Perri auto mode", under "Perri from devices".
+    let autoSection: PerriAutoSettingsSection
     private(set) var sections: [DevicesSettingsSection] = []
     private let column = NSStackView()
 
     init(sharing: DeviceSharingStore = AppStore.shared.deviceSharing,
-         approvals: DeviceAdminModel = AppStore.shared.deviceAdmin, gate: PersonGate = PersonGate()) {
+         approvals: DeviceAdminModel = AppStore.shared.deviceAdmin,
+         auto: PerriAutoStore = AppStore.shared.perriAuto, gate: PersonGate = PersonGate()) {
         sharingSection = SessionSharingSettingsSection(sharing: sharing, gate: gate)
         approvalsSection = DeviceApprovalsSettingsSection(model: approvals, gate: gate)
         decisionsSection = DeviceDecisionsSettingsSection(model: approvals, gate: gate)
         perriSection = DevicePerriSettingsSection(model: approvals, gate: gate)
+        autoSection = PerriAutoSettingsSection(store: auto, gate: gate)
         super.init(nibName: nil, bundle: nil)
         title = "Devices"
     }
@@ -84,6 +88,7 @@ final class DevicesSettingsViewController: NSViewController {
         addSection(approvalsSection)
         addSection(decisionsSection)
         addSection(perriSection)
+        addSection(autoSection)
     }
 
     /// Add `section` under the ones already here.

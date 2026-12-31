@@ -203,6 +203,10 @@ class AppStore: ObservableObject {
     lazy var deviceAdmin = DeviceAdminModel(transport: client)
     /// Perri's review decisions and her headless run, as the daemon last said them (`perri_decisions_v1`, `perri_run_v1`).
     lazy var perriDecisions = PerriDecisionsStore(transport: client)
+    /// Perri's auto mode on this Mac, as the daemon last said it (`perri_auto_v1`).
+    lazy var perriAuto = PerriAutoStore(transport: client)
+    /// Says as a system notification that auto mode stopped by itself or has to be kept on.
+    private lazy var perriAutoNotifier = PerriAutoNotifier(center: NeedsYouCoordinator.liveCenter())
     /// Who can reach each session from a paired device, and why not (`device_sharing_v1`): the composer chip,
     /// the sidebar lock and Settings ▸ Devices read it.
     lazy var deviceSharing = DeviceSharingStore(transport: client)
@@ -956,6 +960,8 @@ class AppStore: ObservableObject {
                     self.perriDecisions.connectionChanged(connected: connected,
                                                           decisionsSupported: connected && self.client.supportsPerriDecisions,
                                                           runSupported: connected && self.client.supportsPerriRun)
+                    self.perriAuto.connectionChanged(connected: connected,
+                                                     supported: connected && self.client.supportsPerriAuto)
                     self.deviceSharing.connectionChanged(connected: connected,
                                                          supported: connected && self.client.daemonAdvertisesDeviceSharing)
                     if connected { self.operatorPresence.connectionStarted() } else { self.operatorPresence.connectionLost() }
@@ -2433,8 +2439,15 @@ class AppStore: ObservableObject {
         case .perriDecisions, .perriDecisionAnswerResult, .perriRunState, .perriRunStartResult:
             perriDecisions.handle(msg)
 
-        // Decoded; nothing on the Mac shows auto mode yet.
-        case .perriAutoState, .perriAutoLogRows, .perriAutoStatus:
+        case .perriAutoState(let frame):
+            perriAuto.handle(msg)
+            if let auto = frame.auto { perriAutoNotifier.observe(auto) }
+
+        case .perriAutoLogRows:
+            perriAuto.handle(msg)
+
+        // The card is for devices: this Mac shows its own state in full.
+        case .perriAutoStatus:
             break
 
         case .authoredPrs(let snapshot):

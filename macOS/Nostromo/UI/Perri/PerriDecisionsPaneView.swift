@@ -11,10 +11,12 @@ enum PerriHostName {
     }
 }
 
-/// The review card, then a "Decisions" section with one card per decision. It follows the store: cards whose
-/// decision, last result and sending state did not change are kept (an open confirmation stays open while another
-/// decision changes); a card whose decision changed is rebuilt and its confirmation closes.
+/// Auto mode's row, the review card, then a "Decisions" section with one card per decision. It follows the store:
+/// cards whose decision, last result and sending state did not change are kept (an open confirmation stays open
+/// while another decision changes); a card whose decision changed is rebuilt and its confirmation closes.
 final class PerriDecisionsPaneView: NSStackView {
+    /// Auto mode on this Mac: hidden while the daemon does not have it.
+    let autoRow: PerriAutoModeRow?
     let reviewCard: PerriReviewCardView
     private let decisionsHeader = NSTextField(labelWithString: "Decisions")
     private let cardsStack = NSStackView()
@@ -51,17 +53,19 @@ final class PerriDecisionsPaneView: NSStackView {
     private var cards: [String: PerriDecisionCardView] = [:]
     private var subscription: AnyCancellable?
 
-    init(store: PerriDecisionsStore, gate: PersonGate = PersonGate(), host: String = PerriHostName.current,
-         queueWaiting: Int, timeZone: TimeZone = .current) {
+    init(store: PerriDecisionsStore, autoStore: PerriAutoStore? = nil, gate: PersonGate = PersonGate(),
+         host: String = PerriHostName.current, queueWaiting: Int, timeZone: TimeZone = .current) {
         self.store = store
         self.gate = gate
         self.host = host
         self.timeZone = timeZone
+        autoRow = autoStore.map { PerriAutoModeRow(store: $0, gate: gate, host: host, timeZone: timeZone) }
         reviewCard = PerriReviewCardView(store: store, gate: gate, host: host, queueWaiting: queueWaiting,
                                          timeZone: timeZone)
         super.init(frame: .zero)
         build()
         reviewCard.onSizeChange = { [weak self] in self?.sizeChanged() }
+        autoRow?.onSizeChange = { [weak self] in self?.sizeChanged() }
         subscription = store.objectWillChange
             .receive(on: DispatchQueue.main)
             .sink { [weak self] in self?.rebuildCards() }
@@ -85,8 +89,9 @@ final class PerriDecisionsPaneView: NSStackView {
         cardsStack.orientation = .vertical
         cardsStack.alignment = .leading
         cardsStack.spacing = 8
+        if let autoRow { addArrangedSubview(autoRow) }
         for v in [reviewCard, decisionsHeader, cardsStack] { addArrangedSubview(v) }
-        for v in [reviewCard, cardsStack] {
+        for v in [autoRow, reviewCard, cardsStack].compactMap({ $0 }) {
             v.translatesAutoresizingMaskIntoConstraints = false
             v.widthAnchor.constraint(equalTo: widthAnchor).isActive = true
         }
@@ -157,11 +162,12 @@ final class PerriDecisionsPaneView: NSStackView {
 /// next turn and the new height re-sizes the pane.
 struct PerriDecisionsPaneHost: NSViewRepresentable {
     let store: PerriDecisionsStore
+    var autoStore: PerriAutoStore?
     let queueWaiting: Int
     @Binding var height: CGFloat
 
     func makeNSView(context: Context) -> PerriDecisionsPaneView {
-        let view = PerriDecisionsPaneView(store: store, queueWaiting: queueWaiting)
+        let view = PerriDecisionsPaneView(store: store, autoStore: autoStore, queueWaiting: queueWaiting)
         view.onHeightChange = reportHeight
         return view
     }
@@ -189,12 +195,14 @@ struct PerriDecisionsPaneHost: NSViewRepresentable {
 /// What the Perri pane adds when the daemon advertised the features: nothing otherwise.
 struct PerriDecisionsSection: View {
     @ObservedObject var store: PerriDecisionsStore
+    var autoStore: PerriAutoStore?
     let queueWaiting: Int
     @State private var paneHeight: CGFloat = 1
 
     var body: some View {
         if store.available {
-            PerriDecisionsPaneHost(store: store, queueWaiting: queueWaiting, height: $paneHeight)
+            PerriDecisionsPaneHost(store: store, autoStore: autoStore, queueWaiting: queueWaiting,
+                                   height: $paneHeight)
         }
     }
 }

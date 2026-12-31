@@ -66,6 +66,8 @@ enum NeedsYouPresentation {
         if userInfo["producer"] as? String == ApprovalsNeedsYouProducer.name {
             return ApprovalNotifier.shouldPresent(userInfo: userInfo, cardIsVisible: cardIsVisible)
         }
+        // No view on screen says it as it happens: the Perri pane may be in another focus.
+        if userInfo["producer"] as? String == PerriAutoNotifier.producer { return true }
         return !motherViewIsVisible()
     }
 }

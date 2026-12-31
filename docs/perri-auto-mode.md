@@ -5,8 +5,7 @@ recommendation on a PR without a person answering that PR. The review posts to G
 token. Without it, every decision waits for an answer ([perri-decisions.md](perri-decisions.md)).
 
 This page is the contract: the rule, the wire, the order of the rules, what turns it off, what leaves a work Mac, the
-audit and the threats. The Mac's and the phone's screens for it are a later job; until then the wire, the CLI and the
-audit are all there is.
+audit and the threats. The screens are described in [The screens](#the-screens).
 
 Code:
 - `src/perri_auto/policy.rs`, `text.rs`: the rules, pure. `consider` is the only place a host-level rule lives.
@@ -14,6 +13,10 @@ Code:
 - `src/perri_auto/runner.rs`: `PerriAuto`, the service, and the engine's `AutoGate`.
 - `src/perri_auto/{audit,github,card,cli}.rs`: the record, the one live read, the status card, the command line.
 - `src/ipc/perri_auto_verbs.rs`: the local verbs, the card's publisher, a device's arm and off.
+- `Shared/NostromoKit/Sources/NostromoKit/Act/PerriAuto*.swift`: the rules as a person reads them and their digest (the Mac
+  app uses these too), the phone's line, sheet and store.
+- `macOS/Nostromo/UI/Perri/PerriAuto*.swift`, `macOS/Nostromo/Data/PerriAuto*.swift`: the Mac's row, sheet, store and
+  notification. `iOS/Nostromo/Views/PerriAutoModeSheet.swift`: the phone's views.
 
 ## The rule
 
@@ -138,6 +141,19 @@ cap or an extra field. No repository, PR, text, login, head or review id is ever
 decision and reading a draft from a device stay refused for a work Mac.
 
 A work Mac's keep-on is made at that Mac. Away from it for more than ten days, auto mode lapses.
+
+## The screens
+
+- **The Mac:** a row at the top of the Perri pane and a section in Settings ▸ Devices, with the last 20 lines of the audit.
+  Turn on… shows the rules (in full until it was turned on there once under them) and takes a person's single click after
+  the sheet has been up 0.6 seconds. Turn off is a plain click. One system notification says that it turned itself off,
+  lapsed or has to be kept on; it names no repository or PR.
+- **The phone:** a line in every Mac's block of the Perri tab, work Macs too. Turn off is one tap, with no Face ID, on any
+  paired iPhone or iPad. Turn on… and Keep it on show where `device_arm` is `allowed`, to an accepted Act device: the rules,
+  then a fresh Face ID every time. A Mac that is away shows what was last seen, never a current state.
+- **The digest is of the rules shown.** Each app computes `scope_digest` from the text it drew and sends nothing when the
+  daemon's differs. A new `AUTO_RULES_VERSION` needs its text in `PerriAutoRules.swift`; until then both apps say "Update
+  Nostromo to turn auto mode on here".
 
 ## The audit
 

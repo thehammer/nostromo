@@ -12,7 +12,10 @@
 // use; and the outcome of this phone's own answer (posted, left, or not done), once. A re-offer, a replay, a
 // reconnect, a cancelled Face ID, another device's answer and an auto post are silent.
 //
-// Neither holds a text: the ids of decisions and of this phone's taps, and a host's name as a key.
+// Auto mode (`AutoMemory`): the outcome of this phone's own tap, and a Mac whose auto mode stopped by itself while
+// the app is in use, once per stop. What it posts, a replay, a reconnect and a cancelled Face ID are silent.
+//
+// None holds a text: the ids of decisions and of this phone's taps, and a host's name as a key.
 
 import Foundation
 
@@ -116,6 +119,66 @@ public enum PerriFeedback {
             case .posted:             return .posted
             case .notPosted, .stale:  return .notDone
             default:                  return nil
+            }
+        }
+    }
+
+    // MARK: - Auto mode
+
+    public enum AutoEvent: Equatable {
+        /// This phone turned it on, or kept it on.
+        case turnedOn
+        /// This phone turned it off.
+        case turnedOff
+        /// This phone's own turn on was refused or not sent.
+        case notTurnedOn
+        /// A Mac's auto mode turned itself off, or lapsed.
+        case stopped
+    }
+
+    /// What was already felt. Fed each card as it comes, and this phone's tap on that Mac as it changes.
+    public struct AutoMemory {
+        /// Whether each Mac was on by its last card since the link came up. One not in it was never heard from.
+        private var wasOn: [String: Bool] = [:]
+        /// The stops already seen, felt or not.
+        private var stops: Set<String> = []
+        /// This phone's taps that have no outcome yet.
+        private var pending: Set<String> = []
+
+        public init() {}
+
+        /// The link came up again: what each Mac says first is a replay, not news.
+        public mutating func linkRestarted() { wasOn = [:] }
+
+        /// `card` is one that just came, nil when only `attempt` changed.
+        public mutating func event(host: String, card: PerriDeviceAutoCard?, attempt: PerriAutoAttempt?,
+                                   appActive: Bool) -> AutoEvent? {
+            let stopped = card.map { noteStop(host: host, card: $0) } ?? false
+            if let outcome = outcome(of: attempt) { return outcome }
+            return stopped && appActive ? .stopped : nil
+        }
+
+        /// Whether `card` says it stopped by itself, for the first time and after being on.
+        private mutating func noteStop(host: String, card: PerriDeviceAutoCard) -> Bool {
+            let before = wasOn[host]
+            wasOn[host] = card.isOn
+            guard card.state == .tripped || card.state == .lapsed else { return false }
+            let isNew = stops.insert("\(host)|\(card.endedMin ?? 0)").inserted
+            return isNew && before == true
+        }
+
+        private mutating func outcome(of attempt: PerriAutoAttempt?) -> AutoEvent? {
+            guard let attempt else { return nil }
+            switch attempt.phase {
+            case .authenticating, .sending:
+                pending.insert(attempt.id)
+                return nil
+            case .accepted:
+                guard pending.remove(attempt.id) != nil else { return nil }
+                return attempt.kind == .turnOff ? .turnedOff : .turnedOn
+            case .refused, .expired, .noAnswer:
+                guard pending.remove(attempt.id) != nil, attempt.kind != .turnOff else { return nil }
+                return .notTurnedOn
             }
         }
     }

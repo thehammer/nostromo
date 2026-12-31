@@ -16,6 +16,9 @@
 * The review sheet is plain text (no markdown, links or truncation), non-lazy, keeps and logs nothing, and
   takes "the end was seen" from `ApprovalEndVisibility`.
 * The Queue row only asks the Perri tab for a card; the Queue badge counts the decisions this phone can post.
+* Auto mode lets a Mac post reviews with nobody asked: it is turned on or kept on only by the button of its
+  sheet; Turn off is one tap, with nothing in front of it; its haptics are applied once, in the app's root;
+  and no string of its views speaks of a repository list or an hourly limit (it has neither).
 
 Run with: python3 -m unittest discover -s tests/ios_policy -v
 """
@@ -29,7 +32,9 @@ VIEWS = os.path.join(REPO_ROOT, "iOS", "Nostromo", "Views")
 APP_DIR = os.path.join(REPO_ROOT, "iOS", "Nostromo")
 DECISION_CARD = "PerriDecisionCardView.swift"
 REVIEW_SHEET = "PerriReviewSheet.swift"
-FILES = ("PerriView.swift", "PerriQueueActionSheet.swift", "PerriReviewCardView.swift", DECISION_CARD, REVIEW_SHEET)
+AUTO_SHEET = "PerriAutoModeSheet.swift"
+FILES = ("PerriView.swift", "PerriQueueActionSheet.swift", "PerriReviewCardView.swift", DECISION_CARD, REVIEW_SHEET,
+         AUTO_SHEET)
 
 # The closed words the daemon sends; none may be a string literal on screen.
 RAW_WORDS = (
@@ -769,7 +774,7 @@ class PerriDecisionAnswerPolicyTests(unittest.TestCase):
             self.assertEqual(server_text_violations(good), [], good)
 
     def test_neither_new_file_has_a_colour_literal(self):
-        for name in (DECISION_CARD, REVIEW_SHEET):
+        for name in (DECISION_CARD, REVIEW_SHEET, AUTO_SHEET):
             self.assertEqual(colour_violations(_read(name)), [], name)
 
     def test_neither_new_file_names_a_merge(self):
@@ -1069,6 +1074,196 @@ class PerriDecisionPlacesPolicyTests(unittest.TestCase):
             self.assertIn(old, good)
             self.assertTrue(queue_badge_violations(good.replace(old, new)), old)
 
+
+
+# `PerriAutoStore.confirm(_ sheet:)` turns auto mode on or keeps it on: by the store's names, or by its unlabelled
+# argument on any other name (`confirm(offer:)` and a model's `confirm()` are other calls).
+AUTO_CONFIRM_CALL = re.compile(
+    r"\b(?:auto|autoStore|perriAutoStore)\s*[?!]?\s*\.\s*confirm\b|\.\s*confirm\s*\((?!\s*\))(?!\s*\w+\s*:)")
+AUTO_OFF_CALL = re.compile(
+    r"\bturnOff\s*\(\s*host\s*:|\b(?:auto|autoStore|perriAutoStore)\s*[?!]?\s*\.\s*turnOff\b")
+# What may not stand between the operator and Turn off.
+IN_FRONT_OF_OFF = r"\.(?:confirmationDialog|alert)\b|\bauthenticate\w*|\bLAContext\b|\bevaluatePolicy\b"
+HAPTICS = (r"\.sensoryFeedback\b|\bUI\w*FeedbackGenerator\b|\bCHHaptic\w+|\bAudioServicesPlay\w*"
+           r"|\.\s*playHaptic\w*")
+# Words that would tell a person auto mode has a list of repositories, or a limit per hour.
+NOT_AUTO_MODES_RULES = (
+    r"(?i)allow[\s_-]*list|\brepo(?:sitory|sitories|s)?[\s_-]+list\b|\blist of repo|\ballowed repo"
+    r"|\bhourly\b|\b(?:per|an|a|each|every|this|last)[\s-]+hour\b|/\s*(?:hr|hour)\b"
+)
+
+
+def auto_confirm_violations(files):
+    """One call in the whole app: in the auto-mode sheet, inside a `Button`'s action."""
+    calls = [(n, m.start()) for n, source in sorted(files.items()) for m in AUTO_CONFIRM_CALL.finditer(_code(source))]
+    if [n for n, _ in calls] != [AUTO_SHEET]:
+        return ["auto mode is confirmed in %s, not once in %s" % ([n for n, _ in calls], AUTO_SHEET)]
+    code = _code(files[AUTO_SHEET])
+    at = calls[0][1]
+    out = []
+    if not _inside(at, button_action_spans(code)):
+        out.append("auto mode is confirmed outside a Button's action")
+    if not _inside(at, _spans(code, r"\bstruct\s+PerriAutoModeSheet\b")):
+        out.append("auto mode is confirmed outside PerriAutoModeSheet, where the rules are not on screen")
+    return out
+
+
+def auto_off_violations(files):
+    """Every `turnOff(host:` is the whole action of a `Button`, outside any dialog or alert, in a file that
+    holds no dialog, alert or authentication."""
+    out, found = [], 0
+    for name, source in sorted(files.items()):
+        code = _code(source)
+        calls = [m.start() for m in AUTO_OFF_CALL.finditer(code)]
+        if not calls:
+            continue
+        found += len(calls)
+        actions = button_action_spans(code)
+        dialogs = _spans(code, r"\.(?:confirmationDialog|alert)(?=\s*\()")
+        for call in calls:
+            action = _enclosing(call, actions)
+            if not action:
+                out.append("%s turns auto mode off outside a Button's action" % name)
+            elif not re.fullmatch(r"\{\s*(?:[\w?!]+\s*\.\s*)+turnOff\s*\(\s*host\s*:\s*[\w.]+\s*\)\s*\}",
+                                  code[action[0]:action[1] + 1]):
+                out.append("%s: the Turn off button does something besides turning it off" % name)
+            if _inside(call, dialogs):
+                out.append("%s turns auto mode off from a dialog or an alert" % name)
+        for m in re.finditer(IN_FRONT_OF_OFF, code):
+            out.append("%s holds Turn off and %s" % (name, m.group(0)))
+    if not found:
+        out.append("nothing turns auto mode off")
+    return out
+
+
+def auto_haptics_violations(files):
+    """`PerriAutoHaptics`, fed by `auto.felt`, is the only haptics of auto mode; applied once, in the root."""
+    out = []
+    code = _code(files.get(AUTO_SHEET, ""))
+    declared = re.search(r"\bstruct\s+PerriAutoHaptics\s*:\s*ViewModifier\b", code)
+    if not declared:
+        return ["no PerriAutoHaptics ViewModifier in %s" % AUTO_SHEET]
+    body = _call_span(code, declared.end())
+    inside = code[body[0]:body[1]]
+    if not (re.search(r"\.sensoryFeedback\b", inside) and re.search(r"\bauto\s*\.\s*\$?felt\b", inside)):
+        out.append("PerriAutoHaptics does not buzz on auto.felt")
+    for name, source in sorted(files.items()):
+        text = _code(source)
+        spans = [body] if name == AUTO_SHEET else []
+        if name == AUTO_SHEET:
+            for m in re.finditer(HAPTICS, text):
+                if not _inside(m.start(), spans):
+                    out.append("%s buzzes outside PerriAutoHaptics" % name)
+        else:
+            for start, end in _spans(text, HAPTICS):
+                if re.search(r"\bauto\b|\b(?:autoSheet|perriAuto\w*|PerriAuto\w*)\b|\bAutoEvent\b", text[start:end]):
+                    out.append("%s buzzes for auto mode" % name)
+        for m in re.finditer(r"\b(?:auto|autoStore|perriAutoStore)\s*[?!]?\s*\.\s*\$?felt\b|\bAutoEvent\b", text):
+            if not _inside(m.start(), spans):
+                out.append("%s reads auto mode's haptics outside PerriAutoHaptics" % name)
+    uses = [n for n, source in sorted(files.items())
+            for _ in re.finditer(r"\bPerriAutoHaptics\s*(?:\.\s*init\s*)?\(", _code(source))]
+    if uses != ["NostromoApp.swift"]:
+        out.append("PerriAutoHaptics is applied in %s, not once in NostromoApp.swift" % uses)
+    return out
+
+
+def auto_words_violations(name, source):
+    return ["%s: the string %r names a repository list or an hourly limit" % (name, lit)
+            for lit in string_literals(source) if re.search(NOT_AUTO_MODES_RULES, lit)]
+
+
+class PerriAutoModePolicyTests(unittest.TestCase):
+
+    VIEWS_OF_AUTO_MODE = ("PerriView.swift", AUTO_SHEET)
+    CONFIRM = "auto.confirm(sheet)"
+    OFF = "Button(ActCopy.perriAutoTurnOff) { auto.turnOff(host: host) }"
+    APPLIED = ".modifier(PerriAutoHaptics(auto: store.perriAutoStore))"
+
+    def mutated(self, name, old, new):
+        """The app's sources with `old`, which must be there, replaced in one file."""
+        files = _app_sources()
+        self.assertIn(old, files[name], "the mutation has nothing to change")
+        files[name] = files[name].replace(old, new, 1)
+        return files
+
+    def test_auto_mode_is_confirmed_only_by_the_sheets_button(self):
+        self.assertEqual(auto_confirm_violations(_app_sources()), [])
+
+    def test_the_auto_confirm_scan_bites(self):
+        for new in ("onClose()", "%s\n                        auto.confirm(sheet)" % self.CONFIRM):
+            files = self.mutated(AUTO_SHEET, self.CONFIRM, new)
+            self.assertTrue(auto_confirm_violations(files), new)
+        for hook in (".onAppear { %s }", ".task { %s }", ".onChange(of: sheet.id) { %s }",
+                     ".onDisappear { %s }", ".onTapGesture { %s }"):
+            moved = self.mutated(AUTO_SHEET, self.CONFIRM, "")
+            moved[AUTO_SHEET] = moved[AUTO_SHEET].replace(
+                ".navigationTitle(sheet.host)", ".navigationTitle(sheet.host)\n" + hook % self.CONFIRM, 1)
+            self.assertIn(hook % self.CONFIRM, moved[AUTO_SHEET])
+            self.assertTrue(auto_confirm_violations(moved), hook)
+        for other in (".onAppear { store.perriAutoStore.confirm(sheet) }", "Button { s.confirm(model) }",
+                      "func go() { store.perriAutoStore.confirm(x) }", "let go = store.perriAutoStore.confirm"):
+            self.assertTrue(auto_confirm_violations(dict(_app_sources(), **{"Other.swift": other})), other)
+        for unrelated in ("actStore.confirm(offer: offer)", "Task { await model.confirm() }"):
+            self.assertEqual(auto_confirm_violations(dict(_app_sources(), **{"Other.swift": unrelated})), [], unrelated)
+
+    def test_turn_off_is_one_tap_with_nothing_in_front_of_it(self):
+        self.assertEqual(auto_off_violations(_app_sources()), [])
+
+    def test_the_turn_off_scan_bites(self):
+        call = "auto.turnOff(host: host)"
+        for new in (
+            "Button(ActCopy.perriAutoTurnOff) { confirming = true }",
+            "Button(ActCopy.perriAutoTurnOff) { if confirming { %s } else { confirming = true } }" % call,
+            "Button(ActCopy.perriAutoTurnOff) { Task { if await session.authenticateForAllow(reason: r) != nil "
+            "{ %s } } }" % call,
+            "Button(ActCopy.perriAutoTurnOff) { asking = true }\n"
+            "                .confirmationDialog(\"?\", isPresented: $asking) { Button(\"Off\") { %s } }" % call,
+            "Button(ActCopy.perriAutoTurnOff) { asking = true }\n"
+            "                .alert(\"?\", isPresented: $asking) { Button(\"Off\") { %s } }" % call,
+            "Button(ActCopy.perriAutoTurnOff) { }.onAppear { %s }" % call,
+            "Text(ActCopy.perriAutoTurnOff).onTapGesture { %s }" % call,
+            self.OFF + "\n                .alert(\"Sure?\", isPresented: $asking) { }",
+        ):
+            self.assertTrue(auto_off_violations(self.mutated(AUTO_SHEET, self.OFF, new)), new)
+        for other in (".task { store.perriAutoStore.turnOff(host: h) }",
+                      ".onChange(of: x) { auto.turnOff(host: h) }"):
+            self.assertTrue(auto_off_violations(dict(_app_sources(), **{"Other.swift": other})), other)
+
+    def test_auto_modes_haptics_are_applied_once_at_the_root(self):
+        self.assertEqual(auto_haptics_violations(_app_sources()), [])
+
+    def test_the_auto_haptics_scan_bites(self):
+        for name, old, new in (
+            ("NostromoApp.swift", self.APPLIED, ""),
+            ("NostromoApp.swift", self.APPLIED, self.APPLIED + self.APPLIED),
+            ("PerriView.swift", "PerriAutoLineView(host: host",
+             "Color.clear" + self.APPLIED + "\nPerriAutoLineView(host: host"),
+            (AUTO_SHEET, "struct PerriAutoHaptics: ViewModifier", "struct Other: ViewModifier"),
+            (AUTO_SHEET, "trigger: auto.felt", "trigger: auto.attempts"),
+            (AUTO_SHEET, self.OFF, self.OFF + "\n.sensoryFeedback(.success, trigger: host)"),
+            (AUTO_SHEET, self.CONFIRM, "UINotificationFeedbackGenerator().notificationOccurred(.success)\n"
+             + self.CONFIRM),
+            ("PerriView.swift", "PerriAutoLineView(host: host",
+             "Color.clear.sensoryFeedback(.success, trigger: autoSheet)\nPerriAutoLineView(host: host"),
+            ("PerriView.swift", "PerriAutoLineView(host: host",
+             "Color.clear.onChange(of: store.perriAutoStore.felt) { }\nPerriAutoLineView(host: host"),
+        ):
+            self.assertTrue(auto_haptics_violations(self.mutated(name, old, new)), (name, new))
+
+    def test_no_auto_mode_string_names_a_repository_list_or_an_hourly_limit(self):
+        for name in self.VIEWS_OF_AUTO_MODE:
+            self.assertEqual(auto_words_violations(name, _read(name)), [], name)
+
+    def test_the_auto_words_scan_bites(self):
+        for words in ("Only repositories on the allow-list", "Add it to the allowlist", "Not in the repository list",
+                      "Choose from a list of repositories", "3 reviews per hour", "Hourly limit reached",
+                      "Up to 5 an hour", "5/hour", "Limit reached this hour"):
+            source = _read(AUTO_SHEET)
+            self.assertIn('Button("Cancel")', source)
+            self.assertTrue(auto_words_violations(AUTO_SHEET, source.replace('"Cancel"', '"%s"' % words, 1)), words)
+        for words in ("Posts on any repository it can review.", "Turns off after 7 days", "No limit of its own"):
+            self.assertEqual(auto_words_violations("x.swift", 'Text("%s") // no hourly limit' % words), [], words)
 
 if __name__ == "__main__":
     unittest.main()

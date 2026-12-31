@@ -16,6 +16,8 @@ struct PerriCuratedQueueView: View {
     /// Perri's review card and decisions (`perri_decisions_v1`, `perri_run_v1`); nil outside the Perri focus. It
     /// draws nothing until the daemon has advertised one of the two.
     var perriDecisions: PerriDecisionsStore? = nil
+    /// Auto mode on this Mac: its row heads the same section.
+    var perriAuto: PerriAutoStore? = nil
     let onLoadPR: (String, Int) -> Void
     let openExternalURL: (URL) -> Void
 
@@ -38,7 +40,7 @@ struct PerriCuratedQueueView: View {
 
     init(content: PerriQueueContent, actions: PerriRowActions?, queue: PerriQueueActions,
          reviewing: ReviewingPR? = nil, isMarked: @escaping (PrListItemModel) -> Bool = { _ in false },
-         isPerriFocus: Bool = true, perriDecisions: PerriDecisionsStore? = nil,
+         isPerriFocus: Bool = true, perriDecisions: PerriDecisionsStore? = nil, perriAuto: PerriAutoStore? = nil,
          onLoadPR: @escaping (String, Int) -> Void, openExternalURL: @escaping (URL) -> Void) {
         self.content = content
         self.actions = actions
@@ -47,6 +49,7 @@ struct PerriCuratedQueueView: View {
         self.isMarked = isMarked
         self.isPerriFocus = isPerriFocus
         self.perriDecisions = perriDecisions
+        self.perriAuto = perriAuto
         self.onLoadPR = onLoadPR
         self.openExternalURL = openExternalURL
         _groups = StateObject(wrappedValue: PerriGroupOpenModel(defaults: queue.defaults))
@@ -63,7 +66,7 @@ struct PerriCuratedQueueView: View {
                 if let perriDecisions {
                     // The queue the run reviews: what needs the operator and what is ready for a decision.
                     PerriDecisionsSection(
-                        store: perriDecisions,
+                        store: perriDecisions, autoStore: perriAuto,
                         queueWaiting: content.info.curation.counts.needsYou + content.info.curation.counts.bumpsReady)
                 }
                 if let importNotice { importBanner(importNotice) }

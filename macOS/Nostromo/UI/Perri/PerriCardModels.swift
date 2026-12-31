@@ -18,6 +18,23 @@ enum PerriCardTime {
     static func text(ms: Int64, in zone: TimeZone) -> String {
         text(Date(timeIntervalSince1970: TimeInterval(ms) / 1000), in: zone)
     }
+
+    /// "2:05 pm", or "Dec 28, 2:05 pm" for another day than `now`: a bare time would read as today's.
+    static func text(_ date: Date, now: Date, in zone: TimeZone) -> String {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = zone
+        let time = text(date, in: zone)
+        guard !calendar.isDate(date, inSameDayAs: now) else { return time }
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = zone
+        f.dateFormat = "MMM d"
+        return "\(f.string(from: date)), \(time)"
+    }
+
+    static func text(ms: Int64, now: Date, in zone: TimeZone) -> String {
+        text(Date(timeIntervalSince1970: TimeInterval(ms) / 1000), now: now, in: zone)
+    }
 }
 
 // MARK: - The review card
@@ -255,7 +272,7 @@ struct PerriDecisionCardModel: Equatable {
         }
     }
 
-    private static func autoSkipWords(_ skip: PerriAutoSkip) -> String {
+    static func autoSkipWords(_ skip: PerriAutoSkip) -> String {
         switch skip {
         case .ownPr: return "authored by you: not auto-reviewed"
         case .repoNotAllowed: return "this repository is not in auto mode's list"
@@ -270,6 +287,8 @@ struct PerriDecisionCardModel: Equatable {
         case .workHost: return "auto mode is not allowed on this Mac"
         case .identityChanged: return "the GitHub account changed"
         case .alreadyReviewed: return "you already reviewed this head"
+        case .unsafeText: return "her text has a link, mention or HTML"
+        case .authorNotTrusted: return "the author is not a member or collaborator"
         case .unknown: return "auto mode did not post this"
         }
     }
@@ -354,22 +373,25 @@ struct PerriDecisionCardModel: Equatable {
         }
     }
 
-    private static func notPosted(_ d: PerriDecisionWire) -> String {
-        let reason: String
-        switch d.outcome?.reason {
-        case .headMoved?: reason = "Changed on GitHub since Perri read it"
-        case .prClosed?: reason = "The PR is closed"
-        case .ownPr?: reason = "This is your own PR"
-        case .anchorGone?: reason = "A commented line is no longer in the diff"
-        case .githubUnreachable?: reason = "GitHub was not reachable: try again"
-        case .githubRefused?: reason = "GitHub refused it"
-        case .rateLimited?: reason = "GitHub is rate-limiting: try again later"
-        case .outcomeUnknown?: reason = "Check it on GitHub: it may have been posted"
-        case .turnedOff?: reason = "Auto mode was turned off"
-        case .ciNotGreen?: reason = "Checks are not green"
-        case .identityChanged?: reason = "The GitHub account changed"
-        case .unknown?, nil: reason = "Not posted"
+    static func notPostedWords(_ reason: PerriNotPostedReason?) -> String {
+        switch reason {
+        case .headMoved?: return "Changed on GitHub since Perri read it"
+        case .prClosed?: return "The PR is closed"
+        case .ownPr?: return "This is your own PR"
+        case .anchorGone?: return "A commented line is no longer in the diff"
+        case .githubUnreachable?: return "GitHub was not reachable: try again"
+        case .githubRefused?: return "GitHub refused it"
+        case .rateLimited?: return "GitHub is rate-limiting: try again later"
+        case .outcomeUnknown?: return "Check it on GitHub: it may have been posted"
+        case .turnedOff?: return "Auto mode was turned off"
+        case .ciNotGreen?: return "Checks are not green"
+        case .identityChanged?: return "The GitHub account changed"
+        case .unknown?, nil: return "Not posted"
         }
+    }
+
+    private static func notPosted(_ d: PerriDecisionWire) -> String {
+        let reason = notPostedWords(d.outcome?.reason)
         let posted = d.outcome?.reviewIds.count ?? 0
         return posted > 0 ? "Posted to \(posted) of \(d.prs.count) PRs · " + reason : reason
     }

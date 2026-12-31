@@ -123,6 +123,11 @@ public enum ActRefusalReason: String, Equatable {
     case decisionChanged = "decision_changed"
     case decisionStale = "decision_stale"
     case notOpen = "not_open"
+    // Turning Perri's auto mode on, keeping it on or turning it off (`device_act_perri_auto`, `device_perri_auto_off`).
+    case autoUnavailable = "auto_unavailable"
+    case scopeChanged = "scope_changed"
+    case notConfiguredAtMac = "not_configured_at_mac"
+    case kindNotAllowed = "kind_not_allowed"
     case unknown
 
     init(wire: String) { self = ActRefusalReason(rawValue: wire) ?? .unknown }
@@ -612,6 +617,9 @@ extension ServerMsg {
         case "perri_review_text":
             guard let frame = try? dec.decode(PerriDeviceReviewTextFrame.self, from: data) else { return .unknown }
             return .perriReviewText(frame)
+        case "perri_auto_status":
+            guard let frame = try? dec.decode(PerriDeviceAutoStatusFrame.self, from: data) else { return .unknown }
+            return .perriAutoStatus(frame.auto)
         case "device_watch_pairing":
             guard let m = try? dec.decode(WatchPairingWrapper.self, from: data) else { return .unknown }
             return .deviceWatchPairing(DeviceWatchPairingWire(

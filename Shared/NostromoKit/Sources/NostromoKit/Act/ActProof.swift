@@ -36,6 +36,8 @@ public enum ActKind: String, Equatable {
     case perriStart = "perri_start"
     /// The operator's answer to one of Perri's decisions (`tag` is `"perri"`).
     case perriDecide = "perri_decide"
+    /// Turn Perri's auto mode on on a personal Mac, or keep it on (`tag` is `"perri"`).
+    case perriAuto = "perri_auto"
     /// A phone asks the primary for a code to pair its Apple Watch (`host` and `tag` empty, body = the
     /// nonce). Not a session action: the primary answers it itself.
     case pairWatch = "pair_watch"
@@ -116,6 +118,12 @@ public enum ActProof {
     public static func perriDecideBody(decisionId: String, cardDigest: String, reviewDigest: String,
                                        answer: PerriDecideAnswer, nonce: String) -> Data {
         Data("\(decisionId)\n\(cardDigest)\n\(reviewDigest)\n\(answer.rawValue)\n\(nonce)".utf8)
+    }
+
+    /// `perri_auto`: `"{op}\n{scope_digest}"`, the digest being that of the rules this phone showed.
+    /// Vector: `tests/fixtures/act/perri-auto-signed-bytes.json`.
+    public static func perriAutoBody(op: PerriAutoOp, scopeDigest: String) -> Data {
+        Data("\(op.rawValue)\n\(scopeDigest)".utf8)
     }
 
     /// The `tag` every Perri verb is signed for: they are about no session.

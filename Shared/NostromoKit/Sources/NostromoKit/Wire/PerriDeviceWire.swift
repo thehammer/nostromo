@@ -10,6 +10,9 @@
 //
 // `perri_review_text` is the drafted review of one decision, sent only to the device that asked for it.
 //
+// `perri_auto_status` is one Mac's auto mode (work Macs too, with empty names). Contract:
+// `docs/perri-auto-mode.md`, golden: `tests/fixtures/act/server-perri-auto-status.json`.
+//
 // The types carry `PerriDevice` in their names because the Mac app has its own `PerriRunState` and
 // friends for its local wire, and its tests import both modules.
 
@@ -155,6 +158,8 @@ public enum PerriDeviceAutoSkip: String, PerriDeviceWord, Equatable {
     case workHost = "work_host"
     case identityChanged = "identity_changed"
     case alreadyReviewed = "already_reviewed"
+    case unsafeText = "unsafe_text"
+    case authorNotTrusted = "author_not_trusted"
 }
 
 /// Why an answered decision was not posted.
@@ -358,4 +363,90 @@ public struct PerriDeviceState: Decodable, Equatable {
         let value: Value?
         init(from decoder: Decoder) throws { value = try? Value(from: decoder) }
     }
+}
+
+// MARK: - Auto mode
+
+/// Where Perri's auto mode stands on a Mac.
+public enum PerriDeviceAutoState: String, PerriDeviceWord, Equatable {
+    case off, on, tripped, lapsed, unavailable, unknown
+    case reconfirmDue = "reconfirm_due"
+}
+
+public enum PerriDeviceAutoUnavailable: String, PerriDeviceWord, Equatable {
+    case unknown
+    case perriDisabled = "perri_disabled"
+    case noLogin = "no_login"
+}
+
+/// Why it turned itself off.
+public enum PerriDeviceAutoTrip: String, PerriDeviceWord, Equatable {
+    case unknown
+    case githubRefused = "github_refused"
+    case githubRateLimited = "github_rate_limited"
+    case outcomeUnknown = "outcome_unknown"
+    case repeatedFailures = "repeated_failures"
+}
+
+public enum PerriDeviceAutoLapse: String, PerriDeviceWord, Equatable {
+    case unknown
+    case notReconfirmed = "not_reconfirmed"
+    case identityChanged = "identity_changed"
+    case rulesChanged = "rules_changed"
+}
+
+/// Whether an accepted Act device can turn it on there, and if not why not. Unknown is never allowed.
+public enum PerriDeviceAutoArm: String, PerriDeviceWord, Equatable {
+    case allowed, unavailable, unknown
+    /// A work Mac, or one with no uplink: the primary included.
+    case atMacOnly = "at_mac_only"
+    case switchedOff = "switched_off"
+    case perriOff = "perri_off"
+    case notConfiguredAtMac = "not_configured_at_mac"
+}
+
+public enum PerriDeviceAutoByKind: String, PerriDeviceWord, Equatable {
+    case mac, device, local, trip, lapse, unknown
+}
+
+/// Who turned it on or off. A work Mac names nobody (`name` is empty).
+public struct PerriDeviceAutoBy: Decodable, Equatable {
+    public let kind: PerriDeviceAutoByKind
+    public let name: String
+
+    public init(kind: PerriDeviceAutoByKind, name: String) {
+        self.kind = kind
+        self.name = name
+    }
+}
+
+/// One Mac's auto mode. Every `...Min` is milliseconds, floored to the minute.
+public struct PerriDeviceAutoCard: Decodable, Equatable {
+    public let state: PerriDeviceAutoState
+    public let whyUnavailable: PerriDeviceAutoUnavailable?
+    public let trip: PerriDeviceAutoTrip?
+    public let lapse: PerriDeviceAutoLapse?
+    public let sinceMin, confirmedMin, reconfirmDueMin, lapsesMin, endedMin: Int64?
+    public let armedBy, endedBy: PerriDeviceAutoBy?
+    public let postsSinceArmed: Int
+    public let lastPostMin: Int64?
+    public let rulesVersion: Int
+    public let scopeDigest: String
+    public let deviceArm: PerriDeviceAutoArm
+
+    enum CodingKeys: String, CodingKey {
+        case state, whyUnavailable = "why_unavailable", trip, lapse, sinceMin = "since_min"
+        case confirmedMin = "confirmed_min", reconfirmDueMin = "reconfirm_due_min", lapsesMin = "lapses_min"
+        case endedMin = "ended_min", armedBy = "armed_by", endedBy = "ended_by"
+        case postsSinceArmed = "posts_since_armed", lastPostMin = "last_post_min", rulesVersion = "rules_version"
+        case scopeDigest = "scope_digest", deviceArm = "device_arm"
+    }
+
+    /// Posting now, whether or not it has to be kept on soon.
+    var isOn: Bool { state == .on || state == .reconfirmDue }
+}
+
+/// `perri_auto_status`. The host is the frame's own (`HostedServerMsg.host`).
+struct PerriDeviceAutoStatusFrame: Decodable {
+    let auto: PerriDeviceAutoCard
 }

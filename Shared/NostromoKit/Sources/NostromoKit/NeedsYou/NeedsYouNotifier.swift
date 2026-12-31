@@ -84,6 +84,29 @@ public struct NeedsYouNotificationContent: Equatable {
     }
 }
 
+extension NotificationCenterLike {
+    /// Posts one notification that is news and not a waiting item: nothing counts it and nothing removes it.
+    /// Asks for permission when it was never asked; says nothing when it was refused.
+    public func post(id: String, content: NeedsYouNotificationContent) {
+        authorizationStatus { status in
+            switch status {
+            case .authorized:    self.add(id: id, content: content)
+            case .denied:        break
+            case .notDetermined: self.requestAuthorization { if $0 { self.add(id: id, content: content) } }
+            }
+        }
+    }
+
+    fileprivate func add(id: String, content built: NeedsYouNotificationContent) {
+        let content = UNMutableNotificationContent()
+        content.title = built.title
+        content.body = built.body
+        content.threadIdentifier = built.threadIdentifier
+        content.userInfo = built.userInfo
+        add(request: UNNotificationRequest(identifier: id, content: content, trigger: nil))
+    }
+}
+
 /// One per producer. Returns nil for an item it does not describe.
 public protocol NeedsYouContentBuilder {
     func content(for item: NeedsYouItem) -> NeedsYouNotificationContent?
@@ -283,13 +306,8 @@ public final class NeedsYouNotifier {
 
     private func post(_ item: NeedsYouItem) {
         guard let built = builders[item.producer]?.content(for: item) else { return }
-        let content = UNMutableNotificationContent()
-        content.title = built.title
-        content.body = built.body
-        content.threadIdentifier = built.threadIdentifier
-        content.userInfo = built.userInfo
         markPosted(item)
-        center.add(request: UNNotificationRequest(identifier: item.id, content: content, trigger: nil))
+        center.add(id: item.id, content: built)
     }
 }
 #endif
