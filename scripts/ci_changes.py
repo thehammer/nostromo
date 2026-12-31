@@ -400,6 +400,7 @@ _RUST_PLATFORM_FILES = frozenset(
         "src/visuals/path_policy.rs",
         "tests/act_perri.rs",
         "tests/agent_visuals_encode.rs",
+        "tests/graph_browser_sign_in.rs",
         "tests/graph_connect_timeout.rs",
         "tests/linux_startup.rs",
         "tests/peer_code_identity_macos.rs",
