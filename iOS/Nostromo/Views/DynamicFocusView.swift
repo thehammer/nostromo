@@ -190,6 +190,7 @@ struct FocusScreenFrame<Header: View, PaneSurface: View, Chat: View>: View {
             ActivityStreamsSheet(model: activityModel)
         }
         .chatCover(showActivitySheet)
+        .onChange(of: showActivitySheet) { _, up in store.holdAutoRefresh("activity-sheet", up) }
         // D8: published downward as a VALUE so a surface renderer never has to re-read the size class.
         .environment(\.nostromoWidthClass, width)
         // The app switcher's snapshot is taken after `.inactive`, so anything but `.active` covers.

@@ -147,6 +147,9 @@ public final class PerriAnswerStore: ObservableObject {
             .store(in: &cancellables)
     }
 
+    /// An answer is being signed, or was signed and has no result yet.
+    var awaitsHost: Bool { attempts.values.contains { $0.phase == .authenticating || $0.phase == .sending } }
+
     // MARK: - The cards
 
     static func key(host: String, decisionId: String) -> String { "\(host)|\(decisionId)" }

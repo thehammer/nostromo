@@ -86,6 +86,9 @@ public final class DecisionActions: ObservableObject {
             .store(in: &cancellables)
     }
 
+    /// An answer is being signed, or was signed and has no result yet.
+    var awaitsHost: Bool { progress.values.contains { $0.isInFlight } }
+
     // MARK: - What the card needs to know
 
     public nonisolated static func key(host: String?, requestId: String) -> String { DecisionRef.key(host: host, requestId: requestId) }

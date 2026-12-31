@@ -133,6 +133,9 @@ public final class HostedChatStore: ObservableObject {
         approvalCards.filter { !endedStalls.contains($0.stallId) }
     }
 
+    /// A view has this chat open and a permission request is waiting on it.
+    var showsWaitingApprovalCard: Bool { openCount > 0 && !waitingApprovalCards.isEmpty }
+
     /// The card kept for a stall that is no longer waiting (this phone's answer is out or accepted).
     public func keptApprovalCard(forStall stallId: String) -> ApprovalCardWire? {
         guard endedStalls.contains(stallId) else { return nil }

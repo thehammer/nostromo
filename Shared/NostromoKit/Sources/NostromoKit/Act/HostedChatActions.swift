@@ -307,6 +307,15 @@ public final class HostedChatActions: ObservableObject {
     public var primaryServesAct: Bool { actClient.primaryServesAct }
 
     /// Whether an answer to `key` is unlocking, signing or waiting for its result.
+    /// Something is being signed here, or was signed and has no answer yet.
+    var awaitsHost: Bool {
+        sendInFlight || !answersInFlight.isEmpty
+            || messages.contains { $0.state == .sending }
+            || stopProgress?.state == .sending
+            || answerProgress.values.contains { $0.state == .sending }
+            || approvalProgress.values.contains { $0.isInFlight }
+    }
+
     public func answerInFlight(_ key: QuestionKey) -> Bool {
         answersInFlight.contains(key) || answerProgress[key]?.state == .sending
     }

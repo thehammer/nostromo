@@ -1355,7 +1355,19 @@ What the wedge shipped where it differs from, or fills a gap in, the plan above.
   client waits for `Welcome` before subscribing and sends `resume` only if `features` has `"seq"`; with
   none it subscribes at once as before. `foreground(backgroundedFor:)` drops and remakes the socket after a
   long absence so the new Subscribe resumes; `refreshNow()` starts over without `resume`. A `gap` marks its
-  topic in `DaemonStore.missedUpdates` and the Mother and Perri tabs show the notice.
+  topic in `DaemonStore.missedUpdates`.
+- **The app refreshes itself after a gap** (`MissedUpdatesAutoRefresh`, `DaemonStore`). About 2 s after a
+  mark, in the foreground, it calls `refreshNow()` unless a snapshot cleared the mark first; at most one
+  per 60 s. It waits while disconnected, while the app presents a sheet or cover, while an open chat shows
+  a waiting approval card, and while a Face ID prompt or a signed answer is outstanding. The Mother and
+  Perri tabs show the notice only when a refresh did not clear the list within 10 s, or the topic was
+  marked again too soon. A `replay_window_exceeded` gap on a topic with no notice starts no refresh: the
+  resume it came with was just sent the same snapshots.
+- **Snapshots come before their `Gap` on an uncovered resume, and carry no number.** So Kit marks nothing
+  for a `replay_window_exceeded` gap whose list snapshot it already applied on that connection, and an
+  unnumbered snapshot on a later connection clears an earlier mark. A `client_slow` `Gap` is queued ahead
+  of every later frame, so there a number above its `to` is the proof. The primary's `mother_jobs` is in
+  no connect replay; the next job poll (2 s) clears it.
 - **Known limit, pending the operator's call: numbers reveal withheld traffic.** There is one counter per
   topic shared by every trust level, so a phone sees numbers skip where frames were withheld from it (for
   example `mother_jobs` 1 then 3 when frame 2 was local-only): the count and timing of withheld frames
