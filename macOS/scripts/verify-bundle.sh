@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# CI check (DM2-1): a distributed build of Nostromo.app holds the five helpers and the agent plist,
+# CI check (DM2-1): a distributed build of Nostromo.app holds the six helpers and the agent plist,
 # and the whole bundle verifies. Usage: verify-bundle.sh <path to Nostromo.app>
 set -eu
 app="${1:?usage: verify-bundle.sh <Nostromo.app>}"
 fail=0
-for b in nostromd nostromo-guard nostromo-mcp-bridge nostromo-activity-hook nostromo; do
+for b in nostromd nostromo-guard nostromo-mcp-bridge nostromo-activity-hook nostromo-visual-encode nostromo; do
   [ -x "$app/Contents/Helpers/$b" ] || { echo "missing helper: Contents/Helpers/$b" >&2; fail=1; continue; }
   codesign --verify --strict "$app/Contents/Helpers/$b" || { echo "bad signature: $b" >&2; fail=1; }
   id="$(codesign -dv "$app/Contents/Helpers/$b" 2>&1 | sed -n 's/^Identifier=//p')"

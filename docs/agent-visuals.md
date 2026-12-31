@@ -66,6 +66,7 @@ names the file or its path. Codes, in the order they are checked:
 | `too_many_pixels` | over 100 million pixels by the header |
 | `cannot_fit` | does not fit in 1 MiB even at 512 px |
 | `decode_failed` | not decodable; includes the encoder's time, memory or output limits, and the whole call's 20 s bound |
+| `encoder_missing` | `nostromo-visual-encode` is not beside `nostromd`: reinstall the daemon |
 | `turn_limit`, `hour_limit`, `store_full` | the store's counts |
 
 ## The path policy (`src/visuals/path_policy.rs`)

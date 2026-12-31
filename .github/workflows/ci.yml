@@ -1033,6 +1033,11 @@ jobs:
 
       - name: Build the app with the daemon bundled and verify it
         if: needs.changes.outputs.bundle == 'true'
+        # This checks what is in the app and how it is signed, not the release's speed. Without
+        # LTO the build fits the job's 60 minutes; the release build keeps it.
+        env:
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
         run: make mac-bundle-check
 
   # The `Swift tests (Mac app)` check, an aggregate of the shards (same pattern as

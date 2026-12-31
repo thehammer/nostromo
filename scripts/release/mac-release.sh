@@ -31,7 +31,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="${NOSTROMO_REPO:-$(cd "$HERE/../.." && pwd)}"
 OUT="${NOSTROMO_RELEASE_OUT:-$REPO/dist/homebrew/out}"
 DOCS="docs/release-mac.md"
-BINARIES="nostromd nostromo-guard nostromo-mcp-bridge nostromo-activity-hook nostromo"
+BINARIES="nostromd nostromo-guard nostromo-mcp-bridge nostromo-activity-hook nostromo-visual-encode nostromo"
 DEFAULT_APP="$REPO/macOS/build/Build/Products/Release/Nostromo.app"
 ENTITLEMENTS="$REPO/macOS/signing/Nostromo.installed.entitlements"
 
@@ -130,7 +130,7 @@ step() {
   [ "$dry" = 1 ] || "$@" || die "failed: $shown"
 }
 
-# Helpers to sign: what the bundle holds, else (no bundle yet, as in --dry-run) the five the build bundles.
+# Helpers to sign: what the bundle holds, else (no bundle yet, as in --dry-run) the six the build bundles.
 helpers=()
 if [ -d "$app/Contents/Helpers" ]; then
   for f in "$app"/Contents/Helpers/*; do [ -f "$f" ] && helpers+=("$(basename "$f")"); done
@@ -143,9 +143,9 @@ fi
 [ "$dry" = 1 ] || mkdir -p "$OUT" 2>/dev/null || die "cannot create $OUT"
 
 # 2. Build. The helpers must be the `distributed` flavor; the app build bundles them (macOS/scripts/bundle-daemon.sh).
-step "NOSTROMO_BUILD_FLAVOR=distributed cargo build --release --bin nostromd --bin nostromo-guard --bin nostromo-mcp-bridge --bin nostromo-activity-hook --bin nostromo" \
+step "NOSTROMO_BUILD_FLAVOR=distributed cargo build --release --bin nostromd --bin nostromo-guard --bin nostromo-mcp-bridge --bin nostromo-activity-hook --bin nostromo-visual-encode --bin nostromo" \
   env NOSTROMO_BUILD_FLAVOR=distributed cargo build --release --manifest-path "$REPO/Cargo.toml" \
-  --bin nostromd --bin nostromo-guard --bin nostromo-mcp-bridge --bin nostromo-activity-hook --bin nostromo
+  --bin nostromd --bin nostromo-guard --bin nostromo-mcp-bridge --bin nostromo-activity-hook --bin nostromo-visual-encode --bin nostromo
 step "xcodebuild -project macOS/Nostromo.xcodeproj -scheme Nostromo -configuration Release CODE_SIGN_IDENTITY=\"\$NOSTROMO_DEVELOPER_ID\" ENABLE_HARDENED_RUNTIME=YES OTHER_CODE_SIGN_FLAGS=--timestamp build" \
   env NOSTROMO_BUNDLE_DAEMON=1 NOSTROMO_TARGET_DIR="${CARGO_TARGET_DIR:-$REPO/target}" \
   xcodebuild -project "$REPO/macOS/Nostromo.xcodeproj" -scheme Nostromo -configuration Release \

@@ -30,8 +30,8 @@ use tokio::io::AsyncReadExt;
 
 use super::sniff::{sniff, SourceKind};
 use super::{
-    Refusal, CANNOT_FIT, DECODE_FAILED, MAX_DELIVERED_BYTES, MAX_EDGE_PX, MAX_SOURCE_BYTES,
-    MAX_SOURCE_PIXELS, SOURCE_TOO_LARGE, TOO_MANY_PIXELS,
+    Refusal, CANNOT_FIT, DECODE_FAILED, ENCODER_MISSING, MAX_DELIVERED_BYTES, MAX_EDGE_PX,
+    MAX_SOURCE_BYTES, MAX_SOURCE_PIXELS, SOURCE_TOO_LARGE, TOO_MANY_PIXELS,
 };
 
 /// The encoder program, next to the daemon executable.
@@ -388,11 +388,19 @@ fn apply_child_limits() {
 
 // ── the daemon's side ────────────────────────────────────────────────────────
 
-/// Where the encoder program is: next to this executable. Under tests cargo
-/// puts the test executable deeper than the binaries, so a few folders up are
-/// searched too.
+/// Where the encoder program is: next to this executable, symlinks resolved
+/// first (`~/.local/bin/nostromd` may link into `~/.cargo/bin`), then as
+/// invoked. Under tests cargo puts the test executable deeper than the
+/// binaries, so a few folders up are searched too.
 pub fn encoder_path() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
+    exe.canonicalize()
+        .ok()
+        .and_then(|real| encoder_beside(&real))
+        .or_else(|| encoder_beside(&exe))
+}
+
+fn encoder_beside(exe: &Path) -> Option<PathBuf> {
     let dir = exe.parent()?;
     #[cfg(any(test, feature = "test-support"))]
     return dir
@@ -404,10 +412,15 @@ pub fn encoder_path() -> Option<PathBuf> {
     Some(dir.join(ENCODER_BIN)).filter(|p| p.is_file())
 }
 
-/// Run the encoder on an already opened source file. Any trouble with the
-/// child itself (missing, killed, late, garbled output) is `decode_failed`.
+/// Run the encoder on an already opened source file. A missing encoder is
+/// `encoder_missing`; any trouble with the child itself (not startable, killed,
+/// late, garbled output) is `decode_failed`.
 pub async fn run_encoder(source: std::fs::File) -> Result<Encoded, Refusal> {
-    let bin = encoder_path().ok_or(DECODE_FAILED)?;
+    run_encoder_at(encoder_path(), source).await
+}
+
+async fn run_encoder_at(bin: Option<PathBuf>, source: std::fs::File) -> Result<Encoded, Refusal> {
+    let bin = bin.ok_or(ENCODER_MISSING)?;
     run_child(&bin, source).await
 }
 
@@ -641,6 +654,15 @@ mod tests {
         v.extend_from_slice(&40_000u32.to_be_bytes());
         assert_eq!(heic_largest_claim(&v), Some(1_600_000_000));
         assert_eq!(heic_largest_claim(b"nothing here"), None);
+    }
+
+    #[tokio::test]
+    async fn a_missing_encoder_is_reported_as_missing_not_as_a_bad_picture() {
+        let source = std::fs::File::open("/dev/null").unwrap();
+        let refusal = run_encoder_at(None, source).await.unwrap_err();
+        assert_eq!(refusal, crate::visuals::ENCODER_MISSING);
+        assert_eq!(refusal.code, "encoder_missing");
+        assert!(refusal.detail.contains(ENCODER_BIN), "{}", refusal.detail);
     }
 
     fn wire(e: &Encoded) -> Vec<u8> {

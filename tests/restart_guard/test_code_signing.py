@@ -45,7 +45,7 @@ class DefaultIdentityTests(unittest.TestCase):
     @unittest.skipUnless(DARWIN, "Linux aliases install-daemon to the -linux recipe (no codesign)")
     def test_default_install_signs_ad_hoc_without_a_timestamp_override(self):
         calls = codesign_force_calls(dry_run("install-daemon", "SIGN_IDENTITY=-"))
-        self.assertEqual(len(calls), 4, calls)
+        self.assertEqual(len(calls), 5, calls)
         for call in calls:
             self.assertIn('-s "-"', call)
             self.assertNotIn("--timestamp=none", call)
@@ -84,11 +84,11 @@ class MakefileTextTests(unittest.TestCase):
 
 @unittest.skipUnless(DARWIN, "Linux aliases install-daemon to the -linux recipe (no codesign)")
 class NamedIdentityTests(unittest.TestCase):
-    def test_install_daemon_signs_all_four_binaries_with_the_named_identity(self):
+    def test_install_daemon_signs_all_five_binaries_with_the_named_identity(self):
         out = dry_run("install-daemon", "SIGN_IDENTITY=" + IDENTITY)
         calls = codesign_force_calls(out)
-        self.assertEqual(len(calls), 4, calls)
-        for ident in ("nostromd", "nostromo-guard", "nostromo-mcp-bridge", "nostromo"):
+        self.assertEqual(len(calls), 5, calls)
+        for ident in ("nostromd", "nostromo-guard", "nostromo-mcp-bridge", "nostromo-visual-encode", "nostromo"):
             matching = [c for c in calls if re.search(r"--identifier %s\b" % re.escape(ident) + r"(?!-)", c)]
             self.assertEqual(len(matching), 1, (ident, calls))
             self.assertIn('-s "%s"' % IDENTITY, matching[0])
