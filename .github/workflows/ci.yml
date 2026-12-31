@@ -1005,8 +1005,7 @@ jobs:
     if: ${{ !cancelled() && needs.changes.result == 'success' && (github.event_name != 'workflow_dispatch' || contains(fromJSON('["all","swift","mac"]'), inputs.only)) }}
     name: ${{ github.event_name == 'workflow_dispatch' && 'Distributed app bundle (dispatch)' || 'Distributed app bundle' }}
     runs-on: ${{ needs.changes.outputs.bundle == 'true' && needs.rust-fmt.result != 'failure' && (needs.changes.outputs.sh_rest == 'true' && 'nostromo-macos-vm' || 'macos-26') || 'ubuntu-24.04' }}
-    # The build alone takes 50 to 60 minutes on a hosted runner.
-    timeout-minutes: 90
+    timeout-minutes: 60
     concurrency:
       group: mac-bundle-check-${{ github.event_name }}-${{ github.ref }}
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -1034,6 +1033,11 @@ jobs:
 
       - name: Build the app with the daemon bundled and verify it
         if: needs.changes.outputs.bundle == 'true'
+        # This checks what is in the app and how it is signed, not the release's speed. Without
+        # LTO the build fits the job's 60 minutes; the release build keeps it.
+        env:
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
         run: make mac-bundle-check
 
   # The `Swift tests (Mac app)` check, an aggregate of the shards (same pattern as
