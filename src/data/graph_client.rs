@@ -575,6 +575,12 @@ fn aadsts_codes(text: &str) -> Vec<i64> {
         .collect()
 }
 
+/// Microsoft answered that the read sign-in cannot be refreshed (or there is
+/// nothing to refresh it with): only signing in again helps.
+#[derive(Debug, thiserror::Error)]
+#[error("token refresh error: {0}")]
+struct RefreshRejected(String);
+
 /// Why a write grant could not be refreshed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum WriteRefreshError {
@@ -931,6 +937,8 @@ impl GraphClient {
         // Read the token under the lock, then let go before any I/O.
         let current = self.token.lock().await.clone();
 
+        // A refresh that got no answer; see `refresh_is_final`.
+        let mut unanswered = None;
         if let Some(tok) = current {
             if !tok.is_expired() {
                 self.signed_in();
@@ -954,6 +962,9 @@ impl GraphClient {
                             class = failure_class(&e),
                             "token refresh failed, falling through to sign-in"
                         );
+                        if !self.refresh_is_final(&e) {
+                            unanswered = Some(e);
+                        }
                     }
                 }
             }
@@ -969,6 +980,14 @@ impl GraphClient {
                 *self.token.lock().await = Some(tok);
                 self.signed_in();
                 return Ok(None);
+            }
+        }
+
+        // Offline or Microsoft is down: keep what we have and try again,
+        // unless a sign-in is already known to be needed.
+        if let Some(e) = unanswered {
+            if self.pending_prompt().await.is_none() {
+                return Err(e);
             }
         }
 
@@ -1176,7 +1195,9 @@ impl GraphClient {
             // it so the next `ensure_authed` borrows a new one or starts the
             // device flow.
             if let Err(e) = self.refresh_once().await {
-                *self.token.lock().await = None;
+                if self.refresh_is_final(&e) {
+                    *self.token.lock().await = None;
+                }
                 return Err(e.context(GraphHttpError {
                     status: reqwest::StatusCode::UNAUTHORIZED,
                     url,
@@ -1333,7 +1354,7 @@ impl GraphClient {
             guard
                 .as_ref()
                 .and_then(|t| t.refresh_token.clone())
-                .ok_or_else(|| anyhow::anyhow!("no refresh token available"))?
+                .ok_or_else(|| RefreshRejected("no refresh token available".to_owned()))?
         };
 
         let new_tok = self.do_refresh(&refresh_token).await?;
@@ -1343,17 +1364,33 @@ impl GraphClient {
         Ok(())
     }
 
+    /// Whether a failed refresh means signing in again. A device code cannot
+    /// be issued without Microsoft answering, so that path always moves on. A
+    /// browser link is built locally: offering one while Microsoft cannot be
+    /// reached would replace good data with "signed out".
+    fn refresh_is_final(&self, e: &anyhow::Error) -> bool {
+        self.opts.sign_in_method == SignInMethod::DeviceCode
+            || e.downcast_ref::<RefreshRejected>().is_some()
+    }
+
     async fn do_refresh(&self, refresh_token: &str) -> Result<TokenState> {
-        let resp: TokenResponse = self
+        let resp = self
             .post_token(&refresh_grant(refresh_token, SCOPES))
             .await
-            .context("refresh token request")?
-            .json()
-            .await
-            .context("parsing refresh response")?;
+            .context("refresh token request")?;
+        if is_transient(resp.status()) {
+            return Err(GraphHttpError {
+                status: resp.status(),
+                url: "token endpoint".to_owned(),
+                body: String::new(),
+                retry_after: retry_after_of(&resp),
+            }
+            .into());
+        }
+        let resp: TokenResponse = resp.json().await.context("parsing refresh response")?;
 
         if let Some(err) = resp.error {
-            bail!("token refresh error: {err}");
+            return Err(RefreshRejected(err).into());
         }
 
         let access_token = resp

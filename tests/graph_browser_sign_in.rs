@@ -1155,3 +1155,61 @@ async fn a_saved_write_grant_keeps_working_and_is_refreshed_without_a_prompt() {
         assert_eq!(fx.token_posts().await.len(), refreshes, "{what}");
     }
 }
+
+// ═════════════════════════════════════════════════════════════════════════════
+// A refresh that gets no answer is not a sign-out
+// ═════════════════════════════════════════════════════════════════════════════
+
+fn save_read_token(fx: &Fx, expires_in: i64) {
+    let token = json!({
+        "access_token": "saved-access",
+        "refresh_token": "saved-refresh",
+        "expires_at": Utc::now().timestamp() + expires_in,
+    });
+    std::fs::write(fx.cache(), token.to_string()).unwrap();
+}
+
+#[tokio::test]
+async fn an_unanswered_refresh_is_an_error_to_retry_and_not_a_sign_in_prompt() {
+    for response in [
+        ResponseTemplate::new(503),
+        ResponseTemplate::new(429),
+        ResponseTemplate::new(200).set_body_string("<html>captive portal</html>"),
+    ] {
+        let fx = Fx::new().await;
+        save_read_token(&fx, -3600);
+        fx.token(response).await;
+        let client = fx.client().await;
+
+        assert!(client.ensure_authed().await.is_err());
+        assert!(client.pending_prompt().await.is_none());
+    }
+}
+
+#[tokio::test]
+async fn a_rejected_refresh_still_offers_the_browser_sign_in() {
+    let fx = Fx::new().await;
+    save_read_token(&fx, -3600);
+    fx.token(refusal("invalid_grant", &[])).await;
+    let client = fx.client().await;
+
+    let prompt = client.ensure_authed().await.unwrap().expect("a prompt");
+    assert_eq!(prompt.kind, "browser");
+}
+
+#[tokio::test]
+async fn an_unanswered_refresh_after_a_401_keeps_the_token_for_the_next_try() {
+    let fx = Fx::new().await;
+    save_read_token(&fx, 3600);
+    Mock::given(method("GET"))
+        .and(path("/me/ping"))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&fx.server)
+        .await;
+    fx.token(ResponseTemplate::new(503)).await;
+    let client = fx.client().await;
+
+    assert!(client.get_json::<Value>("/me/ping").await.is_err());
+    assert!(client.ensure_authed().await.unwrap().is_none());
+    assert!(client.pending_prompt().await.is_none());
+}
