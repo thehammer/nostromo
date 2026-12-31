@@ -70,6 +70,9 @@ public final class PerriStartStore: ObservableObject {
             .store(in: &cancellables)
     }
 
+    /// A start is being signed, or was sent and has no answer yet.
+    var awaitsHost: Bool { attempts.values.contains { $0.isInFlight } }
+
     // MARK: - Start
 
     /// The operator tapped Start review on `host`'s card.

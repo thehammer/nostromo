@@ -306,6 +306,17 @@ public final class HostedChatActions: ObservableObject {
     /// Whether the primary serves Act at all (the box says so when it does not).
     public var primaryServesAct: Bool { actClient.primaryServesAct }
 
+    /// Something is being signed here, or was signed, has no answer and can still be sent. Past its
+    /// window an action is only asked about, never sent again, so a reconnect cannot lose it (and a
+    /// result that never comes does not count for good).
+    var awaitsHost: Bool {
+        sendInFlight || !answersInFlight.isEmpty
+            || approvalProgress.values.contains(.authenticating)
+            || messages.contains { $0.state == .sending && clock.isWithinWindow(since: $0.tappedAt) }
+            || controlTapped.values.contains { clock.isWithinWindow(since: $0) }
+            || approvalSends.values.contains { clock.isWithinApproveWindow(since: $0.signedAt) }
+    }
+
     /// Whether an answer to `key` is unlocking, signing or waiting for its result.
     public func answerInFlight(_ key: QuestionKey) -> Bool {
         answersInFlight.contains(key) || answerProgress[key]?.state == .sending

@@ -195,11 +195,19 @@ public final class DaemonStore: ObservableObject {
     @Published public private(set) var lastSentTarget: SendTarget?
 
     /// Topics the daemon said (`gap`) may have missed updates for this client, by topic name
-    /// (`"mother_jobs"`, `"perri"`, ...). A list shows `MissedUpdatesNotice.text` while its topic is
-    /// here; `refreshMissedUpdates()` is the pull-to-refresh that clears them.
+    /// (`"mother_jobs"`, `"perri"`, ...). The store refreshes them itself (`MissedUpdatesAutoRefresh`);
+    /// `refreshMissedUpdates()` is the pull-to-refresh that clears them.
     @Published public private(set) var missedUpdates: Set<String> = []
-    /// Where `missedUpdates` comes from: a full snapshot numbered past a gap's `to` clears its topic.
+    /// The marked topics a list shows `MissedUpdatesNotice.text` for now: those no automatic refresh
+    /// is pending or in flight for.
+    @Published public private(set) var missedUpdatesNotice: Set<String> = []
+    /// Where `missedUpdates` comes from, and when a snapshot clears a topic.
     private var missedMarks = MissedUpdatesMarks()
+    private var autoRefresh = MissedUpdatesAutoRefresh()
+    private let autoRefreshSchedule: SessionListRefresher.Schedule
+    private var cancelAutoRefreshTimer: SessionListRefresher.Cancel?
+    /// What the app presents that a reconnect must not disturb (`holdAutoRefresh`).
+    private var autoRefreshHolds: Set<String> = []
 
     /// What each host last reported it may do with content. Kept after the host disconnects, so its
     /// last-known rows keep their shape; a host never heard from is treated as `work`.
@@ -609,8 +617,10 @@ public final class DaemonStore: ObservableObject {
                 actCredential: @escaping () -> DeviceCredential? = { nil },
                 actDrafts: ActDraftStore? = nil,
                 now: @escaping () -> Date = Date.init,
-                refreshSchedule: @escaping SessionListRefresher.Schedule = DaemonStore.timerSchedule) {
+                refreshSchedule: @escaping SessionListRefresher.Schedule = DaemonStore.timerSchedule,
+                autoRefreshSchedule: @escaping SessionListRefresher.Schedule = DaemonStore.timerSchedule) {
         self.now = now
+        self.autoRefreshSchedule = autoRefreshSchedule
         self.client = client
         self.cache = cache
         self.chatCache = chatCache
@@ -947,26 +957,110 @@ public final class DaemonStore: ObservableObject {
     }
 
     /// The primary's own full-replacement frames (`mother_jobs`, `perri_state`) clear a gap's mark once
-    /// applied, if they are numbered past the gap. Run after `handle` has applied the frame.
+    /// applied, and a `welcome` starts a new connection (`MissedUpdatesMarks`). Run after `handle` has
+    /// applied the frame.
     private func noteSnapshot(_ frame: HostedServerMsg) {
-        guard frame.host == nil, !missedMarks.topics.isEmpty else { return }
         let topic: String
         switch frame.msg {
-        case .motherJobs: topic = "mother_jobs"
-        case .perriState: topic = "perri"
+        case .welcome:
+            // Before the host check: the primary names itself in the `welcome` it sends a phone.
+            missedMarks.noteConnection()
+            // A list is cleared by its snapshot; the rest by being subscribed again.
+            if autoRefresh.phase == .inFlight {
+                missedMarks.clear(autoRefresh.covered.subtracting(MissedUpdatesNotice.listTopics))
+                publishMissedUpdates()
+            }
+            return
+        case .motherJobs where frame.host == nil: topic = "mother_jobs"
+        case .perriState where frame.host == nil: topic = "perri"
         default: return
         }
-        let seq = frame.raw.flatMap(SeqWire.topicSeq(from:)).flatMap { $0.topic == topic ? $0.seq : nil }
+        // The number only matters to a marked topic, and reading it parses the frame again.
+        let seq = missedMarks.topics.contains(topic)
+            ? frame.raw.flatMap(SeqWire.topicSeq(from:)).flatMap { $0.topic == topic ? $0.seq : nil }
+            : nil
         missedMarks.noteSnapshot(topic: topic, seq: seq)
-        missedUpdates = missedMarks.topics
+        publishMissedUpdates()
+    }
+
+    private func noteGap(topic: String, to: UInt64, reason: GapReason) {
+        if missedMarks.noteGap(topic: topic, to: to, reason: reason) {
+            // `replay_window_exceeded` comes with a resume, which has just been sent everything the
+            // daemon would send again: only a list it was not sent is worth subscribing again for.
+            let startsRefresh = reason != .replayWindowExceeded || MissedUpdatesNotice.listTopics.contains(topic)
+            if autoRefresh.noteMark(topic, marked: missedMarks.topics, startsRefresh: startsRefresh, at: now()) {
+                scheduleAutoRefresh(after: MissedUpdatesAutoRefresh.delay)
+            }
+        }
+        publishMissedUpdates()
+    }
+
+    private func publishMissedUpdates() {
+        let marked = missedMarks.topics
+        if autoRefresh.keepOnly(marked) { cancelAutoRefreshTimer?() }
+        if missedUpdates != marked { missedUpdates = marked }
+        let notice = marked.subtracting(autoRefresh.covered)
+        if missedUpdatesNotice != notice { missedUpdatesNotice = notice }
     }
 
     /// Pull to refresh after a `gap`: start the subscription over (fresh snapshots, no replay) and
     /// forget the notices.
     public func refreshMissedUpdates() {
-        missedMarks.reset()
-        missedUpdates = []
+        forgetMissedUpdates()
         client.refreshNow()
+    }
+
+    private func forgetMissedUpdates() {
+        missedMarks.reset()
+        autoRefresh.finish()
+        cancelAutoRefreshTimer?()
+        publishMissedUpdates()
+    }
+
+    // MARK: - Automatic refresh after a gap
+
+    /// The app puts up (`held`) or takes down something a reconnect must not disturb, named by `key`.
+    public func holdAutoRefresh(_ key: String, _ held: Bool) {
+        if held { autoRefreshHolds.insert(key) } else { autoRefreshHolds.remove(key) }
+    }
+
+    /// Whether a reconnect now would interrupt what is on screen, or a signature or signed answer
+    /// that is still on its way.
+    private var isAutoRefreshHeld: Bool {
+        !connected
+            || !autoRefreshHolds.isEmpty
+            || actSession.state == .unlocking || actSession.allowPromptUp
+            || deviceActStore.isConfirming
+            || perriAnswerStore.review != nil
+            || hostedChat?.store.showsWaitingApprovalCard == true
+            || hostedChat?.actions.awaitsHost == true || retainedActions.contains { $0.awaitsHost }
+            || decisionActions.awaitsHost || perriAnswerStore.awaitsHost || perriStartStore.awaitsHost
+            || perriQueueActions.inFlight
+    }
+
+    private func scheduleAutoRefresh(after interval: TimeInterval) {
+        cancelAutoRefreshTimer?()
+        cancelAutoRefreshTimer = autoRefreshSchedule(interval, false) { [weak self] in
+            MainActor.assumeIsolated { self?.autoRefreshTimerFired() }
+        }
+    }
+
+    private func autoRefreshTimerFired() {
+        switch autoRefresh.phase {
+        case .idle:
+            return
+        case .pending:
+            // In the background it waits: coming back to the foreground schedules it again.
+            guard sceneActive else { return }
+            guard !isAutoRefreshHeld else { return scheduleAutoRefresh(after: MissedUpdatesAutoRefresh.heldRetry) }
+            autoRefresh.begin(at: now())
+            client.refreshNow()
+            scheduleAutoRefresh(after: MissedUpdatesAutoRefresh.settleWindow)
+        case .inFlight:
+            // Out of time: what is still marked is shown, with its Refresh button.
+            autoRefresh.finish()
+            publishMissedUpdates()
+        }
     }
 
     /// "Add Apple Watch" for this phone's watch, over this store's link and Act client.
@@ -984,8 +1078,7 @@ public final class DaemonStore: ObservableObject {
         client.resetResume()
         isWiped = true
         drawnReports = [:]
-        missedMarks.reset()
-        missedUpdates = []
+        forgetMissedUpdates()
         approvalGates = [:]
         cache?.wipe()
         hostedChat?.store.retire()
@@ -1270,8 +1363,7 @@ public final class DaemonStore: ObservableObject {
             // Topic, reason and numbers only: never a host or any content.
             gapLog.info("gap topic=\(topic, privacy: .public) reason=\(String(describing: reason), privacy: .public) from=\(from, privacy: .public) to=\(to, privacy: .public)")
             // A daemon restart came with the snapshots that replace the list: nothing to warn of.
-            missedMarks.noteGap(topic: topic, to: to, reason: reason)
-            missedUpdates = missedMarks.topics
+            noteGap(topic: topic, to: to, reason: reason)
 
         case .hosts(let list):
             let valid = list.filter { HostName.isValid($0.name) }
@@ -1888,6 +1980,7 @@ extension DaemonStore {
             perriAutoStore.didBecomeActive()
         }
         sceneActive = (phase == .active)
+        if sceneActive, autoRefresh.phase == .pending { scheduleAutoRefresh(after: MissedUpdatesAutoRefresh.delay) }
         updateSessionBackstop()
         if sceneActive, listShown { sessionListRefresher.requestNow() }
     }

@@ -241,6 +241,9 @@ private struct HostedChatContent: View, Equatable {
         .onChange(of: shown, initial: true) { _, isShown in actions.setScreenShown(isShown, token: screenToken) }
         .onAppear { actions.setScreenShown(shown, token: screenToken) }
         .onDisappear { actions.removeScreen(token: screenToken) }
+        // A popover, picker or dialog of this chat holds the automatic refresh after a gap.
+        .onChange(of: covers.anyUp, initial: true) { _, up in store.holdAutoRefresh("chat-cover-\(screenToken)", up) }
+        .onDisappear { store.holdAutoRefresh("chat-cover-\(screenToken)", false) }
         .onChange(of: hasOpenQuestion) { _, open in
             if open { context.noteArrival() }
         }

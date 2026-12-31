@@ -2,8 +2,9 @@
 //
 // "Updates may have been missed. Tap Refresh." over a list whose topic the daemon reported a
 // `gap` for (W12): frames were dropped for this connection (it read too slowly, or the daemon's
-// replay window no longer reached back to where it left off). Tapping Refresh starts the
-// subscription over; the lists themselves cannot be pulled.
+// replay window no longer reached back to where it left off). The store refreshes on its own
+// (`MissedUpdatesAutoRefresh`); this shows only when that did not clear the list, or it was marked
+// again too soon. Tapping Refresh starts the subscription over; the lists themselves cannot be pulled.
 
 import SwiftUI
 import NostromoKit
@@ -13,7 +14,7 @@ struct MissedUpdatesBanner: View {
     let topics: Set<String>
 
     var body: some View {
-        if MissedUpdatesNotice.isDue(for: topics, missed: store.missedUpdates) {
+        if MissedUpdatesNotice.isDue(for: topics, missed: store.missedUpdatesNotice) {
             HStack(spacing: 8) {
                 Image(systemName: "arrow.clockwise.circle")
                 Text(MissedUpdatesNotice.text).font(.footnote)
