@@ -1,7 +1,8 @@
 # Google accounts for Fred (Gmail + Google Calendar)
 
 Fred shows one inbox and one Today list. By default both come from a single
-Microsoft 365 account through Microsoft Graph. You can add personal Google
+Microsoft 365 account through Microsoft Graph
+([microsoft-setup.md](microsoft-setup.md)). You can add personal Google
 accounts (consumer `@gmail.com`) as well. Fred reads mail and calendar from
 every configured account and merges them into the same inbox and the same
 Today list. There are no per-account sections.

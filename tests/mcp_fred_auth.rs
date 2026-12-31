@@ -46,6 +46,7 @@ fn browser_prompt(account: Option<&str>) -> DeviceFlowPrompt {
         kind: "browser".to_owned(),
         account: account.map(str::to_owned),
         provider: account.map(|_| "google".to_owned()),
+        notice: None,
     }
 }
 
@@ -57,6 +58,7 @@ fn device_prompt(account: Option<&str>) -> DeviceFlowPrompt {
         kind: "device_code".to_owned(),
         account: account.map(str::to_owned),
         provider: account.map(|_| "microsoft".to_owned()),
+        notice: None,
     }
 }
 
@@ -132,6 +134,30 @@ fn a_browser_sign_in_url_and_its_parts_appear_nowhere_in_any_tool_output() {
             "{tool}: no URL string at all in the prompt: {auth}"
         );
         assert!(!auth.contains("://"), "{tool}: {auth}");
+    }
+}
+
+#[test]
+fn a_microsoft_browser_sign_in_url_and_state_appear_in_no_tool_output() {
+    let mut prompt = browser_prompt(Some("work"));
+    prompt.provider = Some("microsoft".to_owned());
+    prompt.verification_uri = "https://login.microsoftonline.com/common/oauth2/v2.0/authorize?client_id=c&redirect_uri=http%3A%2F%2Flocalhost%3A50123&state=ms-state-SECRET&code_challenge=ms-challenge-SECRET".to_owned();
+    let (mailbox, calendar) = signed_out(prompt);
+    let state = state_with(mailbox, calendar);
+
+    for (tool, out) in all_tool_outputs(&state) {
+        assert_eq!(out["auth"]["kind"], "browser", "{tool}: {out}");
+        let text = out.to_string();
+        for secret in [
+            "login.microsoftonline.com",
+            "authorize",
+            "localhost",
+            "50123",
+            "ms-state-SECRET",
+            "ms-challenge-SECRET",
+        ] {
+            assert!(!text.contains(secret), "{tool} leaks {secret:?}: {text}");
+        }
     }
 }
 

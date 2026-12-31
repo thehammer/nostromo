@@ -3669,6 +3669,7 @@ mod tests {
                 kind: "device_code".to_owned(),
                 account: None,
                 provider: Some("microsoft".to_owned()),
+                notice: None,
             }),
             ..consent(FredArchiveConsentStatus::NeedsConsent)
         }

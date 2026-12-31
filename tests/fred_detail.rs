@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Duration as ChronoDuration, FixedOffset, Utc};
 use nostromo::data::fred_detail::{trim_quoted_chain, GraphFredDetail};
-use nostromo::data::graph_client::{GraphClient, GraphOptions};
+use nostromo::data::graph_client::{GraphClient, GraphOptions, SignInMethod};
 use nostromo::data::work::model::{WorkDetail, WorkError};
 use nostromo::data::work::service::FredDetailService;
 use serde_json::{json, Value};
@@ -55,6 +55,7 @@ async fn env(signed_in: bool) -> Env {
             graph_base: server.uri(),
             login_base: server.uri(),
             use_m365_cli: false,
+            sign_in_method: SignInMethod::DeviceCode,
             min_device_poll: Duration::from_millis(100),
             ..GraphOptions::default()
         },

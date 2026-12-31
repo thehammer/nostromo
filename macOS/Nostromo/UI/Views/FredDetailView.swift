@@ -120,6 +120,13 @@ enum FredWebLink {
             && url.user == nil && url.password == nil && (url.port == nil || url.port == 443)
     }
 
+    /// The only page a Microsoft browser sign-in may open: `https://login.microsoftonline.com`, default port,
+    /// no userinfo. The URL comes from the daemon, as for Google.
+    static func isMicrosoftSignIn(_ url: URL) -> Bool {
+        url.scheme?.lowercased() == "https" && url.host?.lowercased() == "login.microsoftonline.com"
+            && url.user == nil && url.password == nil && (url.port == nil || url.port == 443)
+    }
+
     /// The open button's title for an (already safe) `url`.
     static func buttonTitle(for url: URL) -> String {
         let host = url.host?.lowercased() ?? ""

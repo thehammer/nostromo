@@ -8691,6 +8691,7 @@ mod tests {
                 kind: "device_code".into(),
                 account: None,
                 provider: None,
+                notice: None,
             }),
             ..Default::default()
         };

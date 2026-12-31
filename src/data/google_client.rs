@@ -27,14 +27,13 @@ use std::time::Duration;
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{watch, Mutex};
 use tracing::{debug, info, warn};
 
 use crate::config::FredAccount;
 use crate::data::graph_client::DeviceFlowPrompt;
 use crate::data::http_backoff::parse_retry_after;
+use crate::data::oauth_loopback::{Answer, Loopback, Redirect};
 use crate::data::token_store;
 
 pub const AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
@@ -44,12 +43,6 @@ pub const CALENDAR_BASE: &str = "https://www.googleapis.com/calendar/v3";
 pub const SCOPES: &str =
     "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/calendar.readonly";
 pub const LOOPBACK_TTL: Duration = Duration::from_secs(10 * 60);
-
-const CALLBACK_PATH: &str = "/oauth2/callback";
-/// Longest request head the loopback listener reads.
-const MAX_REQUEST_HEAD: usize = 8 * 1024;
-/// How long one loopback connection may take to send its request line.
-const CONNECTION_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 // ── OAuth client file ─────────────────────────────────────────────────────────
 
@@ -649,26 +642,20 @@ impl GoogleClient {
     // ── Loopback flow ─────────────────────────────────────────────────────────
 
     async fn begin_loopback(&self) -> Result<PendingLoopback> {
-        let listener = TcpListener::bind(("127.0.0.1", 0))
+        let loopback = Loopback::bind(Redirect::Ipv4Callback, self.opts.loopback_ttl)
             .await
             .context("binding loopback listener")?;
-        let port = listener
-            .local_addr()
-            .context("loopback listener address")?
-            .port();
-        let redirect_uri = format!("http://127.0.0.1:{port}{CALLBACK_PATH}");
-
-        let (challenge, verifier) = oauth2::PkceCodeChallenge::new_random_sha256();
-        let state = oauth2::CsrfToken::new_random().secret().to_owned();
+        let port = loopback.port();
+        let state = loopback.state().to_owned();
 
         let mut url = url::Url::parse(&self.opts.auth_url).context("parsing Google auth URL")?;
         {
             let mut q = url.query_pairs_mut();
             q.append_pair("client_id", &self.oauth.client_id)
-                .append_pair("redirect_uri", &redirect_uri)
+                .append_pair("redirect_uri", loopback.redirect_uri())
                 .append_pair("response_type", "code")
                 .append_pair("scope", SCOPES)
-                .append_pair("code_challenge", challenge.as_str())
+                .append_pair("code_challenge", loopback.challenge())
                 .append_pair("code_challenge_method", "S256")
                 .append_pair("state", &state)
                 .append_pair("access_type", "offline")
@@ -687,6 +674,7 @@ impl GoogleClient {
             kind: "browser".to_owned(),
             account: Some(self.label.clone()),
             provider: Some("google".to_owned()),
+            notice: None,
         };
 
         if self.opts.open_browser {
@@ -694,20 +682,15 @@ impl GoogleClient {
         }
 
         let (tx, rx) = watch::channel(None);
-        let flow = Flow {
-            state: state.clone(),
-            verifier: verifier.secret().to_owned(),
-            redirect_uri,
-            deadline: tokio::time::Instant::now() + self.opts.loopback_ttl,
-        };
         let client = self.clone();
+        let flow_state = state.clone();
         let handle = tokio::spawn(async move {
-            let outcome = client.run_listener(listener, &flow).await;
+            let outcome = client.run_loopback(loopback).await;
             // The token (on success) is stored; only now publish the result and
             // clear our pending entry (a newer flow's entry is left alone).
             let _ = tx.send(Some(outcome));
             let mut pending = client.pending.lock().await;
-            if pending.as_ref().is_some_and(|p| p.state == flow.state) {
+            if pending.as_ref().is_some_and(|p| p.state == flow_state) {
                 pending.take();
             }
         });
@@ -723,97 +706,49 @@ impl GoogleClient {
         })
     }
 
-    async fn run_listener(&self, listener: TcpListener, flow: &Flow) -> FlowOutcome {
-        loop {
-            let accepted = match tokio::time::timeout_at(flow.deadline, listener.accept()).await {
-                Ok(Ok((stream, _))) => stream,
-                Ok(Err(e)) => {
-                    debug!("loopback accept failed: {:?}", e.kind());
-                    // Back off so a persistent error (e.g. EMFILE) cannot busy-spin.
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                    continue;
-                }
-                Err(_) => return Err("The sign-in link expired".to_owned()),
-            };
-            if let Some(outcome) = self.handle_connection(accepted, flow).await {
-                return outcome;
+    /// Wait for the redirect, finish the sign-in and answer the browser tab.
+    async fn run_loopback(&self, loopback: Loopback) -> FlowOutcome {
+        let Some(callback) = loopback.wait().await else {
+            return Err("The sign-in link expired".to_owned());
+        };
+        let code = match callback.answer {
+            Answer::Code(code) => code,
+            Answer::Error { .. } => {
+                callback
+                    .reply
+                    .send("Sign-in was cancelled. You can close this tab.")
+                    .await;
+                return Err("Sign-in was cancelled".to_owned());
             }
-        }
-    }
-
-    /// Answer one loopback connection. `Some(outcome)` ends the flow.
-    async fn handle_connection(&self, mut stream: TcpStream, flow: &Flow) -> Option<FlowOutcome> {
-        let Some(head) = read_request_head(&mut stream).await else {
-            respond(&mut stream, 400, "Bad request", "Bad request.").await;
-            return None;
         };
-        let request_line = head.lines().next().unwrap_or("");
-        let mut parts = request_line.split(' ');
-        let (method, target, version) = (parts.next(), parts.next(), parts.next());
-        let (Some("GET"), Some(target), Some(version)) = (method, target, version) else {
-            respond(&mut stream, 404, "Not found", "Not found.").await;
-            return None;
-        };
-        let (path, query) = target.split_once('?').unwrap_or((target, ""));
-        if !version.starts_with("HTTP/1.") || path != CALLBACK_PATH {
-            respond(&mut stream, 404, "Not found", "Not found.").await;
-            return None;
-        }
-
-        let params: HashMap<String, String> = url::form_urlencoded::parse(query.as_bytes())
-            .into_owned()
-            .collect();
-        if params.get("state") != Some(&flow.state) {
-            // A stray or forged hit: refuse it and keep waiting for the real one.
-            respond(
-                &mut stream,
-                400,
-                "Bad request",
-                "This sign-in link does not match. Please use the link from Nostromo.",
-            )
+        let outcome = self
+            .complete_sign_in(&code, &callback.verifier, &callback.redirect_uri)
             .await;
-            return None;
-        }
-        if params.contains_key("error") {
-            respond(
-                &mut stream,
-                200,
-                "OK",
-                "Sign-in was cancelled. You can close this tab.",
-            )
-            .await;
-            return Some(Err("Sign-in was cancelled".to_owned()));
-        }
-        let Some(code) = params.get("code") else {
-            respond(&mut stream, 400, "Bad request", "Missing sign-in code.").await;
-            return None;
+        let page = match &outcome {
+            Ok(_) => format!(
+                "Nostromo: {} is signed in. You can close this tab.",
+                self.label
+            ),
+            Err(reason) => reason.clone(),
         };
-
-        match self.complete_sign_in(code, flow).await {
-            Ok(email) => {
-                let page = format!(
-                    "Nostromo: {} is signed in. You can close this tab.",
-                    self.label
-                );
-                respond(&mut stream, 200, "OK", &page).await;
-                Some(Ok(email))
-            }
-            Err(reason) => {
-                respond(&mut stream, 200, "OK", &reason).await;
-                Some(Err(reason))
-            }
-        }
+        callback.reply.send(&page).await;
+        outcome
     }
 
     /// Exchange the code, verify the account, then store the token. The error
     /// is a plain-English reason shown in the browser and the UI.
-    async fn complete_sign_in(&self, code: &str, flow: &Flow) -> Result<String, String> {
+    async fn complete_sign_in(
+        &self,
+        code: &str,
+        verifier: &str,
+        redirect_uri: &str,
+    ) -> Result<String, String> {
         let params = [
             ("code", code),
             ("client_id", self.oauth.client_id.as_str()),
             ("client_secret", self.oauth.client_secret.as_str()),
-            ("code_verifier", flow.verifier.as_str()),
-            ("redirect_uri", flow.redirect_uri.as_str()),
+            ("code_verifier", verifier),
+            ("redirect_uri", redirect_uri),
             ("grant_type", "authorization_code"),
         ];
         let resp = self.post_token(&params).await.map_err(|e| {
@@ -872,14 +807,6 @@ impl GoogleClient {
         let profile: Profile = parse_json(&resp.bytes().await.context("reading Google profile")?)?;
         Ok(profile.email_address)
     }
-}
-
-/// One loopback flow's secrets and deadline.
-struct Flow {
-    state: String,
-    verifier: String,
-    redirect_uri: String,
-    deadline: tokio::time::Instant,
 }
 
 // ── Free helpers ──────────────────────────────────────────────────────────────
@@ -968,40 +895,6 @@ fn error_reason(body: &[u8]) -> Option<String> {
         .or_else(|| error.get("status"))
         .and_then(|r| r.as_str())
         .map(str::to_owned)
-}
-
-async fn read_request_head(stream: &mut TcpStream) -> Option<String> {
-    let read = async {
-        let mut buf = Vec::with_capacity(1024);
-        let mut chunk = [0u8; 1024];
-        while buf.len() < MAX_REQUEST_HEAD && !buf.windows(4).any(|w| w == b"\r\n\r\n") {
-            let n = stream.read(&mut chunk).await.ok()?;
-            if n == 0 {
-                break;
-            }
-            buf.extend_from_slice(&chunk[..n]);
-        }
-        buf.truncate(MAX_REQUEST_HEAD);
-        Some(String::from_utf8_lossy(&buf).into_owned())
-    };
-    tokio::time::timeout(CONNECTION_READ_TIMEOUT, read)
-        .await
-        .ok()
-        .flatten()
-}
-
-/// Write a small static HTML page and close. `message` must be a fixed string
-/// or built from validated values; it never echoes request values.
-async fn respond(stream: &mut TcpStream, status: u16, status_text: &str, message: &str) {
-    let body = format!(
-        "<!doctype html><html><head><meta charset=\"utf-8\"><title>Nostromo</title></head><body><p>{message}</p></body></html>"
-    );
-    let response = format!(
-        "HTTP/1.1 {status} {status_text}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    let _ = stream.write_all(response.as_bytes()).await;
-    let _ = stream.shutdown().await;
 }
 
 #[cfg(target_os = "macos")]

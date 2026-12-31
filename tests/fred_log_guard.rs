@@ -43,7 +43,7 @@ use nostromo::data::fred_mailbox::{MailboxItem, MailboxSnapshot};
 use nostromo::data::fred_mailbox_native::{FredMailboxNativeSource, FredTiming};
 use nostromo::data::fred_needs_you::{needs_you, needs_you_in, Freshness, SourceInputs, WakeFlags};
 use nostromo::data::fred_supervisor::Supervision;
-use nostromo::data::graph_client::{GraphClient, GraphOptions};
+use nostromo::data::graph_client::{GraphClient, GraphOptions, SignInMethod};
 use nostromo::data::work::model::SourceState;
 use serde_json::{json, Value};
 use tempfile::TempDir;
@@ -392,6 +392,9 @@ struct Scenario {
     supervision: Supervision,
     /// After the first snapshots, wait for a started device sign-in to end.
     await_end_of_sign_in: bool,
+    /// Sign in with the browser (not a device code), and answer its callback
+    /// with a code (`Some(true)`) or a refusal (`Some(false)`).
+    browser: Option<bool>,
 }
 
 impl Scenario {
@@ -402,6 +405,7 @@ impl Scenario {
             graph_base: None,
             supervision: Supervision::default(),
             await_end_of_sign_in: false,
+            browser: None,
         }
     }
 
@@ -479,6 +483,11 @@ async fn rig(scenario: &Scenario) -> Rig {
             graph_base: scenario.graph_base.clone().unwrap_or_else(|| base.clone()),
             login_base: base,
             use_m365_cli: false,
+            sign_in_method: if scenario.browser.is_some() {
+                SignInMethod::Browser
+            } else {
+                SignInMethod::DeviceCode
+            },
             min_device_poll: Duration::from_millis(50),
             ..GraphOptions::default()
         },
@@ -546,6 +555,9 @@ async fn drive(scenario: Scenario) -> Vec<String> {
         })
         .await
         .expect("the device sign-in ends");
+    }
+    if let Some(accept) = scenario.browser {
+        finish_in_browser(&rig.graph, accept).await;
     }
     drop((mail_trigger, calendar_trigger));
 
@@ -665,6 +677,12 @@ fn fred_paths() -> Vec<FredPath> {
         }),
         source_path("sign-in: the device flow completes", || {
             Box::pin(device_flow(DeviceEnd::Completes))
+        }),
+        source_path("sign-in: the browser sign-in completes", || {
+            Box::pin(browser_sign_in(true))
+        }),
+        source_path("sign-in: the browser sign-in is refused", || {
+            Box::pin(browser_sign_in(false))
         }),
         // ── pure ──
         FredPath {
@@ -978,6 +996,64 @@ async fn device_flow(end: DeviceEnd) -> Vec<String> {
     drive(scenario).await
 }
 
+/// What a browser sign-in handled that no log line of ours may carry.
+static BROWSER_SECRETS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+const AUTH_CODE: &str = "MARK-AUTHCODE-7f3a";
+
+/// Answer the pending sign-in's loopback callback and wait for it to end.
+async fn finish_in_browser(graph: &GraphClient, accept: bool) {
+    let prompt = graph.pending_prompt().await.expect("a sign-in is pending");
+    let link = url::Url::parse(&prompt.verification_uri).expect("a URL");
+    let query: HashMap<String, String> = link.query_pairs().into_owned().collect();
+    let mut callback = url::Url::parse(&query["redirect_uri"]).expect("a redirect URI");
+    if accept {
+        callback.query_pairs_mut().append_pair("code", AUTH_CODE);
+    } else {
+        callback
+            .query_pairs_mut()
+            .append_pair("error", "access_denied")
+            .append_pair(
+                "error_description",
+                &format!("AADSTS53003: {ERROR_BODY} {SENDER}"),
+            );
+    }
+    callback
+        .query_pairs_mut()
+        .append_pair("state", &query["state"]);
+    BROWSER_SECRETS.lock().unwrap().extend([
+        prompt.verification_uri.clone(),
+        query["state"].clone(),
+        AUTH_CODE.to_owned(),
+    ]);
+    reqwest::get(callback).await.expect("the listener answers");
+    tokio::time::timeout(WAIT, async {
+        while graph.pending_prompt().await.is_some() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the browser sign-in ends");
+}
+
+async fn browser_sign_in(accept: bool) -> Vec<String> {
+    let mut scenario = Scenario::new(script(|route, ctx| match route {
+        Route::Token if ctx.body.contains("grant_type=refresh_token") => Some(refresh_refused()),
+        Route::Token => {
+            let verifier = url::form_urlencoded::parse(ctx.body.as_bytes())
+                .find(|(k, _)| k == "code_verifier")
+                .map(|(_, v)| v.into_owned())
+                .expect("a code_verifier");
+            BROWSER_SECRETS.lock().unwrap().push(verifier);
+            None
+        }
+        _ => None,
+    }))
+    .expired();
+    scenario.browser = Some(accept);
+    drive(scenario).await
+}
+
 // ── path: the rules alone ────────────────────────────────────────────────────
 
 async fn needs_you_over_marked_snapshots() -> Vec<String> {
@@ -1114,6 +1190,21 @@ fn no_fred_path_puts_mail_or_calendar_content_or_tokens_in_a_log_line_at_any_lev
         assert!(
             served_text.contains(marker),
             "marker {marker:?} was never served by any path: fix its fixture"
+        );
+    }
+
+    // No authorize URL, state, code or verifier in a line of ours (the fake's
+    // own tracing echoes requests).
+    let secrets = BROWSER_SECRETS.lock().unwrap().clone();
+    assert!(
+        secrets.len() >= 7,
+        "both browser paths ran, one of them as far as the code exchange"
+    );
+    for line in everything.lines().filter(|l| l.contains("nostromo::")) {
+        assert!(
+            !line.contains("oauth2/v2.0/authorize")
+                && !secrets.iter().any(|s| line.contains(s.as_str())),
+            "a browser sign-in secret reached a log line: {line}"
         );
     }
 

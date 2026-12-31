@@ -370,6 +370,29 @@ final class FredWireTests: XCTestCase {
         XCTAssertEqual(prompt.kind, "device_code")
         XCTAssertFalse(prompt.isBrowserSignIn)
     }
+
+    // MARK: - auth_prompt: notice
+
+    func testAPromptDecodesItsNoticeAndOneWithoutItHasNone() throws {
+        let base = #""verification_uri":"u","user_code":"","expires_at":"2026-06-08T09:30:00Z","kind":"browser""#
+        XCTAssertEqual(try decodePrompt("{\(base),\"notice\":\"why\"}").notice, "why")
+        XCTAssertNil(try decodePrompt("{\(base)}").notice)
+    }
+
+    func testANoticeRoundTripsAndIsOmittedWhenAbsent() throws {
+        let expires = Date(timeIntervalSince1970: 1_780_000_000)
+        let original = DeviceFlowPrompt(verificationUri: "u", userCode: "", expiresAt: expires,
+                                        kind: "browser", account: nil, provider: "microsoft", notice: "why")
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let back = try nostromo.decode(DeviceFlowPrompt.self, from: encoder.encode(original))
+        XCTAssertEqual(back, original)
+        XCTAssertEqual(back.notice, "why")
+
+        let plain = DeviceFlowPrompt(verificationUri: "u", userCode: "c", expiresAt: expires)
+        XCTAssertNil(plain.notice)
+        XCTAssertFalse(try encodedKeys(plain).contains("notice"))
+    }
 }
 
 final class WithheldWireTests: XCTestCase {

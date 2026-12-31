@@ -96,7 +96,8 @@ final class TeriFredWiringTests: XCTestCase {
     /// on first build. `FredBindings` needs the app's live store, so this and the two below are source-as-text pins.
     func testFredBindingsBuildTheSurfaceWithTheStoresArchiveConsentState() throws {
         let initial = try Self.fredBindingsParts().initial
-        for (label, property) in [("archiveCapability", "fredArchiveCapability"), ("archivePrompt", "fredArchivePrompt")] {
+        for (label, property) in [("archiveCapability", "fredArchiveCapability"), ("archivePrompt", "fredArchivePrompt"),
+                                  ("archiveMessage", "fredArchiveMessage")] {
             XCTAssertNotNil(initial.range(of: "\\b\(label):\\s*store\\.\(property)\\b", options: .regularExpression),
                             "the first model must take \(label) from store.\(property)")
         }
@@ -106,13 +107,13 @@ final class TeriFredWiringTests: XCTestCase {
     /// rebuild must use the emitted values: reading the store there would show the previous state.
     func testFredBindingsRebuildTheModelFromTheEmittedArchiveConsentState() throws {
         let parts = try Self.fredBindingsParts()
-        for property in ["fredArchiveCapability", "fredArchivePrompt"] {
+        for property in ["fredArchiveCapability", "fredArchivePrompt", "fredArchiveMessage"] {
             XCTAssertNotNil(parts.publishers.range(of: "store\\.\\$\(property)\\b", options: .regularExpression),
                             "the surface must observe store.$\(property)")
         }
         XCTAssertNil(parts.rebuild.range(of: #"\bstore\s*\.|\bAppStore\b"#, options: .regularExpression),
                      "the rebuild must use the emitted values, not re-read the store")
-        for label in ["archiveCapability", "archivePrompt"] {
+        for label in ["archiveCapability", "archivePrompt", "archiveMessage"] {
             // An emitted value: present, and neither a default nor carried over from the old model.
             let emitted = "\\b\(label):\\s*(?!nil\\b|surface\\b)[A-Za-z_$]"
             XCTAssertNotNil(parts.rebuild.range(of: emitted, options: .regularExpression),

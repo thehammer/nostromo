@@ -15,7 +15,7 @@ use nostromo::data::fred_write_consent::{
     fred_write_consent_service, install_fred_write_consent, FredArchiveConsentAction as Action,
     FredArchiveConsentState, FredArchiveConsentStatus as Status, FredWriteConsent,
 };
-use nostromo::data::graph_client::{GraphClient, GraphOptions};
+use nostromo::data::graph_client::{GraphClient, GraphOptions, SignInMethod};
 use nostromo::ipc::protocol::{ClientMsg, ServerMsg};
 use serde_json::json;
 use tempfile::TempDir;
@@ -105,14 +105,20 @@ impl Fx {
         std::fs::write(self.grant_path(), grant.to_string()).unwrap();
     }
 
-    /// A fresh service over this directory, installed as the daemon's.
+    /// A fresh service over this directory, installed as the daemon's, signing
+    /// in with a device code.
     async fn install(&self) -> Arc<FredWriteConsent> {
+        self.install_with(SignInMethod::DeviceCode).await
+    }
+
+    async fn install_with(&self, sign_in_method: SignInMethod) -> Arc<FredWriteConsent> {
         let client = GraphClient::with_options(
             "consent-wire-client".into(),
             "contoso-tenant".into(),
             self.dir.path().join("graph-token.json"),
             GraphOptions {
                 use_m365_cli: false,
+                sign_in_method,
                 login_base: self.login.uri(),
                 min_device_poll: Duration::from_millis(10),
                 ..Default::default()
@@ -304,6 +310,37 @@ async fn the_app_can_grant_archive_permission_and_turn_it_off_again() {
         !extra.iter().any(|m| matches!(m, ServerMsg::Error { .. })),
         "{extra:?}"
     );
+}
+
+#[tokio::test]
+async fn the_app_can_grant_archive_permission_through_the_browser() {
+    let _slot = exclusive().await;
+    let rig = Rig::new().await;
+    let mut app = rig.unix(vec![], true).await;
+    app.take_all();
+    let nonce = app.operator_nonce();
+    let fx = Fx::new().await;
+    let service = fx.install_with(SignInMethod::Browser).await;
+
+    app.send_verbatim(&consent(Action::Enable, nonce)).await;
+    let waiting = wait_for(&service, "the sign-in prompt", |s| s.prompt.is_some()).await;
+    let prompt = waiting.prompt.unwrap();
+    assert_eq!(prompt.kind, "browser");
+
+    // Microsoft sends the browser back to the loopback listener.
+    let link = url::Url::parse(&prompt.verification_uri).expect("a URL");
+    let query: std::collections::HashMap<_, _> = link.query_pairs().into_owned().collect();
+    let mut callback = url::Url::parse(&query["redirect_uri"]).expect("a redirect URI");
+    callback
+        .query_pairs_mut()
+        .append_pair("code", "auth-code")
+        .append_pair("state", &query["state"]);
+    let page = reqwest::get(callback).await.expect("the listener answers");
+    assert!(page.status().is_success());
+
+    wait_for(&service, "the grant", |s| s.status == Status::Granted).await;
+    assert!(fx.grant_path().exists());
+    assert!(!fx.requests().await.iter().any(|p| p == DEVICE));
 }
 
 #[tokio::test]

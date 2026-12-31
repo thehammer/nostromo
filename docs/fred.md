@@ -5,7 +5,8 @@ Graph, plus optional Google accounts) and publishes one `FredState` frame. Besid
 the mailbox and calendar snapshots it carries two things the Mac shows as they
 are: the **Needs you** list and **one state per source** in a closed vocabulary.
 Both are computed by fixed rules in `src/data/fred_needs_you.rs` (pure, no
-model). `FredState` is a sensitive frame: it stays on the host whose daemon read
+model). Signing in to Microsoft 365 is covered in
+[microsoft-setup.md](microsoft-setup.md). `FredState` is a sensitive frame: it stays on the host whose daemon read
 the content and is never sent to a network peer or the satellite uplink. Logs
 carry counts, closed-class states and kinds only.
 

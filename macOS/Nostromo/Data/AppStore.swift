@@ -43,6 +43,9 @@ struct FredArchiveGrantTracker {
 
     var prompt: DeviceFlowPrompt? { capability == .signingIn && phase != .waiting ? wire?.prompt : nil }
 
+    /// Why the grant failed, in the daemon's words.
+    var message: String? { capability == .failed ? wire?.message : nil }
+
     mutating func frame(_ state: FredArchiveConsentState?) {
         let previous = wire?.status
         wire = state
@@ -306,8 +309,10 @@ class AppStore: ObservableObject {
     @Published private(set) var fredNeedsYouIsCurrent = false
     /// Permission to archive mail, from `fred_state` and any grant in progress.
     @Published private(set) var fredArchiveCapability: FredArchiveCapability = .unsupported
-    /// The device code of the archive sign-in. Never the mailbox's or calendar's prompt.
+    /// The prompt of the archive sign-in. Never the mailbox's or calendar's prompt.
     @Published private(set) var fredArchivePrompt: DeviceFlowPrompt?
+    /// Why the archive sign-in failed. Set before the capability turns `failed`.
+    @Published private(set) var fredArchiveMessage: String?
     private var fredArchiveGrant = FredArchiveGrantTracker()
     private var fredArchiveStore: FredArchiveStore?
     /// Sent archives with no result yet, by request id: the daemon has already dropped their rows, so a
@@ -1867,6 +1872,9 @@ class AppStore: ObservableObject {
         let prompt = fredArchiveGrant.prompt
         // The prompt is never set unless the capability is `signingIn`, even between the two publishes.
         if prompt == nil, fredArchivePrompt != nil { fredArchivePrompt = nil }
+        // The consent sheet reacts to the capability, so the message goes first.
+        let message = fredArchiveGrant.message
+        if fredArchiveMessage != message { fredArchiveMessage = message }
         if fredArchiveCapability != capability { fredArchiveCapability = capability }
         if prompt != nil { fredArchivePrompt = prompt }
     }

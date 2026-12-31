@@ -9,9 +9,10 @@ import Foundation
 
 // MARK: - DeviceFlowPrompt
 
-/// Rendered when a Fred source needs sign-in: Microsoft device flow
-/// (`kind == "device_code"`: URL + code) or Google loopback (`kind == "browser"`:
-/// the URL only works on the daemon's Mac, and there is no code).
+/// Rendered when a Fred source needs sign-in: a browser sign-in
+/// (`kind == "browser"`, Microsoft or Google loopback: the URL only works on the
+/// daemon's Mac, and there is no code) or the Microsoft device flow
+/// (`kind == "device_code"`: URL + code).
 /// Mirrors `DeviceFlowPrompt` in `src/data/graph_client.rs`.
 public struct DeviceFlowPrompt: Codable, Equatable {
     public let verificationUri: String
@@ -23,6 +24,8 @@ public struct DeviceFlowPrompt: Codable, Equatable {
     public let account:         String?
     /// "microsoft" or "google", when the daemon says.
     public let provider:        String?
+    /// Why the last sign-in failed, in plain English. Older daemons omit it.
+    public let notice:          String?
 
     public var isBrowserSignIn: Bool { kind == "browser" }
     /// A Microsoft device-code prompt (URL + code). Anything else that is not a browser sign-in
@@ -36,16 +39,19 @@ public struct DeviceFlowPrompt: Codable, Equatable {
         case kind
         case account
         case provider
+        case notice
     }
 
     public init(verificationUri: String, userCode: String, expiresAt: Date,
-                kind: String = "device_code", account: String? = nil, provider: String? = nil) {
+                kind: String = "device_code", account: String? = nil, provider: String? = nil,
+                notice: String? = nil) {
         self.verificationUri = verificationUri
         self.userCode        = userCode
         self.expiresAt       = expiresAt
         self.kind            = kind
         self.account         = account
         self.provider        = provider
+        self.notice          = notice
     }
 
     public init(from decoder: Decoder) throws {
@@ -56,6 +62,7 @@ public struct DeviceFlowPrompt: Codable, Equatable {
         kind            = try c.decodeIfPresent(String.self, forKey: .kind) ?? "device_code"
         account         = try c.decodeIfPresent(String.self, forKey: .account)
         provider        = try c.decodeIfPresent(String.self, forKey: .provider)
+        notice          = try c.decodeIfPresent(String.self, forKey: .notice)
     }
 }
 

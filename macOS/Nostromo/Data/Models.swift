@@ -1244,12 +1244,14 @@ struct DeviceFlowPrompt: Decodable {
     let userCode:        String
     let expiresAt:       Date
     /// "device_code" (Microsoft: show the URL and the code) or "browser"
-    /// (Google loopback: open the URL, no code). Older daemons omit it.
+    /// (Microsoft or Google loopback: open the URL, no code). Older daemons omit it.
     let kind:            String
     /// The configured account label, in multi-account mode.
     let account:         String?
     /// "microsoft" or "google", when the daemon says.
     let provider:        String?
+    /// Why the last sign-in failed, in plain English. Older daemons omit it.
+    let notice:          String?
 
     var isBrowserSignIn: Bool { kind == "browser" }
     /// A Microsoft device-code prompt (URL + code). Anything else that is not a browser sign-in
@@ -1263,6 +1265,7 @@ struct DeviceFlowPrompt: Decodable {
         case kind
         case account
         case provider
+        case notice
     }
 
     init(from decoder: Decoder) throws {
@@ -1273,6 +1276,7 @@ struct DeviceFlowPrompt: Decodable {
         kind            = try c.decodeIfPresent(String.self, forKey: .kind) ?? "device_code"
         account         = try c.decodeIfPresent(String.self, forKey: .account)
         provider        = try c.decodeIfPresent(String.self, forKey: .provider)
+        notice          = try c.decodeIfPresent(String.self, forKey: .notice)
     }
 }
 
@@ -1344,6 +1348,8 @@ struct FredArchiveConsentState: Decodable {
     let status: Status
     /// Set while a write sign-in waits for the user. Unrelated to the mailbox's `authPrompt`.
     let prompt: DeviceFlowPrompt?
+    /// Why the status is what it is, in plain English and safe to show.
+    let message: String?
 
     static func capability(_ state: FredArchiveConsentState?) -> FredArchiveCapability {
         guard let state else { return .unsupported }

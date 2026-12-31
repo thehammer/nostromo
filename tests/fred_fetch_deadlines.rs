@@ -46,7 +46,7 @@ use nostromo::data::fred_refresh::{Debounce, REQUEST_DEBOUNCE};
 use nostromo::data::fred_supervisor::{
     supervise, supervise_with_progress, within_deadline, DeadlineExceeded, Supervision,
 };
-use nostromo::data::graph_client::{failure_reason, GraphClient, GraphOptions};
+use nostromo::data::graph_client::{failure_reason, GraphClient, GraphOptions, SignInMethod};
 use nostromo::data::work::model::SourceState;
 use serde_json::{json, Value};
 use tempfile::TempDir;
@@ -394,6 +394,7 @@ async fn env(token: Token, tweak: impl FnOnce(&mut GraphOptions)) -> Env {
         graph_base: server.base.clone(),
         login_base: server.base.clone(),
         use_m365_cli: false,
+        sign_in_method: SignInMethod::DeviceCode,
         min_device_poll: Duration::from_millis(100),
         request_timeout: LONG,
         ..GraphOptions::default()
@@ -884,6 +885,7 @@ async fn m365_client(
             graph_base: graph_base.to_owned(),
             login_base: login_base.to_owned(),
             use_m365_cli: true,
+            sign_in_method: SignInMethod::DeviceCode,
             min_device_poll: Duration::from_millis(100),
             m365_timeout,
             m365_program: program.as_os_str().to_owned(),

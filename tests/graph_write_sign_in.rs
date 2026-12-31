@@ -17,8 +17,8 @@ use std::time::Duration;
 
 use chrono::Utc;
 use nostromo::data::graph_client::{
-    GraphClient, GraphOptions, WriteGrant, WriteRefreshError, WriteSignInEnd, WriteToken,
-    WRITE_SCOPES,
+    GraphClient, GraphOptions, SignInMethod, WriteGrant, WriteRefreshError, WriteSignInEnd,
+    WriteToken, WRITE_SCOPES,
 };
 use serde_json::{json, Value};
 use tempfile::TempDir;
@@ -58,6 +58,7 @@ async fn client_with_timeout(
             login_base: login_base.to_owned(),
             graph_base: graph_base.to_owned(),
             use_m365_cli: false,
+            sign_in_method: SignInMethod::DeviceCode,
             min_device_poll: Duration::from_millis(10),
             request_timeout,
             ..Default::default()
@@ -244,8 +245,11 @@ fn end_name(end: &WriteSignInEnd) -> &'static str {
         WriteSignInEnd::Granted(_) => "Granted",
         WriteSignInEnd::Declined => "Declined",
         WriteSignInEnd::AdminApprovalRequired => "AdminApprovalRequired",
-        WriteSignInEnd::Expired => "Expired",
-        WriteSignInEnd::Failed => "Failed",
+        WriteSignInEnd::Expired(None) => "Expired",
+        WriteSignInEnd::Failed(None) => "Failed",
+        WriteSignInEnd::Expired(Some(_)) | WriteSignInEnd::Failed(Some(_)) => {
+            "a browser-flow text on the device-code path"
+        }
     }
 }
 
