@@ -229,7 +229,7 @@ public struct PerriDecisionCardModel: Equatable {
         return card.answers.compactMap(PerriDecideAnswer.init).filter { answer in
             guard seen.insert(answer).inserted else { return false }
             if answer == .leave { return true }
-            return !leaveOnly && !(postsText(answer) && card.review.textWithheld != nil)
+            return !leaveOnly && !(needsReading(answer) && card.review.textWithheld != nil)
         }
     }
 
@@ -240,7 +240,7 @@ public struct PerriDecisionCardModel: Equatable {
         let canAnswer = isAnswerable && input.canSend && !input.isAway && !isAnswered(phase)
         return offered.map { answer in
             Button(answer: answer, label: label(answer), isRecommended: isRecommended(answer),
-                   isEnabled: canAnswer && (!postsText(answer) || hasRead(for: answer)))
+                   isEnabled: canAnswer && (!needsReading(answer) || hasRead(for: answer)))
         }
     }
 
@@ -291,8 +291,15 @@ public struct PerriDecisionCardModel: Equatable {
         }
     }
 
+    /// Whether `answer` waits for the drafted review to be read to its end: it posts that text, or it
+    /// approves over what she would request changes for.
+    public func needsReading(_ answer: PerriDecideAnswer) -> Bool {
+        postsText(answer) || (needsConfirmation(answer) && !isBatch && card.review.hasText)
+    }
+
     private func hasRead(for answer: PerriDecideAnswer) -> Bool {
-        reading(for: answer)?.isRead == true
+        // Approving against her is bare, but what has to be read is the review it overrides.
+        reading(for: needsConfirmation(answer) ? .requestChanges : answer)?.isRead == true
     }
 
     /// What was drawn of the text `answer` posts: a text drawn as the other kind of review is not it.
@@ -349,7 +356,7 @@ public struct PerriDecisionCardModel: Equatable {
     /// What to do before the text can be posted.
     public var hintLine: String? {
         guard blockedLine == nil,
-              let unread = buttons.first(where: { postsText($0.answer) && !hasRead(for: $0.answer) })
+              let unread = buttons.first(where: { needsReading($0.answer) && !hasRead(for: $0.answer) })
         else { return nil }
         return "Read the review to the end to \(unread.answer == .approve ? "approve" : "request changes")"
     }
