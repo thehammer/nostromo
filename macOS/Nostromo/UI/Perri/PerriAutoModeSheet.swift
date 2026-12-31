@@ -53,6 +53,9 @@ final class PerriAutoModeSheet: NSWindowController {
         onClose?()
     }
 
+    /// Escape does what Cancel does.
+    override func cancelOperation(_ sender: Any?) { close() }
+
     // MARK: Building
 
     private func build(state: PerriAutoStateWire, host: String) {
@@ -93,7 +96,6 @@ final class PerriAutoModeSheet: NSWindowController {
         cancelButton.target = self
         cancelButton.action = #selector(cancelPressed(_:))
         cancelButton.bezelStyle = .rounded
-        cancelButton.keyEquivalent = "\u{1b}"
         buttons.addArrangedSubview(cancelButton)
         if rules != nil {
             let turnOn = PersonPressButton(title: "Turn on", target: self, action: #selector(turnOnPressed(_:)))

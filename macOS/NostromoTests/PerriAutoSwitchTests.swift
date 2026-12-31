@@ -729,13 +729,14 @@ final class PerriAutoRowTests: MouseQueueTestCase {
     func testKeepItOnIsForAPerson() throws {
         let rig = try makeRig("reconfirm_due", voiceOver: false)
         let button = try XCTUnwrap(rig.row.keepOnButton)
-        pressThroughAccessibility(button, rig)
-        button.performClick(nil)
+        // These two first: once a person's click is current, `pressEvent` reads it as the mouse-up of any mouse press.
         let old = GestureFixtures.mouse(.leftMouseUp, in: rig.window, timestamp: rig.clock.now - 10)
         button.whileHandling(old) { button.performClick(nil) }
         let marked = try GestureFixtures.marked(
             GestureFixtures.mouse(.leftMouseUp, in: rig.window, timestamp: rig.clock.now))
         button.whileHandling(marked) { button.performClick(nil) }
+        pressThroughAccessibility(button, rig)
+        button.performClick(nil)
         DSS.pump()
         XCTAssertTrue(rig.transport.changedNothing)
     }

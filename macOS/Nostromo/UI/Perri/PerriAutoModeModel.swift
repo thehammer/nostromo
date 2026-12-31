@@ -166,10 +166,11 @@ struct PerriAutoLogLine: Equatable {
 
     private static func joined(_ lead: String, _ words: String?) -> String { words.map { "\(lead): \($0)" } ?? lead }
 
-    /// The only link built here. A repository that is not plainly `owner/name` gets none.
+    /// The only link built here. A repository that is not plainly `owner/name` (`..` is no name) gets none.
     private static func reviewURL(_ row: PerriAutoLogRowWire) -> URL? {
         guard let repo = row.repo, let number = row.number, number > 0, let review = row.reviewId, review > 0,
-              repo.range(of: "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$", options: .regularExpression) != nil
+              repo.range(of: "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$", options: .regularExpression) != nil,
+              !repo.split(separator: "/").contains(where: { $0 == "." || $0 == ".." })
         else { return nil }
         return URL(string: "https://github.com/\(repo)/pull/\(number)#pullrequestreview-\(review)")
     }
