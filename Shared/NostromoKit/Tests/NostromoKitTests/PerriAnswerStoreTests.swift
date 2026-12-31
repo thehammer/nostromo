@@ -10,6 +10,7 @@
 // The read gate uses the rig's hand-moved clock. `DaemonStore` builds its own clock, so the one test there
 // that reads a review waits a real second.
 
+import Combine
 import XCTest
 import CryptoKit
 import LocalAuthentication
@@ -55,6 +56,19 @@ final class PerriAnswerStoreTests: XCTestCase {
     }
 
     // MARK: - Asking for the text
+
+    func testOpeningAReviewNeverPublishesNoReview() async throws {
+        let setup = try await changes()
+        var published: [Bool] = []
+        let watch = setup.answers.$review.dropFirst().sink { published.append($0 == nil) }
+        defer { watch.cancel() }
+
+        open(setup)
+        open(setup)
+
+        XCTAssertFalse(published.isEmpty)
+        XCTAssertFalse(published.contains(true), "the tab takes the sheet down on a nil review")
+    }
 
     func testOpeningTheSheetAsksForThatDecisionsTextOnceWithNoFaceID() async throws {
         let setup = try await changes()

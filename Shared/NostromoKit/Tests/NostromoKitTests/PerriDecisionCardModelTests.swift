@@ -303,6 +303,16 @@ final class PerriDecisionCardModelTests: XCTestCase {
         XCTAssertEqual(recommended(m), [])
     }
 
+    func testApprovingOverHerRequestForChangesWaitsForHerReviewToBeRead() throws {
+        let unread = try model()
+        XCTAssertFalse(unread.enabledAnswers.contains(.approve))
+        XCTAssertFalse(unread.enabledAnswers.contains(.requestChanges))
+
+        let read = try model(reading: reading(.requestChanges))
+        XCTAssertTrue(read.enabledAnswers.contains(.approve))
+        XCTAssertTrue(read.enabledAnswers.contains(.requestChanges))
+    }
+
     func testUnknownAndRepeatedAnswersAreDropped() throws {
         let m = try model { $0["answers"] = ["merge", "approve", "approve", "leave", "leave"] }
 
@@ -329,9 +339,9 @@ final class PerriDecisionCardModelTests: XCTestCase {
     func testWithheldTextRemovesEveryAnswerThatWouldPostIt() throws {
         for word in ["secret", "too_long", "classified"] {
             let changes = try model(reading: reading()) { Fx.setReview(&$0, ["text_withheld": word]) }
-            XCTAssertEqual(offered(changes), [.approve, .leave], "a bare approval stays: \(word)")
+            XCTAssertEqual(offered(changes), [.leave], "no approving over a review unread here: \(word)")
             XCTAssertNil(changes.hintLine, word)
-            XCTAssertTrue(changes.canPostHere, word)
+            XCTAssertFalse(changes.canPostHere, word)
 
             let approval = try model(reading: reading(.approve)) {
                 approveWithText(&$0)
@@ -461,7 +471,7 @@ final class PerriDecisionCardModelTests: XCTestCase {
         for (name, r) in notYet {
             let m = try model(reading: r)
 
-            XCTAssertEqual(m.enabledAnswers, [.approve, .leave], "a bare approval needs no reading: \(name)")
+            XCTAssertEqual(m.enabledAnswers, [.leave], "nor can she be approved over: \(name)")
             XCTAssertEqual(m.hintLine, "Read the review to the end to request changes", name)
             XCTAssertTrue(m.canPostHere, name)
         }

@@ -392,7 +392,11 @@ public final class PerriAnswerStore: ObservableObject {
 
     /// Opens the sheet on a decision's drafted review and asks the Mac for its text.
     public func openReview(host: String, decisionId: String) {
-        closeReview()
+        // Replaced in one step: `review` going nil tells the views to take the sheet down, and on the way
+        // up that closed the one just asked for.
+        reviewInterrupted()
+        asked = nil
+        loadingSince = nil
         review = OpenReview(host: host, decisionId: decisionId, state: .loading)
         askForText()
     }

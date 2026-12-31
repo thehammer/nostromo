@@ -398,6 +398,9 @@ final class PerriAnswerClientTests: XCTestCase {
 
     func testApproveAgainstARequestChangesRecommendationIsConfirmedBeforeFaceID() async throws {
         let setup = try await changes()
+        XCTAssertEqual(setup.answers.answer(.approve, on: try setup.model()), .unavailable,
+                       "not before her review is read")
+        try await setup.read()
         let card = try setup.model()
 
         XCTAssertEqual(setup.answers.answer(.approve, on: card), .needsConfirmation)
