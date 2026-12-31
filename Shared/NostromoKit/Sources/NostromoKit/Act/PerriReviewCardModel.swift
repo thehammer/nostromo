@@ -168,6 +168,9 @@ public struct PerriReviewCardModel: Equatable {
 
         // A count of 0 in a frame that is not current says nothing about now.
         let nothingWaiting = projection.gate == .open && projection.queueCount == 0 && input.isCurrent
+        // Only shown under an open gate: any other gate comes with no count.
+        let queueWords = nothingWaiting ? ActCopy.perriNothingWaiting(host)
+                                        : ActCopy.perriIdle(host, waiting: projection.queueCount)
         var card: Card
         switch shown {
         case .queued(let atMs):
@@ -179,23 +182,14 @@ public struct PerriReviewCardModel: Equatable {
             if run.waiting > 0 { card.lines.append(Line(.detail, ActCopy.perriDecisionsWaiting(run.waiting))) }
         case .ended(let run):
             var lines = endedLines(run, input)
-            if nothingWaiting {
-                lines.append(Line(.detail, ActCopy.perriNothingWaiting(host)))
-            } else if projection.gate == .open, projection.queueCount > 0 {
-                lines.append(Line(.detail, ActCopy.perriIdle(host, waiting: projection.queueCount)))
+            if nothingWaiting || (projection.gate == .open && projection.queueCount > 0) {
+                lines.append(Line(.detail, queueWords))
             }
             card = withStart(lines, nothingWaiting: nothingWaiting, projection: projection, input: input)
         case .unknown:
             card = ([Line(.status, ActCopy.perriOn(host)), Line(.blocked, ActCopy.perriStartOnHost(host))], .none)
         case .none:
-            let status: String
-            if projection.gate != .open {
-                status = ActCopy.perriOn(host)
-            } else if nothingWaiting {
-                status = ActCopy.perriNothingWaiting(host)
-            } else {
-                status = ActCopy.perriIdle(host, waiting: projection.queueCount)
-            }
+            let status = projection.gate == .open ? queueWords : ActCopy.perriOn(host)
             card = withStart([Line(.status, status)], nothingWaiting: nothingWaiting, projection: projection,
                              input: input)
         }

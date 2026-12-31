@@ -141,8 +141,11 @@ final class PerriDecisionsPaneView: NSStackView {
         for (id, old) in cards where kept[id] !== old { old.closeConfirmation() }
         cards = kept
         decisionsHeader.isHidden = order.isEmpty
-        let done = order.filter { PerriDecisionFold.isDone(stateWord: $0.decision.state.rawValue) }
-        var shown: [NSView] = order.filter { card in !done.contains { $0 === card } }
+        let isDone = { (card: PerriDecisionCardView) in
+            PerriDecisionFold.isDone(stateWord: card.decision.state.rawValue)
+        }
+        let done = order.filter(isDone)
+        var shown: [NSView] = order.filter { !isDone($0) }
         let expanded = doneExpanded.isExpanded
         doneButton.isHidden = done.isEmpty
         doneButton.title = "Done (\(done.count))"
