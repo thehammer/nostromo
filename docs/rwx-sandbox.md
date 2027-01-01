@@ -71,7 +71,7 @@ Measured 2026-10-16 on 4 vCPU / 16 GB (about $1.01 per awake hour: 4 × $0.00007
 | `make python-test` | 43 s |
 | `target/` after the full run | 35 GB (2.3 GB in the `deps` layer, 3.2 GB after only lib tests) |
 
-The disk is 50 GB, so a full `cargo test` leaves about 19 GB free. On Rust 1.100.0 a full run with default debuginfo filled the whole disk (linking failed with `No space left on device`); setting `CARGO_PROFILE_DEV_DEBUG=0` on it passes and leaves `target/` at about 7 GB. Run `cargo clean` first if the disk is full. `target/` is not synced and is discarded when the sandbox is reset or restarted from the layer.
+The disk is 50 GB, so a full `cargo test` leaves about 19 GB free. On Rust 1.100.0 a full run with default debuginfo filled the whole disk (linking failed with `No space left on device`); setting `CARGO_PROFILE_DEV_DEBUG=0` on it passes and leaves `target/` at about 7 GB. `.rwx/sandbox.yml` now sets it for every sandbox. Run `cargo clean` first if the disk is full. `target/` is not synced and is discarded when the sandbox is reset or restarted from the layer.
 
 The edit loop is dominated by recompiling the single large `nostromo` lib crate. 8 vCPU was not tried: the first full build took under the 8-minute threshold for it.
 

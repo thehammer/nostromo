@@ -6,15 +6,27 @@ Mother reads `.mother/crew.yml` from a job's **base ref** when the job is added,
 
 | Gate | Where | Runs when changed | Approx. cost | Blocking |
 |---|---|---|---|---|
-| `rust-clippy` | sandbox | `src/**`, Rust tests, `Cargo.*`, toolchain, `.rwx/**` | ~30 s (+ ~75 s sandbox start) | yes |
-| `rust-test` | sandbox | same as clippy | ~3 min 18 s from a fresh sandbox | yes |
-| `python-test` | any (host Mac) | `tests/**`, `scripts/**`, `bin/**`, `Makefile`, `*.py` | ~20 min serial on a loaded host (measured 2026-11-23, #502) | yes |
-| `swift-ci` | host (`make ci-remote ONLY=swift`) | `macOS/**`, `iOS/**`, `Shared/**` | ~24 min (measured 2026-11-23) | yes |
+| `rust-fmt` | sandbox | `src/**`, Rust tests, `Cargo.toml`, toolchain | seconds (+ sandbox start) | advisory |
+| `rust-clippy` | sandbox | `src/**`, Rust tests, `Cargo.*`, toolchain, `.rwx/**` | ~2 min on a fresh sandbox | yes |
+| `rust-test` | sandbox | same as clippy | ~4.5 min after clippy | yes |
+| `python-test` | any (host Mac) | `tests/**`, `scripts/**`, `bin/**`, `Makefile`, `*.py`, Swift trees, `.github/**`, `src/mother/**` | under a minute expected | yes |
 | `shellcheck` | host | `*.sh`, `bin/**`, `scripts/**` | seconds | yes |
 | `actionlint` | host | `.github/workflows/**` | seconds | advisory |
 | `mother-contract` | host | contract fixtures and Mother client code | seconds | advisory |
 
-A Swift + Rust job costs about 49 minutes of gates before any retry if the checks run one after another (measured 2026-11-23: clippy + tests ~5, `python-test` ~20, `swift-ci` ~24), hence `gates.budget_minutes: 75`. Whether Mother runs checks serially or in parallel is not stated in this repo; if they run in parallel the budget could drop back.
+Sandbox times were measured on 2027-01-01 (4 vCPU): clippy 1 min 53 s, then `cargo test --lib` 4 min 29 s (2 min 26 s compile, 8219 passed, 3 ignored). `gates.budget_minutes` is 30, and every gate's own timeout is below it, so a hung gate fails on its own.
+
+### Why each gate is there
+
+A gate earns its place only if it answers sooner, or says something the PR checks (`docs/ci.md`) do not.
+
+| Gate | Decision | Reason |
+|---|---|---|
+| `rust-fmt`, `rust-clippy`, `actionlint`, `mother-contract` | keep | Cheap and quick. |
+| `shellcheck` | keep, fixed | Cheap and quick. Excludes SC2337: Homebrew's 0.12.0 has it, the 0.11.0 the PR checks pin does not. |
+| `rust-test` | keep, fixed and narrowed to `cargo test --lib` | It failed because full debuginfo filled the sandbox disk (`No space left on device`, and a linker `Bus error`); `CARGO_PROFILE_DEV_DEBUG=0` fixes that. A full `cargo test` takes about 30 min in the sandbox (374 test binaries; `cargo nextest run` took 19 min 52 s), longer than the PR checks' Rust shards (13-19 min). The PR checks run the integration tests; the gate does not. |
+| `python-test` | keep, narrowed to the fast suites | PR checks run every Python suite in about 3 min; the gate's serial run took 15-20 min. It also failed on two faults of the Mac: shellcheck 0.12.0 (above) and a `.swiftpm/` folder Xcode leaves in `Shared/A2UI/`, now ignored. The slow suites, including `scripts/qa/tests`, are left to the PR checks. |
+| `swift-ci` | deleted | It was the PR's own run reported second-hand. macOS jobs are deferred to `main` unless the PR is labelled `run-macos`, so it usually verified nothing and was recorded as failed. `make ci-remote` is still there to run by hand. |
 
 Lenses (`correctness`, `tests`, `ops-infra`, `phi-security`) run on every job; `ops-infra` and `phi-security` are scoped to the paths in the file. Lens names are a closed set in Mother: an unknown name makes `mother add` fail for every nostromo job. Lens spend is capped by `lenses.budget_usd` ($3 per job).
 
@@ -32,14 +44,9 @@ mother gates run
 
 Run it from the job worktree with HEAD pushed. Sandbox gates also need a clean tree and a pushed HEAD (built-in blocking pre-checks); a missing CLI or a timeout reports `unavailable`, never `passed`.
 
-`swift-ci` needs a **pushed** branch because `make ci-remote` dispatches the GitHub workflow on the remote ref.
-On a branch with a PR it attaches to the PR's run, which does no macOS work unless the PR is labelled
-`run-macos`: `swift-ci` then reports "deferred" (exit 3; `docs/ci.md`, "macOS checks run after merge"). Gates are
-in `observe` mode, so this holds no job.
-
 ## Host prerequisites for `where: any` gates
 
-- `gh` authenticated (`gh auth status`) for `make ci-remote`.
+- `gh` authenticated (`gh auth status`).
 - `shellcheck` and `actionlint` installed (`brew install shellcheck actionlint`). `scripts/gates/*.sh` look on `PATH`, then `/opt/homebrew/bin`, then `/usr/local/bin`; if the tool is missing they print `... not installed` and exit 2.
 
 ## Coexistence with manual review (D8)
@@ -59,8 +66,7 @@ lenses: {add: [tests], remove: [ops-infra]}
 
 ## Costs and limits to know
 
-- `swift-ci` dispatches the whole macOS GitHub workflow for each gate attempt (up to two attempts), so it duplicates the PR's own CI run and uses Actions minutes. Its `timeout_s` is 2400, below the 75-minute `budget_minutes`, so a hung dispatch fails on its own instead of marking every gate `unavailable` through the total watchdog.
-- `python-test` runs on the HOST Mac (`where: any`), not in the Linux sandbox: `tests/operator_pin` needs `codesign`/`lipo` and refuses to skip without them, so a sandbox gate fails every time (seen in the first live gate run on 2026-10-21, exit 2 after 81 s). Its `when` paths cover the trees the Python policy suites scan (`macOS/`, `iOS/`, `Shared/`, `.github/`, `src/mother/`). CI's Python job runs on macOS for the same reason.
+- `python-test` runs on the HOST Mac (`where: any`), not in the Linux sandbox, so that it sees the same tools a developer's Mac has. Its `when` paths cover the trees the Python policy suites scan (`macOS/`, `iOS/`, `Shared/`, `.github/`, `src/mother/`).
 - `shellcheck-changed.sh` cannot check a changed file whose name git prints quoted (non-ASCII, quotes, tabs): it says so on stderr and fails rather than passing silently.
 
 ## Vendored contract fixtures
