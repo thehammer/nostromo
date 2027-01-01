@@ -45,7 +45,7 @@ class TabBarView: NSView {
     private var currentRowViews: [NSView] = []
 
     /// The mouse drag that reorders the list.
-    private(set) var drag: SidebarDragController!
+    private(set) lazy var drag = SidebarDragController(host: self)
     /// A drag started (true) or ended (false).
     var onDragStateChanged: ((Bool) -> Void)?
     /// `setFocuses` was called while a drag held the rows still.
@@ -240,7 +240,7 @@ class TabBarView: NSView {
         // Width tracks the scroll view's content area; height driven by item chain.
         dv.widthAnchor.constraint(equalTo: sv.contentView.widthAnchor).isActive = true
         documentView = dv
-        drag = SidebarDragController(host: self)
+        _ = drag   // puts its recognizer on the list
 
         // Mother sweater dots — global state, same on all windows
         AppStore.shared.$motherJobs
@@ -592,7 +592,7 @@ class TabBarView: NSView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        drag?.cancel()
+        drag.cancel()
     }
 
     // MARK: - Reordering

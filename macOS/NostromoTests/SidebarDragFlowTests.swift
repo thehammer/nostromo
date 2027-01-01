@@ -508,7 +508,7 @@ final class SidebarDragFlowTests: MouseQueueTestCase {
         let frames = views.map(\.frame)
         sidebarDragLift(rig.tabBar, dragged, to: sidebarDragPoint(flagged, 0.75))
 
-        activity = .unread
+        activity = .unread(count: 1)
         rig.tabBar.refreshActivity()
         AppStore.shared.raiseAttention(tag: tag("n-3"), key: attentionKey)
         AppStore.shared.needsYouCoordinator.setProducer(producer, items: [
@@ -517,7 +517,7 @@ final class SidebarDragFlowTests: MouseQueueTestCase {
         waitUntil("the changes never reached the rows mid-drag") { blocked.blocking == 2 && flagged.needsAttention }
         rig.layout()
 
-        XCTAssertEqual(dragged.activityState, .unread)
+        XCTAssertEqual(dragged.activityState, .unread(count: 1))
         XCTAssertTrue(views.allSatisfy { $0.superview != nil }, "the same row objects")
         XCTAssertEqual(views.map(\.frame), frames, "no row moved")
         XCTAssertTrue(rig.tabBar.drag.isDragging)
