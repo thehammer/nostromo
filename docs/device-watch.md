@@ -145,15 +145,15 @@ and a missing waiting list turns `quiet` into `unknown`.
 
 **The complication** (`iOS/NostromoWatchWidgets`, all four accessory families and the Smart Stack) draws what Kit's
 `ComplicationState` makes of that file: a count beside a filled (red), outlined (amber) or dashed (quiet) circle, a
-clock once the data is 10 minutes old, and "–" with no file, when unknown, or after an hour. Its timeline already holds
+clock once the data is 30 minutes old, and "–" with no file, when unknown, or after an hour. Its timeline already holds
 those two instants. The watch app reloads it only when what it shows would change (`ComplicationReloader`) and asks to
 be woken about every 15 minutes to fetch a snapshot through the iPhone; watchOS decides when that happens, and with the
 phone out of reach nothing is written. Tapping opens the app. It has no buttons or intents and no names.
 
-**Expected reloads.** New data that looks the same as what the face shows asks for no reload. But the data is stale at
-10 minutes and a background refresh comes about every 15, so by then the face usually shows the clock, and clearing it
-is a visible change: expect up to about 96 reloads a day from background refreshes if watchOS grants every one, plus
-one for each change of count or state.
+**Expected reloads.** New data that looks the same as what the face shows asks for no reload. The face was built from
+the data it was last reloaded with, so about every 30 minutes the next wake reloads it even when nothing changed: up
+to about 48 reloads a day if watchOS grants every wake, plus one for each change of count or state. The clock can show
+briefly when that wake is late.
 
 **A locked watch.** The credential can't be read while the watch is locked. A wake then changes nothing: the pairing,
 `summary.json`, `roster.json` and the face stay as they were, and the next wake or activation reads again.

@@ -98,7 +98,7 @@ Most of slice A is a check on a real watch plus the category, not a build.
 - It shows **the same number as the phone's Queue badge** ("Needs you", pending approvals included), so wrist and phone agree. Its state: **red** if anything is blocked on him (a pending approval, a session problem); **amber** if something only waits; a quiet mark at zero.
 - **Never colour alone:** red and amber also differ in shape (for example filled and outline), so a tinted face still tells them apart.
 - **No names on the face, ever.** A count and a state only.
-- **Honest about knowing.** Older than 10 minutes: a stale mark beside the count. Never heard, or nothing for an hour: "–", never "0". A zero means "checked recently, nothing needs you".
+- **Honest about knowing.** Older than 30 minutes: a stale mark beside the count. Never heard, or nothing for an hour: "–", never "0". A zero means "checked recently, nothing needs you".
 
 **The app** opens to one list: **what needs you, grouped by host**, red first, then amber, oldest first. A row: the focus label (or "Mother", "Perri"), the host, and why ("Waiting for approval", "Asked a question", "3 reviews waiting"). Before slice D, a pending approval row reads "Waiting for approval: answer it on your iPhone or kobe". Hosts with nothing waiting are one line ("kobe: nothing waiting"); a host the primary has not heard from says so with its last-seen time.
 
@@ -218,7 +218,7 @@ What is realistic, given the platform:
 10. The complication's number equals the phone's Queue badge at the same moment (within its staleness rules). Its state is red, amber or quiet.
 11. Red and amber are distinguishable on a tinted or monochrome face.
 12. No host, focus or repository name appears in the complication or Smart Stack widget, in any family, on the always-on face or otherwise.
-13. With data older than 10 minutes the complication shows a stale mark. With none, or none for an hour, it shows "–", never "0".
+13. With data older than 30 minutes the complication shows a stale mark. With none, or none for an hour, it shows "–", never "0".
 14. With the iPhone app not opened for 4 hours and the phone nearby and locked, opening the watch app shows current state within 5 seconds.
 15. On home Wi-Fi with the phone's Wi-Fi and Bluetooth turned off in Settings, opening the watch app shows current state within 5 seconds.
 16. Off the home network, with the iPhone app not running, a new pending approval changes the complication within 2 minutes. **Ambitious bet.**

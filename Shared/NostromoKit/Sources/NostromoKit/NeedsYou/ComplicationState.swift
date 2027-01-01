@@ -3,7 +3,7 @@
 // What the watch's complication shows, made from `summary.json` and the clock. Pure. It holds a number, a
 // state and a flag and nothing else, so no name can reach a watch face.
 //
-//   - Stale at 10 minutes. Unknown ("–") with no summary, after an hour, or when the summary says unknown.
+//   - Stale at 30 minutes (a background wake is asked for about every 15). Unknown ("–") with no summary, after an hour, or when the summary says unknown.
 //     Unknown is never "0" and never all clear.
 //   - Red and amber carry a number only when it is above 0; red can stand for something the count leaves out.
 //   - The boundaries are inclusive, so a timeline entry dated at one of them is already past it.
@@ -23,7 +23,7 @@ public enum ComplicationState: Equatable, Sendable {
     case unknown
     case value(count: Int?, state: NeedsYouState, stale: Bool)
 
-    public static let staleAfter: TimeInterval = 600
+    public static let staleAfter: TimeInterval = 1800
     public static let unknownAfter: TimeInterval = 3600
     /// The widget's `kind`, for reloading it.
     public static let widgetKind = "NostromoNeedsYou"
