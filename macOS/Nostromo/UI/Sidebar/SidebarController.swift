@@ -56,6 +56,8 @@ final class SidebarController {
     private var cardsSeenSeeded = false
     /// Which layout change is the latest: only its slide's completion settles the layout.
     private var layoutGeneration = 0
+    /// A row or repo group is being dragged: the panel does not close under it for an approval card.
+    private(set) var dragInProgress = false
 
     /// Switch to the focus with this id, the keyboard having been in the given responder (`MainLayout`).
     var switchToFocus: ((_ focusId: String, _ outgoingResponder: NSResponder?) -> Void)?
@@ -80,6 +82,12 @@ final class SidebarController {
         container.addSubview(listKeyView)
         listKeyView.onMove = { [weak self] delta in self?.moveHighlight(by: delta) }
         listKeyView.onReorder = { [weak self] delta in self?.reorderHighlight(by: delta) }
+        tabBar.onDragStateChanged = { [weak self] dragging in
+            guard let self else { return }
+            self.dragInProgress = dragging
+            // A card that arrived during the drag is looked at once, now.
+            if !dragging { DispatchQueue.main.async { [weak self] in self?.yieldToApprovalCardIfNeeded() } }
+        }
         tabBar.onRebuild = { [weak self] in
             guard let self, self.listKeyView.isEngaged else { return }
             self.showHighlight()
@@ -379,7 +387,7 @@ final class SidebarController {
     }
 
     private func yieldToApprovalCardIfNeeded() {
-        guard state.mode == .openUnpinned else { return }
+        guard !dragInProgress, state.mode == .openUnpinned else { return }
         let cards = visibleCards()
         // A card that has gone is forgotten: a new request for the same pane is new.
         cardsSeenAtOpen.formIntersection(cards.map(\.id))

@@ -41,6 +41,15 @@ class TabBarView: NSView {
 
     /// The rows last built, so an attention change can re-flag them without a rebuild.
     private var currentRows: [NavRow] = []
+    /// Their views, in the same order.
+    private var currentRowViews: [NSView] = []
+
+    /// The mouse drag that reorders the list.
+    private(set) lazy var drag = SidebarDragController(host: self)
+    /// A drag started (true) or ended (false).
+    var onDragStateChanged: ((Bool) -> Void)?
+    /// `setFocuses` was called while a drag held the rows still.
+    private var rebuildDeferred = false
 
     /// The operator's saved order, shared by every window; tests assign their own.
     var organizationStore: FocusListOrganizationStore = .forNewSidebar() {
@@ -231,6 +240,7 @@ class TabBarView: NSView {
         // Width tracks the scroll view's content area; height driven by item chain.
         dv.widthAnchor.constraint(equalTo: sv.contentView.widthAnchor).isActive = true
         documentView = dv
+        _ = drag   // puts its recognizer on the list
 
         // Mother sweater dots — global state, same on all windows
         AppStore.shared.$motherJobs
@@ -420,6 +430,11 @@ class TabBarView: NSView {
             BranchProvider.shared.refresh(Array(paths))
         }
         currentFocuses = focuses
+        // The rows stay put under a drag: the latest focuses are kept, and one rebuild follows the drop.
+        if drag.isDragging {
+            rebuildDeferred = true
+            return
+        }
 
         let perriDetailByTag = AppStore.shared.perriDetailByTag
         let branches = BranchProvider.shared.branches
@@ -452,6 +467,7 @@ class TabBarView: NSView {
         items = [:]
 
         currentRows = rows
+        currentRowViews = []
         var prev: NSView? = nil
         var isFirstOrg = true
 
@@ -533,6 +549,7 @@ class TabBarView: NSView {
 
             view.translatesAutoresizingMaskIntoConstraints = false
             documentView.addSubview(view)
+            currentRowViews.append(view)
 
             // Height for this row type
             let height: CGFloat
@@ -571,6 +588,11 @@ class TabBarView: NSView {
         refreshActivity()
         if keyboardHighlightId != nil { placeKeyboardHighlight() }
         onRebuild?()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        drag.cancel()
     }
 
     // MARK: - Reordering
@@ -893,6 +915,76 @@ class TabBarView: NSView {
                     item.sweaterColor = nil
                 }
             }
+        }
+    }
+}
+
+// MARK: - Mouse drag
+
+extension TabBarView: SidebarDragHost {
+
+    var dragDocumentView: NSView { documentView }
+
+    func dragSnapshot() -> SidebarDragSnapshot {
+        documentView.layoutSubtreeIfNeeded()
+        return SidebarDragSnapshot(rows: currentRows, frames: currentRowViews.map(\.frame))
+    }
+
+    func dragViews(for subject: DragSubject) -> (grabbed: NSView, all: [NSView])? {
+        switch subject {
+        case .focus(let id):
+            return items[id].map { ($0, [$0]) }
+        case .repoGroup(let org, let repo):
+            for (index, row) in currentRows.enumerated() {
+                switch row {
+                case .repoHeader(repo):
+                    // A repo group's rows are the indented ones under its header, which also say its org.
+                    var end = index + 1
+                    while end < currentRows.count, case .focus(let focus, _, _, true) = currentRows[end],
+                          focus.effectiveOrg == org {
+                        end += 1
+                    }
+                    if end > index + 1 { return (currentRowViews[index], Array(currentRowViews[index ..< end])) }
+                case .focus(let focus, _, _, false)
+                    where focus.projectPath != nil && focus.repoName == repo && focus.effectiveOrg == org:
+                    return (currentRowViews[index], [currentRowViews[index]])
+                default:
+                    break
+                }
+            }
+            return nil
+        }
+    }
+
+    func dragDidStart() {
+        onDragStateChanged?(true)
+    }
+
+    func dragDidEnd(_ drop: SidebarDrop?) {
+        let deferred = rebuildDeferred
+        rebuildDeferred = false
+        // A move rebuilds by itself; without one, what arrived during the drag is still to be shown.
+        if !(drop.map(apply) ?? false), deferred { setFocuses(currentFocuses) }
+        onDragStateChanged?(false)
+    }
+
+    /// Applies a drop to the order as it is now, placed by the neighbours the operator aimed at. False when
+    /// nothing moved (the dragged entry may have gone).
+    private func apply(_ drop: SidebarDrop) -> Bool {
+        let order = organizationStore.reconciled(with: currentFocuses)
+        func index(of subject: String, in current: [String]?) -> Int? {
+            SidebarDrag.resolvedIndex(gap: drop.target.index, snapshot: drop.snapshotIds,
+                                      subject: subject, current: current ?? [])
+        }
+        switch (drop.subject, drop.target.scope) {
+        case let (.focus(id), .focuses(key)):
+            guard let place = index(of: id, in: order.members[key]) else { return false }
+            return finishMove(organizationStore.moveFocus(id: id, toIndex: place))
+        case let (.repoGroup(org, repo), .repoGroups):
+            guard let place = index(of: repo, in: order.repoGroups[org]) else { return false }
+            return finishMove(organizationStore.moveRepoGroup(org: org, repo: repo, toIndex: place))
+        default:
+            return false
         }
     }
 }
