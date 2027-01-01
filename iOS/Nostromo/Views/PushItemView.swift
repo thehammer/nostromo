@@ -76,12 +76,12 @@ struct PushItemView: View {
             // An approval opens its session's chat, never this sheet. If it is reached anyway there
             // is no request text here: it is shown only on the card, where it must be read to the end.
             Section("Approval") {
-                Text("Open this session's chat from the Queue tab.")
+                Text("Open this session's chat from the Sessions tab.")
             }
         case .summary:
             // A Summary opens the Waiting on you list, not this sheet; this is only a fallback.
             Section("Waiting on you") {
-                Text("Open the Queue tab to see what is waiting.")
+                Text("Open the Jobs tab to see what is waiting.")
             }
         }
     }

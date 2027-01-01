@@ -1,6 +1,6 @@
 // Nostromo iOS — TeriView.swift
 //
-// Teri tab: like Fred's, it only carries the Q2 line in v1 (see `FredView`).
+// Tasks tab: it only carries the Q2 line in v1 (see `NotSharedView`, in FredView.swift).
 
 import SwiftUI
 import NostromoKit

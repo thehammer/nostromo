@@ -126,7 +126,7 @@ struct PushGate<Content: View>: View {
     }
 }
 
-/// Root content view — TabView with Sessions, Queue, Perri, Fred, and Teri tabs.
+/// Root content view — TabView with Sessions, Jobs, Reviews, and Tasks tabs.
 struct ContentView: View {
     @EnvironmentObject var store: DaemonStore
     @EnvironmentObject var session: AppSession
@@ -136,7 +136,7 @@ struct ContentView: View {
     /// Decisions the operator closed on this phone: closing hides the card here and sends nothing.
     @State private var locallyClosedDecisions: Set<String> = []
 
-    enum Tab: Hashable { case sessions, queue, perri, fred, teri }
+    enum Tab: Hashable { case sessions, queue, perri, teri }
     @State private var selection: Tab = .sessions
     /// The Sessions tab's stack: an approval route pushes the session's chat onto it (`apply`).
     @State private var sessionsPath = NavigationPath()
@@ -356,8 +356,8 @@ struct ContentView: View {
     private func tabName(for home: TabBadges.Home) -> String {
         switch home {
         case .sessions: return "Sessions"
-        case .queue: return "Queue"
-        case .perri: return "Perri"
+        case .queue: return "Jobs"
+        case .perri: return "Reviews"
         }
     }
 
@@ -390,7 +390,7 @@ struct ContentView: View {
             QueueTab(path: $queuePath)
                 .tag(Tab.queue)
                 .tabItem {
-                    Label("Queue", systemImage: "tray.full")
+                    Label("Jobs", systemImage: "tray.full")
                         .accessibilityLabel(TabBadges.queueLabel(count: queueBadge))
                         .help(TabBadges.queueLabel(count: queueBadge))
                 }
@@ -399,24 +399,20 @@ struct ContentView: View {
             PerriTab()
                 .tag(Tab.perri)
                 .tabItem {
-                    Label("Perri", systemImage: "checkmark.seal")
+                    Label("Reviews", systemImage: "checkmark.seal")
                         .accessibilityLabel(TabBadges.perriLabel(count: perriBadge))
                         .help(TabBadges.perriLabel(count: perriBadge))
                 }
                 .badge(perriBadge)
 
-            FredTab()
-                .tag(Tab.fred)
-                .tabItem { Label("Fred", systemImage: "envelope") }
-
             TeriTab()
                 .tag(Tab.teri)
-                .tabItem { Label("Teri", systemImage: "checklist") }
+                .tabItem { Label("Tasks", systemImage: "checklist") }
         }
         // Decision modals present above the root TabView (ios-curated-view-
         // parity W3, D1) — never from a region/focus view — so a decision
-        // arriving while the operator is on, say, the Fred tab leaves them
-        // on the Fred tab, and this surface is never inside a lazy
+        // arriving while the operator is on, say, the Tasks tab leaves them
+        // on the Tasks tab, and this surface is never inside a lazy
         // container (the recycle-and-re-arm shape that forced
         // TurnInteractionStore into existence on macOS for AskQuestionView).
         .sheet(item: Binding<DecisionRef?>(
@@ -526,8 +522,8 @@ private struct ScreenshotOfferPresenter: ViewModifier {
             ScreenshotOfferCenter.Rules(
                 hostEgress: store.screenshotHostEgress(primaryName: HostNames.primary),
                 actAvailable: store.screenshotActAvailable(primaryName: HostNames.primary),
-                // The Fred and Teri tabs are never offered, whatever their views reported.
-                promptUp: promptUp() || tab == .fred || tab == .teri,
+                // The Tasks tab is never offered, whatever their views reported.
+                promptUp: promptUp() || tab == .teri,
                 openChat: store.openChatTarget)
         }
     }
@@ -635,7 +631,7 @@ private struct QueueTab: View {
     var body: some View {
         NavigationStack(path: $path) {
             MotherQueueView()
-                .navigationTitle("Queue")
+                .navigationTitle("Jobs")
         }
     }
 }
@@ -646,18 +642,7 @@ private struct PerriTab: View {
     var body: some View {
         NavigationStack {
             PerriView()
-                .navigationTitle("Perri")
-        }
-    }
-}
-
-// MARK: - FredTab
-
-private struct FredTab: View {
-    var body: some View {
-        NavigationStack {
-            FredView()
-                .navigationTitle("Fred")
+                .navigationTitle("Reviews")
         }
     }
 }
@@ -668,7 +653,7 @@ private struct TeriTab: View {
     var body: some View {
         NavigationStack {
             TeriView()
-                .navigationTitle("Teri")
+                .navigationTitle("Tasks")
         }
     }
 }

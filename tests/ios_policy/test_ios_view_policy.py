@@ -2220,6 +2220,20 @@ class NoAnsweredStateInDecisionViewsTests(unittest.TestCase):
         self.assertEqual(check_no_answered_state_in_decision_views([("DecisionSheetView.swift", source)]), [])
 
 
+class RootTabBarNamesTests(unittest.TestCase):
+    """The app's bottom bar: Sessions, Jobs, Reviews, Tasks, in that order, and no Fred tab."""
+
+    def test_the_tabs_are_sessions_jobs_reviews_tasks_and_there_is_no_fred_tab(self):
+        path = next(p for p in _ios_swift_files() if os.path.basename(p) == "NostromoApp.swift")
+        code = _strip_line_comments(_read(path))
+        names = []
+        for m in re.finditer(r"\.tabItem\s*\{", code):
+            body = code[m.end() - 1:_balanced_span(code, m.end() - 1)]
+            names += re.findall(r'\bLabel\(\s*"([^"]*)"', body)
+        self.assertEqual(names, ["Sessions", "Jobs", "Reviews", "Tasks"])
+        self.assertNotRegex(code, r"\bFredTab\b|\bTab\.fred\b|\.tag\(\s*Tab\.fred\s*\)")
+
+
 class DecisionSheetConstructedOnlyFromAppRootTests(unittest.TestCase):
     def test_bites_when_constructed_from_another_view_file(self):
         files = [
