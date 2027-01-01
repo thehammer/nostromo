@@ -912,6 +912,19 @@ pub struct LambertConfig {
     pub framer_parallel_steps: Option<usize>,
     /// Context size, in tokens, past which the framer starts a fresh session.
     pub framer_context_threshold_tokens: Option<u64>,
+    /// `lambert.job_plan`: the repo named in a plan (default: the folder name
+    /// of the lambert root).
+    pub job_plan_repo: Option<String>,
+    /// The base branch a plan names (default `main`).
+    pub job_plan_base_branch: Option<String>,
+    /// Put before a plan's suggested branch name (default: the crate's).
+    pub job_plan_branch_prefix: Option<String>,
+    /// Where plans are written, relative to the root (default: the crate's).
+    pub job_plan_plans_dir: Option<String>,
+    /// Standing rules copied into every plan, one bullet each (default none).
+    pub job_plan_rules: Option<Vec<String>>,
+    /// The `suggested_config:` YAML copied into every plan.
+    pub job_plan_suggested_config: Option<String>,
 }
 
 /// `[session_autostart]` in `config.toml`: `max` (1-100, default 30) and
@@ -1384,6 +1397,7 @@ impl Config {
             framer_context_threshold_tokens: l
                 .framer_context_threshold_tokens
                 .unwrap_or(d.framer_context_threshold_tokens),
+            job_plan: d.job_plan,
         }
     }
 
@@ -3026,6 +3040,7 @@ mod lambert_config_tests {
                 framer_run_budget_usd: 33.5,
                 framer_parallel_steps: 9,
                 framer_context_threshold_tokens: 123456,
+                ..cfg.lambert_settings()
             }
         );
     }

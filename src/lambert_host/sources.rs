@@ -139,6 +139,7 @@ fn pr_facts(prs: &PrStateCache, canonical_url: &str) -> Option<PrFacts> {
         },
         merged_at: state.merged_at,
         updated_at: state.updated_at,
+        landed: Default::default(),
     })
 }
 

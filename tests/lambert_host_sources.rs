@@ -347,6 +347,7 @@ fn cached(n: u64, status: CachedPrStatus) -> PrState {
         merged_at: (status == CachedPrStatus::Merged).then(|| t("2026-12-01T00:00:00Z")),
         updated_at: Some(t("2026-12-02T00:00:00Z")),
         fetched_at: t("2026-12-03T00:00:00Z"),
+        landed: None,
     }
 }
 

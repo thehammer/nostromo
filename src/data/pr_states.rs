@@ -84,6 +84,20 @@ pub enum PrStatus {
     Unknown,
 }
 
+/// Whether a merged pull request's work reached the repository's default branch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Landed {
+    Yes,
+    /// Merged somewhere else; `branch` is the pull request's base.
+    No {
+        branch: Option<String>,
+    },
+    Unknown {
+        why: String,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrState {
     pub url: String,
@@ -95,6 +109,9 @@ pub struct PrState {
     pub merged_at: Option<DateTime<Utc>>,
     pub updated_at: Option<DateTime<Utc>>,
     pub fetched_at: DateTime<Utc>,
+    /// Only for a merged pull request; `None` until it has been checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landed: Option<Landed>,
 }
 
 impl PrState {
@@ -117,6 +134,7 @@ impl PrState {
             merged_at: raw.merged_at,
             updated_at: raw.updated_at,
             fetched_at: now,
+            landed: None,
         }
     }
 
@@ -130,6 +148,7 @@ impl PrState {
             merged_at: None,
             updated_at: None,
             fetched_at: now,
+            landed: None,
         }
     }
 
