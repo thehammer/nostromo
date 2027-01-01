@@ -122,6 +122,7 @@ private let lostText = "Lost connection to nostromd before the archive was confi
     + "The Inbox will show the real state when it reconnects."
 private let undoGoneText = "Couldn't move it back: the message was moved or deleted in another app."
 private let undoGaveUpText = "Couldn't move it back to your Inbox. It's in your Archive folder."
+private let undoUnconfirmedText = "Couldn't confirm the move back. Check your Inbox and your Archive folder."
 
 @MainActor
 final class FredArchiveStoreTests: XCTestCase {
@@ -390,6 +391,41 @@ final class FredArchiveStoreTests: XCTestCase {
         XCTAssertTrue(rig.store.wasArchived("m1"))
         XCTAssertEqual(rig.commit(), .alreadyArchived)
         XCTAssertEqual(rig.announcements.last, Rig.Announcement(text: undoGaveUpText, windowId: "w2"))
+    }
+
+    func testAnUndoThatCannotBeConfirmedSaysToCheckBothFoldersAndLetsTheMessageBeArchivedAgain() {
+        let rig = Rig()
+        let link = "https://outlook.office.com/m/1"
+        XCTAssertEqual(rig.store.commit(FredArchiveMessage(id: "m1", subject: "Lunch", webLink: link),
+                                        origin: .swipe, windowId: "w2"), .sent)
+        let original = rig.archives[0].requestId
+        rig.store.undo()
+
+        rig.answerUndo(.unconfirmed)
+
+        let notice = rig.store.notice(for: "w2")
+        XCTAssertEqual(notice?.text, undoUnconfirmedText)
+        XCTAssertEqual(notice?.action, .openInOutlook)
+        XCTAssertEqual(notice?.webLink, link)
+        XCTAssertNil(rig.store.notice(for: "w1"))
+        XCTAssertFalse(rig.store.isMovingBack("m1"))
+        XCTAssertFalse(rig.store.wasArchived("m1"))
+        XCTAssertEqual(rig.announcements.last, Rig.Announcement(text: undoUnconfirmedText, windowId: "w2"))
+
+        XCTAssertEqual(rig.commit(window: "w2"), .sent)
+        let toast = rig.store.toast
+        let announcements = rig.announcements
+
+        rig.store.archiveOutcome(requestId: original, .ok)
+
+        XCTAssertEqual(rig.store.toast, toast)
+        XCTAssertNil(rig.store.notice(for: "w2"))
+        XCTAssertEqual(rig.announcements, announcements)
+        XCTAssertTrue(rig.store.wasArchived("m1"))
+        XCTAssertFalse(rig.store.isMovingBack("m1"))
+        rig.answer(.server)
+        XCTAssertEqual(rig.store.notice(for: "w2")?.text, serverText,
+                       "the new archive was still waiting for its own answer")
     }
 
     // MARK: - Failures and notices

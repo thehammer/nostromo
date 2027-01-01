@@ -39,7 +39,7 @@ public enum FredArchiveOutcome: CaseIterable {
 }
 
 public enum FredUndoOutcome {
-    case ok, movingBack, gone, gaveUp
+    case ok, movingBack, gone, gaveUp, unconfirmed
 }
 
 // MARK: - Outputs
@@ -83,6 +83,7 @@ public enum FredArchiveWording {
         + "The Inbox will show the real state when it reconnects."
     public static let undoGone = "Couldn't move it back: the message was moved or deleted in another app."
     public static let undoGaveUp = "Couldn't move it back to your Inbox. It's in your Archive folder."
+    public static let undoUnconfirmed = "Couldn't confirm the move back. Check your Inbox and your Archive folder."
     public static let movingBack = "Moving back…"
     public static let disabledDisconnected = "Not connected to nostromd"
     public static let disabledNeedsConsent = "Needs permission to change your mailbox"
@@ -261,6 +262,12 @@ public final class FredArchiveStore: ObservableObject {
             forget(messageId)
             show(FredArchiveNotice(windowId: record.windowId, messageId: messageId,
                                    text: FredArchiveWording.undoGone, action: nil))
+        case .unconfirmed:
+            // Nobody knows where it is, so it no longer counts as archived and can be archived again.
+            forget(messageId)
+            show(FredArchiveNotice(windowId: record.windowId, messageId: messageId,
+                                   text: FredArchiveWording.undoUnconfirmed, action: .openInOutlook,
+                                   webLink: record.webLink))
         case .gaveUp:
             records[messageId]?.movingBack = false
             show(FredArchiveNotice(windowId: record.windowId, messageId: messageId,

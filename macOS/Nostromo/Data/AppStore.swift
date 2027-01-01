@@ -1949,7 +1949,12 @@ class AppStore: ObservableObject {
 
     private static func undoOutcome(of result: FredArchiveResult) -> FredUndoOutcome {
         if result.ok { return .ok }
-        return result.reason == .alreadyGone ? .gone : .gaveUp
+        switch result.reason {
+        case .alreadyGone?:             return .gone
+        // `unknown` is also what a dead undo job answers, even after the move back was sent.
+        case .unconfirmed?, .unknown?:  return .unconfirmed
+        default:                        return .gaveUp
+        }
     }
 
     /// Lists the unconfirmed archives again until the next `fred_state` says what really happened.

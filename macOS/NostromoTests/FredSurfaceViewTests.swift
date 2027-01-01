@@ -3408,6 +3408,126 @@ extension FredSurfaceViewTests {
         XCTAssertEqual(fake.requested.count, 2)
     }
 
+    // The update that drops an archived message may change other things too. The selection still moves on: to the
+    // first message after the archived one (in the old order) still listed, else the nearest before it, else the
+    // first row of the new list.
+
+    /// `m-<archived>`'s detail `old` is gone, and `m-<next>` is selected at `row` with its detail shown.
+    private func assertMovedOn(from archived: Int, _ old: NSView, to next: Int, atRow row: Int, _ fake: DetailFake,
+                               file: StaticString = #filePath, line: UInt = #line) throws {
+        XCTAssertEqual(sut.selectedInboxRow, row, "selected row", file: file, line: line)
+        XCTAssertEqual(try subjects()[row], "subject \(next)", file: file, line: line)
+        XCTAssertEqual(fake.requested, ["mail:m-\(archived)", "mail:m-\(next)"], file: file, line: line)
+        XCTAssertNil(old.superview, "the archived message's detail is gone", file: file, line: line)
+        let new = try XCTUnwrap(sut.detailView, file: file, line: line)
+        XCTAssertFalse(new === old, file: file, line: line)
+        XCTAssertNotNil(new.superview, file: file, line: line)
+    }
+
+    func testTheSelectionMovesOnWhenANewMessageArrivesInTheSameUpdateAsTheArchive() throws {
+        let log = RequestLog(); let store = archiveStore(log)
+        let fake = DetailFake()
+        answerEverything(fake)
+        makeView(mailbox: try inbox(5, without: [0]), detail: fake.actions, archive: store)
+        sut.selectInboxRow(0)   // m-1
+        let old = try XCTUnwrap(sut.detailView)
+        _ = commit("m-1", store, log)
+        settle()
+        let spy = InboxTableSpy()
+        defer { spy.restore() }
+
+        publish(try inbox(5, without: [1]))
+
+        XCTAssertTrue(spy.removals.isEmpty, "the list changed in other ways too: no animated removal")
+        XCTAssertGreaterThan(spy.reloads, 0, "the table is reloaded instead")
+        try assertMovedOn(from: 1, old, to: 2, atRow: 1, fake)
+    }
+
+    func testTheSelectionMovesPastANextMessageThatLeftInTheSameUpdateWithoutBeingArchived() throws {
+        let log = RequestLog(); let store = archiveStore(log)
+        let fake = DetailFake()
+        _ = try detailSurface(4, fake, store)
+        sut.selectInboxRow(1)
+        let old = try XCTUnwrap(sut.detailView)
+        _ = commit("m-1", store, log)
+        settle()
+
+        publish(try inbox(4, without: [1, 2]))
+
+        try assertMovedOn(from: 1, old, to: 3, atRow: 1, fake)
+    }
+
+    func testArchivingTheSelectedLastRowWhileAMessageArrivesAboveSelectsTheOneBeforeIt() throws {
+        let log = RequestLog(); let store = archiveStore(log)
+        let fake = DetailFake()
+        answerEverything(fake)
+        makeView(mailbox: try inbox(4, without: [0]), detail: fake.actions, archive: store)
+        sut.selectInboxRow(2)   // m-3
+        let old = try XCTUnwrap(sut.detailView)
+        _ = commit("m-3", store, log)
+        settle()
+
+        publish(try inbox(4, without: [3]))
+
+        try assertMovedOn(from: 3, old, to: 2, atRow: 2, fake)
+    }
+
+    func testTheSelectionMovesToTheFirstRowWhenNoMessageFromTheOldListRemains() throws {
+        let log = RequestLog(); let store = archiveStore(log)
+        let fake = DetailFake()
+        answerEverything(fake)
+        makeView(mailbox: try inbox(2, without: [0]), detail: fake.actions, archive: store)
+        sut.selectInboxRow(0)   // m-1
+        let old = try XCTUnwrap(sut.detailView)
+        _ = commit("m-1", store, log)
+        settle()
+
+        publish(try inbox(2, without: [1]))
+
+        try assertMovedOn(from: 1, old, to: 0, atRow: 0, fake)
+    }
+
+    func testAnArrivalAlongsideAnotherWindowsArchiveLeavesThisWindowsSelectionAlone() throws {
+        let log = RequestLog(); let store = archiveStore(log)
+        let fake = DetailFake()
+        answerEverything(fake)
+        makeView(mailbox: try inbox(5, without: [0]), detail: fake.actions, archive: store)
+        sut.selectInboxRow(2)   // m-3
+        let kept = try XCTUnwrap(sut.detailView)
+        _ = commit("m-1", store, log, windowId: "another-window")
+        settle()
+
+        publish(try inbox(5, without: [1]))
+
+        XCTAssertEqual(sut.selectedInboxRow, 2)
+        XCTAssertEqual(try subjects()[2], "subject 3")
+        XCTAssertTrue(sut.detailView === kept)
+        XCTAssertEqual(fake.requested, ["mail:m-3"])
+    }
+
+    func testAMessageReturningUnderANewIdBeforeTheUndoIsAnsweredDoesNotMoveTheSelection() throws {
+        let log = RequestLog(); let store = archiveStore(log)
+        let fake = DetailFake()
+        _ = try detailSurface(4, fake, store)
+        _ = commit("m-1", store, log)
+        settle()
+        publish(try inbox(4, without: [1]))
+        XCTAssertTrue(store.undo())
+        settle()
+        publish(try inbox(4))
+        sut.selectInboxRow(3)   // m-3
+        let kept = try XCTUnwrap(sut.detailView)
+        let asked = fake.requested
+        XCTAssertEqual(asked.last, "mail:m-3", "precondition")
+
+        publish(try inbox(5, without: [1]))   // m-1 is now listed as m-4; no undo outcome yet
+
+        XCTAssertEqual(sut.selectedInboxRow, 2)
+        XCTAssertEqual(try subjects()[2], "subject 3")
+        XCTAssertTrue(sut.detailView === kept)
+        XCTAssertEqual(fake.requested, asked)
+    }
+
     func testArchivingTheSelectedLastRowSelectsTheOneAboveIt() throws {
         let log = RequestLog(); let store = archiveStore(log)
         let fake = DetailFake()
