@@ -1250,7 +1250,7 @@ final class FredSurfaceView: NSView {
 
         // Inbox. Reloading would close a revealed row action, so the data and the table both wait for it.
         if !model.isConnected { inboxPane.table.closeRowActions() }
-        var inbox: (removal: IndexSet?, previousIds: [String])?
+        var inbox: (archivedAway: IndexSet, previousIds: [String])?
         if inboxPane.table.showsRowActions {
             waitForRowActionToClose()
         } else {
@@ -1294,7 +1294,7 @@ final class FredSurfaceView: NSView {
                 now: now, zone: timeZone)
         }
         restoreSelection()
-        if let inbox, let removal = inbox.removal { advanceSelection(past: removal, from: inbox.previousIds) }
+        if let inbox, !inbox.archivedAway.isEmpty { advanceSelection(past: inbox.archivedAway, from: inbox.previousIds) }
         updateArchiveNotice()
         updateDetailArchiveAvailability()
         updateArchiveConsent()
@@ -1302,13 +1302,13 @@ final class FredSurfaceView: NSView {
     }
 
     /// Renders the Inbox, returning the rows that were archived away and the ids they index into.
-    private func renderInbox(now: Date) -> (removal: IndexSet?, previousIds: [String]) {
+    private func renderInbox(now: Date) -> (archivedAway: IndexSet, previousIds: [String]) {
         let mailbox = model.mailbox
         let mailStatus = model.usesNeedsYouLayout ? model.status(of: .mail) : nil
         let items = FredPresentation.inboxItems(mailbox)
         let previousIds = inboxRows.items.map(\.id)
         inboxRows.set(items, now: now, movingBack: model.movingBackIds)
-        let removal = archivedRemoval(from: previousIds)
+        let (animatable, archivedAway) = archivedRemoval(from: previousIds)
         inboxPane.render(
             header: FredPresentation.inboxHeader(mailbox, mailStatus: mailStatus),
             trailing: nil,
@@ -1321,8 +1321,8 @@ final class FredSurfaceView: NSView {
             showsEmptyMessage: mailbox.map { FredPresentation.showsData($0) && items.isEmpty } ?? false,
             status: paneStatus(mailStatus),
             now: now, zone: timeZone,
-            updateRows: removal.map { removal in { [inboxRows] table in inboxRows.apply(removal, to: table) } })
-        return (removal, previousIds)
+            updateRows: animatable.map { removal in { [inboxRows] table in inboxRows.apply(removal, to: table) } })
+        return (archivedAway, previousIds)
     }
 
     /// Look again shortly, one look pending at a time, and render once the action has closed.
@@ -1339,20 +1339,26 @@ final class FredSurfaceView: NSView {
         }
     }
 
-    /// The rows (indexes into `previousIds`) to take out of the Inbox table without reloading it: nil when the
-    /// list changed in any other way, empty when it didn't change at all. Always nil without an archive store.
-    private func archivedRemoval(from previousIds: [String]) -> IndexSet? {
-        guard let archive, model.mailbox.map(FredPresentation.showsData) == true else { return nil }
+    /// What this update did to the rows listed as `previousIds`, both as indexes into it.
+    /// - `animatable`: the rows to take out of the Inbox table without reloading it. Nil when the list changed in
+    ///   any way but archived rows leaving, empty when it didn't change at all.
+    /// - `archivedAway`: the archived rows that left, whatever else changed. In a mixed change a message moving
+    ///   back is not one: an undo can list it under its new id before it is answered.
+    ///
+    /// Without an archive store, or data to show, nil and empty.
+    private func archivedRemoval(from previousIds: [String]) -> (animatable: IndexSet?, archivedAway: IndexSet) {
+        guard let archive, model.mailbox.map(FredPresentation.showsData) == true else { return (nil, []) }
         let ids = inboxRows.items.map(\.id)
         let remaining = Set(ids)
         let removed = IndexSet(previousIds.indices.filter { !remaining.contains(previousIds[$0]) })
-        guard removed.allSatisfy({ archive.wasArchived(previousIds[$0]) }),
-              previousIds.filter(remaining.contains) == ids else { return nil }
-        return removed
+        let archived = removed.filteredIndexSet { archive.wasArchived(previousIds[$0]) }
+        if archived == removed, previousIds.filter(remaining.contains) == ids { return (removed, removed) }
+        return (nil, archived.filteredIndexSet { !archive.isMovingBack(previousIds[$0]) })
     }
 
-    /// Move on from an archived row: select the row now in its place (the one above if it was last) and show
-    /// its detail. The window that archived it always moves; another only if it had that message selected.
+    /// Move on from an archived row and show the detail of the one selected: the first row after it in the old
+    /// order that is still listed, else the nearest before it, else the first row. The window that archived it
+    /// always moves; another only if it had that message selected.
     private func advanceSelection(past removed: IndexSet, from previousIds: [String]) {
         let selected = removed.first { "mail:\(previousIds[$0])" == selectedItemId }
         let archivedHere = removed.first { archive?.archivingWindow(of: previousIds[$0]) == archiveWindowId }
@@ -1364,8 +1370,9 @@ final class FredSurfaceView: NSView {
             needsLayout = true
             return
         }
-        let row = gone - removed.count(in: 0..<gone)
-        selectInboxRow(min(row, inboxRows.items.count - 1))
+        let ids = inboxRows.items.map(\.id)
+        let nearestFirst = previousIds[gone...] + previousIds[..<gone].reversed()
+        selectInboxRow(nearestFirst.lazy.compactMap { ids.firstIndex(of: $0) }.first ?? 0)
     }
 
     private func renderNeedsYou(now: Date) {
