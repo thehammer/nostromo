@@ -787,3 +787,57 @@ async fn a_chosen_model_is_the_new_focuses_own_and_an_untouched_choice_records_n
     let other = nostromo::model::store::focus_record(&records, &untouched);
     assert!(other.is_none_or(|r| r.source != nostromo::model::store::ModelSource::Focus));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_new_session_takes_a_message_at_once_and_is_announced_to_an_app_that_connects_later() {
+    let mut mac = Mac::with_switch_on().await;
+    let create = mac.create(HOST, CODY_IN_BLOG);
+    let tag = tag_of(&mac.run(&create).await);
+
+    let id = fresh_action_id();
+    let proof = Signer::new(&mac.key, &mac.phone.id).proof(
+        "send",
+        HOST,
+        &tag,
+        b"hello",
+        &id,
+        real_now_ms(),
+    );
+    let send = ClientMsg::DeviceActSend {
+        host: HOST.into(),
+        tag: tag.clone(),
+        text: "hello".into(),
+        proof,
+        images: vec![],
+    };
+    mac.phone.conn.send(&send).await;
+    // `received` first; the word after it says whether the session took it.
+    let outcome = loop {
+        let m = mac
+            .phone
+            .conn
+            .next_matching("a result of the send", |m| result_of(m, &id).is_some())
+            .await;
+        match m {
+            ServerMsg::DeviceActResult {
+                state: ActState::Received,
+                ..
+            } => continue,
+            ServerMsg::DeviceActResult { state, reason, .. } => break (state, reason),
+            _ => unreachable!(),
+        }
+    };
+    assert_eq!(outcome.1, None, "{outcome:?}");
+    assert!(
+        !matches!(outcome.0, ActState::Refused | ActState::Lost),
+        "{outcome:?}"
+    );
+
+    let mut later = App::connect(&mac.sat.socket).await;
+    later
+        .next_matching(
+            "the session the app has not seen",
+            |m| matches!(m, ServerMsg::FocusCreated { meta, .. } if meta.tag == tag),
+        )
+        .await;
+}
