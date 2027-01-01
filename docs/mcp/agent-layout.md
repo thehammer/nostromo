@@ -100,7 +100,7 @@ Pushes content to a pane without touching geometry. Broadcasts `PaneContent`.
 Content shape: `{ "kind": "text", "text": "…" }` or
 `{ "kind": "json_snapshot", "value": … }`.
 
-### `nostromo.create_focus({ agent, title, working_directory?, initial_context?, label?, org?, source_item_id?, source_item_title?, allow_duplicate?, destination?, max_cost? })`
+### `nostromo.create_focus({ agent, title, working_directory?, initial_context?, label?, org?, source_item_id?, source_item_title?, allow_duplicate?, destination?, max_cost?, model?, effort? })`
 
 Spawns a new persistent focus running `agent`, seeds its first turn with
 `initial_context`, registers it, and broadcasts `FocusCreated` so every client
@@ -118,8 +118,37 @@ message and for the Mother brief alike. `title`, `label` and `org` are
 collapsed to one line (200 characters), control and invisible Unicode format
 characters are stripped, and the context is capped at 400,000 characters.
 
-Returns `{ "focus_id"?, "job_id"?, "kind": "created" | "existing" | "queued", "label" }`.
+Returns `{ "focus_id"?, "job_id"?, "kind": "created" | "existing" | "queued", "label", "model_applied"?, "note"? }`.
 `focus_id` is the focus tag (`<agent>-<slug(title)>`, kept for older callers).
+
+**Model and effort.** `model` is a family alias (`haiku`, `sonnet`, `opus`, …)
+or a full model name; `effort` is `low`, `medium`, `high`, `xhigh` or `max`.
+Either may be given alone. Without `model`, the effort applies to the agent's
+per-agent default, else its declared `model:`; if there is neither, the call is
+`invalid_args`. An empty string means absent.
+
+- They are recorded as the new focus's own choice, the same as a model a person
+  picks, so the first start and later restarts pass `--model` / `--effort`,
+  whatever a default says later. A start or first message that fails undoes the
+  record.
+- A malformed value, a model the installed CLI does not offer or an effort it
+  does not support is `invalid_args`. The model must be in the CLI's model list
+  (an alias, or the full name one resolves to), so an unlisted `claude-…` name is
+  refused. If there is no list, or it cannot be checked against the CLI, the call
+  is `spawn_failed`; try again. Nothing starts.
+- **Cost ceiling** (see [model switching](../model-switching.md#a-model-chosen-by-an-agent)):
+  a costlier model or higher effort than both the calling focus runs and the new
+  focus would run anyway is `invalid_args`.
+- `destination: "mother_job"` with either value is `invalid_args`: a job runs
+  several agents, each with its own tier. Use `mother.enqueue_job` with a plan
+  that carries `suggested_config`.
+- Nothing that already exists is changed. `kind: "existing"` has
+  `model_applied: false` and a `note`. So does `created` when the tag belongs to
+  a stopped focus (it has a stored session or model record), which starts as it
+  was left. Any other `created` has `model_applied: true`. Both fields are absent
+  when neither value was given.
+- Values are judged before the duplicate rule, so a bad or refused one is
+  `invalid_args` even when a matching focus exists.
 
 **Duplicate rule.**
 - With `source_item_id` (a work item id such as `jira:CORE-1` or

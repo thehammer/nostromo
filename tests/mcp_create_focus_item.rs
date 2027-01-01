@@ -1158,124 +1158,1098 @@ async fn the_mcp_handler_keeps_its_error_codes() {
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
-// A model named by a tool is checked, never applied (until M5 adds approval)
+// The model and effort a tool names are applied, under a cost ceiling
 // ═════════════════════════════════════════════════════════════════════════════
+//
+// A choice is allowed if it is not an upgrade over the calling focus's current
+// model and effort, or not an upgrade over what the new focus would run anyway
+// (the per-agent default, else the persona's declared model). An omitted effort
+// ranks as medium. With neither known, the choice is refused.
 
-/// No agent definitions: the focus's agent declares no model, so nothing but a leak of the
-/// tool's choice could write a model record for it.
+/// No agent definitions except the ones a test declares, so nothing on this machine can
+/// serve as a baseline.
 fn without_agent_models(env: &mut Env) {
     let agents = env.dir.path().join("agents");
     std::fs::create_dir_all(&agents).unwrap();
     env.set_env("NOSTROMO_AGENTS_DIR", agents.as_os_str());
 }
 
+fn model_paths(env: &Env) -> nostromo::model::ModelPaths {
+    nostromo::model::ModelPaths::beside(&env.dir.path().join("sessions.json"))
+}
+
 fn focus_models_file(env: &Env) -> String {
-    let paths = nostromo::model::ModelPaths::beside(&env.dir.path().join("sessions.json"));
-    std::fs::read_to_string(paths.focus_models).unwrap_or_default()
+    std::fs::read_to_string(model_paths(env).focus_models).unwrap_or_default()
 }
 
-/// The new focus started with neither flag the tool asked for, and recorded nothing for it.
-fn assert_tool_choice_not_applied(env: &Env, title: &str, tag: &str) {
-    let argv = fake_argv(title);
-    assert!(
-        argv.iter().any(|a| a == "--agent"),
-        "the fake logged the start's arguments: {argv:?}"
-    );
-    assert!(
-        !argv.windows(2).any(|w| w[0] == "--model" && w[1] == "opus"),
-        "a tool's model must not reach --model: {argv:?}"
-    );
-    assert!(
-        !argv.windows(2).any(|w| w[0] == "--effort" && w[1] == "max"),
-        "a tool's effort must not reach --effort: {argv:?}"
-    );
-    let paths = nostromo::model::ModelPaths::beside(&env.dir.path().join("sessions.json"));
-    assert!(
-        nostromo::model::store::focus_record(&paths.focus_models, tag).is_none(),
-        "no model record (and certainly none with source focus) for {tag}: {}",
-        focus_models_file(env)
-    );
-    let stored = focus_models_file(env);
-    assert!(
-        !stored.contains("opus") && !stored.contains("max"),
-        "the store holds the tool's choice: {stored}"
-    );
+fn fixture_catalog() -> nostromo::model::catalog::ModelCatalog {
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/model_catalog_initialize.json");
+    let json: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    nostromo::model::catalog::ModelCatalog::from_initialize_response(&json, chrono::Utc::now())
+        .expect("fixture has models")
 }
 
-#[tokio::test]
-async fn a_model_and_effort_in_the_mcp_arguments_are_accepted_but_not_applied() {
+/// An [`Env`] with an empty agents directory and a verified model catalogue.
+async fn model_env() -> Env {
     let mut env = Env::new().await;
     without_agent_models(&mut env);
-    let title = "cfi-model-dropped-mcp";
+    env.session_mgr
+        .lock()
+        .unwrap()
+        .set_model_catalog(fixture_catalog());
+    env
+}
+
+/// Give `agent` a definition declaring `model`.
+fn declare(env: &Env, agent: &str, model: &str) {
+    std::fs::write(
+        env.dir.path().join("agents").join(format!("{agent}.md")),
+        format!("---\nname: {agent}\nmodel: {model}\n---\nYou are {agent}.\n"),
+    )
+    .unwrap();
+}
+
+fn set_agent_default(env: &Env, agent: &str, model: &str, effort: Option<&str>) {
+    nostromo::model::store::set_default(
+        &model_paths(env).defaults,
+        agent,
+        Some(nostromo::model::store::AgentDefault {
+            model: model.into(),
+            effort: effort.map(str::to_owned),
+        }),
+    )
+    .unwrap();
+}
+
+fn put_record(
+    env: &Env,
+    tag: &str,
+    model: &str,
+    effort: Option<&str>,
+    source: nostromo::model::store::ModelSource,
+) {
+    nostromo::model::store::update_focus_record(&model_paths(env).focus_models, tag, |_| {
+        Some(nostromo::model::store::FocusModelRecord {
+            model: model.into(),
+            effort: effort.map(str::to_owned),
+            source,
+            ..Default::default()
+        })
+    })
+    .unwrap();
+}
+
+/// A calling focus currently on `model` and `effort`; returns its pty id.
+fn caller_on(env: &Env, tag: &str, model: &str, effort: Option<&str>) -> String {
+    put_record(
+        env,
+        tag,
+        model,
+        effort,
+        nostromo::model::store::ModelSource::Focus,
+    );
+    tag.to_owned()
+}
+
+/// What a tag's record says, leaving out when it was written.
+fn record_of(
+    env: &Env,
+    tag: &str,
+) -> Option<(String, Option<String>, nostromo::model::store::ModelSource)> {
+    nostromo::model::store::focus_record(&model_paths(env).focus_models, tag)
+        .map(|r| (r.model, r.effort, r.source))
+}
+
+fn focus_args(agent: &str, title: &str, extra: Value) -> Value {
+    let mut args = json!({"agent": agent, "title": title});
+    args.as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    args
+}
+
+fn flag<'a>(argv: &'a [String], name: &str) -> Option<&'a str> {
+    let at = argv.iter().position(|a| a == name)?;
+    argv.get(at + 1).map(String::as_str)
+}
+
+/// The `(--model, --effort)` of the latest start of `title`, once it has started `starts` times.
+async fn started_with(title: &str, starts: usize) -> (Option<String>, Option<String>) {
+    wait_for_log(title, "the start(s)", |l| {
+        l.lines().filter(|x| *x == "START").count() >= starts
+    })
+    .await;
+    let argv = fake_argv(title);
+    (
+        flag(&argv, "--model").map(str::to_owned),
+        flag(&argv, "--effort").map(str::to_owned),
+    )
+}
+
+fn flags(model: &str, effort: Option<&str>) -> (Option<String>, Option<String>) {
+    (Some(model.to_owned()), effort.map(str::to_owned))
+}
+
+fn assert_applied(out: &Value) {
+    assert_eq!(out["kind"], "created", "{out}");
+    assert_eq!(out["model_applied"], true, "{out}");
+}
+
+fn assert_silent_about_models(out: &Value) {
+    let reply = out.as_object().expect("an object reply");
+    assert!(
+        !reply.contains_key("model_applied") && !reply.contains_key("note"),
+        "nothing was asked about the model, so the reply says nothing about it: {out}"
+    );
+}
+
+// CFM-1
+#[tokio::test]
+async fn a_requested_model_and_effort_are_what_the_new_focus_starts_on() {
+    let env = model_env().await;
+    let caller = caller_on(&env, "caller-cfm1", "opus", Some("max"));
+    let title = "cfm-apply";
 
     let out = create_focus(
         &env.state,
-        &json!({"agent": "cody", "title": title, "model": "opus", "effort": "max"}),
+        &focus_args("cody", title, json!({"model": "opus", "effort": "high"})),
+        Some(&caller),
+    )
+    .await;
+
+    assert_applied(&out);
+    assert_eq!(started_with(title, 1).await, flags("opus", Some("high")));
+}
+
+// CFM-2
+#[tokio::test]
+async fn the_process_that_receives_the_seeded_context_is_the_one_on_the_requested_model() {
+    let env = model_env().await;
+    let caller = caller_on(&env, "caller-cfm2", "opus", Some("max"));
+    let title = "cfm-apply-seeded";
+
+    let out = create_focus(
+        &env.state,
+        &focus_args(
+            "cody",
+            title,
+            json!({"model": "opus", "effort": "high", "initial_context": "CFM-SEED-BODY"}),
+        ),
+        Some(&caller),
+    )
+    .await;
+
+    assert_applied(&out);
+    wait_for_log(title, "the seed", |l| l.contains("CFM-SEED-BODY")).await;
+    assert_eq!(started_with(title, 1).await, flags("opus", Some("high")));
+    assert_eq!(fake_starts(title), 1, "no restart to change the model");
+}
+
+// CFM-3
+#[tokio::test]
+async fn a_requested_model_is_the_focus_s_own_and_survives_restart_and_a_new_default() {
+    let env = model_env().await;
+    let caller = caller_on(&env, "caller-cfm3", "opus", Some("max"));
+    let title = "cfm-apply-restart";
+    let out = create_focus(
+        &env.state,
+        &focus_args("cody", title, json!({"model": "opus", "effort": "high"})),
+        Some(&caller),
+    )
+    .await;
+    assert_applied(&out);
+    let tag = out["focus_id"].as_str().expect("focus_id").to_owned();
+    assert_eq!(started_with(title, 1).await, flags("opus", Some("high")));
+    let chosen = Some((
+        "opus".to_owned(),
+        Some("high".to_owned()),
+        nostromo::model::store::ModelSource::Focus,
+    ));
+    assert_eq!(record_of(&env, &tag), chosen);
+
+    set_agent_default(&env, "cody", "haiku", Some("low"));
+    env.session_mgr.lock().unwrap().restart(&tag).unwrap();
+
+    assert_eq!(started_with(title, 2).await, flags("opus", Some("high")));
+    assert_eq!(record_of(&env, &tag), chosen);
+}
+
+// CFM-4
+#[tokio::test]
+async fn an_effort_alone_rides_on_the_persona_s_declared_model() {
+    let env = model_env().await;
+    declare(&env, "cfm-declared", "sonnet");
+    let title = "cfm-effort-declared";
+
+    let out = create_focus(
+        &env.state,
+        &focus_args("cfm-declared", title, json!({"effort": "low"})),
         None,
     )
     .await;
 
-    assert_eq!(
-        out["kind"], "created",
-        "valid values parse and validate: {out}"
-    );
-    wait_for_log(title, "START", |l| l.contains("START")).await;
-    let tag = out["focus_id"].as_str().expect("a focus id").to_owned();
-    assert_tool_choice_not_applied(&env, title, &tag);
+    assert_applied(&out);
+    assert_eq!(started_with(title, 1).await, flags("sonnet", Some("low")));
 }
 
+// CFM-4
 #[tokio::test]
-async fn a_model_and_effort_on_a_core_request_are_accepted_but_not_applied() {
-    let mut env = Env::new().await;
-    without_agent_models(&mut env);
-    let title = "cfi-model-dropped-core";
+async fn an_effort_alone_rides_on_the_per_agent_default_ahead_of_the_declared_model() {
+    let env = model_env().await;
+    declare(&env, "cfm-defaulted", "sonnet");
+    set_agent_default(&env, "cfm-defaulted", "haiku", None);
+    let title = "cfm-effort-default";
 
-    let outcome = env
-        .core(CreateFocusRequest {
-            model: Some("opus".into()),
-            effort: Some("max".into()),
-            ..req("cody", title)
-        })
-        .await
-        .expect("valid values validate");
+    let out = create_focus(
+        &env.state,
+        &focus_args("cfm-defaulted", title, json!({"effort": "low"})),
+        None,
+    )
+    .await;
 
-    assert_eq!(outcome.kind, OutcomeKind::Created);
-    wait_for_log(title, "START", |l| l.contains("START")).await;
-    assert_tool_choice_not_applied(&env, title, &tag_of(&outcome));
+    assert_applied(&out);
+    assert_eq!(started_with(title, 1).await, flags("haiku", Some("low")));
 }
 
+// CFM-4
+#[tokio::test]
+async fn an_effort_alone_is_refused_when_no_model_resolves_for_it() {
+    let env = model_env().await;
+    let caller = caller_on(&env, "caller-cfm4", "opus", Some("max"));
+
+    let out = create_focus(
+        &env.state,
+        &focus_args("cody", "cfm-effort-nomodel", json!({"effort": "low"})),
+        Some(&caller),
+    )
+    .await;
+
+    assert_eq!(out["error"], "invalid_args", "{out}");
+    assert!(env.session_mgr.lock().unwrap().list().is_empty(), "{out}");
+}
+
+// CFM-5
 #[tokio::test]
 async fn an_unusable_model_or_effort_is_still_refused_and_nothing_is_spawned() {
-    let env = Env::new().await;
+    let env = model_env().await;
+    // The most expensive known caller, so that the ceiling is not what refuses these.
+    let caller = caller_on(&env, "caller-cfm5", "fable", Some("max"));
+    // A persona declaring the unknown name vouches for it, which leaves only the
+    // catalogue to refuse it.
+    declare(&env, "cfm-typo", "opuss");
+    const SHAPE: &str = "model must be a model name";
     let cases = [
-        ("cfi-bad-model-space", json!({"model": "opus now"})),
-        ("cfi-bad-model-flag", json!({"model": "--model"})),
-        ("cfi-bad-model-long", json!({"model": "m".repeat(65)})),
         (
-            "cfi-bad-effort",
+            "cody",
+            "cfm-bad-model-space",
+            json!({"model": "opus now"}),
+            SHAPE,
+        ),
+        (
+            "cody",
+            "cfm-bad-model-flag",
+            json!({"model": "--model"}),
+            SHAPE,
+        ),
+        (
+            "cody",
+            "cfm-bad-model-long",
+            json!({"model": "m".repeat(65)}),
+            SHAPE,
+        ),
+        (
+            "cody",
+            "cfm-bad-model-blank",
+            json!({"model": "   "}),
+            SHAPE,
+        ),
+        (
+            "cody",
+            "cfm-bad-effort",
             json!({"model": "opus", "effort": "extreme"}),
+            SHAPE,
+        ),
+        (
+            "cody",
+            "cfm-bad-effort-alone",
+            json!({"effort": "extreme"}),
+            SHAPE,
+        ),
+        ("cody", "cfm-bad-model-number", json!({"model": 5}), "model"),
+        (
+            "cody",
+            "cfm-bad-effort-number",
+            json!({"model": "opus", "effort": 3}),
+            "effort",
+        ),
+        (
+            "cfm-typo",
+            "cfm-bad-model-unlisted",
+            json!({"model": "opuss"}),
+            "",
+        ),
+        (
+            "cody",
+            "cfm-bad-effort-unsupported",
+            json!({"model": "claude-haiku-4-5-20251001", "effort": "high"}),
+            "",
         ),
     ];
-    for (title, extra) in cases {
-        let mut args = json!({"agent": "cody", "title": title});
-        args.as_object_mut()
+    let mut wrong = Vec::new();
+    for (agent, title, extra, says) in cases {
+        let args = focus_args(agent, title, extra);
+
+        let out = create_focus(&env.state, &args, Some(&caller)).await;
+
+        let refused = out["error"] == "invalid_args"
+            && out["detail"].as_str().is_some_and(|m| m.contains(says));
+        let started = env
+            .session_mgr
+            .lock()
             .unwrap()
-            .extend(extra.as_object().unwrap().clone());
-
-        let out = create_focus(&env.state, &args, None).await;
-
-        assert_eq!(out["error"], "invalid_args", "{args}: {out}");
-        assert!(
-            out["detail"]
-                .as_str()
-                .is_some_and(|m| m.contains("model must be a model name")),
-            "the existing message: {out}"
-        );
-        assert_eq!(fake_starts(title), 0, "{args} must not start a session");
+            .has_live_session(&format!("{agent}-{title}"));
+        if !refused || started {
+            wrong.push(format!("{args} -> {out} (started: {started})"));
+        }
     }
+    assert!(
+        wrong.is_empty(),
+        "not refused as unusable:\n{}",
+        wrong.join("\n")
+    );
     assert!(
         env.session_mgr.lock().unwrap().list().is_empty(),
         "no session was spawned"
+    );
+}
+
+// CFM-5
+#[tokio::test]
+async fn an_empty_string_for_model_or_effort_means_not_asked() {
+    let env = model_env().await;
+    let title = "cfm-empty-both";
+
+    let out = create_focus(
+        &env.state,
+        &focus_args("cody", title, json!({"model": "", "effort": ""})),
+        None,
+    )
+    .await;
+
+    assert_eq!(out["kind"], "created", "{out}");
+    assert_silent_about_models(&out);
+    assert_eq!(started_with(title, 1).await, (None, None));
+}
+
+// CFM-5
+#[tokio::test]
+async fn an_effort_is_checked_for_a_model_named_by_its_resolved_full_name() {
+    let env = model_env().await;
+    let mut catalog = fixture_catalog();
+    let haiku = catalog
+        .families
+        .iter_mut()
+        .find(|e| e.value == "haiku")
+        .expect("the fixture lists haiku");
+    haiku.supports_effort = false;
+    let resolved = haiku.resolved_model.clone().expect("haiku resolves");
+    env.session_mgr.lock().unwrap().set_model_catalog(catalog);
+    let caller = caller_on(&env, "caller-cfm5r", "opus", None);
+    let title = "cfm-resolved-name-effort";
+
+    let out = create_focus(
+        &env.state,
+        &focus_args("cody", title, json!({"model": resolved, "effort": "low"})),
+        Some(&caller),
+    )
+    .await;
+
+    assert_eq!(out["error"], "invalid_args", "{out}");
+    assert_eq!(fake_starts(title), 0);
+}
+
+// CFM-5
+#[tokio::test]
+async fn an_empty_effort_beside_a_model_applies_the_model_alone() {
+    let env = model_env().await;
+    let caller = caller_on(&env, "caller-cfm5e", "opus", None);
+    let title = "cfm-empty-effort";
+
+    let out = create_focus(
+        &env.state,
+        &focus_args("cody", title, json!({"model": "sonnet", "effort": ""})),
+        Some(&caller),
+    )
+    .await;
+
+    assert_applied(&out);
+    assert_eq!(started_with(title, 1).await, flags("sonnet", None));
+}
+
+// CFM-6
+#[tokio::test]
+async fn a_requested_model_is_not_started_on_a_catalogue_the_cli_cannot_verify() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut env = Env::new().await;
+    without_agent_models(&mut env);
+    // A CLI that notes how it was called and exits at once: the probe fails fast.
+    let calls = env.dir.path().join("broken-claude.log");
+    let broken = env.dir.path().join("broken-claude");
+    std::fs::write(
+        &broken,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 1\n",
+            calls.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&broken, std::fs::Permissions::from_mode(0o755)).unwrap();
+    env.set_env(CLAUDE_BIN_ENV, broken.as_os_str());
+    // The catalogue an earlier run cached: loaded when the manager is made, unverified.
+    fixture_catalog().save(&model_paths(&env).catalog).unwrap();
+    *env.session_mgr.lock().unwrap() =
+        SessionManager::with_store_path(env.dir.path().join("sessions.json"));
+    let caller = caller_on(&env, "caller-cfm6", "opus", Some("max"));
+
+    let out = create_focus(
+        &env.state,
+        &focus_args("cody", "cfm-unverified", json!({"model": "opus"})),
+        Some(&caller),
+    )
+    .await;
+
+    assert_eq!(out["error"], "spawn_failed", "{out}");
+    assert!(env.session_mgr.lock().unwrap().list().is_empty(), "{out}");
+    let called = std::fs::read_to_string(&calls).unwrap_or_default();
+    assert!(
+        !called.contains("--agent"),
+        "only the catalogue probe may run the CLI: {called}"
+    );
+}
+
+// CFM-7
+#[tokio::test]
+async fn a_choice_that_upgrades_on_both_the_caller_and_the_new_focus_is_refused() {
+    let env = model_env().await;
+    declare(&env, "cfm-sonnet", "sonnet");
+    declare(&env, "cfm-opus", "opus");
+    declare(&env, "cfm-wide", "sonnet[1m]");
+    declare(&env, "cfm-cheapened", "opus");
+    set_agent_default(&env, "cfm-cheapened", "haiku", None);
+    let sonnet = caller_on(&env, "caller-sonnet", "sonnet", None);
+    let opus = caller_on(&env, "caller-opus", "opus", None);
+    let haiku_max = caller_on(&env, "caller-haiku-max", "haiku", Some("max"));
+    let haiku = caller_on(&env, "caller-haiku", "haiku", None);
+    let unrecorded = "caller-unrecorded".to_owned();
+    let cases = [
+        // (why, agent, caller, request)
+        (
+            "a dearer family",
+            "cfm-sonnet",
+            Some(&sonnet),
+            json!({"model": "opus"}),
+        ),
+        (
+            "a higher effort than both",
+            "cfm-sonnet",
+            Some(&sonnet),
+            json!({"model": "sonnet", "effort": "high"}),
+        ),
+        (
+            "a higher effort alone",
+            "cfm-sonnet",
+            Some(&sonnet),
+            json!({"effort": "high"}),
+        ),
+        (
+            "an omitted caller effort is medium",
+            "cody",
+            Some(&opus),
+            json!({"model": "opus", "effort": "high"}),
+        ),
+        (
+            "family from one baseline and effort from the other",
+            "cfm-opus",
+            Some(&haiku_max),
+            json!({"model": "opus", "effort": "max"}),
+        ),
+        (
+            "no caller and no persona model",
+            "cody",
+            None,
+            json!({"model": "haiku"}),
+        ),
+        (
+            "a caller with no model on record and no persona model",
+            "cody",
+            Some(&unrecorded),
+            json!({"model": "haiku"}),
+        ),
+        (
+            "an unpriced persona model vouches for no other",
+            "cfm-wide",
+            Some(&sonnet),
+            json!({"model": "fable"}),
+        ),
+        (
+            "the per-agent default, not the declared model, is what would run",
+            "cfm-cheapened",
+            Some(&haiku),
+            json!({"model": "opus"}),
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (n, (why, agent, caller, extra)) in cases.into_iter().enumerate() {
+        let title = format!("cfm-ceiling-{n}");
+        let args = focus_args(agent, &title, extra);
+
+        let out = create_focus(&env.state, &args, caller.map(String::as_str)).await;
+
+        let refused = out["error"] == "invalid_args"
+            && out["detail"]
+                .as_str()
+                .is_some_and(|m| m.contains("ceiling"));
+        let started = env
+            .session_mgr
+            .lock()
+            .unwrap()
+            .has_live_session(&format!("{agent}-{title}"));
+        if !refused || started {
+            wrong.push(format!("{why}: {args} -> {out} (started: {started})"));
+        }
+    }
+    assert!(wrong.is_empty(), "above the ceiling:\n{}", wrong.join("\n"));
+    assert!(env.session_mgr.lock().unwrap().list().is_empty());
+}
+
+// CFM-8
+#[tokio::test]
+async fn a_dearer_model_than_the_caller_s_is_allowed_when_the_persona_declares_it() {
+    let env = model_env().await;
+    declare(&env, "cfm-opus-persona", "opus");
+    let caller = caller_on(&env, "caller-cfm8a", "sonnet", None);
+    let title = "cfm-persona-vouches";
+
+    let out = create_focus(
+        &env.state,
+        &focus_args("cfm-opus-persona", title, json!({"model": "opus"})),
+        Some(&caller),
+    )
+    .await;
+
+    assert_applied(&out);
+    assert_eq!(started_with(title, 1).await, flags("opus", None));
+}
+
+// CFM-8
+#[tokio::test]
+async fn a_dearer_model_than_the_caller_s_is_allowed_when_the_per_agent_default_is_it() {
+    let env = model_env().await;
+    declare(&env, "cfm-raised", "haiku");
+    set_agent_default(&env, "cfm-raised", "opus", Some("high"));
+    let caller = caller_on(&env, "caller-cfm8b", "sonnet", None);
+    let title = "cfm-default-vouches";
+
+    let out = create_focus(
+        &env.state,
+        &focus_args(
+            "cfm-raised",
+            title,
+            json!({"model": "opus", "effort": "high"}),
+        ),
+        Some(&caller),
+    )
+    .await;
+
+    assert_applied(&out);
+    assert_eq!(started_with(title, 1).await, flags("opus", Some("high")));
+}
+
+// CFM-8
+#[tokio::test]
+async fn a_cheaper_model_than_the_caller_s_is_allowed_even_above_the_persona_s() {
+    let env = model_env().await;
+    declare(&env, "cfm-haiku-persona", "haiku");
+    let caller = caller_on(&env, "caller-cfm8c", "opus", None);
+    let title = "cfm-cheaper-than-caller";
+
+    let out = create_focus(
+        &env.state,
+        &focus_args("cfm-haiku-persona", title, json!({"model": "sonnet"})),
+        Some(&caller),
+    )
+    .await;
+
+    assert_applied(&out);
+    assert_eq!(started_with(title, 1).await, flags("sonnet", None));
+}
+
+// CFM-9
+#[tokio::test]
+async fn a_mother_job_refuses_a_model_or_effort_and_points_at_enqueue_job() {
+    let env = model_env().await;
+    let repo = env.repo();
+    let caller = caller_on(&env, "caller-cfm9", "opus", Some("max"));
+    let mut wrong = Vec::new();
+    for extra in [
+        json!({"model": "sonnet"}),
+        json!({"effort": "low"}),
+        json!({"model": "sonnet", "effort": "low"}),
+    ] {
+        let mut args = focus_args("cody", "cfm-job-refused", extra);
+        args["destination"] = json!("mother_job");
+        args["working_directory"] = json!(repo.to_str().unwrap());
+
+        let out = create_focus(&env.state, &args, Some(&caller)).await;
+
+        let refused = out["error"] == "invalid_args"
+            && out["detail"]
+                .as_str()
+                .is_some_and(|m| m.contains("mother.enqueue_job"));
+        if !refused {
+            wrong.push(format!("{args} -> {out}"));
+        }
+    }
+    assert!(wrong.is_empty(), "not refused:\n{}", wrong.join("\n"));
+    assert!(env.mother_adds().is_empty(), "{:?}", env.mother_calls());
+}
+
+// CFM-9, CFM-11
+#[tokio::test]
+async fn a_mother_job_without_a_model_or_effort_is_queued_as_before() {
+    let env = model_env().await;
+    let repo = env.repo();
+
+    let out = create_focus(
+        &env.state,
+        &json!({
+            "agent": "cody", "title": "cfm-job-plain", "destination": "mother_job",
+            "working_directory": repo.to_str().unwrap(), "model": "", "effort": "",
+        }),
+        None,
+    )
+    .await;
+
+    assert_eq!(out["kind"], "queued", "{out}");
+    assert_eq!(out["job_id"], "abc123", "{out}");
+    assert_silent_about_models(&out);
+    assert_eq!(env.mother_adds().len(), 1);
+}
+
+/// Start a focus for `args` with no choice, then check that repeating it with one changes
+/// nothing, says so, and still refuses a value it would refuse for a new focus.
+async fn assert_existing_focus_is_left_alone(env: &Env, args: Value, title: &str) {
+    let caller = caller_on(env, "caller-cfm10", "sonnet", None);
+    let first = create_focus(&env.state, &args, Some(&caller)).await;
+    assert_eq!(first["kind"], "created", "{first}");
+    started_with(title, 1).await;
+    let argv = fake_argv(title);
+    let stored = focus_models_file(env);
+    let with = |extra: Value| {
+        let mut args = args.clone();
+        args.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        args
+    };
+
+    for extra in [
+        json!({"model": "haiku", "effort": "low"}),
+        json!({"effort": "low"}),
+    ] {
+        let again = create_focus(&env.state, &with(extra), Some(&caller)).await;
+        assert_eq!(again["kind"], "existing", "{again}");
+        assert_eq!(again["focus_id"], first["focus_id"]);
+        assert_eq!(again["model_applied"], false, "{again}");
+        assert!(
+            again["note"].as_str().is_some_and(|n| !n.is_empty()),
+            "says why: {again}"
+        );
+    }
+    for extra in [json!({"model": "opus now"}), json!({"model": "fable"})] {
+        let refused = create_focus(&env.state, &with(extra), Some(&caller)).await;
+        assert_eq!(refused["error"], "invalid_args", "{refused}");
+    }
+
+    assert_eq!(focus_models_file(env), stored, "the records are untouched");
+    assert_eq!(fake_starts(title), 1, "not restarted");
+    assert_eq!(fake_argv(title), argv);
+}
+
+// CFM-10
+#[tokio::test]
+async fn a_focus_found_by_title_keeps_its_model_and_the_reply_says_none_was_applied() {
+    let env = model_env().await;
+    declare(&env, "cfm-running", "sonnet");
+    let title = "cfm-existing-title";
+
+    assert_existing_focus_is_left_alone(&env, focus_args("cfm-running", title, json!({})), title)
+        .await;
+}
+
+// CFM-10
+#[tokio::test]
+async fn a_focus_found_by_source_item_keeps_its_model_and_the_reply_says_none_was_applied() {
+    let env = model_env().await;
+    declare(&env, "cfm-running-item", "sonnet");
+    let title = "cfm-existing-item";
+
+    assert_existing_focus_is_left_alone(
+        &env,
+        focus_args(
+            "cfm-running-item",
+            title,
+            json!({"source_item_id": "todo:9100", "source_item_title": title}),
+        ),
+        title,
+    )
+    .await;
+}
+
+/// A focus that already has something stored keeps it: the choice is reported as not applied.
+fn assert_not_applied(out: &Value) {
+    assert!(out.get("error").is_none(), "resumed, not refused: {out}");
+    assert_eq!(out["model_applied"], false, "{out}");
+    assert!(
+        out["note"].as_str().is_some_and(|n| !n.is_empty()),
+        "says why: {out}"
+    );
+}
+
+/// A new daemon over the same stores, with a verified catalogue.
+fn restart_daemon(env: &Env) {
+    let mut mgr = env.session_mgr.lock().unwrap();
+    mgr.kill_all_on_shutdown();
+    *mgr = SessionManager::with_store_path(env.dir.path().join("sessions.json"));
+    mgr.set_model_catalog(fixture_catalog());
+}
+
+// CFM-10
+#[tokio::test]
+async fn a_stopped_focus_keeps_its_model_when_created_again_with_a_dearer_one() {
+    let env = model_env().await;
+    let caller = caller_on(&env, "caller-stopped", "opus", Some("max"));
+    let title = "cfm-stopped-keeps";
+    let first = create_focus(
+        &env.state,
+        &focus_args("cody", title, json!({"model": "haiku"})),
+        Some(&caller),
+    )
+    .await;
+    assert_applied(&first);
+    let tag = first["focus_id"].as_str().expect("focus_id").to_owned();
+    assert_eq!(started_with(title, 1).await, flags("haiku", None));
+    let chosen = record_of(&env, &tag);
+    let dearer = focus_args("cody", title, json!({"model": "opus"}));
+
+    env.close_focus(&tag);
+    let resumed = create_focus(&env.state, &dearer, Some(&caller)).await;
+
+    assert_not_applied(&resumed);
+    assert_eq!(resumed["focus_id"], tag.as_str());
+    assert_eq!(started_with(title, 2).await, flags("haiku", None));
+    assert_eq!(record_of(&env, &tag), chosen);
+
+    env.close_focus(&tag);
+    restart_daemon(&env);
+    let reloaded = create_focus(&env.state, &dearer, Some(&caller)).await;
+
+    assert_not_applied(&reloaded);
+    assert_eq!(started_with(title, 3).await, flags("haiku", None));
+    assert_eq!(record_of(&env, &tag), chosen);
+}
+
+// CFM-10
+#[tokio::test]
+async fn a_stopped_focus_with_a_session_but_no_model_record_is_not_given_one() {
+    let env = model_env().await;
+    let caller = caller_on(&env, "caller-sessiononly", "opus", None);
+    let title = "cfm-stopped-session-only";
+    let args = focus_args("cody", title, json!({}));
+    let first = create_focus(&env.state, &args, Some(&caller)).await;
+    assert_eq!(first["kind"], "created", "{first}");
+    let tag = first["focus_id"].as_str().expect("focus_id").to_owned();
+    started_with(title, 1).await;
+    env.close_focus(&tag);
+    assert_eq!(record_of(&env, &tag), None, "precondition: no model record");
+    let sessions = std::fs::read_to_string(env.dir.path().join("sessions.json")).unwrap();
+    assert!(
+        sessions.contains(&tag),
+        "precondition: a stored session: {sessions}"
+    );
+
+    let again = create_focus(
+        &env.state,
+        &focus_args("cody", title, json!({"model": "haiku"})),
+        Some(&caller),
+    )
+    .await;
+
+    assert_not_applied(&again);
+    assert_eq!(started_with(title, 2).await, (None, None));
+    assert_eq!(record_of(&env, &tag), None);
+}
+
+// CFM-10
+#[tokio::test]
+async fn a_tag_with_only_a_model_record_keeps_it_when_a_focus_is_created_on_it() {
+    let env = model_env().await;
+    let caller = caller_on(&env, "caller-recordonly", "opus", None);
+    let title = "cfm-record-only";
+    let tag = "cody-cfm-record-only";
+    put_record(
+        &env,
+        tag,
+        "haiku",
+        None,
+        nostromo::model::store::ModelSource::Focus,
+    );
+    let before = record_of(&env, tag);
+
+    let out = create_focus(
+        &env.state,
+        &focus_args("cody", title, json!({"model": "opus"})),
+        Some(&caller),
+    )
+    .await;
+
+    assert_not_applied(&out);
+    assert_eq!(out["focus_id"], tag);
+    assert_eq!(started_with(title, 1).await, flags("haiku", None));
+    assert_eq!(record_of(&env, tag), before);
+}
+
+/// An unlisted `claude-…` name: plausible, and priced as the dearest thing a caller could cover.
+const UNLISTED: &str = "claude-opus-9-9";
+
+fn stale_catalog() -> nostromo::model::catalog::ModelCatalog {
+    let mut catalog = fixture_catalog();
+    catalog.stale = true;
+    catalog
+}
+
+// CFM-5, CFM-6
+#[tokio::test]
+async fn an_unlisted_claude_name_is_refused_on_a_stale_catalogue_but_a_listed_one_is_not() {
+    let env = model_env().await;
+    env.session_mgr
+        .lock()
+        .unwrap()
+        .set_model_catalog(stale_catalog());
+    let caller = caller_on(&env, "caller-stale", "fable", Some("max"));
+
+    let out = create_focus(
+        &env.state,
+        &focus_args("cody", "cfm-stale-unlisted", json!({"model": UNLISTED})),
+        Some(&caller),
+    )
+    .await;
+
+    assert_eq!(out["error"], "invalid_args", "{out}");
+    assert!(env.session_mgr.lock().unwrap().list().is_empty(), "{out}");
+    assert_eq!(record_of(&env, "cody-cfm-stale-unlisted"), None);
+
+    // A row's resolved name is as good as its alias, stale or not.
+    let listed = create_focus(
+        &env.state,
+        &focus_args(
+            "cody",
+            "cfm-stale-listed",
+            json!({"model": "claude-opus-5-5"}),
+        ),
+        Some(&caller),
+    )
+    .await;
+    assert_applied(&listed);
+}
+
+// CFM-6
+#[tokio::test]
+async fn an_unlisted_claude_name_is_refused_when_there_is_no_model_list_to_check_it_against() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut env = Env::new().await;
+    without_agent_models(&mut env);
+    // No cached catalogue, and a CLI that cannot be asked for one.
+    let broken = env.dir.path().join("broken-claude");
+    std::fs::write(&broken, "#!/bin/sh\nexit 1\n").unwrap();
+    std::fs::set_permissions(&broken, std::fs::Permissions::from_mode(0o755)).unwrap();
+    env.set_env(CLAUDE_BIN_ENV, broken.as_os_str());
+    *env.session_mgr.lock().unwrap() =
+        SessionManager::with_store_path(env.dir.path().join("sessions.json"));
+    let caller = caller_on(&env, "caller-nolist", "fable", Some("max"));
+
+    let out = create_focus(
+        &env.state,
+        &focus_args("cody", "cfm-nolist", json!({"model": UNLISTED})),
+        Some(&caller),
+    )
+    .await;
+
+    assert_eq!(out["error"], "spawn_failed", "{out}");
+    assert!(env.session_mgr.lock().unwrap().list().is_empty(), "{out}");
+    assert_eq!(record_of(&env, "cody-cfm-nolist"), None);
+}
+
+// Guard: the stricter rule is for agents, not for a person's own switch.
+#[tokio::test]
+async fn a_person_can_still_switch_to_an_unlisted_claude_name_on_a_stale_catalogue() {
+    let env = model_env().await;
+    let tag = caller_on(&env, "cfm-person", "opus", None);
+    let ticket = {
+        let mut mgr = env.session_mgr.lock().unwrap();
+        mgr.set_model_catalog(stale_catalog());
+        mgr.request_switch(
+            &tag,
+            nostromo::ipc::session_manager::SwitchRequest {
+                model: Some(UNLISTED.into()),
+                effort: None,
+                actor: nostromo::model::Actor::User,
+                set_as_agent_default: false,
+                request_id: None,
+            },
+        )
+    };
+
+    let outcome = ticket.outcome().await;
+
+    assert_eq!(outcome.code, None, "{outcome:?}");
+}
+
+// CFM-7
+#[tokio::test]
+async fn the_per_agent_default_caps_a_choice_however_the_agent_s_name_is_written() {
+    let env = model_env().await;
+    declare(&env, "perri", "opus");
+    set_agent_default(&env, "perri", "haiku", None);
+    let caller = caller_on(&env, "caller-variants", "haiku", None);
+    let mut wrong = Vec::new();
+    for (agent, title) in [("x:perri", "cfm-qualified"), ("Perri", "cfm-capitalised")] {
+        let args = focus_args(agent, title, json!({"model": "opus"}));
+
+        let out = create_focus(&env.state, &args, Some(&caller)).await;
+
+        let refused = out["error"] == "invalid_args"
+            && out["detail"]
+                .as_str()
+                .is_some_and(|m| m.contains("ceiling"));
+        if !refused {
+            wrong.push(format!("{args} -> {out}"));
+        }
+    }
+    assert!(wrong.is_empty(), "above the ceiling:\n{}", wrong.join("\n"));
+    assert!(env.session_mgr.lock().unwrap().list().is_empty());
+}
+
+// CFM-8
+#[tokio::test]
+async fn a_per_agent_default_and_a_declared_model_are_found_whatever_the_case_of_the_name() {
+    let env = model_env().await;
+    set_agent_default(&env, "cfm-defaultcase", "opus", None);
+    // The file's own case differs from the request's, which no filesystem setting forgives
+    // on Linux.
+    declare(&env, "Cfm-DeclaredCase", "opus");
+    let caller = caller_on(&env, "caller-case", "haiku", None);
+    let mut wrong = Vec::new();
+    for (agent, title) in [
+        ("CFM-DefaultCase", "cfm-case-default"),
+        ("cfm-declaredcase", "cfm-case-declared"),
+    ] {
+        let args = focus_args(agent, title, json!({"model": "opus"}));
+
+        let out = create_focus(&env.state, &args, Some(&caller)).await;
+
+        if out["model_applied"] != true {
+            wrong.push(format!("{args} -> {out}"));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "the agent's own model was not found:\n{}",
+        wrong.join("\n")
+    );
+}
+
+// CFM-11
+#[tokio::test]
+async fn a_reply_says_nothing_about_models_when_none_was_asked_for() {
+    let env = model_env().await;
+    let args = focus_args("cody", "cfm-not-asked", json!({}));
+
+    let created = create_focus(&env.state, &args, None).await;
+    let existing = create_focus(&env.state, &args, None).await;
+
+    assert_eq!(created["kind"], "created", "{created}");
+    assert_silent_about_models(&created);
+    assert_eq!(existing["kind"], "existing", "{existing}");
+    assert_silent_about_models(&existing);
+}
+
+/// Send a request with a model and effort to an agent that dies before reading its seed.
+async fn fail_a_seed_with_a_choice(env: &Env, title: &str) {
+    let caller = caller_on(env, "caller-cfm12", "opus", Some("max"));
+    let out = create_focus(
+        &env.state,
+        &focus_args(
+            "seed-die",
+            title,
+            json!({"model": "opus", "effort": "high", "initial_context": "z".repeat(300_000)}),
+        ),
+        Some(&caller),
+    )
+    .await;
+    assert_eq!(out["error"], "seed_failed", "{out}");
+}
+
+// CFM-12
+#[tokio::test]
+async fn a_failed_seed_leaves_no_model_record_behind() {
+    let env = model_env().await;
+
+    fail_a_seed_with_a_choice(&env, "cfm-seed-norecord").await;
+
+    assert_eq!(record_of(&env, "seed-die-cfm-seed-norecord"), None);
+}
+
+// CFM-12
+#[tokio::test]
+async fn a_failed_seed_leaves_the_record_the_tag_already_had() {
+    let env = model_env().await;
+    let tag = "seed-die-cfm-seed-record";
+    put_record(
+        &env,
+        tag,
+        "sonnet",
+        Some("low"),
+        nostromo::model::store::ModelSource::AgentDefault,
+    );
+    let before = record_of(&env, tag);
+
+    fail_a_seed_with_a_choice(&env, "cfm-seed-record").await;
+
+    assert_eq!(record_of(&env, tag), before);
+}
+
+// CFM-13
+#[test]
+fn the_create_focus_schema_offers_a_model_and_an_effort() {
+    let tools = nostromo::mcp::tools::tool_descriptors();
+    let tool = tools
+        .iter()
+        .find(|t| t["name"] == "nostromo.create_focus")
+        .expect("create_focus is listed");
+    let properties = &tool["inputSchema"]["properties"];
+
+    assert_eq!(properties["model"]["type"], "string", "{properties}");
+    assert_eq!(
+        properties["effort"]["enum"],
+        json!(["low", "medium", "high", "xhigh", "max"]),
+        "{properties}"
+    );
+    let required = tool["inputSchema"]["required"].as_array().unwrap();
+    assert!(
+        !required.iter().any(|r| r == "model" || r == "effort"),
+        "both are optional: {required:?}"
     );
 }
 

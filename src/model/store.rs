@@ -283,6 +283,19 @@ pub fn load_defaults(path: &Path) -> BTreeMap<String, AgentDefault> {
     load_json(path)
 }
 
+/// `agent`'s default: the one stored under this exact name, else under its
+/// [`agent_key`](super::policy::agent_key), else under any name with that key,
+/// so a differently written name can't slip past it.
+pub fn default_for(path: &Path, agent: &str) -> Option<AgentDefault> {
+    let mut all = load_defaults(path);
+    let key = super::policy::agent_key(agent);
+    all.remove(agent).or_else(|| all.remove(&key)).or_else(|| {
+        all.into_iter()
+            .find(|(name, _)| super::policy::agent_key(name) == key)
+            .map(|(_, default)| default)
+    })
+}
+
 /// Set (`Some`) or clear (`None`) `agent`'s default.
 pub fn set_default(path: &Path, agent: &str, default: Option<AgentDefault>) -> Result<()> {
     let _guard = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -317,7 +330,7 @@ pub fn resolve_for_new_focus(
 
     let (model, effort, source) = if let Some(model) = explicit_model {
         (Some(model.to_owned()), explicit_effort, ModelSource::Focus)
-    } else if let Some(default) = load_defaults(defaults).remove(agent) {
+    } else if let Some(default) = default_for(defaults, agent) {
         (
             Some(default.model),
             explicit_effort.or(default.effort),

@@ -135,6 +135,7 @@ pub use inject::{
     SELECTION_KEY_PREFIX, SUBSCRIPTION_KEY_PREFIX, TERMINAL_FOLLOW_KEY_PREFIX,
 };
 pub use login::{ResendOutcome, ResendTrigger};
+pub(crate) use model_switch::AgentChoiceError;
 use model_switch::{
     emit_note, model_args, on_model_report, publish_model_state, spawn_apply, ModelRuntime,
     SessionCtx,
