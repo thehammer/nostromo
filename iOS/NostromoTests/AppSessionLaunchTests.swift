@@ -7,6 +7,7 @@
 
 import XCTest
 import Combine
+import UIKit
 import NostromoKit
 @testable import Nostromo
 
@@ -78,6 +79,35 @@ final class AppSessionLaunchTests: XCTestCase {
         }
         XCTAssertTrue(server.receivedTexts.isEmpty)
         model.reset()
+    }
+
+    // MARK: - A locked launch (Siri, the watch)
+
+    func testALaunchOnALockedPhoneMakesNoStoreUntilTheAppIsActive() {
+        ConnectionSettings.saveAddress(host: "127.0.0.1", webSocketPort: 9)
+        let credentials = InMemoryDeviceCredentialStore(credential)
+        var unlocked = false
+        let session = AppSession(credentials: credentials, cache: ContentCache(url: cacheURL),
+                                 protectedDataAvailable: { unlocked })
+        XCTAssertEqual(session.phase, .paired)
+        XCTAssertNil(session.store, "a locked launch loads no store and opens no socket")
+        XCTAssertNotNil(credentials.load())
+
+        unlocked = true
+        session.scenePhaseChanged(.active)
+        defer { session.store?.stop() }
+        XCTAssertNotNil(session.store, "the store starts once the app is used")
+    }
+
+    func testUnlockingAfterALockedLaunchStartsTheStore() async {
+        ConnectionSettings.saveAddress(host: "127.0.0.1", webSocketPort: 9)
+        let session = AppSession(credentials: InMemoryDeviceCredentialStore(credential),
+                                 cache: ContentCache(url: cacheURL), protectedDataAvailable: { false })
+        XCTAssertNil(session.store)
+
+        NotificationCenter.default.post(name: UIApplication.protectedDataDidBecomeAvailableNotification, object: nil)
+        defer { session.store?.stop() }
+        XCTAssertNotNil(session.store)
     }
 
     // MARK: - Revoke: credential, then content, then screen

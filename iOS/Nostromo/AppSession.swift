@@ -9,6 +9,9 @@
 //   2. wipe the store, which empties memory and deletes the cache file,
 //   3. only then show the screen.
 //
+// A paired launch on a locked phone (Siri's "what needs me", the watch) makes no store and no socket:
+// the protected caches cannot be read then. They start when the app can be used (`startIfDeferred`).
+//
 // TLS (T3): the credential carries the primary's pin. The client, the pairing flow, the notification
 // extension and the unpairer all take it from the Keychain item (a pinned pairing is only ever used on
 // `wss://` with that pin). Securing an existing pairing ("Secure this iPhone") is driven by
@@ -94,6 +97,10 @@ final class AppSession: ObservableObject, PairingSideEffects {
     /// here directly because a cold launch into "not paired" has no store to wipe it.
     private let actDrafts: ActDraftStore
     private var client: WebSocketClient?
+    /// False while the phone is locked.
+    private let protectedDataAvailable: @MainActor () -> Bool
+    /// The unlock after a locked launch.
+    private var unlockWatch: AnyCancellable?
     /// The screen locking ends the Act session (`protectedDataWillBecomeUnavailable`).
     private var protectedDataWatch: AnyCancellable?
     /// Memory pressure: chats not on screen let go of their pictures.
@@ -109,11 +116,16 @@ final class AppSession: ObservableObject, PairingSideEffects {
     init(credentials: DeviceCredentialStore = KeychainDeviceCredentialStore(),
          cache: ContentCache = ContentCache(url: ContentCache.defaultURL()),
          chatCache: HostedChatCache = HostedChatCache(url: HostedChatCache.defaultURL()),
-         actDrafts: ActDraftStore = ActDraftStore(url: AppSession.actDraftsURL())) {
+         actDrafts: ActDraftStore = ActDraftStore(url: AppSession.actDraftsURL()),
+         protectedDataAvailable: @escaping @MainActor () -> Bool = { UIApplication.shared.isProtectedDataAvailable }) {
         self.credentials = credentials
         self.cache = cache
         self.chatCache = chatCache
         self.actDrafts = actDrafts
+        self.protectedDataAvailable = protectedDataAvailable
+        unlockWatch = NotificationCenter.default
+            .publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)
+            .sink { [weak self] _ in self?.startIfDeferred() }
         protectedDataWatch = NotificationCenter.default
             .publisher(for: UIApplication.protectedDataWillBecomeUnavailableNotification)
             .sink { [weak self] _ in self?.store?.protectedDataWillBecomeUnavailable() }
@@ -150,8 +162,23 @@ final class AppSession: ObservableObject, PairingSideEffects {
             phase = .unpaired
             return
         }
+        guard protectedDataAvailable() else {
+            phase = .paired                // paired, with no store and no socket yet
+            return
+        }
+        resumePaired(credential: resume.credential, address: resume.address)
+    }
+
+    private func resumePaired(credential: DeviceCredential, address: String) {
         chatCache.pruneExpired()           // old transcripts go even if no chat is opened
-        startPaired(credential: resume.credential, address: resume.address, port: ConnectionSettings.webSocketPort)
+        startPaired(credential: credential, address: address, port: ConnectionSettings.webSocketPort)
+    }
+
+    /// The store and socket a locked launch left for later.
+    private func startIfDeferred() {
+        guard phase == .paired, store == nil, ConnectionSettings.transport == .webSocket,
+              let resume = credentials.resumeOrDiscardOrphan(address: ConnectionSettings.lastAddress) else { return }
+        resumePaired(credential: resume.credential, address: resume.address)
     }
 
     private func startPaired(credential: DeviceCredential, address: String, port: UInt16) {
@@ -254,6 +281,7 @@ final class AppSession: ObservableObject, PairingSideEffects {
                 client?.foreground(backgroundedFor: Date().timeIntervalSince(since))
             }
             backgroundedAt = nil
+            startIfDeferred()              // after `foreground`: a new client has nothing to resume
         default:
             break
         }
