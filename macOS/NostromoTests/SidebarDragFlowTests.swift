@@ -286,7 +286,7 @@ final class SidebarDragFlowTests: MouseQueueTestCase {
     // MARK: Every way out removes the key monitor
 
     private enum Exit: CaseIterable {
-        case drop, cancel, escape, releaseBesideTheList, releaseBelowTheList, windowResignsKey, listLeavesItsWindow
+        case drop, cancel, escape, releaseBesideTheList, releaseBelowTheList, windowResignsKey, menuOpens, listLeavesItsWindow
     }
 
     func testFL1b_6_everyWayOutEndsTheDragAndRemovesTheKeyMonitor() throws {
@@ -315,6 +315,8 @@ final class SidebarDragFlowTests: MouseQueueTestCase {
             case .releaseBelowTheList: drag.release(at: NSPoint(x: destination.x, y: 10))   // on the "+" button
             case .windowResignsKey:
                 NotificationCenter.default.post(name: NSWindow.didResignKeyNotification, object: host)
+            case .menuOpens:
+                NotificationCenter.default.post(name: NSMenu.didBeginTrackingNotification, object: NSMenu())
             case .listLeavesItsWindow: host.contentView = NSView()
             }
 
@@ -840,5 +842,6 @@ final class SidebarDragLayoutTests: MouseQueueTestCase {
         rig.tabBar.drag.release(at: destination)
         XCTAssertFalse(rig.layout.sidebar.dragInProgress)
         waitUntil("the drop never showed") { self.shown(rig.tabBar) == ["drag-b", "drag-a", "drag-z"] }
+        waitUntil("the card was never looked at after the drag") { !rig.layout.sidebar.isOpen }
     }
 }

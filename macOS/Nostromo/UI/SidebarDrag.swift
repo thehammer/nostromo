@@ -154,7 +154,8 @@ enum SidebarDrag {
 
     /// Nil where the subject may not go: no line is shown and a drop there does nothing.
     static func target(for subject: DragSubject, atY y: CGFloat, in snapshot: SidebarDragSnapshot) -> DropTarget? {
-        guard let scope = snapshot.scope(of: subject), let index = snapshot.gap(atY: y, in: scope) else { return nil }
+        guard let scope = snapshot.scope(of: subject), snapshot.ids(in: scope).count > 1,
+              let index = snapshot.gap(atY: y, in: scope) else { return nil }
         return DropTarget(scope: scope, index: index)
     }
 

@@ -209,6 +209,13 @@ final class SidebarDragModelTests: XCTestCase {
         }
     }
 
+    func testFL1b_3_anEntryWithNothingToMoveAmongGetsNoLine() throws {
+        let list = makeList()
+        let only = try list.focus("nc-1")   // Personal's one no-repo focus
+
+        XCTAssertNil(SidebarDrag.target(for: .focus("nc-1"), atY: only.midY, in: list.snapshot))
+    }
+
     // MARK: - The line
 
     func testFL1b_12_theLineSitsOnTopOfTheEntryAfterTheGapOrUnderTheLastOne() throws {

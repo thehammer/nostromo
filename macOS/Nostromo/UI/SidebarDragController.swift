@@ -197,6 +197,9 @@ final class SidebarDragController: NSObject, NSGestureRecognizerDelegate {
             observers.append(center.addObserver(forName: NSWindow.didResignKeyNotification, object: window,
                                                 queue: nil) { [weak self] _ in self?.cancel() })
         }
+        // A context menu opened mid-drag swallows the button's release: the drag must not outlive it.
+        observers.append(center.addObserver(forName: NSMenu.didBeginTrackingNotification, object: nil,
+                                            queue: nil) { [weak self] _ in self?.cancel() })
         // The wheel can scroll the list under a held pointer.
         if let clip = document.enclosingScrollView?.contentView {
             clip.postsBoundsChangedNotifications = true
