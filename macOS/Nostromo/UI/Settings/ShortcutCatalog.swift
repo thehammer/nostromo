@@ -38,6 +38,7 @@ enum ShortcutCatalog {
 
     static let entries: [CatalogShortcut] = {
         let sidebar = "In the sidebar list"
+        let sidebarDrag = "While dragging in the sidebar"
         let composer = "In the composer"
         let slash = "In the slash-command picker"
         let card = "On an approval card"
@@ -55,6 +56,7 @@ enum ShortcutCatalog {
             entry(sidebar, down, [], "Highlight the next focus", "SidebarListKeyView.swift", "SidebarKeyboard.swift"),
             entry(sidebar, ret, [], "Open the highlighted focus", "SidebarListKeyView.swift", "SidebarKeyboard.swift"),
             entry(sidebar, esc, [], "Give the keyboard back to where it was", "SidebarListKeyView.swift", "SidebarKeyboard.swift"),
+            entry(sidebarDrag, esc, [], "Cancel the drag", "SidebarDragController.swift"),
 
             entry(composer, ret, [], "Send the message", "ReplInputBar.swift"),
             entry(composer, ret, shift, "Insert a new line", "ReplInputBar.swift"),

@@ -97,6 +97,9 @@ final class SidebarDragController: NSObject, NSGestureRecognizerDelegate {
         let recognizer = SidebarDragGestureRecognizer(target: nil, action: nil)
         recognizer.controller = self
         recognizer.delegate = self
+        // Views get a press's mouse events only if it turns out not to be a drag: otherwise the button's
+        // release could reach whatever is under the pointer.
+        recognizer.delaysPrimaryMouseButtonEvents = true
         host.dragDocumentView.addGestureRecognizer(recognizer)
     }
 

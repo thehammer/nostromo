@@ -804,7 +804,7 @@ final class SidebarDragLayoutTests: MouseQueueTestCase {
         sidebarDragRealGesture(from: sidebarDragPoint(try item(focusA, in: rig)), to: outside, in: rig.window)
         drainMain()
 
-        XCTAssertTrue(recorder.clicks.isEmpty, "\(recorder.clicks)")
+        XCTAssertTrue(recorder.clicks.isEmpty, "event types \(recorder.clicks.map(\.rawValue))")
         XCTAssertFalse(rig.tabBar.drag.isDragging)
         XCTAssertTrue(rig.layout.sidebar.isOpen)
         XCTAssertEqual(shown(rig.tabBar), ["drag-a", "drag-b", "drag-z"])
