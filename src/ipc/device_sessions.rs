@@ -248,26 +248,74 @@ fn project_is_offered(dir: &Path, real_root: &Path, scope: &PhiScope) -> bool {
     }
 }
 
-/// The repository name of every remote in a git config's text; `None` when the
-/// config pulls in another file, so its remotes cannot be known.
+/// Every path component of every remote URL in a git config's text; `None`
+/// when the remotes cannot be known for certain. This reads only the plain
+/// form git itself writes: anything it would need git's full grammar for (a
+/// continued line, a quote or escape in a URL, a variable beside a section
+/// header) or that changes where a URL points (`include`, `url` rewrites) is
+/// `None`, so the project is not offered.
 fn remote_repo_names(config: &str) -> Option<Vec<String>> {
     let mut names = Vec::new();
-    for line in config.lines().map(str::trim) {
-        if line.to_ascii_lowercase().starts_with("[include") {
+    for line in config.trim_start_matches('\u{feff}').lines().map(str::trim) {
+        if line.is_empty() || line.starts_with(['#', ';']) {
+            continue;
+        }
+        if line.ends_with('\\') {
             return None;
         }
-        let Some((key, value)) = line.split_once('=') else {
+        if line.starts_with('[') {
+            let section = lone_section_name(line)?.to_ascii_lowercase();
+            if section.starts_with("include") || section == "url" || section.starts_with("url.") {
+                return None;
+            }
             continue;
+        }
+        let (key, value) = match line.split_once('=') {
+            Some((key, value)) => (key.trim(), Some(value.trim())),
+            None => (line, None),
         };
-        let key = key.trim();
         if !key.eq_ignore_ascii_case("url") && !key.eq_ignore_ascii_case("pushurl") {
             continue;
         }
-        let url = value.trim().trim_matches('"').trim_end_matches('/');
-        let name = url.rsplit(['/', ':', '\\']).next().unwrap_or_default();
-        names.push(name.strip_suffix(".git").unwrap_or(name).to_string());
+        let value = value?;
+        let url = value
+            .strip_prefix('"')
+            .and_then(|v| v.strip_suffix('"'))
+            .unwrap_or(value);
+        if url.is_empty() || url.contains(['"', '\\', '#', ';']) {
+            return None;
+        }
+        names.extend(
+            url.split(['/', ':'])
+                .map(|part| part.strip_suffix(".git").unwrap_or(part))
+                .filter(|part| !part.is_empty())
+                .map(str::to_string),
+        );
     }
     Some(names)
+}
+
+/// The section name of a line that is a section header and nothing else
+/// (`[core]`, `[remote "origin"]`), a trailing comment aside.
+fn lone_section_name(line: &str) -> Option<&str> {
+    let inside = line.strip_prefix('[')?;
+    let end = inside.find(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '-'))?;
+    let (name, mut rest) = inside.split_at(end);
+    if let Some(quoted) = rest.trim_start().strip_prefix('"') {
+        let mut chars = quoted.char_indices();
+        let close = loop {
+            match chars.next()? {
+                (_, '\\') => {
+                    chars.next()?;
+                }
+                (i, '"') => break i,
+                _ => {}
+            }
+        };
+        rest = &quoted[close + 1..];
+    }
+    let after = rest.strip_prefix(']')?.trim_start();
+    (after.is_empty() || after.starts_with(['#', ';'])).then_some(name)
 }
 
 /// Is what a device asked for on offer? Never substitutes a near match.
@@ -357,4 +405,40 @@ fn capitalized(word: &str) -> String {
             out
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::remote_repo_names;
+
+    fn names(config: &str) -> Vec<String> {
+        remote_repo_names(config).expect("a plain config")
+    }
+
+    #[test]
+    fn a_plain_config_gives_every_component_of_every_remote_url() {
+        let config = "[core]\n\tbare = false\n# url = https://h/ignored\n\
+                      [remote \"origin\"] # the usual\n\turl = git@host:acme/vault.git\n\
+                      \tpushurl = \"/srv/vault/.git\"\n[branch \"a]b\"]\n\tmerge = refs/heads/x\n";
+        let got = names(config);
+        assert_eq!(got.iter().filter(|n| *n == "vault").count(), 2, "{got:?}");
+        assert!(!got.iter().any(|n| n == "ignored"));
+    }
+
+    #[test]
+    fn anything_needing_more_of_gits_grammar_is_undecided() {
+        for config in [
+            "[remote \"origin\"] url = git@host:acme/vault.git",
+            "[remote \"origin\"]\nurl = git@host:acme/vault.git # mirror",
+            "[remote \"origin\"]\nurl = git@host:acme/va\"ul\"t",
+            "[remote \"origin\"]\nurl = git@host:acme/va\\\nult",
+            "[remote \"origin\"]\nurl",
+            "[url \"git@host:acme/vault\"]\ninsteadOf = x:",
+            "[include]\npath = other",
+            "[includeIf \"gitdir:~/\"]\npath = other",
+            "[remote \"origin\"",
+        ] {
+            assert_eq!(remote_repo_names(config), None, "{config:?}");
+        }
+    }
 }

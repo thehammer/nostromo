@@ -268,8 +268,7 @@ pub fn create_space_folder(
         if dir.join(".git").exists() {
             return refuse("the spaces root is inside a git repository");
         }
-        if INSTRUCTION_NAMES.iter().any(holds)
-            || (dir != home && SETTINGS_NAMES.iter().any(holds))
+        if INSTRUCTION_NAMES.iter().any(holds) || (dir != home && SETTINGS_NAMES.iter().any(holds))
         {
             return refuse("a folder above the spaces root holds instructions");
         }
