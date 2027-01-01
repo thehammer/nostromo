@@ -75,8 +75,8 @@ use crate::data::fred_write_consent::{fred_write_consent_service, FredArchiveCon
 use crate::data::work::{
     fred_detail_service, work_service, SendOutcome, SendRequest, SourceState, WorkError, WorkResult,
 };
-use crate::ipc::device_read::{conversation_read_tag, device_read_decision, ReadHost, ReadRefusal};
 use crate::ipc::changes_device::ChangesGate;
+use crate::ipc::device_read::{conversation_read_tag, device_read_decision, ReadHost, ReadRefusal};
 use crate::ipc::device_sharing::{MarkCode, MarkReason};
 use crate::ipc::fred_archive_verbs::{self, FredArchiveOp, FredArchiveRequest};
 use crate::terminal::{
@@ -480,6 +480,8 @@ impl Server {
                 live: self.changes.leases().subscribe(),
                 tags: self.sensitive.clone(),
                 phi_repos,
+                share_transcripts: None,
+                narrowed: false,
                 focuses: Box::new(move || session_mgr.lock().unwrap().focus_registry()),
                 work: primary_is_work,
                 host: Some(host),
@@ -9009,15 +9011,15 @@ const PERRI_DEVICE_RETAIN_KIND: &str = "perri_device";
 const CHANGES_RETAIN_KIND: &str = "changes_device";
 
 /// Forget what `host` published, when its link goes away. Its last
-/// `perri_device_state` and `changes_device_state` are kept while `host` is still an active personal
-/// satellite ([`keeps_perri_device`]): a device still shows its last cards,
+/// `perri_device_state` and `changes_device_state` are kept while `host` is
+/// still an active personal satellite ([`keeps_perri_device`]): a device still shows its last cards,
 /// marked not current by the `hosts` frame (the host is away), and a review
 /// that was running when the Mac went to sleep reads as such. A revoked or
 /// removed host (or one that is no longer personal) keeps nothing.
 pub(super) fn purge_host_retained(retained: &RetainedCache, host: &str, keep_perri_device: bool) {
     let prefix = format!("host:{host}:");
-    let keep = [PERRI_DEVICE_RETAIN_KIND, CHANGES_RETAIN_KIND]
-        .map(|kind| format!("host:{host}:{kind}:"));
+    let keep =
+        [PERRI_DEVICE_RETAIN_KIND, CHANGES_RETAIN_KIND].map(|kind| format!("host:{host}:{kind}:"));
     retained
         .lock()
         .unwrap()

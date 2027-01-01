@@ -3,6 +3,8 @@
 `nostromd` keeps every open PR the GitHub token's user wrote, across every repo
 the token can read, works out which focus owns each one, and publishes it to the
 Mac on a local-only, opt-in wire topic. Slice 1 of 3 (the Mac tab is slice 2).
+Paired iPhones and iPads are sent a redacted, read-only copy (see
+[On a phone or iPad](#on-a-phone-or-ipad)).
 Code: `src/data/authored_prs/`.
 
 Off switch: `authored_prs = false` in `config.toml` (no feature advertised, no
@@ -36,9 +38,10 @@ for a machine that must not show another employer's PRs. See
 ## Demand, postures and cadences
 
 Who is looking comes from the Mac: `authored_prs_demand {level: visible|hidden|idle}`,
-honoured only from the verified operator app (refused for TCP peers). The demand
-is the highest level over live operator connections; **with none it is idle and
-the feature makes no request**. An older Mac never sends the verb. Leaving idle
+honoured only from the verified operator app (refused for TCP peers), and from a
+paired device's lease (see [On a phone or iPad](#on-a-phone-or-ipad)), which counts
+as `visible`. The demand is the highest level over live operator connections and
+device leases; **with none it is idle and the feature makes no request**. An older Mac never sends the verb. Leaving idle
 costs exactly one full reconcile. `authored_prs_refresh {}` asks for one now; it is
 refused (and the snapshot says `refresh_blocked`) while one runs or while paused.
 
@@ -822,6 +825,71 @@ from an older daemon, looks and behaves exactly as before, and a malformed value
 dropping the row. This is display only: the Merge verb still reads GitHub live and refuses by itself. An older Mac
 ignores the new fields.
 
+## On a phone or iPad
+
+**Any paired iPhone or iPad, View tier included, sees the repository names and titles of unprotected PRs from your
+personal Macs and from the primary. There is no separate switch.** Turning the list off (`authored_prs = false`),
+protecting a repository (`phi_repos`) or excluding its owner keeps it off the phone. Nothing here can merge, tell,
+mark handled or otherwise change a PR. Code: `src/ipc/changes_device.rs`, the only place a phone's row is built.
+The phone's tab is the next job; no shipped app shows the list yet.
+
+### The frame
+
+`changes_device_state`, one per host (the primary and each connected personal satellite): `host`, `gate`
+(`open`, `stays_on_host`, `off`), `rows`, `withheld_count`, `truncated`, `checked_at`, `poll {state, until}`
+(`ok`, `rate_limited`, `failing`, `never_checked`), `token` (`ok`, `missing`) and `updated_at`. The primary lists
+`changes_device_v1` in `Welcome.features`. **A connected personal host that publishes no frame needs updating.**
+
+- Sent to paired iPhones and iPads only: never to a Watch, an Apple TV, a TCP peer, a satellite or a local client
+  (the Mac app keeps `authored_prs`, unchanged).
+- Published on change, at most once a second, and again every 5 minutes. With no device looking, a new
+  `checked_at` alone is not a change. It stays under 256 KiB by dropping rows from the end (`truncated`).
+- Retained per host on the primary. An away Mac's last frame is replayed with its original times; a revoked or
+  removed Mac's is dropped.
+- **A work Mac** sends `host` and `gate: stays_on_host` and nothing else, checked where it is built, again on its
+  uplink and again by the primary. A primary is treated as a work Mac only if its `config.toml` has an `[uplink]`
+  table whose `egress` is `work` (the default when the key is absent).
+- `gate: off`: `authored_prs = false`, or a satellite whose `[uplink] publish_topics` leaves out `authored_prs`.
+
+### What a row holds
+
+An allow-list, with the same keys as the Mac's row: repo, number, URL (rebuilt from those two), title (secrets
+redacted, control and invisible characters removed, 300 characters), draft, times, group, lifecycle, check state and
+counts, review state and logins, comment and thread counts, who marked it handled, owner, short head, Perri's
+verdict, how it merges, queue state and conflicts. Left out: whether a session was told, failing check names, the
+base branch, job ids, paths, the evidence for a branch's owner, and everything the snapshot says about the token,
+relay, hidden or excluded organisations and usage.
+
+- A PR in a **protected repository** (after that Mac's exemptions) only adds one to `withheld_count`. If protection
+  cannot be decided it counts as protected. An **excluded organisation's** PR is neither listed nor counted.
+- **Sessions** (owner, candidates, who marked it handled, Perri's recorder) are named only when a device could read
+  that session (`docs/device-sharing.md`) and its project is not protected. Otherwise the owner is `owned`, with no
+  tag or name. A session that has closed is no longer in the registry, so it is not named.
+
+### What a looking phone can cause
+
+A device says `changes_watch {visible, refresh?}` (iPhone or iPad, View or Act). It is a lease: repeated every 60 s,
+it lapses after 90 s, or at once on `visible: false`, disconnect, unpairing or revocation. At most 10 at once per
+device, then one every 2 s; `visible: false` is never limited. The primary passes it to personal satellites that have
+published an open frame, never to a work one; a satellite keeps its own 90 s lease and drops it when the uplink
+drops.
+
+While a lease is held the daemon behaves as it does while the Mac's tab is visible:
+
+- GitHub search, detail, mergeability and organisation-name reads, `GET /user`, and looking for a token again
+  (which may run `gh auth token`);
+- reading working copies to decide owners, and pruning the saved link records;
+- new `authored_prs` snapshots to a Mac app that is subscribed (a hidden Mac app sees visible-rate updates);
+- **only if `authored_prs_auto_tell = true`**: the automatic notices already turned on, which can make the owning
+  session take a turn.
+
+Nothing new is started that a visible Mac tab would not start. The Mac app's own demand is unchanged.
+
+**A look.** When a lease begins, or the device asks with `refresh: true`, and the list was checked more than 15 s
+ago, one full check may run 15 s after the last search instead of 60 s. At most 20 looks an hour per daemon, inside
+the hourly cap of 120 charged requests. While GitHub is limiting no look is made. In either case the frame says
+`rate_limited` and until when; past the 20 looks the ordinary 60 s checks go on.
+
 ## Excluding organisations
 
 `authored_prs_exclude_orgs = ["carefeed"]` is a list of GitHub owner logins,
@@ -899,6 +967,7 @@ the answer are never logged.
   nothing, as it cannot send the verbs; agents do not read this list.
 - `ServerMsg::AuthoredPrs { snapshot }`: `ServerClass::LocalOnly`; a TCP peer gets nothing.
 - `ClientMsg::AuthoredPrsDemand`, `ClientMsg::AuthoredPrsRefresh`: refused for network peers.
+- `ServerMsg::ChangesDeviceState` and `ClientMsg::ChangesWatch`: see [On a phone or iPad](#on-a-phone-or-ipad).
 - Published on change only, debounced 250 ms.
 - Feature `authored_prs_notify_v1`: the four hand-off verbs and their answers (`authored_pr_preview`,
   `authored_pr_notify_result`, `authored_pr_start_session_result`, `authored_pr_link_result`; each

@@ -1463,8 +1463,10 @@ fn every_server_msg_variant_is_named_in_the_uplink_redaction_match() {
         // published), then new sessions from devices' three
         // (`device_sessions_state`: LocalOnly; `new_session_options`: ActText,
         // a targeted reply only: dropped too; `device_sessions_card`: a work
-        // host's says only that it does not take part)
-        187,
+        // host's says only that it does not take part), then
+        // `changes_device_state` (a work host's holds its host and
+        // `stays_on_host` and nothing else)
+        188,
         "ServerMsg gained or lost a variant: decide whether it may leave a work host, \
          add it to redact_for_uplink_metadata, then update this count"
     );
@@ -2189,8 +2191,8 @@ fn work_egress_a_sensitive_job_is_dropped_from_the_job_list() {
 
 // ── the arms that publish are exactly the allowed ones ──────────────────────
 
-/// The fifteen frames a `work` satellite may publish.
-const PUBLISHED: [&str; 15] = [
+/// The sixteen frames a `work` satellite may publish.
+const PUBLISHED: [&str; 16] = [
     "MotherJobs",
     "MotherStatusline",
     "PerriState",
@@ -2208,6 +2210,8 @@ const PUBLISHED: [&str; 15] = [
     "PerriAutoStatus",
     // Says only that a work Mac does not take part in phone-started sessions.
     "DeviceSessionsCard",
+    // Says only that a work Mac's open PRs stay on it.
+    "ChangesDeviceState",
 ];
 
 const NONE_MARKER: &str = "// Everything else stays on the host";
@@ -2229,7 +2233,7 @@ fn variants_named_in(text: &str) -> Vec<String> {
 }
 
 #[test]
-fn the_uplink_arms_that_publish_are_exactly_the_fifteen_allowed_types() {
+fn the_uplink_arms_that_publish_are_exactly_the_sixteen_allowed_types() {
     let body = redact_fn_body();
     let at = body
         .find(NONE_MARKER)
@@ -2243,7 +2247,7 @@ fn the_uplink_arms_that_publish_are_exactly_the_fifteen_allowed_types() {
     assert_eq!(
         variants_named_in(publishing),
         allowed,
-        "the arms before the closing `None` arm must name exactly the 15 allowed types"
+        "the arms before the closing `None` arm must name exactly the 16 allowed types"
     );
 
     // The closing arm withholds every other variant, and only them.
@@ -2255,7 +2259,7 @@ fn the_uplink_arms_that_publish_are_exactly_the_fifteen_allowed_types() {
     assert_eq!(
         variants_named_in(withheld),
         everything_else,
-        "every ServerMsg variant outside the 15 must be in the closing `None` arm"
+        "every ServerMsg variant outside the 16 must be in the closing `None` arm"
     );
     assert!(
         withheld.contains("=> None,"),

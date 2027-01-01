@@ -1580,6 +1580,16 @@ impl DeviceRegistry {
         Ok(true)
     }
 
+    /// [`Self::kind_of`] for a record that has not been revoked.
+    pub fn active_kind_of(&self, device_id: &str) -> Option<DeviceKind> {
+        let state = self.state.lock().unwrap();
+        state
+            .devices
+            .iter()
+            .find(|d| d.id == device_id && d.active())
+            .map(|d| d.kind)
+    }
+
     /// The kind of any record (active or not), for the admin arm that must
     /// tell a phone from a satellite before it revokes.
     pub fn kind_of(&self, device_id: &str) -> Option<DeviceKind> {

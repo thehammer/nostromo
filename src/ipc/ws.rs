@@ -881,8 +881,9 @@ impl UplinkSession {
                 match ingest_from_satellite(&self.record, msg, &self.tags) {
                     Ok(admitted) => {
                         router.observe_published(&name, &admitted);
-                        if matches!(admitted, ServerMsg::ChangesDeviceState { .. }) {
-                            router.changes_published(&name);
+                        if let ServerMsg::ChangesDeviceState { gate, .. } = &admitted {
+                            let open = *gate == super::changes_device::ChangesGate::Open;
+                            router.changes_published(&name, open);
                         }
                         hub.registry_published(&name, &admitted);
                         // The decision resolved, or its gate closed (the host stamped

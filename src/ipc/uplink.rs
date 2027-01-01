@@ -3012,6 +3012,13 @@ fn spawn_with_clock(env: Env, clock: Clock) {
                 live: changes.leases().subscribe(),
                 tags: env.sensitive.clone(),
                 phi_repos,
+                share_transcripts: Some(env.setup.uplink.share_transcripts),
+                narrowed: env
+                    .setup
+                    .uplink
+                    .publish_topics
+                    .as_ref()
+                    .is_some_and(|topics| !topics.contains(&Topic::AuthoredPrs)),
                 focuses: Box::new(move || dispatch.focus_registry()),
                 work: env.setup.uplink.egress == Egress::Work,
                 host: None,

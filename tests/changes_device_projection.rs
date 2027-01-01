@@ -171,7 +171,7 @@ fn every_field_is_classified(pr: &AuthoredPr) {
         // SENT
         repo: _,
         number: _,
-        url: _, // rebuilt from repo and number
+        url: _,   // rebuilt from repo and number
         title: _, // redacted, plain, capped
         draft: _,
         updated_at: _,

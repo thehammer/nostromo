@@ -1051,8 +1051,9 @@ struct Inner {
     perri_reads: HashMap<String, Bucket>,
     /// Is any paired device looking at open PRs?
     changes_live: bool,
-    /// The connected hosts that have published `changes_device_state`: only
-    /// they are told of it (an older satellite would not understand).
+    /// The connected hosts whose latest `changes_device_state` is open: only
+    /// they are told of it (an older satellite would not understand, and one
+    /// with the list off has nothing to check).
     changes_hosts: HashSet<String>,
 }
 
@@ -1218,9 +1219,14 @@ impl Router {
         }
     }
 
-    /// `name` published its frame: a device already looking is passed on.
-    pub fn changes_published(&self, name: &str) {
+    /// `name` published its frame, `open` or not: a device already looking is
+    /// passed on to a host that has just opened.
+    pub fn changes_published(&self, name: &str, open: bool) {
         let mut inner = self.inner.lock().unwrap();
+        if !open {
+            inner.changes_hosts.remove(name);
+            return;
+        }
         if inner.hosts.get(name).map(|u| u.egress) != Some(Egress::Personal) {
             return;
         }

@@ -1068,9 +1068,7 @@ impl DeviceHub {
         let revoked = self.registry.revoke(device_id, RevokedBy::Device);
         self.client_diag().forget(device_id);
         self.act_changed(device_id, None);
-        if let Some(changes) = self.changes.get() {
-            changes.drop_device(device_id);
-        }
+        self.end_looks(device_id);
         match revoked {
             Ok(_) => {
                 info!(device = %device_id, "device unpaired itself");
@@ -1210,6 +1208,14 @@ impl DeviceHub {
         }
     }
 
+    /// A device that was removed is no longer looking, even while its socket
+    /// is still closing.
+    fn end_looks(&self, device_id: &str) {
+        if let Some(changes) = self.changes.get() {
+            changes.drop_device(device_id);
+        }
+    }
+
     pub(crate) fn set_changes(&self, changes: Arc<super::changes_device::ChangesCell>) {
         let _ = self.changes.set(changes);
     }
@@ -1281,12 +1287,10 @@ impl DeviceHub {
             };
             let sees = self
                 .registry
-                .kind_of(id)
+                .active_kind_of(id)
                 .is_some_and(|k| k.rules().may_see_changes);
             if let (true, Some(changes)) = (sees, self.changes.get()) {
-                changes
-                    .leases()
-                    .watch(conn_key, Some(id), visible, refresh);
+                changes.leases().watch(conn_key, Some(id), visible, refresh);
             }
             return Dispatched::Handled;
         }
@@ -1390,6 +1394,7 @@ impl DeviceHub {
                     self.client_diag().forget(&target.id);
                     // In effect even when `NotSaved`: Act goes with the record.
                     self.act_changed(&target.id, None);
+                    self.end_looks(&target.id);
                     match revoked {
                         Ok(_) => {
                             self.broadcast_devices();
@@ -1509,6 +1514,7 @@ impl DeviceHub {
                         let revoked = self.registry.revoke(&target.id, RevokedBy::Operator);
                         self.client_diag().forget(&target.id);
                         self.act_changed(&target.id, None);
+                        self.end_looks(&target.id);
                         match revoked {
                             Ok(_) => {
                                 self.broadcast_devices();

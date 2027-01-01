@@ -166,6 +166,7 @@ fn a_phi_scope_is_built_only_by_the_satellite_forwarder_and_the_push_detail_from
         files_containing(&sources, "PhiScope::new("),
         [
             "data/perri_decisions/post.rs",
+            "ipc/changes_device.rs",
             "ipc/device_sessions.rs",
             "ipc/glance.rs",
             "ipc/server.rs",
@@ -180,7 +181,9 @@ fn a_phi_scope_is_built_only_by_the_satellite_forwarder_and_the_push_detail_from
          with the satellite's resolved list, `PaneWritePolicy::phi_repos`; `show_picture.rs` and \
          `visuals/path_policy.rs` judge a picture's focus and file with that same list, \
          `VisualPolicy::phi_repos`; `device_sessions.rs` leaves protected repositories out of the \
-         projects a paired device may start a session in, with the satellite's resolved list; `glance.rs` (`RepoRule`) judges a shared surface's repo names and Mother jobs with the \
+         projects a paired device may start a session in, with the satellite's resolved list; \
+         `changes_device.rs` withholds protected repositories from the open PRs a paired device \
+         is sent, with the satellite's resolved list or the primary's `[push]` one; `glance.rs` (`RepoRule`) judges a shared surface's repo names and Mother jobs with the \
          `[push]` list resolved by `PushConfig::resolved_phi_repos`; `server.rs` judges \
          the primary's own decisions with the primary's resolved `[push]` list; \
          `perri_decisions/post.rs` marks a Perri decision's protected repos with the \

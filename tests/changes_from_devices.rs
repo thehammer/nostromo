@@ -446,7 +446,10 @@ async fn only_paired_iphones_and_ipads_are_sent_changes_frames() {
     let mut other_sat = raw_sat(&f.primary, "lab", Egress::Personal).await;
 
     look_and_see(&mut f.phone.conn).await;
-    for (who, conn) in [("the iPad", &mut ipad), ("the Act iPhone", &mut act_phone.conn)] {
+    for (who, conn) in [
+        ("the iPad", &mut ipad),
+        ("the Act iPhone", &mut act_phone.conn),
+    ] {
         changes(conn, &format!("{who}'s rows"), |v| {
             from_host(v, HOST) && has_rows(v)
         })
@@ -529,7 +532,9 @@ async fn closing_a_session_to_devices_takes_its_name_off_the_published_rows() {
         (&f.sat_prs, "example-org/sat-app", 21, "blog-1"),
         (&f.prim_prs, "example-org/prim-app", 11, "shop-1"),
     ] {
-        prs.handle.store.link(&format!("{repo}#{number}"), tag, t0());
+        prs.handle
+            .store
+            .link(&format!("{repo}#{number}"), tag, t0());
         prs.handle.demand.pr_changed(PrKey {
             repo: repo.into(),
             number,
@@ -603,6 +608,31 @@ async fn a_check_that_changes_no_row_still_moves_checked_at() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_built_in_session_on_the_primary_is_owned_and_not_named() {
+    let mut f = fleet().await;
+    f.primary
+        .session_mgr
+        .lock()
+        .unwrap()
+        .set_focus_registry(vec![focus_json("mother", "/work/shop")]);
+    f.prim_prs
+        .handle
+        .store
+        .link("example-org/prim-app#11", "mother", t0());
+    f.prim_prs.handle.demand.pr_changed(PrKey {
+        repo: "example-org/prim-app".into(),
+        number: 11,
+    });
+
+    f.phone.conn.send(&watching(true, false)).await;
+    let frame = changes(&mut f.phone.conn, "the built-in owner", |v| {
+        from_primary(v) && has_rows(v) && row(v, 11)["owner"]["kind"] != "unknown"
+    })
+    .await;
+    assert_eq!(row(&frame, 11)["owner"], json!({"kind": "owned"}));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_frame_says_when_github_is_limiting_or_failing() {
     let mut f = fleet().await;
     f.sat_prs.fake.force(
@@ -666,13 +696,7 @@ async fn a_list_cut_short_says_it_is_truncated() {
 async fn the_engine_tells_devices_of_a_limit_and_of_a_failure() {
     std::env::remove_var("GITHUB_TOKEN");
     for status in [429_u16, 500] {
-        let prs = engine(
-            vec![fake_pr("example-org/app", 1, "x")],
-            vec![],
-            &[],
-            true,
-        )
-        .await;
+        let prs = engine(vec![fake_pr("example-org/app", 1, "x")], vec![], &[], true).await;
         {
             let now = prs.handle.device_status.borrow();
             assert!(now.limited_until.is_none() && !now.failing);
@@ -758,11 +782,7 @@ async fn however_a_device_stops_looking_github_is_left_alone_for_the_next_hour()
     let mut leaves = f.phone;
     let mut disconnects = Phone::new(&f.primary, "Chen iPhone").await;
     let mut unpaired = Phone::new(&f.primary, "Okafor iPhone").await;
-    for conn in [
-        &mut leaves.conn,
-        &mut disconnects.conn,
-        &mut unpaired.conn,
-    ] {
+    for conn in [&mut leaves.conn, &mut disconnects.conn, &mut unpaired.conn] {
         look_and_see(conn).await;
     }
 
@@ -857,7 +877,10 @@ async fn a_look_is_forwarded_only_to_a_personal_satellite_that_has_published() {
         forwarded.to_string().contains("\"visible\":true"),
         "{forwarded}"
     );
-    for (who, other) in [("a silent satellite", &mut quiet), ("a work host", &mut office)] {
+    for (who, other) in [
+        ("a silent satellite", &mut quiet),
+        ("a work host", &mut office),
+    ] {
         other.settle().await;
         assert!(
             !other.seen.iter().any(asks),

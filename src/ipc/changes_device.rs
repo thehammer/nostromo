@@ -28,7 +28,8 @@ use crate::data::authored_prs::{AuthoredPrsHandle, DemandBoard, DeviceStatus};
 
 use super::chat_safe::redact_text;
 use super::device_hub::DeviceHub;
-use super::peer::{is_builtin_focus, SensitiveTags};
+use super::device_read::{device_read_decision, ReadHost};
+use super::peer::SensitiveTags;
 use super::protocol::{FocusMeta, ServerMsg};
 use super::uplink::{publish_frame_len, PhiScope};
 
@@ -569,6 +570,12 @@ pub(crate) struct Publisher {
     pub live: watch::Receiver<bool>,
     pub tags: SensitiveTags,
     pub phi_repos: Vec<String>,
+    /// A satellite's `[uplink] share_transcripts`; `None` on the primary. An
+    /// owner is named only to a device that could read that session.
+    pub share_transcripts: Option<bool>,
+    /// `[uplink] publish_topics` leaves `authored_prs` out: the list is not
+    /// published from this Mac (`gate: off`).
+    pub narrowed: bool,
     pub focuses: Box<dyn Fn() -> Vec<FocusMeta> + Send + Sync>,
     /// A work Mac: only the gate is ever published.
     pub work: bool,
@@ -589,32 +596,49 @@ impl Publisher {
             _ if self.work => {
                 return Some(gate_only(host, self.local, ChangesGate::StaysOnHost));
             }
-            SourceState::Off => return Some(gate_only(host, self.local, ChangesGate::Off)),
-            SourceState::On(source) => source,
+            SourceState::On(source) if !self.narrowed => source,
+            _ => return Some(gate_only(host, self.local, ChangesGate::Off)),
         };
         let mut phi = PhiScope::new(self.phi_repos.clone());
         phi.refresh(&(self.focuses)());
         let tags = self.tags.for_devices();
-        // A satellite never publishes its built-in focuses to a device.
-        let satellite = !self.local;
+        let read_host = match self.share_transcripts {
+            Some(share_transcripts) => ReadHost::Satellite {
+                phi: &phi,
+                share_transcripts,
+            },
+            None => ReadHost::Primary,
+        };
+        let agent_of = |tag: &str| phi.agent_of(tag);
         let protected = |repo: &str| Some(phi.path_is_phi(repo));
+        // The registry must know the session and hold it unprotected (on the
+        // primary too), and a device must be able to read it.
         let may_read = |tag: &str| {
             phi.is_known(tag)
                 && !phi.tag_is_phi(tag)
-                && !tags.tag_is_sensitive(tag)
-                && !(satellite && is_builtin_focus(tag, &phi.agent_of(tag).unwrap_or_default()))
+                && device_read_decision(&tags, read_host, &agent_of, tag).is_ok()
         };
+        let snapshot = source.snapshot.borrow().clone();
+        let status = source.status.borrow().clone();
+        // The store may already hold a newer acknowledgement than the snapshot
+        // shows: its tag says nothing about the name in the snapshot.
         let acked_by = |repo: &str, number: u64| {
-            source
-                .store
-                .get(&key_string(repo, number))
-                .and_then(|e| e.ack().and_then(|a| a.tag.clone()))
+            let shown = snapshot
+                .as_ref()?
+                .prs
+                .iter()
+                .find(|p| p.repo == repo && p.number == number)?
+                .acknowledged
+                .as_ref()?
+                .at;
+            let entry = source.store.get(&key_string(repo, number))?;
+            entry.ack().filter(|a| a.at == shown)?.tag.clone()
         };
         Some(open_frame(
             host,
             self.local,
-            source.snapshot.borrow().as_ref(),
-            &source.status.borrow(),
+            snapshot.as_ref(),
+            &status,
             &ProjectionRules {
                 protected: &protected,
                 excluded: &source.exclude,
@@ -631,8 +655,11 @@ impl Publisher {
         let mut engine = None;
         let mut last: Option<Vec<u8>> = None;
         let mut resend = false;
+        // Moves only when a frame goes out, so unrelated wake-ups cannot put
+        // the periodic resend off for ever.
+        let mut resend_at = Instant::now() + REFRESH_EVERY;
         loop {
-            if self.source.has_changed().unwrap_or(false) || engine.is_none() {
+            if engine.is_none() {
                 engine = match &*self.source.borrow_and_update() {
                     SourceState::On(s) => Some((s.snapshot.clone(), s.status.clone())),
                     _ => None,
@@ -649,6 +676,7 @@ impl Publisher {
                 if resend || last.as_ref() != Some(&bare) {
                     last = Some(bare);
                     let _ = self.tx.send(frame);
+                    resend_at = Instant::now() + REFRESH_EVERY;
                 }
             }
             resend = false;
@@ -657,7 +685,11 @@ impl Publisher {
                 None => (None, None),
             };
             tokio::select! {
-                r = self.source.changed() => if r.is_err() { return },
+                r = self.source.changed() => match r {
+                    // Read the engine's channels again from the new source.
+                    Ok(()) => engine = None,
+                    Err(_) => return,
+                },
                 r = self.live.changed() => if r.is_err() { return },
                 Some(r) = async { Some(snapshot?.changed().await) } => if r.is_err() { return },
                 Some(r) = async { Some(status?.changed().await) } => if r.is_err() { return },
@@ -669,7 +701,10 @@ impl Publisher {
                     }
                 }
                 () = focuses_changed(&mut events) => {}
-                () = tokio::time::sleep(REFRESH_EVERY) => resend = true,
+                () = tokio::time::sleep_until(resend_at) => {
+                    resend = true;
+                    resend_at = Instant::now() + REFRESH_EVERY;
+                }
             }
             tokio::time::sleep(PUBLISH_EVERY).await;
         }
@@ -695,19 +730,11 @@ pub(crate) const UPLINK_HOLDER: &str = "uplink";
 
 #[derive(Default)]
 struct CellState {
-    source: SourceCell,
+    source: watch::Sender<SourceState>,
     /// This primary is a work Mac: a device's look asks its engine nothing.
     primary_work: AtomicBool,
     /// Set on a primary: where looks are forwarded to satellites.
     hub: OnceLock<Weak<DeviceHub>>,
-}
-
-struct SourceCell(watch::Sender<SourceState>);
-
-impl Default for SourceCell {
-    fn default() -> Self {
-        SourceCell(watch::channel(SourceState::default()).0)
-    }
 }
 
 impl CellState {
@@ -715,7 +742,7 @@ impl CellState {
         if self.primary_work.load(Ordering::Relaxed) {
             return None;
         }
-        self.source.0.borrow().board().cloned()
+        self.source.borrow().board().cloned()
     }
 }
 
@@ -748,12 +775,10 @@ impl ChangesCell {
         self.state
             .primary_work
             .store(primary_work, Ordering::Relaxed);
-        self.state.source.0.send_replace(SourceState::of(source));
+        self.state.source.send_replace(SourceState::of(source));
         // A device that was already looking.
-        if self.watch.get().is_some_and(|w| w.live()) {
-            if let Some(board) = self.state.board() {
-                board.demand(true, true);
-            }
+        if let Some(watch) = self.watch.get() {
+            watch.reannounce();
         }
     }
 
@@ -777,7 +802,7 @@ impl ChangesCell {
     }
 
     pub(crate) fn subscribe_source(&self) -> watch::Receiver<SourceState> {
-        self.state.source.0.subscribe()
+        self.state.source.subscribe()
     }
 }
 
@@ -864,6 +889,15 @@ impl ChangesWatch {
         self.live
             .send_if_modified(|cur| std::mem::replace(cur, live) != live);
         self.sink.demand(live, look);
+    }
+
+    /// Say again that devices are looking, to a sink that only now can act on
+    /// it. Under the lock, so it cannot overtake a lease that is ending.
+    fn reannounce(&self) {
+        let leases = self.lock();
+        if !leases.held.is_empty() {
+            self.announce(&leases, true);
+        }
     }
 
     /// `holder` (a connection) says it is, or is no longer, looking. A repeat
@@ -956,5 +990,60 @@ async fn lapse(watch: Weak<ChangesWatch>, taken: Arc<Notify>) {
         if leases.held.len() != before && leases.held.is_empty() {
             w.announce(&leases, false);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::data::authored_prs::{AuthoredPrsSource, Deps, SystemClock};
+    use crate::data::relay_client::RelayStatus;
+
+    #[tokio::test]
+    async fn a_mac_narrowed_away_from_authored_prs_says_off_and_a_work_mac_says_it_stays() {
+        let (_jobs, jobs_rx) = watch::channel(Vec::new());
+        // No token and nobody looking: the engine makes no request.
+        let handle = AuthoredPrsSource::spawn(Deps {
+            api_base: "http://127.0.0.1:9".into(),
+            github: None,
+            token_resolver: None,
+            relay_status: Arc::new(RelayStatus::new()),
+            relay_configured: false,
+            relay_rx: None,
+            jobs_rx,
+            focuses: Arc::new(Vec::new),
+            projects_root: std::path::PathBuf::new(),
+            clock: Arc::new(SystemClock),
+            state_root: None,
+            exclude_orgs: ExcludedOrgs::default(),
+            ready_notice: false,
+        });
+        let on = SourceState::On(ChangesSource::of(&handle));
+        for (narrowed, work, expected) in [
+            (false, false, ChangesGate::Open),
+            (true, false, ChangesGate::Off),
+            (false, true, ChangesGate::StaysOnHost),
+            (true, true, ChangesGate::StaysOnHost),
+        ] {
+            let publisher = Publisher {
+                source: watch::channel(on.clone()).1,
+                live: watch::channel(false).1,
+                tags: SensitiveTags::in_memory(),
+                phi_repos: Vec::new(),
+                share_transcripts: Some(true),
+                narrowed,
+                focuses: Box::new(Vec::new),
+                work,
+                host: None,
+                local: false,
+                tx: broadcast::channel(1).0,
+                republish: None,
+            };
+            let Some(ServerMsg::ChangesDeviceState { gate, .. }) = publisher.frame(&on) else {
+                panic!("no frame");
+            };
+            assert_eq!(gate, expected, "narrowed={narrowed} work={work}");
+        }
+        handle.task.abort();
     }
 }
