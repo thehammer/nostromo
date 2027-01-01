@@ -572,3 +572,45 @@ extension ActCopy {
         }
     }
 }
+
+// MARK: - A new session on a Mac
+
+extension ActCopy {
+    public static let newSession = "New session"
+    public static let newSessionCreate = "Create"
+    public static let newSessionTryAgain = "Try again"
+    public static let newSessionLoading = "Loading choices…"
+    public static let newSessionNoAnswer = "No answer. Check Sessions before trying again."
+    public static let newSessionNotSent = "Not sent: \(noConnection)"
+    public static let newSessionNoMac = "No Mac can start a session from this device right now."
+    public static let newSessionWentAway = "No longer offered"
+    public static let newSessionTruncated = "The Mac has more than it can list here."
+    /// The system prompt of the sheet that opens an Act session for a Create.
+    public static func newSessionReason(host: String) -> String { "Start a session on \(host)" }
+    public static func newSessionTimedOut(host: String) -> String { "No answer from \(host)" }
+    public static func newSessionsOff(host: String) -> String { "New sessions from devices is off on \(host)" }
+    public static func newSessionNotFromDevices(host: String) -> String { "\(host) doesn't take sessions from devices" }
+    public static func newSessionNoAgents(host: String) -> String { "\(host) has no agents to offer" }
+    public static func newSessionNoChoices(host: String) -> String { "\(host) didn't offer any choices" }
+
+    /// Why a Create was refused.
+    public static func newSessionRefusal(_ reason: ActRefusalReason?, host: String, device: String) -> String {
+        switch reason {
+        case .sessionsOff:           return newSessionsOff(host: host)
+        case .choicesChanged:        return "The choices on \(host) changed. Check them and create again."
+        case .startFailed:           return "\(host) couldn't start the session"
+        case .rateLimited:           return "Too many new sessions, wait a moment"
+        case .notAccepted, .badProof: return notAccepted(host: host, device: device)
+        case .revoked, .notAct:      return revokedOnThisDevice
+        case .kindNotAllowed:        return "This \(device) can't start sessions"
+        case .egressMetadata:        return "\(host) doesn't take sessions from devices"
+        case .hostUnreachable:       return hostUnreachable(host)
+        case .expired:               return "Expired, try again"
+        case .clockSkew:             return clockOff(host: host)
+        case .malformed:             return "\(host) couldn't read the request"
+        case .sessionEnded:          return "The session ended on \(host) as it started"
+        case .mayHaveReached:        return newSessionNoAnswer
+        default:                     return "\(host) didn't start the session."
+        }
+    }
+}

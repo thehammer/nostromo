@@ -38,5 +38,6 @@ public struct ActEnvelope: Equatable {
         case perriStart(ClientDeviceActPerriStart)
         case perriDecide(ClientDeviceActPerriDecide)
         case perriAuto(ClientDeviceActPerriAuto)
+        case sessionCreate(ClientDeviceActSessionCreate)
     }
 }

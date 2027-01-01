@@ -239,6 +239,10 @@ public enum ServerMsg {
     case perriReviewText(PerriDeviceReviewTextFrame)
     /// One Mac's auto mode, work Macs too. The host is the frame's own.
     case perriAutoStatus(PerriDeviceAutoCard)
+    /// The choices one Mac offers for a new session, sent only to the device that asked.
+    case newSessionOptions(NewSessionOptionsWire)
+    /// Whether one Mac takes sessions from devices.
+    case deviceSessionsCard(DeviceSessionsCardWire)
     /// The primary's answer to a `client_diagnostics_report` (matched by `seq`).
     case clientDiagnosticsResult(seq: UInt32, outcome: DiagReportOutcome)
 
@@ -1296,6 +1300,7 @@ extension ServerMsg {
         if let pairing = decodePairingFrame(type_: type_, data: data) { return pairing }
         if let push = decodePushFrame(type_: type_, data: data) { return push }
         if let act = decodeActFrame(type_: type_, data: data) { return act }
+        if let newSession = decodeNewSessionFrame(type_: type_, data: data) { return newSession }
 
         switch type_ {
         case "client_diagnostics_result":
