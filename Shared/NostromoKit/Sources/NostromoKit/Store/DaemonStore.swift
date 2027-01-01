@@ -554,6 +554,20 @@ public final class DaemonStore: ObservableObject {
     public let perriAnswerStore: PerriAnswerStore
     /// Perri's auto mode on every Mac, and this phone's taps on it (in memory only).
     public let perriAutoStore: PerriAutoStore
+    #if !os(watchOS)
+    /// The New session form of a phone or iPad. A view that draws it observes it: this store does not
+    /// republish it.
+    public private(set) lazy var newSessionStore: NewSessionStore = NewSessionStore(
+        transport: client, client: deviceActClient, store: deviceActStore, session: actSession, clock: actClock,
+        defaults: scopeDefaults,
+        hostEntries: { [weak self] in
+            guard let self else { return [] }
+            return self.hostEntries(primaryName: self.deviceActClient.primaryHostName ?? "")
+        },
+        hasFocus: { [weak self] host, tag in
+            self?.hostedFocuses[host]?.contains { $0.tag == tag } ?? false
+        })
+    #endif
 
     /// The legacy TCP client, when that is the transport (Settings → Advanced → Local network).
     public var legacyClient: NetworkClient? { client as? NetworkClient }
@@ -590,6 +604,7 @@ public final class DaemonStore: ObservableObject {
     /// The on-disk unsent drafts of the Act tier, or `nil`.
     private let actDrafts: ActDraftStore?
     private let deviceActClient: DeviceActClient
+    private let actClock: ActClock
     /// Where the scope selection is kept: `UserDefaults.standard` in the app, a throwaway suite in tests.
     private let scopeDefaults: UserDefaults
     static let scopeDefaultsKey = "nostromo.hostScope"
@@ -631,6 +646,7 @@ public final class DaemonStore: ObservableObject {
                                         deviceId: { actCredential()?.deviceId })
         self.actSession = session
         self.deviceActClient = actClient
+        self.actClock = clock
         let actStore = DeviceActStore(transport: client, client: actClient, session: session,
                                       keyStore: actKeyStore, authenticator: actAuthenticator,
                                       clock: clock, credential: actCredential)
@@ -658,6 +674,10 @@ public final class DaemonStore: ObservableObject {
         decisionActions.endingSource = { [weak self] _, requestId in self?.decisionEndings[requestId] }
         perriAnswerStore.inputsSource = { [weak self] host in self?.perriDecisionInputs(host: host) ?? [] }
         bind()
+        #if !os(watchOS)
+        // Built now, not at first use: it keeps each Mac's card as it arrives.
+        _ = newSessionStore
+        #endif
         hydrateFromCache()
     }
 
@@ -774,6 +794,7 @@ public final class DaemonStore: ObservableObject {
                 guard let self else { return }
                 self.objectWillChange.send()
                 for host in self.hostedPerriDevice.keys { self.perriAnswerStore.noteProjection(host: host) }
+                self.noteNewSessionHosts()
             }
             .store(in: &cancellables)
 
@@ -872,6 +893,12 @@ public final class DaemonStore: ObservableObject {
                     self?.pendingDecisions = []
                 }
             }
+            .store(in: &cancellables)
+
+        // Whether each Mac is away follows the link.
+        client.connectedPublisher
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.noteNewSessionHosts() }
             .store(in: &cancellables)
 
         // Route incoming server messages.
@@ -1037,6 +1064,29 @@ public final class DaemonStore: ObservableObject {
             || decisionActions.awaitsHost || perriAnswerStore.awaitsHost || perriStartStore.awaitsHost
             || perriAutoStore.awaitsHost
             || perriQueueActions.inFlight
+            || isStartingSession
+    }
+
+    /// A Create is being signed or waits for its answer.
+    private var isStartingSession: Bool {
+        #if !os(watchOS)
+        return newSessionStore.isInFlight
+        #else
+        return false
+        #endif
+    }
+
+    /// The Macs the New session form lists may have changed.
+    private func noteNewSessionHosts() {
+        #if !os(watchOS)
+        newSessionStore.noteHostsChanged()
+        #endif
+    }
+
+    private func noteNewSessionFocuses() {
+        #if !os(watchOS)
+        newSessionStore.noteFocusesChanged()
+        #endif
     }
 
     private func scheduleAutoRefresh(after interval: TimeInterval) {
@@ -1096,6 +1146,9 @@ public final class DaemonStore: ObservableObject {
         decisionActions.wipe()
         perriQueueActions.wipe()
         perriStartStore.wipe()
+        #if !os(watchOS)
+        newSessionStore.wipe()
+        #endif
         perriAnswerStore.wipe()
         perriAutoStore.wipe()
         decisionEndings = [:]
@@ -1174,6 +1227,11 @@ public final class DaemonStore: ObservableObject {
                 state.currents = state.currents.filter { live.contains($0.key) }
                 hostedPerri[host] = state
             }
+            noteNewSessionFocuses()
+        case .focusCreated(let meta):
+            let others = (hostedFocuses[host] ?? []).filter { $0.tag != meta.tag }
+            hostedFocuses[host] = others + [meta.toFocusMeta()]
+            noteNewSessionFocuses()
         case .perriState(let tag, let queue, let current, let queueHidden, let curation):
             var state = hostedPerri[host] ?? HostedPerriState()
             state.queue = queue
@@ -1378,6 +1436,7 @@ public final class DaemonStore: ObservableObject {
                 }
             }
             for host in valid { hostEgress[host.name] = host.egress }
+            noteNewSessionHosts()
 
         case .motherPeek(let snap):
             if snap.todos.isEmpty {
@@ -1977,6 +2036,9 @@ extension DaemonStore {
             hostedChat?.actions.didBecomeActive()
             for kept in retainedActions { kept.didBecomeActive() }
             perriStartStore.didBecomeActive()
+            #if !os(watchOS)
+            newSessionStore.didBecomeActive()
+            #endif
             perriAnswerStore.didBecomeActive()
             perriAutoStore.didBecomeActive()
         }

@@ -1110,7 +1110,7 @@ public final class HostedChatActions: ObservableObject {
         case .unrecognized:
             // A state this build does not know is not "never received": the message stays in doubt.
             break
-        case .stopped, .notRunning, .answered, .answeredElsewhere, .runStarted, .runInProgress:
+        case .stopped, .notRunning, .answered, .answeredElsewhere, .runStarted, .runInProgress, .sessionStarted:
             break
         }
         releaseImageData()

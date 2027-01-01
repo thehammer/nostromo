@@ -30,6 +30,11 @@ protocol DeviceAdminTransport: AnyObject {
     @discardableResult func devicePerriGet(requestId: String) -> Bool
     /// Whether the connected daemon advertised `device_perri_v1`.
     var supportsDevicePerri: Bool { get }
+    /// "New sessions from devices" (`device_sessions_v1`): the same rule, for starting a session on this Mac.
+    @discardableResult func deviceSessionsSet(requestId: String, enabled: Bool) -> Bool
+    @discardableResult func deviceSessionsGet(requestId: String) -> Bool
+    /// Whether the connected daemon advertised `device_sessions_v1`.
+    var supportsDeviceSessions: Bool { get }
     /// Apple TV verbs (primary only; a satellite's daemon answers `tv_on_primary` to the request verbs and
     /// `tv_levels_on_primary` to the profile verbs).
     func deviceTvRequests(requestId: String)
@@ -55,6 +60,9 @@ extension DeviceAdminTransport {
     func devicePerriSet(requestId: String, enabled: Bool) -> Bool { false }
     func devicePerriGet(requestId: String) -> Bool { false }
     var supportsDevicePerri: Bool { false }
+    func deviceSessionsSet(requestId: String, enabled: Bool) -> Bool { false }
+    func deviceSessionsGet(requestId: String) -> Bool { false }
+    var supportsDeviceSessions: Bool { false }
     func deviceTvRequests(requestId: String) {}
     func deviceTvApprove(requestId: String, code: String) {}
     func deviceTvDeny(requestId: String, code: String) {}
@@ -85,6 +93,9 @@ enum DeviceAdminCopy {
     static let decisionsExplanation = "An accepted iPhone or iPad may answer this Mac's decisions, with Face ID."
     static let perriExplanation =
         "Lets your accepted iPhone or iPad start Perri's review here and post her reviews to GitHub as you."
+    static let sessionsExplanation =
+        "Lets your accepted iPhone or iPad start a session on this Mac, in one of your projects or with no codebase."
+    static let sessionsWorkMac = "This doesn't apply to a work Mac: devices can't start sessions on it."
     static let approvalsExplanation = "Applies to this Mac only. A device can Allow once or Deny a request waiting in a "
         + "session it can send to; Allow asks for Face ID each time. A device can only Deny remote and production "
         + "commands, changes to Claude or Nostromo settings, text with hidden characters, text too long to show in "
@@ -561,6 +572,12 @@ final class DeviceAdminModel: ObservableObject {
     @Published private(set) var perriFromDevices: Bool?
     @Published private(set) var perriNotice: String?
     private var perriReadId: String?
+    /// Whether the daemon advertised `device_sessions_v1`.
+    @Published private(set) var sessionsSupported = false
+    /// "New sessions from devices", as the daemon last said. Nil: unknown. Only a `device_sessions_state` frame changes it.
+    @Published private(set) var sessionsFromDevices: Bool?
+    @Published private(set) var sessionsNotice: String?
+    private var sessionsReadId: String?
     @Published private(set) var lastError: String?
     /// Why the last Pair or Revoke press sent nothing (it was not a person's own input); nil otherwise.
     @Published private(set) var gestureNotice: String?
@@ -720,7 +737,8 @@ final class DeviceAdminModel: ObservableObject {
     // MARK: Connection
 
     func connectionChanged(connected: Bool, devicesSupported: Bool, approvalsSupported: Bool = false,
-                           decisionsSupported: Bool? = nil, perriSupported: Bool? = nil) {
+                           decisionsSupported: Bool? = nil, perriSupported: Bool? = nil,
+                           sessionsSupported: Bool? = nil) {
         self.connected = connected
         self.devicesSupported = connected && devicesSupported
         self.approvalsSupported = connected && approvalsSupported
@@ -736,6 +754,10 @@ final class DeviceAdminModel: ObservableObject {
         perriFromDevices = nil
         perriNotice = nil
         perriReadId = nil
+        self.sessionsSupported = connected && (sessionsSupported ?? transport?.supportsDeviceSessions ?? false)
+        sessionsFromDevices = nil
+        sessionsNotice = nil
+        sessionsReadId = nil
         lastError = nil
         tvNotPrimary = false
         pendingRevokes.removeAll()
@@ -762,6 +784,11 @@ final class DeviceAdminModel: ObservableObject {
                 let readId = makeId()
                 perriReadId = readId
                 transport?.devicePerriGet(requestId: readId)
+            }
+            if self.sessionsSupported {
+                let readId = makeId()
+                sessionsReadId = readId
+                transport?.deviceSessionsGet(requestId: readId)
             }
             // The daemon sends the per-focus gates and who can send here only to a connection that asked.
             // (A connection is up only after its `welcome` set the operator nonce.)
@@ -1185,6 +1212,44 @@ final class DeviceAdminModel: ObservableObject {
         }
     }
 
+    // MARK: New sessions from devices
+
+    var canSwitchSessions: Bool { connected && sessionsSupported }
+
+    /// Why the switch cannot be used, nil when it can.
+    var sessionsSwitchNote: String? {
+        if !connected { return DeviceAdminCopy.approvalsNotConnected }
+        return sessionsSupported ? nil : DeviceAdminCopy.approvalsNeedsDaemon
+    }
+
+    /// Let accepted devices start a session on this Mac, or stop. **On** needs a person's gesture, off never
+    /// does, and the switch follows the daemon's next state frame.
+    func setSessionsFromDevices(_ on: Bool, gesture: HumanGestureVerdict) {
+        if on, case .refused = gesture {
+            sessionsNotice = DeviceAdminCopy.approvalsNeedsClick
+            return
+        }
+        guard canSwitchSessions else { return }
+        sessionsNotice = nil
+        if transport?.deviceSessionsSet(requestId: makeId(), enabled: on) != true {
+            sessionsNotice = DeviceAdminCopy.approvalsCantSend
+        }
+    }
+
+    private func handleSessionsState(_ w: DeviceApprovalsStateWire) {
+        if let enabled = w.enabled { sessionsFromDevices = enabled }
+        if w.enabled == nil, w.error != nil, let id = w.requestId, id == sessionsReadId {
+            sessionsNotice = DeviceAdminCopy.approvalsCantRead
+            return
+        }
+        switch w.error {
+        case nil: sessionsNotice = nil
+        case "save_failed"?: sessionsNotice = "Not saved: the config file could not be written"
+        case "not_operator_app"?: sessionsNotice = "Not saved: Nostromo isn't verified as the operator"
+        case .some: sessionsNotice = "Not saved"
+        }
+    }
+
     // MARK: Frames
 
     func handle(_ msg: ServerMsg) {
@@ -1228,7 +1293,9 @@ final class DeviceAdminModel: ObservableObject {
             closedFocuses = Set(w.closed)
             gatesReceived = true
         case .deviceApprovalsState(let w):
-            if w.forPerri {
+            if w.forSessions {
+                handleSessionsState(w)
+            } else if w.forPerri {
                 handlePerriState(w)
             } else if w.forDecisions {
                 handleDecisionsState(w)

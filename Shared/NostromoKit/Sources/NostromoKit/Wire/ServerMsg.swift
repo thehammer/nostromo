@@ -239,6 +239,10 @@ public enum ServerMsg {
     case perriReviewText(PerriDeviceReviewTextFrame)
     /// One Mac's auto mode, work Macs too. The host is the frame's own.
     case perriAutoStatus(PerriDeviceAutoCard)
+    /// The choices one Mac offers for a new session, sent only to the device that asked.
+    case newSessionOptions(NewSessionOptionsWire)
+    /// Whether one Mac takes sessions from devices.
+    case deviceSessionsCard(DeviceSessionsCardWire)
     /// The primary's answer to a `client_diagnostics_report` (matched by `seq`).
     case clientDiagnosticsResult(seq: UInt32, outcome: DiagReportOutcome)
 
@@ -1249,6 +1253,7 @@ extension ServerMsg {
             staysOnHost = stays
         }
     }
+    private struct FocusCreatedWrapper: Decodable { let meta: FocusCreatedMeta }
     private struct DecisionResolvedWrapper:  Decodable {
         let tag: String
         let request_id: String
@@ -1296,6 +1301,7 @@ extension ServerMsg {
         if let pairing = decodePairingFrame(type_: type_, data: data) { return pairing }
         if let push = decodePushFrame(type_: type_, data: data) { return push }
         if let act = decodeActFrame(type_: type_, data: data) { return act }
+        if let newSession = decodeNewSessionFrame(type_: type_, data: data) { return newSession }
 
         switch type_ {
         case "client_diagnostics_result":
@@ -1440,8 +1446,8 @@ extension ServerMsg {
             }
 
         case "focus_created":
-            if let m = try? dec.decode(FocusCreatedMeta.self, from: data) {
-                return .focusCreated(meta: m)
+            if let m = try? dec.decode(FocusCreatedWrapper.self, from: data) {
+                return .focusCreated(meta: m.meta)
             }
 
         case "decision_request":

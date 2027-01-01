@@ -901,7 +901,7 @@ final class DevicePerriSettingsSwitchTests: MouseQueueTestCase {
         let vc = DevicesSettingsViewController(sharing: DeviceSharingStore(transport: DSSTransport()),
                                                approvals: model, gate: PersonGate())
         _ = vc.view
-        XCTAssertEqual(vc.sections.count, 5)
+        XCTAssertEqual(vc.sections.count, 6)
         XCTAssertTrue(vc.sections[2] === vc.decisionsSection)
         XCTAssertTrue(vc.sections[3] === vc.perriSection)
     }

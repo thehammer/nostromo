@@ -4,8 +4,8 @@ An accepted **Act** iPhone or iPad can **start a new session** on a personal Mac
 codebase), and optionally a model, an effort and a label, then signs one Create. This page is the contract: the rule,
 the wire, the checks, what the Mac records, the limits and the install order.
 
-This is the daemon and wire half. The Mac's Settings switch and the phone's form are the next job; until they merge, no
-shipped app asks for choices or sends a Create.
+In the apps, the switch is in the Mac's **Settings → Devices** and the form is behind **New session** on the iPhone's
+and iPad's Sessions tab. The Mac shows who started such a session.
 
 Code:
 - `src/ipc/device_sessions.rs`: the switch, the choices and the checks on a device's choice.
@@ -104,7 +104,9 @@ Signed bytes are `proof::action_bytes` with kind `session_create` and the consta
 `{byte_length}:{value}\n`, so absent and empty differ. `session-create-signed-bytes.json` holds a vector for each
 combination. Freshness is **60 s** (10 s of clock skew ahead).
 
-Success is `device_act_result` with state `session_started` and the new session's `tag`.
+Success is `device_act_result` with state `session_started` and the new session's `tag`. The result can arrive before
+the Mac's `focus_created`, and an attach sent then is refused as `stays_on_host`. So the apps open the chat only once
+the Mac's focus list has the tag; after 15 s they say it was started and to look under Sessions.
 
 ## Checks, in order
 
@@ -159,9 +161,9 @@ Once a push includes it, it is an ordinary focus: closing it on the Mac removes 
 
 Until that first push there is no other way to close it: open the Mac app.
 
-The app is told neither that a session has no codebase nor (then) which folder it runs in, so its pushes leave both
-out. The daemon keeps its record for as long as the focus exists and puts `cwd`, `no_codebase` and `started_from` back
-on every push, and uses the recorded folder for a start that names none.
+The app reads `no_codebase`, `cwd` and `started_from` from `focus_created`, and its pushes send No codebase and the
+folder back. The daemon also keeps its record for as long as the focus exists, puts `cwd`, `no_codebase` and
+`started_from` back on every push, and uses the recorded folder for a start that names none.
 
 **A limit:** after a daemon restart with the Mac app still closed, the focus is listed but its session is not running,
 like every other focus on that Mac. The phone cannot attach or send until the app has connected.

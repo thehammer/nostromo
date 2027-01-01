@@ -13,7 +13,7 @@ final class TvOSSurfaceTests: XCTestCase {
         "Act/ActKeyStore.swift", "Act/ActSession.swift", "Act/DeviceActStore.swift",
         "Act/DeviceActClient.swift", "Act/DecisionActions.swift", "Act/PerriQueueActions.swift",
         "Act/PerriStartStore.swift", "Act/PerriAnswerStore.swift", "Act/PerriAutoStore.swift",
-        "Act/HostedChatActions.swift", "Push/NotificationActions.swift",
+        "Act/HostedChatActions.swift", "Push/NotificationActions.swift", "NewSession/NewSessionStore.swift",
         "Push/NotificationEnricher.swift", "Push/NotificationContentComposer.swift",
         "Push/DenyTarget.swift", "NeedsYou/NeedsYouNotifier.swift",
         "NeedsYou/ApprovalsNeedsYou.swift", "Store/DaemonStore.swift",
@@ -35,6 +35,7 @@ final class TvOSSurfaceTests: XCTestCase {
         "UNUserNotificationCenter", "UserNotifications", "registerForRemoteNotifications",
         "UIApplication", "DeviceActClient", "ActSession", "ActKeyStore", "DecisionActions",
         "PerriQueueActions", "PerriStartStore", "PerriAnswerStore", "PerriAutoStore", "HostedChatActions", "DeviceActStore", "NotificationActions",
+        "NewSessionStore",
     ]
 
     /// A written exception to `forbiddenOnTvOS`: the wall's keep-awake switch must reach the one system setting

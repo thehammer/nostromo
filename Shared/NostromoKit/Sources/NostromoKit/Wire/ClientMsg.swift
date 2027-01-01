@@ -737,6 +737,39 @@ struct ClientDeviceActPerriStart: Codable, Equatable {
     enum CodingKeys: String, CodingKey { case type_ = "type", host, proof }
 }
 
+/// Asks `host` for the choices it offers for a new session (a read; `docs/new-session-from-devices.md`).
+struct ClientNewSessionOptionsGet: Codable, Equatable {
+    var type_ = "new_session_options_get"
+    let host: String
+    let requestId: String
+    enum CodingKeys: String, CodingKey { case type_ = "type", host, requestId = "request_id" }
+}
+
+/// Start a session on `host`. An untouched choice is an explicit null, which the signature covers as absent.
+struct ClientDeviceActCreateSession: Codable, Equatable {
+    var type_ = "device_act_session_create"
+    let host: String
+    let agent: String
+    let project: String?
+    let model: String?
+    let effort: String?
+    let label: String?
+    let proof: ActProofWire
+    enum CodingKeys: String, CodingKey { case type_ = "type", host, agent, project, model, effort, label, proof }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(type_, forKey: .type_)
+        try c.encode(host, forKey: .host)
+        try c.encode(agent, forKey: .agent)
+        try c.encode(project, forKey: .project)
+        try c.encode(model, forKey: .model)
+        try c.encode(effort, forKey: .effort)
+        try c.encode(label, forKey: .label)
+        try c.encode(proof, forKey: .proof)
+    }
+}
+
 /// The operator's answer to one of Perri's decisions. It names the decision and, by digest, what was shown.
 /// It has no field for a PR or a text.
 struct ClientDeviceActPerriDecide: Codable, Equatable {

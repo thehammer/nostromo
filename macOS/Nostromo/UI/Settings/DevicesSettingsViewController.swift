@@ -52,6 +52,8 @@ final class DevicesSettingsViewController: NSViewController {
     let perriSection: DevicePerriSettingsSection
     /// "Perri auto mode", under "Perri from devices".
     let autoSection: PerriAutoSettingsSection
+    /// "New sessions from devices".
+    let sessionsSection: DeviceSessionsSettingsSection
     private(set) var sections: [DevicesSettingsSection] = []
     private let column = NSStackView()
 
@@ -63,6 +65,7 @@ final class DevicesSettingsViewController: NSViewController {
         decisionsSection = DeviceDecisionsSettingsSection(model: approvals, gate: gate)
         perriSection = DevicePerriSettingsSection(model: approvals, gate: gate)
         autoSection = PerriAutoSettingsSection(store: auto, gate: gate)
+        sessionsSection = DeviceSessionsSettingsSection(model: approvals, sharing: sharing, gate: gate)
         super.init(nibName: nil, bundle: nil)
         title = "Devices"
     }
@@ -89,6 +92,7 @@ final class DevicesSettingsViewController: NSViewController {
         addSection(decisionsSection)
         addSection(perriSection)
         addSection(autoSection)
+        addSection(sessionsSection)
     }
 
     /// Add `section` under the ones already here.

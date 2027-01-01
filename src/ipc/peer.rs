@@ -5785,9 +5785,11 @@ mod tests {
         "DeviceActPerriQueue",
         "DeviceActPerriStart",
         "DeviceActSend",
+        "DeviceActSessionCreate",
         "DeviceActStatus",
         "DeviceActStop",
         "DevicePerriAutoOff",
+        "NewSessionOptionsGet",
         "PerriReviewRead",
     ];
 
@@ -5796,9 +5798,8 @@ mod tests {
     const ACT_DEVICE_VERBS_AHEAD_OF_THE_PHONE: &[&str] = &["DeviceActPairWatch"];
 
     /// Verbs the daemon takes that no phone lists (`tests/ios_policy/test_ios_backplane_policy.py`
-    /// holds both halves). The phone's half of a new session adds these.
-    const ACT_DEVICE_VERBS_NO_PHONE_SENDS_YET: &[&str] =
-        &["DeviceActSessionCreate", "NewSessionOptionsGet"];
+    /// holds both halves). None today.
+    const ACT_DEVICE_VERBS_NO_PHONE_SENDS_YET: &[&str] = &[];
 
     #[test]
     fn the_act_hook_takes_exactly_the_device_act_verbs_for_a_paired_device_only() {

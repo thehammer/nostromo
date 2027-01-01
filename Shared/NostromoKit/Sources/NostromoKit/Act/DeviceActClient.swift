@@ -12,6 +12,7 @@
 //   * the grant's confirmation (once, with the key just made);
 //   * send, stop, answer and Start review (signed with the Act session's signer);
 //   * an answer to one of Perri's decisions (signed; one that posts, with its own fresh Face ID);
+//   * a new session on a Mac (signed with the Act session's signer), and the read of that Mac's choices;
 //   * a status read for actions that may be in doubt, and the read of a drafted review (not signed,
 //     not actions);
 //   * Perri's auto mode on or kept on (signed, its own fresh Face ID), and off (not signed: the kill switch);
@@ -180,6 +181,19 @@ public final class DeviceActClient {
                            message: .perriStart(ClientDeviceActPerriStart(host: host, proof: proof)))
     }
 
+    /// A new session on `host`, a personal Mac. The only builder of `device_act_session_create`.
+    func signSessionCreate(host: String, request: NewSessionRequest, signer: any ActSigner) throws -> ActEnvelope {
+        let tag = ActProof.newSessionTag
+        let body = ActProof.sessionCreateBody(agent: request.agent, project: request.project, model: request.model,
+                                              effort: request.effort, label: request.label)
+        let (id, at, sig) = try sign(.sessionCreate, host: host, tag: tag, body: body, signer: signer)
+        let message = ClientDeviceActCreateSession(
+            host: host, agent: request.agent, project: request.project, model: request.model,
+            effort: request.effort, label: request.label, proof: ActProofWire(actionId: id, createdAtMs: at, sig: sig))
+        return ActEnvelope(kind: .sessionCreate, host: host, tag: tag, actionId: id, createdAtMs: at,
+                           message: .sessionCreate(message))
+    }
+
     /// An answer to one of Perri's decisions on `host`. The body carries the digests the PHONE computed from
     /// what it drew (`card.localDigest`, `card.reviewDigest(for:)`), never the frame's `card_digest`. The only
     /// answers that exist are `PerriDecideAnswer`'s three. The caller refuses to ask for one the card does not allow.
@@ -249,6 +263,7 @@ public final class DeviceActClient {
         case .perriStart(let message): transport.send(message)
         case .perriDecide(let message): transport.send(message)
         case .perriAuto(let message): transport.send(message)
+        case .sessionCreate(let message): transport.send(message)
         }
         return nil
     }
@@ -288,6 +303,14 @@ public final class DeviceActClient {
     func requestPerriReview(host: String, decisionId: String) -> ActTransmitRefusal? {
         if let refusal = readRefusal { return refusal }
         transport.send(ClientPerriReviewRead(host: host, decisionId: decisionId))
+        return nil
+    }
+
+    /// Asks `host` for the choices it offers for a new session (a read).
+    @discardableResult
+    func requestNewSessionOptions(host: String, requestId: String) -> ActTransmitRefusal? {
+        if let refusal = readRefusal { return refusal }
+        transport.send(ClientNewSessionOptionsGet(host: host, requestId: requestId))
         return nil
     }
 

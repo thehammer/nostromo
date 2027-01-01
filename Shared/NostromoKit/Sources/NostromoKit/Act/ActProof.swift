@@ -41,6 +41,8 @@ public enum ActKind: String, Equatable {
     /// A phone asks the primary for a code to pair its Apple Watch (`host` and `tag` empty, body = the
     /// nonce). Not a session action: the primary answers it itself.
     case pairWatch = "pair_watch"
+    /// Start a session on a personal Mac (`tag` is `"new_session"`: there is no session yet).
+    case sessionCreate = "session_create"
 }
 
 public enum ActProof {
@@ -124,6 +126,19 @@ public enum ActProof {
     /// Vector: `tests/fixtures/act/perri-auto-signed-bytes.json`.
     public static func perriAutoBody(op: PerriAutoOp, scopeDigest: String) -> Data {
         Data("\(op.rawValue)\n\(scopeDigest)".utf8)
+    }
+
+    /// The `tag` a `session_create` is signed for.
+    public static let newSessionTag = "new_session"
+
+    /// `session_create`: agent, project, model, effort and label in that order, byte for byte
+    /// `src/ipc/act/session.rs`. An absent field is `"-\n"`, a present one `"{utf8 byte length}:{value}\n"`.
+    /// Vectors: `tests/fixtures/act/session-create-signed-bytes.json`.
+    public static func sessionCreateBody(agent: String, project: String?, model: String?, effort: String?,
+                                         label: String?) -> Data {
+        let fields: [String?] = [agent, project, model, effort, label]
+        let text = fields.map { field in field.map { "\($0.utf8.count):\($0)\n" } ?? "-\n" }.joined()
+        return Data(text.utf8)
     }
 
     /// The `tag` every Perri verb is signed for: they are about no session.

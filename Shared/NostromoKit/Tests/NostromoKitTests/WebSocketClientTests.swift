@@ -717,18 +717,18 @@ final class WebSocketClientTests: XCTestCase {
 
     // MARK: - The Act verbs (slice 4)
 
-    /// The fourteen verbs a paired device holding Act may send. Not network verbs: they are not in
+    /// The sixteen verbs a paired device holding Act may send. Not network verbs: they are not in
     /// `allowedTypes`, which stays the daemon's thirteen.
     private let actWireTypes = [
         "device_act_confirm", "device_act_send", "device_act_answer", "device_act_approve", "device_act_decide",
         "device_act_perri_queue", "device_act_stop", "device_act_status", "device_act_pair_watch",
         "device_act_perri_start", "device_act_perri_decide", "perri_review_read", "device_act_perri_auto",
-        "device_perri_auto_off",
+        "device_perri_auto_off", "device_act_session_create", "new_session_options_get",
     ]
 
-    func testTheActVerbsAreExactlyTheFourteenTheDaemonHandlesForAPairedDevice() {
+    func testTheActVerbsAreExactlyTheSixteenTheDaemonHandlesForAPairedDevice() {
         XCTAssertEqual(OutboundPolicy.actDeviceTypes, Set(actWireTypes))
-        XCTAssertEqual(OutboundPolicy.actDeviceTypes.count, 14)
+        XCTAssertEqual(OutboundPolicy.actDeviceTypes.count, 16)
         XCTAssertTrue(OutboundPolicy.actDeviceTypes.contains("device_act_perri_queue"))
         XCTAssertTrue(OutboundPolicy.actDeviceTypes.contains("device_act_pair_watch"))
         XCTAssertTrue(OutboundPolicy.actDeviceTypes.contains("device_act_perri_start"))

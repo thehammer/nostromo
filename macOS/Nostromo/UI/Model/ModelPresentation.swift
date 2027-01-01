@@ -45,7 +45,7 @@ enum ModelPresentation {
     }
 
     /// What sets a newer version's row apart from its family's.
-    static let newerHint = "newer than the default"
+    static let newerHint = ModelNaming.newerHint
     static let staleCatalogNotice = "Model list may be out of date"
     static let disconnectedTooltip = "Not connected to nostromd"
     /// The chip's accessibility hint: the shortcut that opens the popup.
@@ -53,7 +53,7 @@ enum ModelPresentation {
 
     /// The effort levels the CLI is known to offer, cheapest first: the popup's rows when the
     /// catalogue says nothing, and the order the catalogue's own levels are shown in.
-    static let effortLevels = ["low", "medium", "high", "xhigh", "max"]
+    static let effortLevels = ModelNaming.effortLevels
 
     private static let separator = " \u{00B7} "
     private static let defaultEffort = "default"
@@ -77,15 +77,7 @@ enum ModelPresentation {
     /// The family name of a model: an alias, a pinned full name (`claude-sonnet-5-5`) or
     /// `default`. A name with no recognisable family word is capitalised as it stands.
     static func familyName(forModel model: String) -> String {
-        let words = model.split(separator: "-").map(String.init)
-        let word: String
-        if model.hasPrefix("claude-") {
-            // The first word that starts with a letter ("claude-3-5-sonnet" has digits first).
-            word = words.dropFirst().first { $0.first?.isLetter == true } ?? model
-        } else {
-            word = model
-        }
-        return word.prefix(1).uppercased() + word.dropFirst()
+        ModelNaming.familyName(forModel: model)
     }
 
     /// `"Sonnet 5.6"` for `claude-sonnet-5-6`; the family name for a name with no version.
@@ -265,7 +257,7 @@ enum ModelPresentation {
 
     /// The newer versions listed under a family's row.
     static func newerVersions(of family: String, in catalog: ModelCatalogState) -> [ModelFamilyWire] {
-        catalog.newer.filter { familyName(forModel: $0.alias).lowercased() == family }
+        ModelNaming.newerVersions(of: family, in: catalog.newer)
     }
 
     static func effortRows(state: SessionModelStateWire?, catalog: ModelCatalogState?) -> [EffortRow] {

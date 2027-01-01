@@ -18,6 +18,9 @@ struct FocusListView: View {
     @EnvironmentObject var session: AppSession
     /// A satellite's focus the operator tapped: read-only, so it opens a small card, not the focus.
     @State private var hostedSelection: HostedFocusSelection?
+    @State private var showNewSession = false
+    /// The session just started, opened once the form is gone.
+    @State private var startedSession: FocusScreenSelection?
     /// Pushes the one focus screen onto the Sessions tab's stack (the closure is the tab's, so no path is
     /// touched in a view).
     let openFocus: (FocusScreenSelection) -> Void
@@ -40,6 +43,19 @@ struct FocusListView: View {
         .reportsScreen(.list(hosts: Set(sections.filter { !$0.host.isPrimary }.map(\.host.name)),
                              includesPrimary: sections.contains { $0.host.isPrimary }))
         .toolbar { ToolbarItem(placement: .topBarLeading) { HostScopePicker() } }
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                NewSessionButton(model: store.newSessionStore, act: store.deviceActStore) { showNewSession = true }
+            }
+        }
+        .sheet(isPresented: $showNewSession, onDismiss: openStartedSession) {
+            NewSessionView(model: store.newSessionStore) { started in
+                startedSession = started
+                showNewSession = false
+            }
+        }
+        .appCover(showNewSession)
+        .onChange(of: session.dismissSheetsTick) { _, _ in showNewSession = false }
         .onAppear { store.sessionListShown(true) }
         .onDisappear { store.sessionListShown(false) }
         .sheet(item: $hostedSelection) { selection in
@@ -49,6 +65,12 @@ struct FocusListView: View {
         .navigationDestination(for: FocusScreenSelection.self) { selection in
             FocusScreen(host: selection.host, tag: selection.tag, label: selection.label, arrival: .sessionsRow)
         }
+    }
+
+    private func openStartedSession() {
+        guard let selection = startedSession else { return }
+        startedSession = nil
+        openFocus(selection)
     }
 
     // MARK: - Sub-views

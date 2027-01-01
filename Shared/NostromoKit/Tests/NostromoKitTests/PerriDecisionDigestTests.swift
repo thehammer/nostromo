@@ -331,7 +331,7 @@ final class PerriDecisionDigestTests: XCTestCase {
         XCTAssertTrue(OutboundPolicy.actDeviceTypes.contains("perri_review_read"))
         XCTAssertTrue(OutboundPolicy.actDeviceTypes.contains("device_act_perri_auto"))
         XCTAssertTrue(OutboundPolicy.actDeviceTypes.contains("device_perri_auto_off"))
-        XCTAssertEqual(OutboundPolicy.actDeviceTypes.count, 14)
+        XCTAssertEqual(OutboundPolicy.actDeviceTypes.count, 16)
     }
 
     // MARK: - The only answers

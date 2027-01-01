@@ -435,11 +435,12 @@ class ActDeviceVerbPolicyTests(unittest.TestCase):
                           "device_act_approve", "device_act_decide", "device_act_perri_decide",
                           "device_act_perri_queue", "device_act_perri_start", "device_act_stop",
                           "device_act_status", "device_act_pair_watch", "perri_review_read",
-                          "device_act_perri_auto", "device_perri_auto_off"})
+                          "device_act_perri_auto", "device_perri_auto_off",
+                          "device_act_session_create", "new_session_options_get"})
 
     def test_the_rust_act_list_is_found_and_converted_to_wire_names(self):
         rust = rust_act_device_verbs(_read(PEER_RS))
-        self.assertEqual(len(rust), 13, "the thirteen verbs must have been found")
+        self.assertEqual(len(rust), 15, "the fifteen verbs must have been found")
         self.assertIn("device_act_send", rust)
         self.assertIn("device_act_status", rust)
         self.assertEqual(rust_act_ahead_verbs(_read(PEER_RS)), {"device_act_pair_watch"},
@@ -481,8 +482,7 @@ class ActDeviceVerbPolicyTests(unittest.TestCase):
 
     def test_every_verb_the_daemon_takes_from_a_device_is_one_the_phone_sends(self):
         unsent = rust_act_unsent_verbs(_read(PEER_RS))
-        # The daemon half of "New session from the phone": the app half sends these.
-        self.assertEqual(unsent, {"device_act_session_create", "new_session_options_get"})
+        self.assertEqual(unsent, set())
         phone = swift_act_device_types(_read(WS_CLIENT))
         self.assertTrue(phone, "the phone's act set must have been found")
         self.assertEqual(unsent & phone, set(),
