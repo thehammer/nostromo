@@ -198,15 +198,17 @@ final class FocusListSidebarUpdateTests: XCTestCase {
             AppStore.shared.needsYouCoordinator.setProducer(producer, items: [])
             AppStore.shared.clearAttention(key: attentionKey)
         }
+        // Needs-you and attention are keyed by session tag, not by focus id.
+        let tag = { (id: String) in V.all.first { $0.id == id }!.sessionTag }
         var activity: FocusActivityState = .none
         rig.tabBar.activityStateProvider = { _ in activity }
         activity = .problem(nil)
         rig.tabBar.refreshActivity()
         rig.tabBar.activeFocus = V.all.first { $0.id == "z-2" }
-        AppStore.shared.raiseAttention(tag: "n-3", key: attentionKey)
+        AppStore.shared.raiseAttention(tag: tag("n-3"), key: attentionKey)
         AppStore.shared.needsYouCoordinator.setProducer(producer, items: [
-            NeedsYouItem(id: "\(producer):a", source: .focus("z-1"), reason: .approvalPending(2)),
-            NeedsYouItem(id: "\(producer):b", source: .focus("n-2"), reason: .trackerWaiting),
+            NeedsYouItem(id: "\(producer):a", source: .focus(tag("z-1")), reason: .approvalPending(2)),
+            NeedsYouItem(id: "\(producer):b", source: .focus(tag("n-2")), reason: .trackerWaiting),
         ])
 
         waitUntil("the state changes never reached the rows") {
