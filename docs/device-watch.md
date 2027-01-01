@@ -150,9 +150,10 @@ those two instants. The watch app reloads it only when what it shows would chang
 be woken about every 15 minutes to fetch a snapshot through the iPhone; watchOS decides when that happens, and with the
 phone out of reach nothing is written. Tapping opens the app. It has no buttons or intents and no names.
 
-**Expected reloads.** New data that looks the same as what the face shows asks for no reload. The data is stale at
-30 minutes and a background refresh is asked for about every 15, so while wakes are granted the face does not show the
-clock. A reload comes with each change of count or state, and after a gap long enough to show the clock.
+**Expected reloads.** New data that looks the same as what the face shows asks for no reload. The face was built from
+the data it was last reloaded with, so about every 30 minutes the next wake reloads it even when nothing changed: up
+to about 48 reloads a day if watchOS grants every wake, plus one for each change of count or state. The clock can show
+briefly when that wake is late.
 
 **A locked watch.** The credential can't be read while the watch is locked. A wake then changes nothing: the pairing,
 `summary.json`, `roster.json` and the face stay as they were, and the next wake or activation reads again.
