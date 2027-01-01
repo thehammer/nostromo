@@ -14,5 +14,21 @@ struct NostromoShortcuts: AppShortcutsProvider {
                     ],
                     shortTitle: "What needs me",
                     systemImageName: "bell.badge")
+        AppShortcut(intent: JobsIntent(),
+                    phrases: [
+                        "How are my jobs in \(.applicationName)",
+                        "What jobs are running in \(.applicationName)",
+                        "\(.applicationName) jobs",
+                    ],
+                    shortTitle: "Jobs",
+                    systemImageName: "gearshape.2")
+        AppShortcut(intent: ReviewsIntent(),
+                    phrases: [
+                        "Any PRs waiting on me in \(.applicationName)",
+                        "Any reviews waiting on me in \(.applicationName)",
+                        "\(.applicationName) reviews",
+                    ],
+                    shortTitle: "Reviews",
+                    systemImageName: "arrow.triangle.pull")
     }
 }

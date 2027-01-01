@@ -307,6 +307,7 @@ public final class PushModel: ObservableObject {
         case .pushStatus(let status):
             self.status = status
             shared?.hostClasses = status.hostClasses
+            shared?.reviewNotificationsOff = !status.prefs.kinds.review
             acknowledge(status.prefs)
         case .pushWaiting(let items, let badge):
             noteDeparted(from: waiting, to: items)

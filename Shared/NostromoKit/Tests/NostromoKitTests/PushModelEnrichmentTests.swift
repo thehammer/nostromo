@@ -89,8 +89,12 @@ final class PushModelEnrichmentTests: XCTestCase {
     }
 
     private func deliverStatus(hostClasses: [String: HostClassWire], from host: String? = nil,
+                               reviews: Bool = true, mother: Bool = true,
                                via transport: EnrichmentFakeTransport) async {
-        let status = PushStatusWire(prefs: .default, hostClasses: hostClasses, workOwners: ["Carefeed"],
+        var prefs = PushPrefsWire.default
+        prefs.kinds.review = reviews
+        prefs.kinds.mother = mother
+        let status = PushStatusWire(prefs: prefs, hostClasses: hostClasses, workOwners: ["Carefeed"],
                                     lastOkAt: nil, failingSince: nil)
         transport.frames.send(HostedServerMsg(host: host, msg: .pushStatus(status)))
         await enrichmentLoopTurn()
@@ -225,6 +229,54 @@ final class PushModelEnrichmentTests: XCTestCase {
         let (model, transport) = await makeModel(shared: nil)
         await deliverStatus(hostClasses: ["sendai": .personal], via: transport)
         XCTAssertEqual(model.status?.hostClasses, ["sendai": .personal])
+    }
+
+    // MARK: - Whether review notifications are off (the voice answer for reviews)
+
+    func testThePrimarysWordThatReviewsAreOffIsKeptInTheAppGroup() async {
+        let (model, transport) = await makeModel(shared: SharedPushState(defaults: defaults))
+        defer { withExtendedLifetime(model) {} }
+
+        await deliverStatus(hostClasses: [:], reviews: false, via: transport)
+        XCTAssertTrue(SharedPushState(defaults: defaults).reviewNotificationsOff)
+
+        await deliverStatus(hostClasses: [:], reviews: true, via: transport)
+        XCTAssertFalse(SharedPushState(defaults: defaults).reviewNotificationsOff)
+    }
+
+    func testOnlyTheReviewSwitchCounts() async {
+        let (model, transport) = await makeModel(shared: SharedPushState(defaults: defaults))
+        defer { withExtendedLifetime(model) {} }
+
+        await deliverStatus(hostClasses: [:], reviews: true, mother: false, via: transport)
+
+        XCTAssertFalse(SharedPushState(defaults: defaults).reviewNotificationsOff)
+    }
+
+    func testASatellitesPushStatusDoesNotChangeWhetherReviewsAreOff() async {
+        let shared = SharedPushState(defaults: defaults)
+        shared.reviewNotificationsOff = true
+        let (model, transport) = await makeModel(shared: shared)
+        defer { withExtendedLifetime(model) {} }
+
+        await deliverStatus(hostClasses: [:], from: "kobe", reviews: true, via: transport)
+
+        XCTAssertTrue(SharedPushState(defaults: defaults).reviewNotificationsOff)
+    }
+
+    func testALocalEditThePrimaryHasNotTakenDoesNotCount() async {
+        let shared = SharedPushState(defaults: defaults)
+        let (model, transport) = await makeModel(shared: shared)
+        await connect(transport)
+
+        model.update { $0.kinds.review = false }
+        XCTAssertFalse(shared.reviewNotificationsOff, "the primary has not said so yet")
+
+        await deliverStatus(hostClasses: [:], reviews: true, via: transport)
+        XCTAssertFalse(shared.reviewNotificationsOff, "the primary's word, not the pending edit")
+
+        await deliverStatus(hostClasses: [:], reviews: false, via: transport)
+        XCTAssertTrue(shared.reviewNotificationsOff)
     }
 
     // MARK: - Never a token in the App Group
