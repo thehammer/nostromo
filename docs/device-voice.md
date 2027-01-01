@@ -93,3 +93,23 @@ An approval's command, path or tool input; a decision's question, detail, option
 repo or number; a Mother job's question, adherence notes or plan path; any session summary or message text; anything
 from Teri or Fred; any focus label from a work host; a token, device id, request id, item reference, session tag or
 address. The response has no free-text field other than `name` and `host`.
+
+## The iPhone's Siri command
+
+The app has one App Intent, "What needs me", with the phrases "Does anything need me in Nostromo", "What needs me in
+Nostromo" and "Nostromo status". It runs without opening the app and is allowed on a locked phone. It sends one
+request, pinned to the primary's key, with the pairing's current token and the saved address; it opens no session
+socket and changes nothing.
+
+It speaks counts only: how many things need the operator (the sum of the three groups' `count`) and how many Mother
+jobs are running, for example "Two things need you. Mother is running three jobs." When it has no count it says why:
+
+| Case | Spoken |
+| --- | --- |
+| `complete: false`, `badge: null`, or an answer it cannot use | Your Mac can't tell what needs you right now. |
+| No answer within 4 seconds | Nostromo can't reach your Macs. Check your VPN. |
+| Not paired, no address, or `401` | This iPhone isn't paired with Nostromo. |
+| A pairing with no server pin (nothing is sent) | Open Nostromo and secure this iPhone first. |
+| `404` (an older primary) | Your Mac's Nostromo needs an update to answer by voice. |
+
+`stale_hosts` is not spoken: what a disconnected satellite holds is not in the count.
