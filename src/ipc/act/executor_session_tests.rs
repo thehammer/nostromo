@@ -33,7 +33,7 @@ use crate::ipc::protocol::{ClientMsg, NewSessionGate, ServerMsg};
 use crate::ipc::session_manager::{DeviceSender, OutcomeHook};
 use crate::model::ModelTarget;
 
-const HOST: &str = "kobe";
+const HOST: &str = "mac-b";
 const DEVICE: &str = "dev-1";
 const NAME: &str = "Rivera iPhone";
 
