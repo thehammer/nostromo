@@ -32,7 +32,7 @@ enum ProbeKeys {
     /// The only bytes this app ever signs.
     static let testMessage = Data("voice-probe test, not an action".utf8)
 
-    private static let service = "com.hammer.nostromo.voiceprobe.testkeys"
+    private static let service = "dev.nostromo.voiceprobe.testkeys"
 
     /// A context that can never put up a prompt.
     static func silentContext() -> LAContext {

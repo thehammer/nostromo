@@ -10,7 +10,8 @@ HERE = Path(__file__).resolve().parent
 
 FORBIDDEN = [
     "URLSession", "URLRequest", "NWConnection", "import Network", "CFSocket", "WKWebView", "NostromoKit",
-    "com.hammer.nostromo.act-key", "com.hammer.nostromo.device",
+    # Nostromo's signing key and pairing items, under any prefix
+    "nostromo.act-key", "nostromo.device",
     # access groups
     "kSecAttrAccessGroup", "keychain-access-groups",
     # app groups
