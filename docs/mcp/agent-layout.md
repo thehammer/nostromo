@@ -132,17 +132,21 @@ per-agent default, else its declared `model:`; if there is neither, the call is
   whatever a default says later. A start or first message that fails undoes the
   record.
 - A malformed value, a model the installed CLI does not offer or an effort it
-  does not support is `invalid_args`. If the cached model list cannot be checked
-  against the CLI, the call is `spawn_failed`; try again. Nothing starts.
+  does not support is `invalid_args`. The model must be in the CLI's model list
+  (an alias, or the full name one resolves to), so an unlisted `claude-…` name is
+  refused. If there is no list, or it cannot be checked against the CLI, the call
+  is `spawn_failed`; try again. Nothing starts.
 - **Cost ceiling** (see [model switching](../model-switching.md#a-model-chosen-by-an-agent)):
   a costlier model or higher effort than both the calling focus runs and the new
   focus would run anyway is `invalid_args`.
 - `destination: "mother_job"` with either value is `invalid_args`: a job runs
   several agents, each with its own tier. Use `mother.enqueue_job` with a plan
   that carries `suggested_config`.
-- `kind: "existing"` changes nothing on what exists: the reply has
-  `model_applied: false` and a `note`. `created` has `model_applied: true`.
-  Both fields are absent when neither value was given.
+- Nothing that already exists is changed. `kind: "existing"` has
+  `model_applied: false` and a `note`. So does `created` when the tag belongs to
+  a stopped focus (it has a stored session or model record), which starts as it
+  was left. Any other `created` has `model_applied: true`. Both fields are absent
+  when neither value was given.
 - Values are judged before the duplicate rule, so a bad or refused one is
   `invalid_args` even when a matching focus exists.
 
