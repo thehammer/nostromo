@@ -305,6 +305,7 @@ _FIXTURE_READERS = {
     "standup": frozenset(("mac",)),
     "terminal_staging": frozenset(("mac", "kit")),
     "tracker": frozenset(("mac", "kit")),
+    "voice": frozenset(("kit",)),
     "watch": frozenset(("kit",)),
     "work_query_cases.json": frozenset(("mac",)),
 }
@@ -334,7 +335,6 @@ _FIXTURES_NOT_READ_BY_SWIFT = frozenset(
         "slack",
         "terminal_text",
         "transcript",
-        "voice",
     )
 )
 
