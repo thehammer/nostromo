@@ -49,7 +49,7 @@ final class DaemonStoreSavedContentTests: XCTestCase {
     private let start = Date(timeIntervalSince1970: 1_800_000_000)
 
     private let motherJobs = #"{"type":"mother_jobs","jobs":[{"id":"j1","state":"running","title":"T"}]}"#
-    private let waiting: String =#"{"type":"push_waiting","badge":3,"items":["#
+    private let waiting: String = #"{"type":"push_waiting","badge":3,"items":["#
         + #"{"item_ref":"dec-1","kind":"decision","host":"mac-a","since":"2027-01-15T07:00:00Z","request_id":"req-1","may_answer":true},"#
         + #"{"item_ref":"app-1","kind":"approval","host":"mac-a","tag":"f-1","may_answer":true},"#
         + #"{"item_ref":"job-1","kind":"mother","host":"mac-b","ref":"Job 0000aaaa"}]}"#

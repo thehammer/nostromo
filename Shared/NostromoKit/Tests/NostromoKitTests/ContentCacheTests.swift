@@ -287,7 +287,7 @@ final class ContentCacheTests: XCTestCase {
     // MARK: - What waits on the operator (`push_waiting`)
 
     /// Every field the daemon can send, with marker values in the ones that must not be saved.
-    private let waitingFrame: String =#"{"type":"push_waiting","badge":9,"items":["#
+    private let waitingFrame: String = #"{"type":"push_waiting","badge":9,"items":["#
         + #"{"item_ref":"dec-1","kind":"decision","host":"mac-a","since":"2027-01-15T07:00:00Z","request_id":"REQID-MARKER","tag":"TAG-MARKER","may_answer":true,"agent_class":"CLASS-MARKER","deadline":"2031-03-03T03:03:03Z"},"#
         + #"{"item_ref":"APPROVAL-REF-MARKER","kind":"approval","host":"APPROVAL-HOST-MARKER","tag":"APPROVAL-TAG-MARKER","may_answer":true},"#
         + #"{"item_ref":"job-1","kind":"mother","host":"mac-b","ref":"Job 0000aaaa"},"#
