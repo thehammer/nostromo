@@ -9,7 +9,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use lambert_core::sources::{DocPrint, JobFacts, JobState, LinkSources, PrFacts, PrStatus};
+use lambert_core::sources::{DocPrint, JobFacts, JobState, Landed, LinkSources, PrFacts, PrStatus};
 
 use super::LambertHost;
 use crate::data::pr_states::{self, PrRef, PrStateCache};
@@ -139,7 +139,14 @@ fn pr_facts(prs: &PrStateCache, canonical_url: &str) -> Option<PrFacts> {
         },
         merged_at: state.merged_at,
         updated_at: state.updated_at,
-        landed: Default::default(),
+        landed: match state.landed {
+            Some(pr_states::Landed::Yes) => Landed::Yes,
+            Some(pr_states::Landed::No { branch }) => Landed::No { branch },
+            Some(pr_states::Landed::Unknown { why }) => Landed::Unknown { why },
+            None => Landed::Unknown {
+                why: "not checked yet".to_string(),
+            },
+        },
     })
 }
 

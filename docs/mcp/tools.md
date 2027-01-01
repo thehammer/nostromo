@@ -2012,7 +2012,7 @@ Every call runs in this order: **availability, write guard, the operation**.
 - **Write guard.** A Mother job's own session may read the tree but never write it. The daemon decides by process
   ancestry: a caller with a `mother-run-job` process above it is a worker. The guard fails closed: an unknown pid, an
   unreadable process table or an ancestry that cannot be walked refuses too, with `{ "error": "not_permitted", "detail" }`.
-  It applies to `lambert.node_create`, `node_update`, `node_link`, `node_unlink`, `resolve`, `frame`, and to
+  It applies to `lambert.node_create`, `node_update`, `node_link`, `node_unlink`, `resolve`, `frame`, `job_plan`, and to
   `backfill` only when the call carries `apply` or `undo` (`backfill {}` proposes and is a read). It runs before the
   operation checks its arguments.
 - **A network-steered session** is neither offered nor allowed any `lambert.*` tool (withheld like `fred.`, `teri.`,
@@ -2039,6 +2039,7 @@ near match), `duplicate_node_id` (with `paths`), `write_conflict` (a file change
 | `lambert.lineage` | no | `{ node_id, expand? }` | The session lineage of a node, from the node up to the root. `session_not_found` when a session log is missing (answered with the entries that remain). |
 | `lambert.session_log` | no | `{ session_id, event_types?, from_index? }` | Events of one session's log: `{ session_id, event_count, events }`. `session_not_found`, `store_unavailable`. |
 | `lambert.summarize_lineage` | no | `{ node_id, through_event? }` | Summarizes a node's lineage up to an event. Asynchronous. |
+| `lambert.job_plan` | yes | `{ node_id, repo?, base?, overwrite? }` | Writes the job plan file for a ready task and links it to the node; does not start a job. Answers `{ node_id, path, file, link_added }`. Errors: `not_a_task`, `not_ready`, `not_configured`, `invalid_config`, `plan_exists`. |
 
 **Framer tools.** `lambert.frame` and `lambert.summarize_lineage` need the host's framer, which runs the `claude` CLI
 (see [lambert.md](../lambert.md#the-framer)). With no CLI on the host they answer `not_supported` (`frame` after its

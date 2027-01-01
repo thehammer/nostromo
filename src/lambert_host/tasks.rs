@@ -17,7 +17,7 @@ use tracing::{info, warn};
 use super::{ApiFactory, Availability, LambertHost};
 use crate::config::Config;
 use crate::data::github_client::{GithubClient, GITHUB_API_BASE};
-use crate::data::pr_states::PrStateCache;
+use crate::data::pr_states::{PrStateCache, PrStatus};
 use crate::mother::history::JobHistory;
 use crate::mother::plan_fingerprint::FingerprintCache;
 use crate::mother::plan_sources::PlanSourceLedger;
@@ -31,8 +31,11 @@ pub const PR_FIRST_RUN: Duration = Duration::from_secs(30);
 pub const PR_EVERY: Duration = Duration::from_secs(10 * 60);
 /// Longest one refresh may take.
 pub const PR_TIMEOUT: Duration = Duration::from_secs(60);
-/// Most pull requests fetched per refresh.
+/// Most pull requests fetched per refresh, and per batch of a catch-up.
 const PR_BUDGET: usize = 50;
+/// Most one refresh fetches while merged pull requests nobody has checked
+/// remain (they were cached before the check existed).
+const PR_CATCH_UP_BUDGET: usize = 500;
 
 /// Builds the host for this daemon from its config. `ledger` is the enqueue
 /// ledger (`state.plan_sources`). Fails only when the engine cannot open.
@@ -154,23 +157,46 @@ async fn refresh_prs(host: &Arc<LambertHost>, live: &watch::Receiver<Vec<MotherJ
             return;
         }
     };
-    let stale = host.prs.stale(&urls, host.engine.clock().now());
+    let mut stale = host.prs.stale(&urls, host.engine.clock().now());
     if stale.is_empty() {
         return;
     }
-    match tokio::time::timeout(PR_TIMEOUT, host.prs.refresh(&api, &stale, PR_BUDGET)).await {
-        Ok(report) if report.rate_limited => {
-            warn!(
-                fetched = report.fetched,
-                "pull-request refresh rate limited"
-            )
+    // Open and new ones first, then the unchecked, then merged ones due a recheck.
+    let rank = |url: &String| match host.prs.get(url) {
+        Some(s) if s.is_unchecked() => 1,
+        Some(s) if s.status == PrStatus::Merged => 2,
+        _ => 0,
+    };
+    stale.sort_by_cached_key(rank);
+    let through_unchecked = stale
+        .iter()
+        .rposition(|u| rank(u) == 1)
+        .map_or(0, |i| i + 1);
+    stale.truncate(through_unchecked.clamp(PR_BUDGET, PR_CATCH_UP_BUDGET));
+
+    let mut fetched = 0;
+    for batch in stale.chunks(PR_BUDGET) {
+        let refresh = host.prs.refresh(&api, batch, PR_BUDGET);
+        let Ok(report) = tokio::time::timeout(PR_TIMEOUT, refresh).await else {
+            warn!(fetched, "pull-request refresh timed out");
+            return;
+        };
+        fetched += report.fetched;
+        if report.rate_limited {
+            warn!(fetched, "pull-request refresh rate limited");
+            return;
         }
-        Ok(report) if report.fetched < stale.len() => warn!(
-            fetched = report.fetched,
+        if report.failed {
+            break;
+        }
+    }
+    if fetched < stale.len() {
+        warn!(
+            fetched,
             wanted = stale.len(),
             "pull-request refresh incomplete; retrying next interval"
-        ),
-        Ok(report) => info!(fetched = report.fetched, "pull-request states refreshed"),
-        Err(_) => warn!("pull-request refresh timed out"),
+        );
+    } else {
+        info!(fetched, "pull-request states refreshed");
     }
 }

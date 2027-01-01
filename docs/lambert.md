@@ -29,7 +29,7 @@ lambert-core = { git = "https://github.com/thehammer/lambert", rev = "<full 40-c
 
 A tool whose operation has not landed in the pinned crate answers `not_implemented`; when the crate gains it, a rev bump
 is all the daemon needs. The write tools (`node_create`, `node_update`, `node_link`, `node_unlink`, `resolve`,
-`backfill`) are live.
+`backfill`, `job_plan`) are live.
 
 ## Nodes and where the files live
 
@@ -47,8 +47,9 @@ is all the daemon needs. The write tools (`node_create`, `node_update`, `node_li
 
 Required on every node: `node_id`, `title`, `grain` (`goal` | `task`), `status`, `parent_id` (`null` on a root).
 Also used: `after` (siblings that must be done first), `blocked_on` / `blocked_reason` (a question waiting on the
-operator), `approach` (required on a task: `summary`, `commits_to`, `touches`, `interfaces.changes|uses`,
-`constraints_read`, `committed_at`), `done_when` (required on a task), `conflicts_with` / `resolution`, `framer_mode`,
+operator), `approach` (required on a task: `summary`, `commits_to`, `touches`, `interfaces.creates|changes|uses`,
+`estimated_lines`, `constraints_read`, `committed_at`; `creates` lists names the task adds, `estimated_lines` the
+production lines it expects to change, and both are kept on every write), `done_when` (required on a task), `conflicts_with` / `resolution`, `framer_mode`,
 `superseded_by`, `mother_jobs`, `prs`, `plan_docs`, and on roots `priority` (`high | medium | low | someday`) and `tags`.
 Unknown keys are kept on every write. The body is never touched by the tools except when a tool creates the node.
 
@@ -61,7 +62,7 @@ Ids: a root's id equals its file name; every other id starts with the root's id 
 `framing | ready | blocked | in-progress | done | abandoned`.
 
 - **A task's status follows its job.** Enqueue, start, failure, success and PR merge move it with nobody calling
-  anything. A failed job leaves the task `blocked` with `blocked_on: ["job:<id>"]`; a retry that starts moves it back to
+  anything. It is `done` only when the pull request's work is on the default branch (see below). A failed job leaves the task `blocked` with `blocked_on: ["job:<id>"]`; a retry that starts moves it back to
   `in-progress`.
 - **A goal's status follows its children:** all done (or abandoned, at least one done) is `done`; any child in progress
   or done is `in-progress`; any child framing is `framing`; any child ready is `ready`; otherwise `blocked`. Two
@@ -70,10 +71,33 @@ Ids: a root's id equals its file name; every other id starts with the root's id 
   `framing` on such a root means "waiting to be framed", not "being framed".
 - **The operator and Ada** set `blocked` on `operator`, `abandoned` and `superseded_by` by hand.
 
+### Done means on the default branch
+
+A merged pull request counts only if its work reached the repository's default branch. One merged into another
+feature branch leaves the task `in-progress`, and so its goal not done:
+
+- **merged, not on main** (`merged, not on main (merged into <branch>)`): GitHub says the merge commit is not in the
+  default branch. `lambert.get` gives this in `not_done_because`, and the node carries `merged_not_on_main` in
+  `attention`. It is asked again hourly, since the branch can reach `main` later.
+- **not known** (`merged; not known to be on main: <why>`): GitHub has not answered yet (`not checked yet`), the
+  comparison failed, or there is no merge commit or default branch to compare. It raises no attention, and a node file
+  that already says `done` is not rewritten while the answer is unknown.
+
+If the work reached `main` through a later pull request (the feature branch was merged, say), link that one by hand:
+`lambert.node_link { node_id, pr }`. A merged one that is on `main`, and was not merged before the task's own,
+completes the task.
+
+### Waiting across goals
+
+A task's `after` may name a task in another goal. "Ready" also respects waiting goals: a task is not ready while a
+goal above it waits for something unfinished. `lambert.get` says what holds a task (`held_by`), and which unfinished
+work a task was started ahead of (`ahead_of`).
+
 ## The gate
 
-A task must pass the trivial gate: a committed approach, a `done_when`, and no more than **`TASK_MAX_FILES = 4`** files
-in `approach.touches` (code, its test, and two more, such as a module registration line and a doc). The constant is in
+A task must pass the trivial gate: a committed approach, a `done_when`, no more than **8 production files** in
+`approach.touches` (test files are not counted) and no more than **200 estimated production lines** in
+`approach.estimated_lines` (0 means not estimated and is not checked). The constants are in
 `crates/lambert-core/src/gate.rs` and `lambert.get` reports the gate result in its `gate` block. Whether one session can
 do the task is judgment and stays with the framer; a node that cannot pass decomposes into children instead.
 
@@ -114,7 +138,7 @@ every tool, and the CLI, answers `not_on_this_host` (`requires nostromd` outside
 
 A Mother job's own session may read the tree and never write it. The daemon decides by process ancestry (a
 `mother-run-job` process above the caller) and fails closed: an unknown pid or an unreadable process table refuses too
-(`not_permitted`). This covers `node_create`, `node_update`, `node_link`, `node_unlink`, `resolve`, `frame`, and
+(`not_permitted`). This covers `node_create`, `node_update`, `node_link`, `node_unlink`, `resolve`, `frame`, `job_plan`, and
 `backfill` with `apply` or `undo`.
 
 ## State under `~/.nostromo/lambert/`
@@ -135,6 +159,19 @@ caches and history, never plan content.
 | `framer_run_budget_usd` | Budget for one whole framer run | the crate's |
 | `framer_parallel_steps` | Framer steps in parallel | the crate's |
 | `framer_context_threshold_tokens` | Context size past which the framer starts a fresh session | the crate's |
+| `job_plan_repo` | Repository named in a job plan | the folder name of `root` |
+| `job_plan_base_branch` | Base branch named in a job plan | `main` |
+| `job_plan_branch_prefix` | Put before a plan's suggested branch name | the crate's (`feat/`) |
+| `job_plan_plans_dir` | Where plans are written, relative to `root` | the crate's (`.claude/plans`) |
+| `job_plan_rules` | Standing rules, a list, one bullet each in every plan | none |
+| `job_plan_suggested_config` | The `suggested_config:` YAML copied into every plan | `cody`, `redd`, `marty` and `perri` at `sonnet`, `medium` |
+
+## Job plans
+
+`lambert.job_plan { node_id, repo?, base?, overwrite? }` writes the plan file for a **ready** task (brief, binding
+decisions, files, acceptance criteria, what other tasks own) and links it to the node; it does not enqueue a job.
+Enqueue the file it returns. Its `Node:` line links the job back to the task. A plan edited by hand is not replaced
+unless `overwrite` is set.
 
 ## Background sync and PR refresh
 
@@ -142,9 +179,12 @@ When the host is available, the daemon:
 
 - warms the plan-copy fingerprints once at start, so the first call is not slow;
 - every **60 s** reads the tree, so statuses follow jobs and are written back with no tool called;
-- refreshes the state of open pull requests from GitHub **30 s after start and every 10 minutes** (merged and closed
-  states are cached for good); `lambert.get` also refreshes its own subtree within 5 s. `lambert.list` never waits on the
-  network;
+- refreshes pull-request states from GitHub **30 s after start and every 10 minutes**, at most 50 a run. Open ones go
+  stale after 10 minutes and closed ones are kept for good. A merged one also records whether its work is on the default
+  branch: **yes** is kept for good, **no** is asked again after an hour, **not known** after 10 minutes. Merged entries
+  cached before this was recorded are checked once, and while any remain a run carries on in batches of 50, up to 500,
+  stopping at the first rate limit or failed request. `lambert.get` also refreshes its own subtree within 5 s.
+  `lambert.list` never waits on the network;
 - marks run records left `running` by a previous daemon process `failed` (`daemon_restarted`).
 
 ## The CLI, for scripts
