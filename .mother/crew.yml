@@ -3,7 +3,7 @@ phi_sensitive: false
 gates:
   mode: observe
   max_attempts: 2
-  budget_minutes: 75
+  budget_minutes: 30
   checks:
     - name: rust-fmt
       run: "cargo fmt --check"
@@ -13,29 +13,25 @@ gates:
       timeout_s: 300
       hint: "Run `rwx sandbox exec -- cargo fmt` (never cargo locally, docs/rwx-sandbox.md) and commit the result."
     - name: rust-clippy
-      run: "cargo clippy --all-targets -- -D warnings"
+      run: "env CARGO_PROFILE_DEV_DEBUG=0 cargo clippy --all-targets -- -D warnings"
       where: sandbox
       when: { paths: ["src/**", "tests/*.rs", "tests/**/*.rs", "tests/fixtures/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".rwx/**"] }
       timeout_s: 1200
       hint: "Run `rwx sandbox exec -- cargo clippy --all-targets -- -D warnings` and fix every warning; never run cargo locally (docs/rwx-sandbox.md)."
     - name: rust-test
-      run: "cargo test"
+      # The env prefix repeats .rwx/sandbox.yml on purpose: it covers branches whose sandbox
+      # definition predates the setting there (without it a full build fills the sandbox disk).
+      run: "env CARGO_PROFILE_DEV_DEBUG=0 cargo test"
       where: sandbox
       when: { paths: ["src/**", "tests/*.rs", "tests/**/*.rs", "tests/fixtures/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".rwx/**"] }
-      timeout_s: 1800
+      timeout_s: 1200
       hint: "Run `rwx sandbox exec -- cargo test --test <name>` or `--lib <path>` for the failing test, fix, commit, push."
     - name: python-test
-      run: "make python-test"
+      run: "make python-test-fast-par"
       where: any
       when: { paths: ["tests/**", "scripts/**", "bin/**", "Makefile", "*.py", "**/*.py", "macOS/**", "iOS/**", "Shared/**", ".github/**", "src/mother/**"] }
-      timeout_s: 1800
-      hint: "Run `make python-test` (or the failing suite with python3 -m unittest discover -s <dir>) and fix."
-    - name: swift-ci
-      run: "make ci-remote ONLY=swift"
-      where: any
-      when: { paths: ["macOS/**", "iOS/**", "Shared/**"] }
-      timeout_s: 2400
-      hint: "Read the FAILED lines printed by make ci-remote; reproduce with `make ci-remote ONLY=mac|kit|ios` after pushing."
+      timeout_s: 300
+      hint: "Run `make python-test-fast-par` (or the failing suite with python3 -m unittest discover -s <dir>) and fix."
     - name: shellcheck
       run: "scripts/gates/shellcheck-changed.sh"
       where: any

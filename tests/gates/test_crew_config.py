@@ -39,12 +39,12 @@ RUBY = "/usr/bin/ruby"
 RUBY_SCRIPT = "puts JSON.generate(YAML.load_file(ARGV[0]))"
 
 
-def load_crew():
-    """Parse .mother/crew.yml with system Ruby, else PyYAML, else None."""
+def load_yaml(path):
+    """Parse a YAML file with system Ruby, else PyYAML, else None."""
     if Path(RUBY).exists():
         try:
             r = subprocess.run(
-                [RUBY, "-ryaml", "-rjson", "-e", RUBY_SCRIPT, str(CREW)],
+                [RUBY, "-ryaml", "-rjson", "-e", RUBY_SCRIPT, str(path)],
                 capture_output=True, text=True, timeout=30,
             )
             if r.returncode == 0:
@@ -53,14 +53,14 @@ def load_crew():
         except (OSError, subprocess.TimeoutExpired, ValueError) as e:
             print("ruby unusable: %s" % e, file=sys.stderr)
     if yaml is not None:
-        return yaml.safe_load(CREW.read_text())
+        return yaml.safe_load(path.read_text())
     return None
 
 
 class CrewConfigTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.doc = load_crew()
+        cls.doc = load_yaml(CREW)
         if cls.doc is None:
             msg = "neither %s nor PyYAML available to parse .mother/crew.yml" % RUBY
             if platform.system() == "Darwin" or os.environ.get("CI"):
@@ -99,18 +99,33 @@ class CrewConfigTests(unittest.TestCase):
             allowed = PYTHON_PATHS if c["name"] == "python-test" else RUST_PATHS
             self.assertTrue(paths and paths <= allowed, "%s: %s" % (c["name"], paths - allowed))
 
-    def test_swift_ci_scoped_and_advisory_gates(self):
+    def test_no_gate_runs_the_pr_checks(self):
+        # a gate that dispatches or attaches to the PR's own run verifies nothing the PR checks do not
+        for c in self.checks:
+            self.assertNotEqual(c["name"], "swift-ci")
+            self.assertNotIn("ci-remote", c["run"], c["name"])
+
+    def test_python_gate_and_advisory_gates(self):
         by = {c["name"]: c for c in self.checks}
-        self.assertEqual(set(by["swift-ci"]["when"]["paths"]), {"macOS/**", "iOS/**", "Shared/**"})
-        self.assertEqual(by["swift-ci"]["where"], "any")
-        # Python runs on the HOST (macOS), not in the Linux sandbox: tests/operator_pin needs codesign/lipo and
-        # refuses to skip, so a sandbox python-test gate fails every time (seen in the first live gate run).
+        # Only the fast suites: PR checks already run everything. Runs on the HOST (macOS), not in the
+        # Linux sandbox, so that it sees the same tools a developer's Mac has.
+        self.assertEqual(by["python-test"]["run"], "make python-test-fast-par")
         self.assertEqual(by["python-test"]["where"], "any")
         self.assertIs(by["actionlint"]["blocking"], False)
         self.assertIs(by["mother-contract"]["blocking"], False)
 
+    def test_cargo_build_gates_and_sandbox_drop_debuginfo(self):
+        by = {c["name"]: c for c in self.checks}
+        for name in ("rust-clippy", "rust-test"):
+            self.assertIn("CARGO_PROFILE_DEV_DEBUG=0 ", by[name]["run"], name)
+        sandbox = load_yaml(ROOT / ".rwx/sandbox.yml")
+        tasks = {t["key"]: t for t in sandbox["tasks"]}
+        # must match on both, or the dependency layer is not reused
+        for key in ("deps", "sandbox"):
+            self.assertEqual(tasks[key].get("env", {}).get("CARGO_PROFILE_DEV_DEBUG"), "0", key)
+
     def test_budget_and_hints(self):
-        self.assertEqual(self.doc["gates"]["budget_minutes"], 75)
+        self.assertEqual(self.doc["gates"]["budget_minutes"], 30)
         self.assertEqual(self.doc["gates"]["max_attempts"], 2)
         lenses = self.doc["lenses"]
         self.assertEqual(lenses["mandatory"], [])
@@ -120,8 +135,9 @@ class CrewConfigTests(unittest.TestCase):
                      "Shared/NostromoKit/Sources/NostromoKit/Approvals/**", "macOS/Nostromo/UI/Approvals/**"):
             self.assertIn(must, lenses["scopes"]["phi-security"], must)
         # no gate may time out later than the whole run is allowed to take
+        for c in self.checks:
+            self.assertLess(c.get("timeout_s", 900), self.doc["gates"]["budget_minutes"] * 60, c["name"])
         by_name = {c["name"]: c for c in self.checks}
-        self.assertLess(by_name["swift-ci"]["timeout_s"], self.doc["gates"]["budget_minutes"] * 60)
         self.assertTrue({"macOS/**", "iOS/**", "Shared/**", ".github/**"} <= set(by_name["python-test"]["when"]["paths"]))
         for c in self.checks:
             self.assertLessEqual(len(c.get("hint", "")), 500)

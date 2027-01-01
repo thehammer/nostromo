@@ -53,6 +53,9 @@ tasks:
   # compilation (RUSTFLAGS, CARGO_PROFILE_*) must match on `sandbox`, or this is not reused.
   - key: deps
     use: [code, rust]
+    # Full debuginfo fills the 50 GB disk on a full build (docs/rwx-sandbox.md section 4).
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
     filter:
       - Cargo.toml
       - Cargo.lock
@@ -83,3 +86,5 @@ tasks:
       # (mother::broker_client). It must stay short.
       TMPDIR: /tmp
       CARGO_TERM_COLOR: never
+      # Must equal `deps` above, or the dependency layer is not reused.
+      CARGO_PROFILE_DEV_DEBUG: "0"

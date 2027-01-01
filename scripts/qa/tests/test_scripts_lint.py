@@ -9,6 +9,8 @@ QA_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # Older scenarios that already carry one SC2034 warning each (`W=0` assigned and never read); not part of this
 # work. Remove them from this set once they are cleaned up.
 KNOWN_DIRTY = {"mother-queue.sh", "mother-tabs.sh"}
+# PR checks pin shellcheck 0.11.0, which lacks SC2337, so a newer host version must not fail scripts they accept.
+EXCLUDE = "SC2337"
 
 
 @unittest.skipUnless(shutil.which("shellcheck"), "shellcheck is not on PATH")
@@ -19,7 +21,7 @@ class TestShellcheck(unittest.TestCase):
         self.assertIn("teri-fred-smoke.sh", [os.path.basename(p) for p in scripts])
         for path in scripts:
             with self.subTest(os.path.relpath(path, QA_DIR)):
-                p = subprocess.run(["shellcheck", "-x", path], capture_output=True, text=True, cwd=QA_DIR, timeout=60)
+                p = subprocess.run(["shellcheck", "-x", "-e", EXCLUDE, path], capture_output=True, text=True, cwd=QA_DIR, timeout=60)
                 self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
 
 

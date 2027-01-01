@@ -37,7 +37,7 @@ KIT_PACKAGE = os.path.join(REPO, "Shared", "NostromoKit", "Package.swift")
 
 VENDORED_DIRS = ("a2ui", "swift-json-schema")
 TOP_LEVEL = {"Package.swift", "README.md", "MANIFEST.sha256", "a2ui", "swift-json-schema"}
-IGNORED_TOP_LEVEL = {".build", "Package.resolved"}
+IGNORED_TOP_LEVEL = {".build", ".swiftpm", "Package.resolved"}
 PIN_NAMES = ("A2UI_URL", "A2UI_TAG", "A2UI_REV", "JSON_SCHEMA_URL", "JSON_SCHEMA_TAG", "JSON_SCHEMA_REV")
 MANIFEST_FORBIDDEN = (".plugin(", "plugins:", ".macro(", "unsafeFlags", "skipPackagePluginValidation")
 BUILD_FORBIDDEN = ("skipPackagePluginValidation",)
