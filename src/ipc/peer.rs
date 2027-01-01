@@ -1185,6 +1185,12 @@ pub fn classify_server_msg(msg: &ServerMsg) -> ServerClass<'_> {
         }
         // The Mac's "Perri from devices" switch: the operator app's alone.
         ServerMsg::DevicePerriState { .. } => ServerClass::LocalOnly,
+        // The Mac's "New sessions from devices" switch: the same.
+        ServerMsg::DeviceSessionsState { .. } => ServerClass::LocalOnly,
+        // Whether a satellite takes part, and why not: no name of anything.
+        ServerMsg::DeviceSessionsCard { .. } => ServerClass::PerriDevice,
+        // Agent and project names, for the one Act device that asked.
+        ServerMsg::NewSessionOptions { .. } => ServerClass::ActText,
         // Perri's capped projection for devices: closed facts, capped and
         // redacted titles and reasoning, never a draft (`device_card`).
         ServerMsg::PerriDeviceState { .. } => ServerClass::PerriDevice,
@@ -2140,6 +2146,13 @@ pub fn network_policy(msg: &ClientMsg) -> NetworkPolicy {
         // that changes a satellite, and it can only stop auto mode.
         | ClientMsg::DeviceActPerriAuto { .. }
         | ClientMsg::DevicePerriAutoOff { .. }
+        // A new session from a device: the read of what it may be started with
+        // (routed to the satellite) and the signed create, by the same hook.
+        | ClientMsg::NewSessionOptionsGet { .. }
+        | ClientMsg::DeviceActSessionCreate { .. }
+        // The "New sessions from devices" switch: the operator app's alone.
+        | ClientMsg::DeviceSessionsSet { .. }
+        | ClientMsg::DeviceSessionsGet { .. }
         // Auto mode's own verbs: this Mac's local peers.
         | ClientMsg::PerriAutoGet { .. }
         | ClientMsg::PerriAutoSet { .. }
@@ -2280,6 +2293,10 @@ pub fn targets_sensitive_session(msg: &ClientMsg, tags: &SensitiveTags) -> bool 
         | ClientMsg::PerriReviewRead { .. }
         | ClientMsg::DeviceActPerriAuto { .. }
         | ClientMsg::DevicePerriAutoOff { .. }
+        | ClientMsg::NewSessionOptionsGet { .. }
+        | ClientMsg::DeviceActSessionCreate { .. }
+        | ClientMsg::DeviceSessionsSet { .. }
+        | ClientMsg::DeviceSessionsGet { .. }
         | ClientMsg::PerriAutoGet { .. }
         | ClientMsg::PerriAutoSet { .. }
         | ClientMsg::PerriAutoLog { .. }
@@ -2493,6 +2510,7 @@ fn redact_meta(meta: &mut FocusMeta, tags: &SensitiveTags, disclose_text: bool) 
     // Run facts for the daemon's auto-start: a folder and a switch, for the
     // operator's app only.
     meta.cwd = None;
+    meta.started_from = None;
     meta.keep_running = None;
     let sensitive = tags.focus_is_sensitive(&meta.tag, &meta.agent_name);
     if disclose_text && !sensitive {
@@ -3232,6 +3250,7 @@ mod tests {
             select_for_client: None,
             cwd: None,
             keep_running: None,
+            started_from: None,
         }
     }
 
@@ -4047,6 +4066,7 @@ mod tests {
             select_for_client: None,
             cwd: None,
             keep_running: None,
+            started_from: None,
         };
         let ServerMsg::FocusCreated { meta: derived, .. } = redact_for_network(
             ServerMsg::FocusCreated {
@@ -4166,6 +4186,7 @@ mod tests {
                     select_for_client: None,
                     cwd: None,
                     keep_running: None,
+                    started_from: None,
                 };
                 let ServerMsg::FocusCreated { meta, .. } =
                     redact_for_network(ServerMsg::FocusCreated { meta, host: None }, &tags)
@@ -4798,6 +4819,32 @@ mod tests {
             ClientMsg::DevicePerriGet {
                 request_id: "r".into(),
             },
+            ClientMsg::DeviceSessionsSet {
+                request_id: "r".into(),
+                enabled: true,
+                operator_nonce: None,
+            },
+            ClientMsg::DeviceSessionsGet {
+                request_id: "r".into(),
+            },
+            ClientMsg::NewSessionOptionsGet {
+                host: "h".into(),
+                request_id: "r".into(),
+            },
+            ClientMsg::DeviceActSessionCreate {
+                host: "h".into(),
+                agent: "cody".into(),
+                project: None,
+                model: None,
+                effort: None,
+                label: None,
+                proof: crate::ipc::act::ActProof {
+                    action_id: "a".into(),
+                    created_at_ms: 0,
+                    sig: "s".into(),
+                },
+                extra: Default::default(),
+            },
             ClientMsg::FocusDeviceSendSet {
                 request_id: "r".into(),
                 tag: "t".into(),
@@ -5161,7 +5208,7 @@ mod tests {
     /// number, bump this, and add a fixture to `every_client_msg()`; the test below fails
     /// otherwise, so a verb can't be added to the Allowed arm of `network_policy` without the
     /// fixture list (and so the exactness test) covering it.
-    const CLIENT_MSG_VARIANTS: usize = 184;
+    const CLIENT_MSG_VARIANTS: usize = 188;
 
     /// Wildcard-free: a new `ClientMsg` variant does not compile until it gets an ordinal.
     fn ordinal(msg: &ClientMsg) -> usize {
@@ -5353,6 +5400,10 @@ mod tests {
             ClientMsg::PerriAutoSet { .. } => 181,
             ClientMsg::PerriAutoLog { .. } => 182,
             ClientMsg::DeviceRename { .. } => 183,
+            ClientMsg::DeviceSessionsSet { .. } => 184,
+            ClientMsg::DeviceSessionsGet { .. } => 185,
+            ClientMsg::NewSessionOptionsGet { .. } => 186,
+            ClientMsg::DeviceActSessionCreate { .. } => 187,
         }
     }
 
@@ -5433,8 +5484,10 @@ mod tests {
         // 183 with Perri's auto mode: the signed arm and the unsigned off (the Act hook's
         // alone) and the three local verbs.
         // 184 with `DeviceRename` (local admin clients of the primary only).
-        assert_eq!(CLIENT_MSG_VARIANTS, 184);
-        assert_eq!(every_client_msg().len(), 184);
+        // 188 with new sessions from devices: the switch's two verbs, the
+        // options read and the signed create.
+        assert_eq!(CLIENT_MSG_VARIANTS, 188);
+        assert_eq!(every_client_msg().len(), 188);
     }
 
     #[test]
@@ -5743,8 +5796,9 @@ mod tests {
     const ACT_DEVICE_VERBS_AHEAD_OF_THE_PHONE: &[&str] = &["DeviceActPairWatch"];
 
     /// Verbs the daemon takes that no phone lists (`tests/ios_policy/test_ios_backplane_policy.py`
-    /// holds both halves). None now.
-    const ACT_DEVICE_VERBS_NO_PHONE_SENDS_YET: &[&str] = &[];
+    /// holds both halves). The phone's half of a new session adds these.
+    const ACT_DEVICE_VERBS_NO_PHONE_SENDS_YET: &[&str] =
+        &["DeviceActSessionCreate", "NewSessionOptionsGet"];
 
     #[test]
     fn the_act_hook_takes_exactly_the_device_act_verbs_for_a_paired_device_only() {
@@ -8488,6 +8542,7 @@ mod huey_surface_tests {
             select_for_client: None,
             cwd: None,
             keep_running: None,
+            started_from: None,
         }
     }
 

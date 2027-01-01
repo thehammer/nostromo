@@ -173,7 +173,7 @@ def paired_device_violations(rust_source, swift_source):
 # Act tier slice 4: the five signed Act verbs the phone may send, and nothing around them.
 RUST_ACT_RE = re.compile(r"const ACT_DEVICE_VERBS: &\[&str\] = &\[(.*?)\];", re.S)
 RUST_ACT_AHEAD_RE = re.compile(r"const ACT_DEVICE_VERBS_AHEAD_OF_THE_PHONE: &\[&str\] = &\[(.*?)\];", re.S)
-RUST_ACT_UNSENT_RE = re.compile(r"const ACT_DEVICE_VERBS_NO_PHONE_SENDS_YET: &\[&str\] = &\[(.*?)\];", re.S)
+RUST_ACT_UNSENT_RE = re.compile(r"const ACT_DEVICE_VERBS_NO_PHONE_SENDS_YET: &\[&str\] =\s*&\[(.*?)\];", re.S)
 SWIFT_ACT_RE = re.compile(r"static let actDeviceTypes: Set<String> = \[(.*?)\]", re.S)
 SWIFT_ALLOWS_RE = re.compile(r"static func allows\(type: String\) -> Bool \{(.*?)\}", re.S)
 ALLOWS_SETS = {"allowedTypes", "pairedDeviceTypes", "actDeviceTypes"}
@@ -481,7 +481,8 @@ class ActDeviceVerbPolicyTests(unittest.TestCase):
 
     def test_every_verb_the_daemon_takes_from_a_device_is_one_the_phone_sends(self):
         unsent = rust_act_unsent_verbs(_read(PEER_RS))
-        self.assertEqual(unsent, set())
+        # The daemon half of "New session from the phone": the app half sends these.
+        self.assertEqual(unsent, {"device_act_session_create", "new_session_options_get"})
         phone = swift_act_device_types(_read(WS_CLIENT))
         self.assertTrue(phone, "the phone's act set must have been found")
         self.assertEqual(unsent & phone, set(),

@@ -154,7 +154,7 @@ impl Router {
                     visual_id: ask.visual_id.to_string(),
                     show_id: ask.show_id.to_string(),
                 }),
-                perri_decision: None,
+                asked: None,
             },
         );
         inner.recent_shows.push_back((ask.show_id.to_string(), now));

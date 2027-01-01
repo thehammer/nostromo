@@ -1,0 +1,14 @@
+{
+  "agent": "cody",
+  "effort": null,
+  "host": "mac-b",
+  "label": "Café notes",
+  "model": "sonnet",
+  "project": null,
+  "proof": {
+    "action_id": "9b1f6c52-8d14-4a70-b3ce-2f90a7d5e461",
+    "created_at_ms": 1795000000000,
+    "sig": "MEQCIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gAiAhIiMkJSYnKCkqKywtLi8wMTIzNDU2Nzg5Ojs8PT4_QA"
+  },
+  "type": "device_act_session_create"
+}

@@ -234,6 +234,7 @@ fn test_focus(tag: &str) -> FocusMeta {
         no_codebase: None,
         cwd: None,
         keep_running: None,
+        started_from: None,
     }
 }
 

@@ -343,7 +343,8 @@ The iPad is a bigger phone for now: same tabs, same app structure, no list besid
 | Stop | **Act** | As the message box, and a turn is running | Absent |
 | Question choices | **Act** | As the message box; one question, one choice | The card reads "Answer it on <host>" |
 | Approval card with Allow once / Deny | **Act** | As the message box, **and**: "Approvals from devices" on at that Mac; not a protected repository after that Mac's exemptions; not steered over the network; this open asked for cards; the prompt is not Deny-only. Face ID for each Allow | The stall row with the reason; or the card with Deny only and the reason |
-| PR queue Approve / Load, Restart, New Session, close a pane, switch model | none | Never from a paired device | Not drawn |
+| PR queue Approve / Load, Restart, close a pane, switch model | none | Never from a paired device | Not drawn |
+| New Session | **Act** | iPhone and iPad only, on a personal Mac with "New sessions from devices" on ([new-session-from-devices.md](../new-session-from-devices.md)); amended after this PRD | Not drawn until the phone form ships |
 
 The per-focus device switch gates sending only, never reading: a focus switched off for devices still shows its conversation and panes.
 

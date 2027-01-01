@@ -19,6 +19,9 @@ use super::perri::{
 };
 use super::perri_queue::{perri_queue_body, shape_ok, PerriQueueBody, PERRI_QUEUE_TAG};
 use super::proof::{self, PublicKey};
+use super::session::{
+    session_create_body, session_create_shape_ok, SessionCreateBody, SESSION_CREATE_TAG,
+};
 use super::{ActKind, ActProof, ActRefusal};
 use super::{
     ACT_APPROVAL_EXPIRY, ACT_EXPIRY, ACT_FORWARD_SKEW, ACT_MAX_TEXT_BYTES, ACT_MAX_TEXT_SCALARS,
@@ -48,6 +51,8 @@ pub struct Action<'a> {
     pub perri_decide: Option<PerriDecideBody<'a>>,
     /// What a `perri_auto` asks of auto mode; `None` for any other verb.
     pub perri_auto: Option<PerriAutoBody<'a>>,
+    /// The session a `session_create` asks for; `None` for any other verb.
+    pub session: Option<SessionCreateBody<'a>>,
     /// The pictures a send carries, as sent (empty for a text-only send and
     /// every other verb).
     pub images: &'a [DeviceActImage],
@@ -106,6 +111,7 @@ impl<'a> Action<'a> {
                 perri_queue: None,
                 perri_decide: None,
                 perri_auto: None,
+                session: None,
                 images,
                 checked: None,
                 proof,
@@ -127,6 +133,7 @@ impl<'a> Action<'a> {
                 perri_queue: None,
                 perri_decide: None,
                 perri_auto: None,
+                session: None,
                 images: &[],
                 checked: None,
                 proof,
@@ -157,6 +164,7 @@ impl<'a> Action<'a> {
                 perri_queue: None,
                 perri_decide: None,
                 perri_auto: None,
+                session: None,
                 images: &[],
                 checked: None,
                 proof,
@@ -186,6 +194,7 @@ impl<'a> Action<'a> {
                 perri_queue: None,
                 perri_decide: None,
                 perri_auto: None,
+                session: None,
                 images: &[],
                 checked: None,
                 proof,
@@ -213,6 +222,7 @@ impl<'a> Action<'a> {
                 perri_queue: None,
                 perri_decide: None,
                 perri_auto: None,
+                session: None,
                 images: &[],
                 checked: None,
                 proof,
@@ -249,6 +259,7 @@ impl<'a> Action<'a> {
                 }),
                 perri_decide: None,
                 perri_auto: None,
+                session: None,
                 images: &[],
                 checked: None,
                 proof,
@@ -265,6 +276,7 @@ impl<'a> Action<'a> {
                 perri_queue: None,
                 perri_decide: None,
                 perri_auto: None,
+                session: None,
                 images: &[],
                 checked: None,
                 proof,
@@ -295,6 +307,7 @@ impl<'a> Action<'a> {
                     answer: *answer,
                 }),
                 perri_auto: None,
+                session: None,
                 images: &[],
                 checked: None,
                 proof,
@@ -319,6 +332,40 @@ impl<'a> Action<'a> {
                 perri_auto: Some(PerriAutoBody {
                     op: *op,
                     scope_digest,
+                    has_extra: !extra.is_empty(),
+                }),
+                session: None,
+                images: &[],
+                checked: None,
+                proof,
+            }),
+            ClientMsg::DeviceActSessionCreate {
+                host,
+                agent,
+                project,
+                model,
+                effort,
+                label,
+                proof,
+                extra,
+            } => Some(Self {
+                kind: ActKind::SessionCreate,
+                host,
+                tag: SESSION_CREATE_TAG,
+                text: None,
+                turn_id: None,
+                answer: None,
+                approve: None,
+                decide: None,
+                perri_queue: None,
+                perri_decide: None,
+                perri_auto: None,
+                session: Some(SessionCreateBody {
+                    agent,
+                    project: project.as_deref(),
+                    model: model.as_deref(),
+                    effort: effort.as_deref(),
+                    label: label.as_deref(),
                     has_extra: !extra.is_empty(),
                 }),
                 images: &[],
@@ -385,6 +432,9 @@ impl<'a> Action<'a> {
         if let (ActKind::PerriAuto, Some(a)) = (self.kind, &self.perri_auto) {
             return Cow::Owned(perri_auto_body(a).unwrap_or_default().into_bytes());
         }
+        if let (ActKind::SessionCreate, Some(c)) = (self.kind, &self.session) {
+            return Cow::Owned(session_create_body(c).into_bytes());
+        }
         match (self.kind, &self.answer) {
             (ActKind::PerriStart, _) => Cow::Borrowed(PERRI_START_BODY.as_bytes()),
             (
@@ -392,7 +442,8 @@ impl<'a> Action<'a> {
                 | ActKind::Decide
                 | ActKind::PerriQueue
                 | ActKind::PerriDecide
-                | ActKind::PerriAuto,
+                | ActKind::PerriAuto
+                | ActKind::SessionCreate,
                 _,
             ) => Cow::Borrowed(&[]),
             (ActKind::Send, _) => Cow::Borrowed(self.text.unwrap_or_default().as_bytes()),
@@ -467,6 +518,11 @@ impl<'a> Action<'a> {
         }
         if self.kind == ActKind::PerriAuto
             && !self.perri_auto.is_some_and(|a| perri_auto_shape_ok(&a))
+        {
+            return Err(ActRefusal::Malformed);
+        }
+        if self.kind == ActKind::SessionCreate
+            && !self.session.is_some_and(|c| session_create_shape_ok(&c))
         {
             return Err(ActRefusal::Malformed);
         }
@@ -645,7 +701,8 @@ pub fn check_fresh_for(kind: ActKind, created_at_ms: u64, now_ms: u64) -> Result
         | ActKind::Decide
         | ActKind::PerriQueue
         | ActKind::PerriDecide
-        | ActKind::PerriAuto => ACT_APPROVAL_EXPIRY,
+        | ActKind::PerriAuto
+        | ActKind::SessionCreate => ACT_APPROVAL_EXPIRY,
         _ => ACT_EXPIRY,
     };
     check_fresh_within(created_at_ms, now_ms, expiry)
@@ -770,6 +827,7 @@ impl DeviceLimits {
                 | ActKind::PerriStart
                 | ActKind::PerriDecide
                 | ActKind::PerriAuto
+                | ActKind::SessionCreate
         ) && self.messages.take(now) != Verdict::Allow
         {
             return false;
@@ -792,6 +850,34 @@ impl DeviceLimits {
                 .image_bytes
                 .back()
                 .is_none_or(|(t, _)| now.saturating_duration_since(*t) >= super::ACT_HOUR)
+    }
+}
+
+/// Sessions one device may start in any rolling minute.
+pub const SESSION_STARTS_PER_MINUTE: usize = 3;
+/// And in any rolling hour.
+pub const SESSION_STARTS_PER_HOUR: usize = 20;
+
+/// When a device last started sessions: a limit of its own, counted by the
+/// satellite.
+#[derive(Debug, Default)]
+pub struct SessionStarts(VecDeque<Instant>);
+
+impl SessionStarts {
+    /// May one more start at `now`? Counts it only when it may.
+    pub fn take(&mut self, now: Instant) -> bool {
+        let age = |t: &Instant| now.saturating_duration_since(*t);
+        self.0.retain(|t| age(t) < super::ACT_HOUR);
+        let last_minute = self
+            .0
+            .iter()
+            .filter(|t| age(t) < std::time::Duration::from_secs(60))
+            .count();
+        if self.0.len() >= SESSION_STARTS_PER_HOUR || last_minute >= SESSION_STARTS_PER_MINUTE {
+            return false;
+        }
+        self.0.push_back(now);
+        true
     }
 }
 

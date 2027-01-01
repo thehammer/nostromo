@@ -613,6 +613,11 @@ impl Server {
         self.hub.perri()
     }
 
+    /// This Mac's "New sessions from devices" switch.
+    pub fn device_sessions(&self) -> &Arc<super::device_sessions::DeviceSessionsSwitch> {
+        self.hub.sessions()
+    }
+
     /// The client diagnostics ring (one per daemon, in memory).
     pub fn client_diag(&self) -> Arc<super::client_diag::ClientDiagStore> {
         Arc::clone(self.hub.client_diag())
@@ -713,6 +718,7 @@ impl Server {
         relay.use_approvals_switch(Arc::clone(self.hub.approvals()));
         relay.use_decisions_switch(Arc::clone(self.hub.decisions()));
         relay.use_perri_switch(Arc::clone(self.hub.perri()));
+        relay.use_sessions_switch(Arc::clone(self.hub.sessions()));
         relay.use_perri_tags(session_mgr.lock().unwrap().sensitive_tags());
         if let Some(runner) = session_mgr.lock().unwrap().perri_run() {
             relay.use_perri_runner(runner);
@@ -763,6 +769,14 @@ pub(super) struct LocalDispatch {
 }
 
 impl LocalDispatch {
+    /// What starting a focus needs.
+    pub(super) fn focus_host(&self) -> crate::mcp::tools::create_focus::FocusHost {
+        crate::mcp::tools::create_focus::FocusHost {
+            session_mgr: Arc::clone(&self.session_mgr),
+            broadcast_tx: self.broadcast_tx.clone(),
+        }
+    }
+
     /// The Perri queue's manual-state handle, when the queue runs here.
     pub(super) fn perri_queue_handle(
         &self,
@@ -1608,6 +1622,7 @@ where
             features.push(FEATURE_DEVICE_APPROVALS.to_string());
             features.push(super::protocol::FEATURE_DEVICE_DECISIONS.to_string());
             features.push(super::protocol::FEATURE_DEVICE_PERRI.to_string());
+            features.push(super::protocol::FEATURE_DEVICE_SESSIONS.to_string());
             // Perri's review decisions, when this daemon holds them.
             if session_mgr.lock().unwrap().perri_decisions().is_some() {
                 features.push(super::protocol::FEATURE_PERRI_DECISIONS.to_string());
@@ -1836,6 +1851,14 @@ where
             rx.borrow_and_update();
             let _ = targeted_tx.send(handle.state_msg());
             autostart = Some((rx, handle));
+        }
+    }
+
+    // Focuses a device started that the app has not seen yet: nothing replays a
+    // `FocusCreated`, so the app is told now.
+    if trust == PeerTrust::OperatorApp {
+        for meta in session_mgr.lock().unwrap().unacknowledged_device_focuses() {
+            let _ = targeted_tx.send(ServerMsg::FocusCreated { meta, host: None });
         }
     }
 
@@ -2738,6 +2761,7 @@ where
                             | ClientMsg::DeviceApprovalsSet { operator_nonce: sent, .. }
                             | ClientMsg::DeviceDecisionsSet { operator_nonce: sent, .. }
                             | ClientMsg::DevicePerriSet { operator_nonce: sent, .. }
+                            | ClientMsg::DeviceSessionsSet { operator_nonce: sent, .. }
                             | ClientMsg::PerriDecisionAnswer { operator_nonce: sent, .. }
                             | ClientMsg::PerriRunStart { operator_nonce: sent, .. }
                             // Turning it off needs no nonce and waits for no check.
@@ -2839,6 +2863,18 @@ where
                             &session_mgr,
                             &decisions,
                             &broadcast_tx,
+                            &conn_key,
+                            &targeted_tx,
+                        ) {
+                            let _ = targeted_tx.send(reply);
+                            continue;
+                        }
+                        if let Some(reply) = sessions_switch_reply(
+                            &msg,
+                            trust,
+                            answer_check.clone(),
+                            &hub,
+                            &session_mgr,
                             &conn_key,
                             &targeted_tx,
                         ) {
@@ -3710,15 +3746,19 @@ pub(super) fn targeted_outbound(
     // connection's own targeted queue.
     let is_diag_result_for_device =
         trust == PeerTrust::Paired && matches!(msg, ServerMsg::ClientDiagnosticsResult { .. });
-    // A drafted review's text (or why not) for the one Act device that asked:
-    // the router put it here after its own Act, acceptance and host checks.
-    let is_review_text_for_device =
-        trust == PeerTrust::Paired && matches!(msg, ServerMsg::PerriReviewText { .. });
+    // A drafted review's text (or why not), or what a new session can be
+    // started with, for the one Act device that asked: the router put it here
+    // after its own Act, acceptance and host checks.
+    let is_read_answer_for_device = trust == PeerTrust::Paired
+        && matches!(
+            msg,
+            ServerMsg::PerriReviewText { .. } | ServerMsg::NewSessionOptions { .. }
+        );
     if is_card_for_device
         || is_watch_pair_outcome
         || is_visual_for_device
         || is_diag_result_for_device
-        || is_review_text_for_device
+        || is_read_answer_for_device
     {
         Some(msg)
     } else {
@@ -4691,6 +4731,11 @@ fn handle_client_msg(
             // Only the verified app's schema-2 list is a complete picture with
             // run facts: the one thing the auto-start book is written from.
             let from_app_v2 = trust == PeerTrust::OperatorApp && schema == Some(2);
+            let mut focuses = focuses;
+            session_mgr
+                .lock()
+                .unwrap()
+                .restore_device_focus_facts(&mut focuses);
             let pushed_for_book = if from_app_v2 { focuses.clone() } else { Vec::new() };
             let (updated, departed, reconcilable, pane_registry) = {
                 let mut mgr = session_mgr.lock().unwrap();
@@ -5990,6 +6035,8 @@ fn handle_client_msg(
         | ClientMsg::DeviceDecisionsGet { .. }
         | ClientMsg::DevicePerriSet { .. }
         | ClientMsg::DevicePerriGet { .. }
+        | ClientMsg::DeviceSessionsSet { .. }
+        | ClientMsg::DeviceSessionsGet { .. }
         | ClientMsg::PerriDecisionsGet { .. }
         | ClientMsg::PerriDecisionAnswer { .. }
         | ClientMsg::PerriRunStart { .. }
@@ -6032,6 +6079,8 @@ fn handle_client_msg(
         | ClientMsg::DeviceActPerriAuto { .. }
         | ClientMsg::DevicePerriAutoOff { .. }
         | ClientMsg::PerriReviewRead { .. }
+        | ClientMsg::NewSessionOptionsGet { .. }
+        | ClientMsg::DeviceActSessionCreate { .. }
         | ClientMsg::DeviceActPairWatch { .. }
         | ClientMsg::DeviceActStatus { .. } => {
             warn!(?trust, "a device action from a local or routed peer was refused");
@@ -7185,6 +7234,68 @@ fn decisions_switch_reply(
     Some(switch.state(Some(request_id.clone()), None))
 }
 
+/// The answer to `DeviceSessionsGet` / `DeviceSessionsSet`, or `None` for any
+/// other message: [`perri_switch_reply`] for the "New sessions from devices"
+/// switch. A change is audited (`device_sessions_switched`).
+fn sessions_switch_reply(
+    msg: &ClientMsg,
+    trust: PeerTrust,
+    answer_check: Option<Result<(), String>>,
+    hub: &HubSlot,
+    session_mgr: &Arc<Mutex<SessionManager>>,
+    conn_key: &str,
+    tx: &mpsc::UnboundedSender<ServerMsg>,
+) -> Option<ServerMsg> {
+    use super::protocol::DeviceSessionsError;
+    let (request_id, set) = match msg {
+        ClientMsg::DeviceSessionsGet { request_id } => (request_id, None),
+        ClientMsg::DeviceSessionsSet {
+            request_id,
+            enabled,
+            ..
+        } => (request_id, Some(*enabled)),
+        _ => return None,
+    };
+    if trust.is_network() {
+        return None;
+    }
+    let switch = hub.sessions();
+    let verified =
+        trust == PeerTrust::OperatorApp && (set.is_none() || matches!(answer_check, Some(Ok(()))));
+    if !verified {
+        warn!(
+            ?trust,
+            "a new-sessions-from-devices switch verb was refused: not the verified operator app"
+        );
+        return Some(switch.state(
+            Some(request_id.clone()),
+            Some(DeviceSessionsError::NotOperatorApp),
+        ));
+    }
+    let Some(enabled) = set else {
+        switch.follow(conn_key, tx);
+        return Some(switch.state(Some(request_id.clone()), None));
+    };
+    let was = switch.enabled();
+    if let Err(e) = switch.set(enabled) {
+        warn!("the new-sessions-from-devices switch could not be saved: nothing applied");
+        switch.follow(conn_key, tx);
+        return Some(switch.state(Some(request_id.clone()), Some(e)));
+    }
+    if was != enabled {
+        info!(
+            enabled,
+            "New sessions from devices switched by the operator app"
+        );
+        if let Some(broker) = session_mgr.lock().unwrap().approvals() {
+            broker.record_device_sessions_switched(enabled, "operator_app");
+        }
+        switch.announce();
+    }
+    switch.follow(conn_key, tx);
+    Some(switch.state(Some(request_id.clone()), None))
+}
+
 /// The answer to `DevicePerriGet` / `DevicePerriSet`, or `None` for any other
 /// message: [`approvals_switch_reply`] for the "Perri from devices" switch. A
 /// change is audited (`device_perri_switched`) and announced to the
@@ -7374,6 +7485,12 @@ fn for_device_kind(msg: ServerMsg, trust: PeerTrust, viewer: Viewer<'_>) -> Opti
     // The auto-mode card is for the kinds that can turn it off.
     if matches!(msg, ServerMsg::PerriAutoStatus { .. })
         && !kind.is_some_and(|k| k.rules().may_stop_standing_permission)
+    {
+        return None;
+    }
+    // Whether a Mac takes new sessions is for the kinds that can start one.
+    if matches!(msg, ServerMsg::DeviceSessionsCard { .. })
+        && !kind.is_some_and(|k| k.rules().may_start_sessions)
     {
         return None;
     }
@@ -8575,6 +8692,8 @@ fn retain_key(msg: &ServerMsg) -> Option<String> {
         // Dropped with the host's link (`purge_host_retained`): a card of a Mac
         // that is away would say auto mode is on when nobody can tell.
         ServerMsg::PerriAutoStatus { host, .. } => return tagged("perri_auto", host, None),
+        // Dropped with the link too: `hosts` already says the Mac is away.
+        ServerMsg::DeviceSessionsCard { host, .. } => return tagged("device_sessions", host, None),
         _ => {}
     }
     match msg {

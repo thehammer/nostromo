@@ -572,6 +572,7 @@ impl ActRouter {
                     choice: answered.then(|| "off".to_string()),
                     revision: None,
                     run_id: None,
+                    tag: None,
                 },
             );
         };
@@ -671,6 +672,13 @@ impl ActRouter {
         {
             return Err(ActRefusal::KindNotAllowed);
         }
+        if action.kind == ActKind::SessionCreate
+            && !hub
+                .device_kind(device_id)
+                .is_some_and(|k| k.rules().may_start_sessions)
+        {
+            return Err(ActRefusal::KindNotAllowed);
+        }
         match hub.router().host_egress(action.host) {
             None => return Err(ActRefusal::HostUnreachable),
             // A work host takes a decision's answer and no other signed verb.
@@ -704,11 +712,17 @@ impl ActRouter {
         if !action.verify(&key, device_id, action.host) {
             return Err(ActRefusal::BadProof);
         }
-        check_fresh_for(
+        let fresh = check_fresh_for(
             action.kind,
             action.proof.created_at_ms,
             self.clock.wall_ms(),
-        )?;
+        );
+        // A create already passed on is answered from the satellite's record
+        // however old its signature has grown: told `expired`, a phone would
+        // sign a second one for a session that may have started.
+        if action.kind != ActKind::SessionCreate {
+            fresh?;
+        }
 
         // A watch's Allow only for a card this primary served it as Allow-able
         // after running the wrist rule itself: a satellite on an older daemon
@@ -775,6 +789,7 @@ impl ActRouter {
                             choice: None,
                             revision: None,
                             run_id: None,
+                            tag: None,
                         },
                     );
                     return Ok(());
@@ -787,6 +802,7 @@ impl ActRouter {
             info!(%action_id, "a device action sent again: forwarded as it is");
             return self.forward(hub, device_id, action.host, msg);
         }
+        fresh?;
         if wrist_refused {
             return Err(ActRefusal::DenyOnly);
         }
@@ -856,6 +872,7 @@ impl ActRouter {
                 choice: None,
                 revision: None,
                 run_id: None,
+                tag: None,
             },
         );
         // Every refusal is counted in the log, and a flood (a copied token
@@ -899,6 +916,10 @@ impl ActRouter {
             image_count: 0,
             image_bytes: 0,
             op: None,
+            agent: action
+                .session
+                .filter(|c| super::session::is_agent_name(c.agent))
+                .map(|c| c.agent.to_string()),
         });
         // The host it named hears it too, if it is a connected personal one.
         if hub.router().host_egress(action.host) == Some(Egress::Personal) {
@@ -1038,6 +1059,7 @@ impl ActRouter {
             by,
             choice,
             run_id,
+            tag,
             ..
         } = msg
         else {
@@ -1102,6 +1124,10 @@ impl ActRouter {
                     matches!(state, ActState::RunStarted | ActState::RunInProgress)
                         && crate::data::perri_decisions::valid_id(id)
                 }),
+                // A session's tag only with its own state, and only as a tag.
+                tag: tag.filter(|t| {
+                    state == ActState::SessionStarted && super::session::is_session_tag(t)
+                }),
             },
         ))
     }
@@ -1127,6 +1153,7 @@ fn is_final_on_refusal(kind: ActKind) -> bool {
             | ActKind::PerriStart
             | ActKind::PerriDecide
             | ActKind::PerriAuto
+            | ActKind::SessionCreate
     )
 }
 
@@ -1169,6 +1196,7 @@ mod refused_cap_tests {
             perri_queue: None,
             perri_decide: None,
             perri_auto: None,
+            session: None,
             images: &[],
             checked: None,
             proof,
@@ -1276,6 +1304,7 @@ mod refused_cap_tests {
             choice: None,
             revision: None,
             run_id: None,
+            tag: None,
         };
         let work = SatelliteRecord {
             name: "w".into(),
@@ -1319,6 +1348,7 @@ mod refused_cap_tests {
             perri_queue: None,
             perri_decide: None,
             perri_auto: None,
+            session: None,
             images: &images,
             checked: None,
             proof: &p,

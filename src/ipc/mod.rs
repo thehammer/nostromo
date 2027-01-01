@@ -37,6 +37,7 @@ pub mod device_decisions;
 pub mod device_hub;
 pub mod device_perri;
 pub mod device_read;
+pub mod device_sessions;
 pub mod device_sharing;
 pub mod devices;
 pub mod drawn_reports;

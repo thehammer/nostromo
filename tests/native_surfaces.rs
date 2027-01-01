@@ -205,6 +205,7 @@ fn meta(tag: &str, agent: &str) -> FocusMeta {
         select_for_client: None,
         cwd: None,
         keep_running: None,
+        started_from: None,
     }
 }
 

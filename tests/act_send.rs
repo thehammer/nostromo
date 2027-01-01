@@ -2292,6 +2292,7 @@ async fn a_work_satellite_is_never_sent_an_action_in_any_layer() {
             choice: None,
             revision: None,
             run_id: None,
+            tag: None,
         },
     };
     assert_eq!(

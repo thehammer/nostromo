@@ -3620,6 +3620,7 @@ fn meta(tag: &str, display_name: &str, agent: &str, built_in: bool) -> FocusMeta
         select_for_client: None,
         cwd: None,
         keep_running: None,
+        started_from: None,
     }
 }
 
@@ -5324,6 +5325,7 @@ impl WorkService for AnnouncingWorkService {
             select_for_client: None,
             cwd: None,
             keep_running: None,
+            started_from: None,
         };
         let updated = {
             let mut mgr = self.mgr.lock().unwrap();
@@ -5488,6 +5490,7 @@ fn junk_focus(i: usize) -> FocusMeta {
         select_for_client: None,
         cwd: None,
         keep_running: None,
+        started_from: None,
     }
 }
 

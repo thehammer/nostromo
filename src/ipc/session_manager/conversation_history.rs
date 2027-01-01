@@ -426,8 +426,20 @@ impl SessionManager {
             first_prompts_enabled: snap.first_prompts_enabled,
             degraded_kept: snap.degraded_kept,
             revision: snap.revision,
+            // A no-codebase focus's folder is in use before it has a
+            // conversation (a device can start one with no app open).
             referenced_space_folders: referenced_space_folders(
-                self.conversations.all_project_paths(),
+                self.conversations
+                    .all_project_paths()
+                    .into_iter()
+                    .chain(
+                        self.focus_registry()
+                            .into_iter()
+                            .filter(|f| f.no_codebase == Some(true))
+                            .filter_map(|f| Some((f.cwd?, true))),
+                    )
+                    .chain(self.device_focuses.space_folders().map(|p| (p, true)))
+                    .collect(),
             ),
             spaces_root: crate::conversations::spaces_root_for_wire(),
         }

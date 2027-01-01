@@ -100,7 +100,7 @@ impl Router {
                 device_id: Some(ask.device_id.to_string()),
                 replay_end: None,
                 visual: None,
-                perri_decision: Some(ask.decision_id.to_string()),
+                asked: Some(ask.decision_id.to_string()),
             },
         );
         let request = UplinkFrame::Request {
@@ -150,7 +150,7 @@ impl Router {
         let Some(entry) = inner.out.get(id) else {
             return Err(ReplyDrop::UnknownId);
         };
-        if entry.verb != Verb::PerriReviewRead || entry.perri_decision.is_none() {
+        if entry.verb != Verb::PerriReviewRead || entry.asked.is_none() {
             return Err(ReplyDrop::WrongVariant);
         }
         if entry.host != record.name {
@@ -164,7 +164,7 @@ impl Router {
             return Err(ReplyDrop::UnknownId);
         };
         drop(inner);
-        let decision = entry.perri_decision.unwrap_or_default();
+        let decision = entry.asked.unwrap_or_default();
         let tell = |why| {
             let _ = entry
                 .requester

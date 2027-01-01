@@ -61,7 +61,8 @@ pub fn is_action_line(e: &ActivityEntry) -> bool {
         | ActivityKind::AutoModeTripped
         | ActivityKind::AutoModeLapsed
         | ActivityKind::AutoPosted
-        | ActivityKind::AutoSkippedOwnPr => true,
+        | ActivityKind::AutoSkippedOwnPr
+        | ActivityKind::StartedSession => true,
     }
 }
 
@@ -466,6 +467,7 @@ mod tests {
             image_count: 0,
             image_bytes: 0,
             op: None,
+            agent: None,
         }
     }
 
@@ -559,6 +561,7 @@ mod tests {
             image_count: 0,
             image_bytes: 0,
             op: None,
+            agent: None,
         }
     }
 

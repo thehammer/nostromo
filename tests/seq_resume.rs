@@ -1442,6 +1442,7 @@ fn secret_meta() -> FocusMeta {
         initial_effort: None,
         cwd: None,
         keep_running: None,
+        started_from: None,
     }
 }
 

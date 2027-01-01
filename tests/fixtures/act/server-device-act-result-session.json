@@ -1,0 +1,10 @@
+{
+  "type": "device_act_result",
+  "action_id": "9b1f6c52-8d14-4a70-b3ce-2f90a7d5e461",
+  "host": "mac-b",
+  "state": "session_started",
+  "reason": null,
+  "at_ms": 1795000000000,
+  "server_time_ms": 1795000000000,
+  "tag": "cody-1a2b3c4d"
+}

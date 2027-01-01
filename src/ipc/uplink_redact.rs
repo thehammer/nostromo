@@ -390,6 +390,7 @@ fn metadata_focus(m: &FocusMeta, key: &[u8; 32]) -> FocusMeta {
         no_codebase: None,
         cwd: None,
         keep_running: None,
+        started_from: None,
     }
 }
 
@@ -408,6 +409,7 @@ fn focus_shape_ok(m: &FocusMeta) -> bool {
         && m.no_codebase.is_none()
         && m.cwd.is_none()
         && m.keep_running.is_none()
+        && m.started_from.is_none()
 }
 
 fn metadata_session(s: &SessionInfo, key: &[u8; 32]) -> SessionInfo {
@@ -656,6 +658,13 @@ pub fn redact_for_uplink_metadata(
             host,
             auto: crate::perri_auto::card::for_work_host(auto),
         }),
+        // A work host does not take part in new sessions from devices, and its
+        // card says that and nothing else.
+        ServerMsg::DeviceSessionsCard { host, .. } => Some(ServerMsg::DeviceSessionsCard {
+            host,
+            supported: false,
+            gate: crate::ipc::protocol::NewSessionGate::NotPersonal,
+        }),
         ServerMsg::TrackerSummary {
             tag,
             has_tracker,
@@ -850,6 +859,9 @@ pub fn redact_for_uplink_metadata(
         // Perri from devices is a personal host's: a work host publishes no
         // projection and never serves a drafted review's text.
         | ServerMsg::DevicePerriState { .. }
+        // The Mac's switch, and the names a new session can be started with.
+        | ServerMsg::DeviceSessionsState { .. }
+        | ServerMsg::NewSessionOptions { .. }
         | ServerMsg::PerriDeviceState { .. }
         | ServerMsg::PerriReviewText { .. }
         // Auto mode in full names the GitHub account, and its audit names
@@ -1094,6 +1106,9 @@ pub fn is_uplink_metadata_shape(msg: &ServerMsg) -> bool {
                 .all(|n| *n as u64 <= MAX_COUNT)
         }
         ServerMsg::PerriAutoStatus { auto, .. } => crate::perri_auto::card::is_work_shape(auto),
+        ServerMsg::DeviceSessionsCard {
+            supported, gate, ..
+        } => !supported && *gate == crate::ipc::protocol::NewSessionGate::NotPersonal,
         _ => false,
     }
 }

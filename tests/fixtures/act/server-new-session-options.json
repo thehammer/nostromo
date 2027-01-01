@@ -1,0 +1,31 @@
+{
+  "type": "new_session_options",
+  "host": "mac-b",
+  "request_id": "r1",
+  "gate": "open",
+  "agents": [
+    {
+      "name": "cody",
+      "model": "sonnet",
+      "effort": "high"
+    }
+  ],
+  "default_agent": "cody",
+  "models": [
+    {
+      "alias": "sonnet",
+      "display_name": "Sonnet",
+      "resolved": null,
+      "efforts": [
+        "low",
+        "high"
+      ],
+      "rank": 1
+    }
+  ],
+  "projects": [
+    "blog",
+    "notes-app"
+  ],
+  "truncated": false
+}

@@ -456,6 +456,7 @@ impl PerriAuto {
             image_count: 0,
             image_bytes: 0,
             op: None,
+            agent: None,
         });
     }
 

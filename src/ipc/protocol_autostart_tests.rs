@@ -111,6 +111,7 @@ fn a_schema_2_push_is_read_by_an_older_daemon_as_the_push_it_always_was() {
             no_codebase: Some(true),
             cwd: Some("/work/sample".into()),
             keep_running: Some(false),
+            started_from: None,
         }],
     };
     let wire = serde_json::to_string(&new).unwrap();
@@ -143,6 +144,7 @@ fn a_focus(cwd: Option<&str>, keep_running: Option<bool>) -> FocusMeta {
         no_codebase: None,
         cwd: cwd.map(str::to_owned),
         keep_running,
+        started_from: None,
     }
 }
 

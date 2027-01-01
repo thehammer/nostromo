@@ -50,6 +50,8 @@ pub struct HubCell {
     decisions: Arc<super::device_decisions::DeviceDecisionsSwitch>,
     /// The Mac's "Perri from devices" switch (off until configured on).
     perri: Arc<super::device_perri::DevicePerriSwitch>,
+    /// The Mac's "New sessions from devices" switch (off until configured on).
+    sessions: Arc<super::device_sessions::DeviceSessionsSwitch>,
     /// The Mac app's device-sharing verbs and state (see `sharing_hub`).
     sharing: OnceLock<Arc<super::sharing_hub::SharingHub>>,
     /// Phones' and iPads' performance snapshots: in memory, one per daemon.
@@ -79,6 +81,11 @@ impl HubCell {
     /// The "Perri from devices" switch.
     pub fn perri(&self) -> &Arc<super::device_perri::DevicePerriSwitch> {
         &self.perri
+    }
+
+    /// The "New sessions from devices" switch.
+    pub fn sessions(&self) -> &Arc<super::device_sessions::DeviceSessionsSwitch> {
+        &self.sessions
     }
 
     pub fn sharing(&self) -> Option<&Arc<super::sharing_hub::SharingHub>> {
@@ -2063,6 +2070,69 @@ impl DeviceHub {
         }
     }
 
+    /// A paired device's read of what a new session on a personal satellite
+    /// can be started with: an iPhone or iPad holding Act now, the host
+    /// connected and personal and its last report accepting the device, and
+    /// the status-read rate; then routed, and the one answer re-checked when it
+    /// comes back. A refusal goes to this connection only.
+    fn new_session_options(
+        &self,
+        device_id: &str,
+        conn_key: &str,
+        host: &str,
+        request_id: &str,
+        reply: &mpsc::UnboundedSender<ServerMsg>,
+    ) {
+        use super::act::primary::ActHub;
+        use super::protocol::{HostUnavailableReason, NewSessionGate};
+        use crate::ipc::router::{closed_options, OptionsAsk};
+        let now = Instant::now();
+        // A host name and a request id are echoed: both bounded.
+        let bounded = |s: &str| {
+            s.chars()
+                .filter(|c| !c.is_control())
+                .take(128)
+                .collect::<String>()
+        };
+        let (host_echo, request_id) = (bounded(host), bounded(request_id));
+        let refuse = || {
+            let closed = closed_options(&host_echo, &request_id, NewSessionGate::NotAccepted);
+            let _ = reply.send(closed);
+        };
+        let unavailable = |reason| {
+            let _ = reply.send(ServerMsg::HostUnavailable {
+                host: host_echo.clone(),
+                reason,
+            });
+        };
+        let may =
+            ActHub::device_kind(self, device_id).is_some_and(|k| k.rules().may_start_sessions);
+        if ActHub::act_key(self, device_id).is_none() || !may {
+            return refuse();
+        }
+        let router = self.router();
+        match router.host_egress(host) {
+            None => return unavailable(HostUnavailableReason::NotConnected),
+            Some(Egress::Work) => return unavailable(HostUnavailableReason::EgressMetadata),
+            Some(Egress::Personal) => {}
+        }
+        if !ActHub::host_accepts(self, host, device_id) {
+            return refuse();
+        }
+        if !router.take_perri_read(device_id, now) {
+            return unavailable(HostUnavailableReason::Busy);
+        }
+        let ask = OptionsAsk {
+            host,
+            request_id: &request_id,
+            device_id,
+            conn_key,
+        };
+        if let Err(reason) = router.route_new_session_options(&ask, reply, now) {
+            unavailable(reason);
+        }
+    }
+
     /// The pre-dispatch hook for the paired device's Act verbs: the confirm,
     /// and (slice 2) send, stop and status. The device acts only as its own
     /// record: the id comes from the connection, never from the frame. Every
@@ -2094,9 +2164,14 @@ impl DeviceHub {
                 | ClientMsg::DeviceActPerriDecide { .. }
                 | ClientMsg::DeviceActPerriAuto { .. }
                 | ClientMsg::DevicePerriAutoOff { .. }
+                | ClientMsg::DeviceActSessionCreate { .. }
                 | ClientMsg::DeviceActStatus { .. }
         ) {
             self.act.handle(&**self, device_id, msg);
+            return Dispatched::Handled;
+        }
+        if let ClientMsg::NewSessionOptionsGet { host, request_id } = msg {
+            self.new_session_options(device_id, conn_key, host, request_id, reply);
             return Dispatched::Handled;
         }
         if let ClientMsg::PerriReviewRead { host, decision_id } = msg {
@@ -2184,6 +2259,7 @@ impl DeviceHub {
                 choice: None,
                 revision: None,
                 run_id: None,
+                tag: None,
             });
         };
         if !matches!(
@@ -2296,6 +2372,7 @@ impl DeviceHub {
             image_count: 0,
             image_bytes: 0,
             op: None,
+            agent: None,
         });
     }
 

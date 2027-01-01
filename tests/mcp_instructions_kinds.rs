@@ -177,6 +177,7 @@ fn focus(tag: &str, agent: &str) -> FocusMeta {
         initial_effort: None,
         cwd: None,
         keep_running: None,
+        started_from: None,
     }
 }
 

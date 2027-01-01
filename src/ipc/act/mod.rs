@@ -26,6 +26,8 @@ mod executor_perri_queue_tests;
 #[cfg(test)]
 mod executor_perri_tests;
 #[cfg(test)]
+mod executor_session_tests;
+#[cfg(test)]
 mod executor_tests;
 pub mod image_staging;
 pub mod images;
@@ -36,6 +38,7 @@ pub mod primary;
 mod primary_tests;
 pub mod proof;
 pub mod rules;
+pub mod session;
 
 use std::time::Duration;
 
@@ -234,6 +237,8 @@ pub enum ActState {
     RunStarted,
     /// A `perri_start` found a review already running (`run_id` names it).
     RunInProgress,
+    /// A `session_create` made its session (`DeviceActResult.tag` names it).
+    SessionStarted,
 }
 
 impl ActState {
@@ -323,8 +328,15 @@ pub enum ActRefusal {
     /// Auto mode's current rules were never turned on at that Mac: the first
     /// time is there.
     NotConfiguredAtMac,
-    /// This kind of device may not turn auto mode on or off.
+    /// This kind of device may not turn auto mode on or off, or start a
+    /// session.
     KindNotAllowed,
+    /// The Mac's "New sessions from devices" switch is off.
+    SessionsOff,
+    /// The agent, project, model or effort is not on offer on that Mac now.
+    ChoicesChanged,
+    /// The session could not be started. Nothing was left behind.
+    StartFailed,
     #[serde(other)]
     Unknown,
 }
@@ -370,6 +382,9 @@ impl ActRefusal {
             ActRefusal::ScopeChanged => "scope_changed",
             ActRefusal::NotConfiguredAtMac => "not_configured_at_mac",
             ActRefusal::KindNotAllowed => "kind_not_allowed",
+            ActRefusal::SessionsOff => "sessions_off",
+            ActRefusal::ChoicesChanged => "choices_changed",
+            ActRefusal::StartFailed => "start_failed",
             ActRefusal::Unknown => "unknown",
         }
     }
@@ -400,6 +415,8 @@ pub enum ActKind {
     /// Turn Perri's auto mode on, or keep it on, on a personal satellite. The
     /// unsigned off (`device_perri_auto_off`) is tracked under it too.
     PerriAuto,
+    /// Start a session on a personal satellite (`device_act_session_create`).
+    SessionCreate,
 }
 
 impl ActKind {
@@ -414,6 +431,7 @@ impl ActKind {
             ActKind::PerriStart => "perri_start",
             ActKind::PerriDecide => "perri_decide",
             ActKind::PerriAuto => "perri_auto",
+            ActKind::SessionCreate => "session_create",
         }
     }
 }
@@ -462,6 +480,9 @@ pub enum ActivityKind {
     AutoPosted,
     /// Auto mode left a PR alone because the operator wrote it.
     AutoSkippedOwnPr,
+    /// A device asked to start a session. The line has the agent, the tag and
+    /// how it ended; never the label, project, path or model.
+    StartedSession,
 }
 
 /// One line of a Mac's Device activity log (`device-activity.jsonl`). Never
@@ -502,6 +523,9 @@ pub struct ActivityEntry {
     /// `hold` or `unhide`). A closed word, never the PR, reason or person.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub op: Option<String>,
+    /// On a `started_session` line: the agent asked for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
 }
 
 fn is_zero(n: &u32) -> bool {

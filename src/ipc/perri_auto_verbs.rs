@@ -220,6 +220,7 @@ pub(super) fn install_on_primary(
                         image_count: 0,
                         image_bytes: 0,
                         op: None,
+                        agent: None,
                     });
                 }
                 if done.len() >= MAX_LOCAL_OFFS {

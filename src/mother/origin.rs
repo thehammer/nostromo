@@ -1268,6 +1268,7 @@ mod tests {
             no_codebase: None,
             cwd: None,
             keep_running: None,
+            started_from: None,
         }
     }
 

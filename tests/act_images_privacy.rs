@@ -658,6 +658,7 @@ async fn no_log_line_of_the_primary_holds_the_picture() {
             choice: None,
             revision: None,
             run_id: None,
+            tag: None,
         },
     };
     sat.send(&reply(ActState::Received)).await;

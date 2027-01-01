@@ -364,6 +364,7 @@ fn the_results_match_their_committed_file() {
         choice: choice.map(str::to_owned),
         revision: None,
         run_id: None,
+        tag: None,
     };
     let answered = |id, choice| result(id, ActState::Answered, None, Some(choice));
     let refused = |r| result(ARM_ID, ActState::Refused, Some(r), None);

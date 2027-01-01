@@ -20,7 +20,8 @@
     "auto_mode_tripped",
     "auto_mode_lapsed",
     "auto_posted",
-    "auto_skipped_own_pr"
+    "auto_skipped_own_pr",
+    "started_session"
   ],
   "reasons": [
     "not_act",
@@ -61,6 +62,9 @@
     "scope_changed",
     "not_configured_at_mac",
     "kind_not_allowed",
+    "sessions_off",
+    "choices_changed",
+    "start_failed",
     "unknown"
   ],
   "results": [
@@ -76,6 +80,7 @@
     "lost",
     "run_started",
     "run_in_progress",
-    "unknown"
+    "unknown",
+    "session_started"
   ]
 }

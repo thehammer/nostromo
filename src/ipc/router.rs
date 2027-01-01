@@ -39,9 +39,11 @@ use super::protocol::{AttachRefusal, ClientMsg, HostInfo, HostUnavailableReason,
 use super::uplink_wire::UplinkFrame;
 
 mod perri_routing;
+mod sessions_routing;
 mod visual_routing;
 
 pub use perri_routing::{review_withheld as perri_review_withheld, PerriReadAsk};
+pub use sessions_routing::{closed_options, OptionsAsk};
 pub use visual_routing::{ShowAsk, ShowRoute};
 
 /// Outstanding routed requests one requesting connection may hold. Smaller than
@@ -94,6 +96,9 @@ pub enum Verb {
     /// An accepted Act device's read of one Perri decision's review text: one
     /// request, one answer, to that connection alone.
     PerriReviewRead,
+    /// An accepted Act device's read of what a new session can be started
+    /// with: one request, one answer, to that connection alone.
+    NewSessionOptions,
 }
 
 fn verb_of(msg: &ClientMsg) -> Option<Verb> {
@@ -220,6 +225,8 @@ pub fn server_msg_host(msg: &ServerMsg) -> Option<Option<&str>> {
         | ServerMsg::TrackerSummary { host, .. }
         | ServerMsg::PerriDeviceState { host, .. }
         | ServerMsg::PerriAutoStatus { host, .. }
+        | ServerMsg::DeviceSessionsCard { host, .. }
+        | ServerMsg::NewSessionOptions { host, .. }
         | ServerMsg::PerriReviewText { host, .. } => host.as_deref(),
         ServerMsg::MotherStatusline(status) => status.host.as_deref(),
         ServerMsg::Activity(event) => event.host.as_deref(),
@@ -423,6 +430,10 @@ pub fn server_msg_tag(msg: &ServerMsg) -> MsgTag<'_> {
         | ServerMsg::PerriRunStartResult { .. }
         | ServerMsg::PerriRunState { .. }
         | ServerMsg::DevicePerriState { .. }
+        | ServerMsg::DeviceSessionsState { .. }
+        // Neither names a focus.
+        | ServerMsg::DeviceSessionsCard { .. }
+        | ServerMsg::NewSessionOptions { .. }
         | ServerMsg::PerriAutoState { .. }
         | ServerMsg::PerriAutoLogRows { .. }
         // A Mac's auto-mode status card names no focus and holds no text.
@@ -832,7 +843,7 @@ pub fn reply_allowed(verb: Verb, msg: &ServerMsg) -> bool {
         Verb::SessionDetach => false,
         // Answered only through `accept_visual_reply`, which re-checks the
         // picture: never by this generic path.
-        Verb::VisualShow | Verb::PerriReviewRead => false,
+        Verb::VisualShow | Verb::PerriReviewRead | Verb::NewSessionOptions => false,
     }
 }
 
@@ -866,6 +877,8 @@ pub enum ReplyDrop {
     /// or the requester no longer holds Act, is not accepted by the host, or
     /// the host is not personal. The code names the check, never the content.
     PerriText(&'static str),
+    /// A new-session list for a device that no longer may be told it.
+    NewSessionDevice,
 }
 
 // ── flood control ─────────────────────────────────────────────────────────────
@@ -998,8 +1011,9 @@ struct Outstanding {
     replay_end: Option<oneshot::Sender<()>>,
     /// A Show: the picture and the tap this entry is bound to.
     visual: Option<VisualBinding>,
-    /// A Perri review read: the decision this entry is bound to.
-    perri_decision: Option<String>,
+    /// A Perri review read: the decision this entry is bound to. A
+    /// new-session read: the device's own request id.
+    asked: Option<String>,
 }
 
 /// What a routed Show may be answered with: nothing else is delivered.
@@ -1487,7 +1501,7 @@ impl Router {
                         device_id: device_id.map(String::from),
                         replay_end,
                         visual: None,
-                        perri_decision: None,
+                        asked: None,
                     },
                 );
                 id
@@ -3852,6 +3866,7 @@ mod tests {
             choice: None,
             revision: None,
             run_id: None,
+            tag: None,
         }
     }
 

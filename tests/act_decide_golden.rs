@@ -414,6 +414,7 @@ fn the_request_resolved_switch_and_result_frames_are_committed() {
                 choice: choice.map(str::to_owned),
                 revision: None,
                 run_id: None,
+                tag: None,
             }
         };
     let refused = |r| result(ActState::Refused, Some(r), None, None);

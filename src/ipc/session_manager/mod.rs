@@ -94,6 +94,7 @@ pub use conversation_history::ResumeOptions;
 #[cfg(test)]
 #[path = "conversation_history_tests.rs"]
 mod conversation_history_tests;
+mod device_focuses;
 #[cfg(test)]
 mod device_message_tests;
 mod inject;
@@ -766,6 +767,8 @@ pub struct SessionManager {
     /// criterion failing for the one class of focus where tag reuse is
     /// guaranteed.
     daemon_created_tags: HashSet<String>,
+    /// Device-started focuses no push has named yet, kept across pushes.
+    device_focuses: device_focuses::DeviceFocuses,
     /// Tags one push claimed were gone, awaiting a second push that agrees
     /// (W7 — D8a).
     ///
@@ -976,6 +979,7 @@ impl SessionManager {
             network_clients: HashSet::new(),
             merge_capable: HashSet::new(),
             daemon_created_tags: HashSet::new(),
+            device_focuses: Default::default(),
             pending_departures: HashSet::new(),
             non_empty_pushes_seen: 0,
             pane_registry: None,
@@ -1458,6 +1462,8 @@ impl SessionManager {
         remote_control: bool,
         no_codebase: bool,
     ) -> Result<Option<String>> {
+        // The app does not know the folder of a focus a device started.
+        let cwd = cwd.or_else(|| self.device_focuses.cwd_of(&tag));
         self.refuse_no_codebase_without_folder(&tag, cwd.as_deref(), no_codebase)?;
         self.start_origin = StartOrigin::Client;
         let started =
@@ -1542,6 +1548,7 @@ impl SessionManager {
             }
         }
 
+        let cwd = cwd.or_else(|| self.device_focuses.cwd_of(&tag));
         self.refuse_no_codebase_without_folder(&tag, cwd.as_deref(), false)?;
 
         if self.awaiting_mcp_bridge {
@@ -3138,7 +3145,7 @@ impl SessionManager {
         // must reset to match — see `reconcilable_focus_tags` for what goes
         // wrong if it doesn't.
         if focuses.is_empty() {
-            self.focus_registry = focuses;
+            self.focus_registry = self.device_focuses.held();
             self.pending_departures.clear();
             self.non_empty_pushes_seen = 0;
             self.note_origin_registry(true);
@@ -3147,6 +3154,8 @@ impl SessionManager {
 
         self.non_empty_pushes_seen = self.non_empty_pushes_seen.saturating_add(1);
 
+        let mut focuses = focuses;
+        self.device_focuses.restore(&mut focuses);
         let new_tags: HashSet<String> = focuses.iter().map(|f| f.tag.clone()).collect();
 
         // A daemon-created tag that this push *names* has been acknowledged:
@@ -3156,6 +3165,7 @@ impl SessionManager {
         // the only path that deletes its PR pin.
         self.daemon_created_tags
             .retain(|tag| !new_tags.contains(tag));
+        self.device_focuses.see(&new_tags);
 
         let known: HashSet<String> = self
             .focus_registry
@@ -3187,8 +3197,11 @@ impl SessionManager {
         for tag in &departed {
             self.focus_nonces.remove(tag);
             self.forget_place(tag);
+            self.device_focuses.forget(tag);
         }
         self.focus_registry = focuses;
+        // Still unnamed by any push, so the app cannot have closed them.
+        self.focus_registry.extend(self.device_focuses.held());
         self.note_origin_registry(true);
         self.refresh_conversation_titles();
         if let Some(engine) = &self.notice_engine {
@@ -3666,6 +3679,41 @@ impl SessionManager {
         }
         self.note_origin_registry(false);
         self.focus_registry.clone()
+    }
+
+    /// Where device-started focuses are kept until the app has seen them:
+    /// those `path` holds are put back in the registry.
+    pub fn configure_device_focus_store(&mut self, path: PathBuf) {
+        self.device_focuses = device_focuses::DeviceFocuses::load(path);
+        for meta in self.device_focuses.held() {
+            self.add_or_update_focus(meta);
+        }
+    }
+
+    /// Register a focus a device started, and hold it until a push names it.
+    /// An error (it could not be written down) registers nothing.
+    pub fn add_device_focus(&mut self, meta: FocusMeta) -> std::io::Result<()> {
+        self.device_focuses.hold(meta.clone())?;
+        self.add_or_update_focus(meta);
+        Ok(())
+    }
+
+    /// Take back a device-started focus that never got a session.
+    pub fn drop_device_focus(&mut self, tag: &str) {
+        self.device_focuses.forget(tag);
+        self.focus_registry.retain(|f| f.tag != tag);
+        self.note_origin_registry(true);
+    }
+
+    /// Put back on a pushed list what the app does not know of the focuses a
+    /// device started.
+    pub fn restore_device_focus_facts(&self, pushed: &mut [FocusMeta]) {
+        self.device_focuses.restore(pushed);
+    }
+
+    /// The device-started focuses the app has not seen yet.
+    pub fn unacknowledged_device_focuses(&self) -> Vec<FocusMeta> {
+        self.device_focuses.held()
     }
 
     // ── shutdown ────────────────────────────────────────────────────────────
@@ -6194,6 +6242,7 @@ mod tests {
             select_for_client: None,
             cwd: None,
             keep_running: None,
+            started_from: None,
         }
     }
 
@@ -6601,6 +6650,7 @@ mod tests {
             select_for_client: None,
             cwd: None,
             keep_running: None,
+            started_from: None,
         }]);
 
         let finalized = mgr.ingest_activity_event(raw_activity_event(Some("fred"), None));
@@ -9365,6 +9415,7 @@ mod work_send_scope_tests {
             select_for_client: None,
             cwd: None,
             keep_running: None,
+            started_from: None,
         }
     }
 
