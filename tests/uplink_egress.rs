@@ -2860,3 +2860,27 @@ fn work_egress_a_rule_hold_keeps_its_state_and_its_rule_kind() {
     assert_eq!(v["queue_hidden"][0]["hidden"]["set_by"]["kind"], "rule");
     assert!(is_uplink_metadata_shape(&out));
 }
+
+#[test]
+fn a_work_hosts_session_choices_never_leave_it_and_its_card_says_only_that_it_takes_no_part() {
+    let options = frame(json!({
+        "type": "new_session_options", "host": HOST, "request_id": "r1", "gate": "open",
+        "agents": [{"name": "quokka-agent", "model": null, "effort": null}],
+        "default_agent": "quokka-agent", "models": [], "projects": ["quokka-project"],
+        "truncated": false,
+    }));
+    assert!(redact_for_uplink_metadata(options, &KEY).is_none());
+
+    let card = frame(json!({
+        "type": "device_sessions_card", "host": HOST, "supported": true, "gate": "open",
+    }));
+    let out = redact_for_uplink_metadata(card, &KEY).expect("the card is published");
+    assert_eq!(
+        serde_json::to_value(&out).unwrap(),
+        json!({
+            "type": "device_sessions_card", "host": HOST,
+            "supported": false, "gate": "not_personal",
+        })
+    );
+    assert!(is_uplink_metadata_shape(&out));
+}
