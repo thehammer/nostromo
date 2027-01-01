@@ -5,6 +5,8 @@ import AppKit
 /// What a key does while the focus list holds the keyboard.
 enum SidebarListKey: Equatable {
     case up, down, commit, escape
+    /// ⌥⌘↑ / ⌥⌘↓: move the highlighted focus.
+    case moveUp, moveDown
     /// Every other key: consumed, so it never reaches the pane behind the list.
     case swallow
 }
@@ -35,11 +37,19 @@ protocol TerminalKeyboardTarget: NSView {
 }
 
 enum SidebarKeyboard {
-    /// ⌘, ⌥ or ⌃ held makes any key a swallowed one; Shift alone does not change an arrow, but Shift-Return
-    /// and Shift-Esc are not Return and Esc. Arrows may auto-repeat; a repeat of Return or Esc never acts.
+    /// ⌘, ⌥ or ⌃ held makes any key a swallowed one, except ⌥⌘↑ / ⌥⌘↓ (exactly those two of the four
+    /// modifiers), which reorder. Shift alone does not change an arrow, but Shift-Return and Shift-Esc are
+    /// not Return and Esc. Arrows may auto-repeat; a repeat of Return or Esc never acts.
     static func classify(keyCode: UInt16, modifiers: NSEvent.ModifierFlags, isRepeat: Bool = false) -> SidebarListKey {
         let relevant = modifiers.intersection(.deviceIndependentFlagsMask)
-        if !relevant.isDisjoint(with: [.command, .option, .control]) { return .swallow }
+        if !relevant.isDisjoint(with: [.command, .option, .control]) {
+            guard relevant.intersection([.command, .option, .control, .shift]) == [.command, .option] else { return .swallow }
+            switch keyCode {
+            case 126: return .moveUp
+            case 125: return .moveDown
+            default: return .swallow
+            }
+        }
         switch keyCode {
         case 126: return .up
         case 125: return .down
@@ -76,6 +86,8 @@ struct SidebarListNavigator: Equatable {
     let ids: [String]
 
     init(ids: [String]) { self.ids = ids }
+
+    func index(of id: String) -> Int? { ids.firstIndex(of: id) }
 
     /// The active focus's row, else the first row; nil for an empty list.
     func start(activeId: String?) -> Int? {
