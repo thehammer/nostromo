@@ -280,8 +280,7 @@ final class TeriFredWiringTests: XCTestCase {
         defer { store.resetFredArchiveForTesting() }
         let reasons: [FredArchiveResult.Reason] = [
             .inArchiveFolder, .needsPermission, .notInInbox, .throttled, .serverError, .network,
-            .signInExpired, .notOperatorApp, .invalidRequest, .notMicrosoft, .undoNotAllowed, .unknown,
-            .unconfirmed,
+            .signInExpired, .notOperatorApp, .invalidRequest, .notMicrosoft, .undoNotAllowed,
         ]
         for reason in reasons {
             store.resetFredArchiveForTesting()
@@ -294,6 +293,28 @@ final class TeriFredWiringTests: XCTestCase {
             XCTAssertFalse(store.fredArchive.isMovingBack(Self.messageId), "\(reason)")
             XCTAssertEqual(store.fredArchive.notice(for: Self.windowId)?.text,
                            FredArchiveWording.undoGaveUp, "\(reason)")
+        }
+    }
+
+    /// Where the message ended up is not known, so the app neither claims it is in Archive nor keeps it archived.
+    @MainActor
+    func testAnUndoThatCannotBeConfirmedSaysToCheckBothFoldersAndNoLongerCountsAsArchived() throws {
+        let store = AppStore.shared
+        defer { store.resetFredArchiveForTesting() }
+        let reasons: [FredArchiveResult.Reason] = [.unconfirmed, .unknown]
+        for reason in reasons {
+            store.resetFredArchiveForTesting()
+            let requestId = try archiveOneMessage()
+            XCTAssertTrue(store.fredArchive.undo(), "\(reason)")
+
+            answer(requestId, .undo, ok: false, reason: reason)
+
+            let notice = store.fredArchive.notice(for: Self.windowId)
+            XCTAssertEqual(notice?.text,
+                           "Couldn't confirm the move back. Check your Inbox and your Archive folder.", "\(reason)")
+            XCTAssertEqual(notice?.action, .openInOutlook, "\(reason)")
+            XCTAssertFalse(store.fredArchive.wasArchived(Self.messageId), "\(reason)")
+            XCTAssertFalse(store.fredArchive.isMovingBack(Self.messageId), "\(reason)")
         }
     }
 

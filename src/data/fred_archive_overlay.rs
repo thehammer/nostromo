@@ -1200,6 +1200,67 @@ mod tests {
         assert_eq!(o.apply(&snap, at(base, 3)).unread_count, 5);
     }
 
+    #[test]
+    fn moving_back_while_another_archive_is_settling_is_counted_once() {
+        let base = Instant::now();
+        let (a, b) = (unread("a", 2), unread("b", 1));
+        let o = primed(&raw(5, &[a.clone(), b.clone()]), base);
+        let shown = |count: usize, items: &[MailboxItem], secs: u64| {
+            o.apply(&raw(count, items), at(base, secs)).unread_count
+        };
+        assert!(o.begin(a.clone(), at(base, 1)));
+        assert!(o.archived("a", "arch-a", at(base, 2)));
+        assert!(o.begin(b.clone(), at(base, 3)));
+        assert_eq!(shown(4, std::slice::from_ref(&b), 5), 3);
+
+        assert!(o.move_back("a", at(base, 6)));
+        assert_eq!(shown(4, std::slice::from_ref(&b), 7), 4);
+
+        assert!(o.archived("b", "arch-b", at(base, 8)));
+        assert_eq!(shown(3, &[], 9), 4);
+        assert!(o.restored("a", "a2", at(base, 9)));
+        // Everything has settled: Graph's count is shown as it is.
+        assert_eq!(shown(7, &[moved(&a, "a2")], 12), 7);
+    }
+
+    #[test]
+    fn a_count_read_during_a_move_does_not_replace_the_one_from_before_it() {
+        let base = Instant::now();
+        let (a, b) = (unread("a", 2), unread("b", 1));
+        let o = primed(&raw(5, &[a.clone(), b.clone()]), base);
+        let shown = |count: usize, items: &[MailboxItem], secs: u64| {
+            o.apply(&raw(count, items), at(base, secs)).unread_count
+        };
+        assert!(o.begin(a.clone(), at(base, 1)));
+        assert_eq!(shown(5, &[a, b.clone()], 2), 4);
+        assert!(o.begin(b.clone(), at(base, 3)));
+        assert!(o.archived("a", "arch-a", at(base, 3)));
+        assert_eq!(shown(4, std::slice::from_ref(&b), 5), 3);
+
+        assert!(o.move_back("a", at(base, 6)));
+        assert_eq!(shown(3, &[], 7), 4);
+    }
+
+    #[test]
+    fn archiving_a_returned_message_again_while_another_archive_is_settling_is_counted_once() {
+        let base = Instant::now();
+        let (a, b) = (unread("a", 2), unread("b", 1));
+        let o = primed(&raw(5, &[a.clone(), b.clone()]), base);
+        let shown = |count: usize, items: &[MailboxItem], secs: u64| {
+            o.apply(&raw(count, items), at(base, secs)).unread_count
+        };
+        assert!(o.begin(a.clone(), at(base, 1)));
+        assert!(o.archived("a", "arch-a", at(base, 2)));
+        assert_eq!(shown(4, std::slice::from_ref(&b), 4), 4);
+        assert!(o.begin(b.clone(), at(base, 5)));
+        assert!(o.move_back("a", at(base, 6)));
+        assert!(o.restored("a", "a", at(base, 7)));
+        assert_eq!(shown(5, &[a.clone(), b.clone()], 9), 4);
+
+        assert!(o.begin(a.clone(), at(base, 10)));
+        assert_eq!(shown(5, &[a, b], 11), 3);
+    }
+
     // ── State ───────────────────────────────────────────────────────────────
 
     #[test]
