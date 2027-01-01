@@ -3,7 +3,8 @@
 // "Does anything need me in Nostromo?": the spoken answer built from `POST /v1/voice/summary`
 // (docs/device-voice.md; golden `tests/fixtures/voice/summary-response.json`). Siri speaks to whoever is
 // in earshot, so the sentence holds counts only, and it never says "nothing needs you" unless the Mac
-// said it can tell. The transport is `FakeTvTransport` (TvTestSupport.swift): nothing touches the network.
+// said it can tell. While `stale_hosts` lists Macs that are not connected, every count is qualified.
+// The transport is `FakeTvTransport` (TvTestSupport.swift): nothing touches the network.
 
 import Foundation
 import XCTest
@@ -24,6 +25,7 @@ private enum VoiceBodies {
             "v": 1, "profile": "voice", "badge": now + waiting + decisions, "complete": true,
             "now": group(now), "waiting": group(waiting), "decisions": group(decisions),
             "mother": ["running": running, "queued": 0],
+            "stale_hosts": [Any](),
         ]
     }
 
@@ -40,8 +42,8 @@ private enum VoiceBodies {
     }
 }
 
-private func spoken(_ needsYou: Int, _ motherRunning: Int) -> String {
-    VoiceAnswer.counts(needsYou: needsYou, motherRunning: motherRunning).spoken
+private func spoken(_ needsYou: Int, _ motherRunning: Int, notConnected: Int = 0) -> String {
+    VoiceAnswer.counts(needsYou: needsYou, motherRunning: motherRunning, macsNotConnected: notConnected).spoken
 }
 
 /// Every answer that is not a count.
@@ -90,6 +92,35 @@ final class VoiceAnswerSentenceTests: XCTestCase {
         XCTAssertEqual(spoken(2, 3), "Two things need you. Mother is running three jobs.")
     }
 
+    func test_one_mac_not_connected_means_nothing_needs_you_is_said_only_of_the_connected_ones() {
+        XCTAssertEqual(spoken(0, 0, notConnected: 1),
+                       "Nothing needs you on the Macs that are connected. "
+                       + "Mother isn't running any jobs on them. One Mac isn't connected.")
+    }
+
+    func test_one_mac_not_connected_qualifies_both_non_zero_counts() {
+        XCTAssertEqual(spoken(2, 3, notConnected: 1),
+                       "Two things need you on the Macs that are connected. "
+                       + "Mother is running three jobs on them. One Mac isn't connected.")
+        XCTAssertEqual(spoken(1, 1, notConnected: 1),
+                       "One thing needs you on the Macs that are connected. "
+                       + "Mother is running one job on them. One Mac isn't connected.")
+    }
+
+    func test_the_not_connected_sentence_for_two_or_more_macs() {
+        let table: [(Int, String)] = [
+            (2, "Two Macs aren't connected."),
+            (3, "Three Macs aren't connected."),
+            (10, "Ten Macs aren't connected."),
+            (11, "11 Macs aren't connected."),
+        ]
+        for (count, sentence) in table {
+            XCTAssertEqual(spoken(0, 0, notConnected: count),
+                           "Nothing needs you on the Macs that are connected. "
+                           + "Mother isn't running any jobs on them. \(sentence)", "notConnected \(count)")
+        }
+    }
+
     func test_each_failure_has_its_own_sentence() {
         XCTAssertEqual(VoiceAnswer.cantTell.spoken, "Your Mac can't tell what needs you right now.")
         XCTAssertEqual(VoiceAnswer.unreachable.spoken, "Nostromo can't reach your Macs. Check your VPN.")
@@ -116,8 +147,9 @@ final class VoiceAnswerResponseTests: XCTestCase {
 
     func test_the_golden_response_says_five_things_need_you_and_mother_runs_one_job() throws {
         let result = answer(try Data(contentsOf: VoiceBodies.golden))
-        XCTAssertEqual(result, .counts(needsYou: 5, motherRunning: 1))
-        XCTAssertEqual(result.spoken, "Five things need you. Mother is running one job.")
+        XCTAssertEqual(result, .counts(needsYou: 5, motherRunning: 1, macsNotConnected: 2))
+        XCTAssertEqual(result.spoken, "Five things need you on the Macs that are connected. "
+                       + "Mother is running one job on them. Two Macs aren't connected.")
     }
 
     func test_no_host_or_name_from_the_golden_response_is_spoken() throws {
@@ -134,7 +166,8 @@ final class VoiceAnswerResponseTests: XCTestCase {
             }
         }
         collect(try JSONSerialization.jsonObject(with: data))
-        XCTAssertFalse(private_.isEmpty, "the golden no longer holds a host or a name to leak")
+        XCTAssertTrue(Set(private_).isSuperset(of: ["oslo", "wk-old"]),
+                      "the golden no longer holds the not-connected hosts to leak")
 
         let sentence = answer(data).spoken
         for text in private_ {
@@ -145,7 +178,7 @@ final class VoiceAnswerResponseTests: XCTestCase {
     func test_needs_you_adds_the_true_counts_of_all_three_groups_not_the_items_sent() {
         // `items` is capped (12 across the groups); `count` is always the true number.
         let body = VoiceBodies.data(VoiceBodies.object(now: 20, waiting: 7, decisions: 3, running: 2))
-        XCTAssertEqual(answer(body), .counts(needsYou: 30, motherRunning: 2))
+        XCTAssertEqual(answer(body), .counts(needsYou: 30, motherRunning: 2, macsNotConnected: 0))
     }
 
     func test_the_counts_come_from_the_groups_and_mother_not_from_badge_or_activity() {
@@ -153,11 +186,28 @@ final class VoiceAnswerResponseTests: XCTestCase {
         body["badge"] = 99
         body["activity"] = ["sessions_working": 7, "mother_running": 8]
         body["mother"] = ["running": 4, "queued": 6, "held": ["count": 5, "items": [Any]()]]
-        XCTAssertEqual(answer(VoiceBodies.data(body)), .counts(needsYou: 3, motherRunning: 4))
+        XCTAssertEqual(answer(VoiceBodies.data(body)), .counts(needsYou: 3, motherRunning: 4, macsNotConnected: 0))
     }
 
     func test_a_complete_summary_with_nothing_in_it_is_an_all_clear() {
-        XCTAssertEqual(answer(VoiceBodies.quiet()), .counts(needsYou: 0, motherRunning: 0))
+        XCTAssertEqual(answer(VoiceBodies.quiet()), .counts(needsYou: 0, motherRunning: 0, macsNotConnected: 0))
+    }
+
+    func test_every_entry_in_stale_hosts_is_one_mac_not_connected_whatever_it_holds() {
+        // Only the number of entries is used; nothing inside one is read.
+        let entries: [Any] = [["host": "oslo", "work": false, "last_seen_ms": 1],
+                              [String: Any](), ["host": 7, "work": "yes"], NSNull(), "odd"]
+        for count in [1, entries.count] {
+            let body = VoiceBodies.quiet(["stale_hosts": Array(entries.prefix(count))])
+            XCTAssertEqual(answer(body), .counts(needsYou: 0, motherRunning: 0, macsNotConnected: count))
+        }
+    }
+
+    func test_a_stale_hosts_that_is_not_an_array_cannot_tell() {
+        let malformed: [Any] = [NSNull(), [String: Any](), ["host": "oslo"], "", "oslo", 0, 2, false]
+        for value in malformed {
+            XCTAssertEqual(answer(VoiceBodies.quiet(["stale_hosts": value])), .cantTell, "stale_hosts \(value)")
+        }
     }
 
     func test_an_incomplete_summary_cannot_tell_even_with_zero_counts() {
@@ -171,7 +221,7 @@ final class VoiceAnswerResponseTests: XCTestCase {
     }
 
     func test_a_200_missing_what_the_answer_needs_cannot_tell() {
-        for key in ["now", "waiting", "decisions", "mother", "complete"] {
+        for key in ["now", "waiting", "decisions", "mother", "complete", "stale_hosts"] {
             XCTAssertEqual(answer(VoiceBodies.quiet([key: nil])), .cantTell, "without \(key)")
         }
         XCTAssertEqual(answer(VoiceBodies.quiet(["now": ["items": [Any]()]])), .cantTell, "a group without count")
@@ -252,7 +302,7 @@ final class VoiceSummaryClientTests: XCTestCase {
         let fake = transport(200, VoiceBodies.data(VoiceBodies.object(now: 2, running: 3)))
         let result = await VoiceSummaryClient(transport: fake)
             .ask(credential: try credential(), host: "primary.test", port: 4242)
-        XCTAssertEqual(result, .counts(needsYou: 2, motherRunning: 3))
+        XCTAssertEqual(result, .counts(needsYou: 2, motherRunning: 3, macsNotConnected: 0))
     }
 
     func test_a_refused_token_is_not_paired_and_the_previous_token_is_never_tried() async throws {

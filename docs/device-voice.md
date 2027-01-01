@@ -103,14 +103,27 @@ socket and changes nothing. A launch of the app on a locked phone, for this or a
 session socket until the phone is unlocked or the app is opened.
 
 It speaks counts only: how many things need the operator (the sum of the three groups' `count`) and how many Mother
-jobs are running, for example "Two things need you. Mother is running three jobs." When it has no count it says why:
+jobs are running, for example "Two things need you. Mother is running three jobs."
+
+When `stale_hosts` is not empty, every count is qualified, because a disconnected satellite may hold something the counts
+miss (the push engine forgets its items after a while). The phone reads only how many entries there are, never a host
+name:
+
+- "Nothing needs you on the Macs that are connected. Mother isn't running any jobs on them. One Mac isn't connected."
+- "Two things need you on the Macs that are connected. Mother is running three jobs on them. Two Macs aren't connected."
+
+When it has no count it says why:
 
 | Case | Spoken |
 | --- | --- |
-| `complete: false`, `badge: null`, or an answer it cannot use | Your Mac can't tell what needs you right now. |
+| `complete: false`, `badge: null`, a missing or malformed `stale_hosts`, or an answer it cannot use | Your Mac can't tell what needs you right now. |
 | No answer within 4 seconds | Nostromo can't reach your Macs. Check your VPN. |
 | Not paired, no address, or `401` | This iPhone isn't paired with Nostromo. |
 | A pairing with no server pin (nothing is sent) | Open Nostromo and secure this iPhone first. |
 | `404` (an older primary) | Your Mac's Nostromo needs an update to answer by voice. |
 
-`stale_hosts` is not spoken: what a disconnected satellite holds is not in the count.
+Limits of the counts:
+
+- What a disconnected satellite holds may not be counted; the answer only says how many Macs aren't connected.
+- The counts come from this phone's notification list, so kinds switched off in settings are not counted, and neither are
+  approvals on a phone with no push registration.
