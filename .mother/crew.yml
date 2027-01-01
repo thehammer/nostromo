@@ -19,13 +19,15 @@ gates:
       timeout_s: 1200
       hint: "Run `rwx sandbox exec -- cargo clippy --all-targets -- -D warnings` and fix every warning; never run cargo locally (docs/rwx-sandbox.md)."
     - name: rust-test
+      # Lib tests only: a full `cargo test` takes about 30 min in the sandbox, longer than the
+      # PR checks, which run the integration tests anyway.
       # The env prefix repeats .rwx/sandbox.yml on purpose: it covers branches whose sandbox
       # definition predates the setting there (without it a full build fills the sandbox disk).
-      run: "env CARGO_PROFILE_DEV_DEBUG=0 cargo test"
+      run: "env CARGO_PROFILE_DEV_DEBUG=0 cargo test --lib"
       where: sandbox
       when: { paths: ["src/**", "tests/*.rs", "tests/**/*.rs", "tests/fixtures/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".rwx/**"] }
       timeout_s: 1200
-      hint: "Run `rwx sandbox exec -- cargo test --test <name>` or `--lib <path>` for the failing test, fix, commit, push."
+      hint: "Run `rwx sandbox exec -- cargo test --lib <path>` for the failing test, fix, commit, push."
     - name: python-test
       run: "make python-test-fast-par"
       where: any

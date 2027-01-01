@@ -114,6 +114,11 @@ class CrewConfigTests(unittest.TestCase):
         self.assertIs(by["actionlint"]["blocking"], False)
         self.assertIs(by["mother-contract"]["blocking"], False)
 
+    def test_rust_test_gate_runs_lib_tests_only(self):
+        # a full run is slower than the PR checks, which run the integration tests anyway
+        by = {c["name"]: c for c in self.checks}
+        self.assertTrue(by["rust-test"]["run"].endswith("cargo test --lib"), by["rust-test"]["run"])
+
     def test_cargo_build_gates_and_sandbox_drop_debuginfo(self):
         by = {c["name"]: c for c in self.checks}
         for name in ("rust-clippy", "rust-test"):
