@@ -35,6 +35,8 @@ enum NavRow: Equatable {
 /// - Within each org, built-in (pathless) focuses come first in canonical order
 ///   (`fred → mother → perri → teri`), remaining pathless focuses alphabetically.
 /// - Repo groups follow, sorted alphabetically by `repoName`.
+/// - A non-nil `order` (the operator's own) then rearranges repo groups and the movable focuses within
+///   each section; whatever it does not list keeps today's order, after what it does.
 /// - A repo with exactly one focus emits a single `.focus` row (no repo header);
 ///   a repo with ≥2 focuses emits `.repoHeader` + indented `.focus` rows.
 /// - Primary label: a focus's `label` (when set) wins over the default
@@ -58,11 +60,13 @@ enum NavRow: Equatable {
 /// - Parameter badgeDetailFor: Resolves a focus's `sessionTag` to its badge detail
 ///   line. Used as the second line of the built-in Fred, Mother and Teri rows when
 ///   non-nil; defaults to "no badge". Still never produces a `nil` second line.
+/// - Parameter order: The operator's saved order, `nil` for the default sort.
 func buildNavRows(
     _ focuses: [Focus],
     prFor: (String) -> (repo: String?, number: Int?) = { _ in (nil, nil) },
     branchFor: (Focus) -> String? = { _ in nil },
-    badgeDetailFor: (String) -> String? = { _ in nil }
+    badgeDetailFor: (String) -> String? = { _ in nil },
+    order: FocusListOrder? = nil
 ) -> [NavRow] {
     var rows: [NavRow] = []
 
@@ -136,7 +140,14 @@ func buildNavRows(
 
         // a. Org-level (pathless) focuses — canonical built-in order, then alpha
         let pathless = orgFocuses.filter { $0.projectPath == nil }
-        for f in sortedPathlessFocuses(pathless) {
+        var pathlessRows = sortedPathlessFocuses(pathless)
+        if let order {
+            // What cannot move stays where it is, above everything that can.
+            pathlessRows = pathlessRows.filter { !$0.isReorderable }
+                + pathlessRows.filter(\.isReorderable)
+                    .arranged(by: order.members[FocusListOrder.sectionKey(org: org)], key: \.id)
+        }
+        for f in pathlessRows {
             rows.append(focusRow(f, defaultLabel: f.noCodebase ? f.displayName : f.agentTag.capitalized,
                                  indented: false))
         }
@@ -145,11 +156,13 @@ func buildNavRows(
         let pathBearing = orgFocuses.filter { $0.projectPath != nil }
         let byRepo = Dictionary(grouping: pathBearing) { $0.repoName ?? "" }
         let sortedRepos = byRepo.keys.filter { !$0.isEmpty }.sorted()
+            .arranged(by: order?.repoGroups[org], key: \.self)
 
         for repoName in sortedRepos {
             let group = (byRepo[repoName] ?? []).sorted {
                 $0.agentTag == $1.agentTag ? $0.id < $1.id : $0.agentTag < $1.agentTag
             }
+            .arranged(by: order?.members[FocusListOrder.sectionKey(org: org, repo: repoName)], key: \.id)
 
             if group.count == 1 {
                 let f = group[0]
@@ -192,7 +205,17 @@ private func orgRank(_ org: String) -> (Int, String) {
     }
 }
 
-private let builtInOrder = ["fred", "mother", "perri", "teri", "huey"]
+let sidebarBuiltInOrder = ["fred", "mother", "perri", "teri", "huey"]
+
+private extension Array {
+    /// The elements `listed` names, in its order, then the rest as they were.
+    func arranged(by listed: [String]?, key: (Element) -> String) -> [Element] {
+        guard let listed else { return self }
+        let place = Dictionary(listed.enumerated().map { ($0.element, $0.offset) }, uniquingKeysWith: { first, _ in first })
+        let known = filter { place[key($0)] != nil }.sorted { place[key($0)]! < place[key($1)]! }
+        return known + filter { place[key($0)] == nil }
+    }
+}
 
 /// Sort pathless focuses: canonical built-in order first, then remaining alphabetically.
 private func sortedPathlessFocuses(_ focuses: [Focus]) -> [Focus] {
@@ -200,10 +223,10 @@ private func sortedPathlessFocuses(_ focuses: [Focus]) -> [Focus] {
     var rest: [Focus] = []
     let byTag = Dictionary(grouping: focuses) { $0.agentTag }
 
-    for tag in builtInOrder {
+    for tag in sidebarBuiltInOrder {
         if let f = byTag[tag]?.first { canonicals.append(f) }
     }
-    for f in focuses where !builtInOrder.contains(f.agentTag) {
+    for f in focuses where !sidebarBuiltInOrder.contains(f.agentTag) {
         rest.append(f)
     }
     rest.sort { $0.agentTag < $1.agentTag }
