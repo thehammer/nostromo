@@ -624,6 +624,7 @@ READS_ONLY_OTHER_PATHS = {
     "tests/mcp_tracker.rs": "lists temp board dirs; includes fixture text",
     "tests/model_switch.rs": "lists temp store dirs",
     "tests/mother_origin.rs": "lists src/ipc/session_manager and temp backup dirs",
+    "tests/new_session_from_devices.rs": "lists a temp spaces root; reads the model catalogue fixture by name",
     "tests/pane_own_focus.rs": "lists src/",
     "tests/perri_auto.rs": "lists a temp HOME's log dir",
     "tests/perri_decisions_store.rs": "lists a temp store dir",
