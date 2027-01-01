@@ -128,7 +128,7 @@ pub fn parse_remote_url(url: &str) -> Option<String> {
 }
 
 /// The `url` of `[remote "origin"]` in a git config's text.
-fn origin_url(config: &str) -> Option<String> {
+pub(crate) fn origin_url(config: &str) -> Option<String> {
     let mut in_origin = false;
     for line in config.lines() {
         let l = line.trim();

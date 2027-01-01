@@ -96,6 +96,9 @@ pub struct KindRules {
     pub may_answer_decisions: bool,
     /// May turn Perri's auto mode on or keep it on (signed, with Act).
     pub may_arm_standing_permission: bool,
+    /// May ask what a new session can be started with, and start one (with
+    /// Act, on a personal satellite that accepted it).
+    pub may_start_sessions: bool,
     /// May turn it off (unsigned, any tier).
     pub may_stop_standing_permission: bool,
     /// May report numbers-only performance snapshots (`ipc::client_diag`).
@@ -119,6 +122,7 @@ impl DeviceKind {
             may_send_messages: false,
             may_answer_decisions: false,
             may_arm_standing_permission: false,
+            may_start_sessions: false,
             may_stop_standing_permission: false,
             may_report_diagnostics: false,
             label: "Device",
@@ -133,6 +137,7 @@ impl DeviceKind {
                 may_send_messages: true,
                 may_answer_decisions: true,
                 may_arm_standing_permission: true,
+                may_start_sessions: true,
                 may_stop_standing_permission: true,
                 may_report_diagnostics: true,
                 label: "iPhone",
@@ -147,6 +152,7 @@ impl DeviceKind {
                 may_send_messages: true,
                 may_answer_decisions: true,
                 may_arm_standing_permission: true,
+                may_start_sessions: true,
                 may_stop_standing_permission: true,
                 may_report_diagnostics: true,
                 label: "iPad",
@@ -3062,6 +3068,7 @@ mod tests {
             may_send_messages: false,
             may_answer_decisions: false,
             may_arm_standing_permission: false,
+            may_start_sessions: false,
             may_stop_standing_permission: false,
             may_report_diagnostics: false,
             label: "Device",
@@ -3078,6 +3085,7 @@ mod tests {
                 may_send_messages: true,
                 may_answer_decisions: true,
                 may_arm_standing_permission: true,
+                may_start_sessions: true,
                 may_stop_standing_permission: true,
                 may_report_diagnostics: true,
                 label: "iPhone",
@@ -3093,6 +3101,7 @@ mod tests {
                 may_send_messages: true,
                 may_answer_decisions: true,
                 may_arm_standing_permission: true,
+                may_start_sessions: true,
                 may_stop_standing_permission: true,
                 may_report_diagnostics: true,
                 label: "iPad",
@@ -3108,6 +3117,7 @@ mod tests {
                 may_send_messages: false,
                 may_answer_decisions: false,
                 may_arm_standing_permission: false,
+                may_start_sessions: false,
                 may_stop_standing_permission: false,
                 may_report_diagnostics: false,
                 label: "Apple Watch",

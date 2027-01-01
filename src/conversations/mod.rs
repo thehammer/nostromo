@@ -216,6 +216,80 @@ fn usable_space_folder_in(
     std::fs::read_dir(p).is_ok_and(|mut d| d.next().is_none())
 }
 
+/// Files whose presence in an ancestor of the spaces root would colour a
+/// conversation there.
+const INSTRUCTION_NAMES: [&str; 3] = ["CLAUDE.md", "CLAUDE.local.md", ".mcp.json"];
+/// Project settings, memory, hooks and commands. The user's own `~/.claude` is
+/// the one allowed exception.
+const SETTINGS_NAMES: [&str; 5] = [
+    ".claude/settings.json",
+    ".claude/settings.local.json",
+    ".claude/CLAUDE.md",
+    ".claude/hooks",
+    ".claude/commands",
+];
+
+/// Make one new, empty folder (mode 0700) under the spaces `root`, named by a
+/// fresh UUID: the daemon's port of the Mac app's `NoCodebaseFolder.create()`,
+/// so a session with no codebase needs no app. The root (made when missing,
+/// always left 0700) must not be a symlink, be `home`, or be inside
+/// `code_root` or a git repository, and nothing above it may hold instructions
+/// or project settings Claude would read. Errors name no path.
+pub fn create_space_folder(
+    root: &std::path::Path,
+    home: &std::path::Path,
+    code_root: &std::path::Path,
+) -> std::io::Result<std::path::PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    let refuse = |why: &'static str| Err(std::io::Error::other(why));
+    let real = |p: &std::path::Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let existing = std::fs::symlink_metadata(root).ok();
+    let real_root = match &existing {
+        Some(m) if m.file_type().is_symlink() => return refuse("the spaces root is a symlink"),
+        Some(m) if !m.is_dir() => return refuse("the spaces root is not a folder"),
+        Some(_) => std::fs::canonicalize(root)?,
+        None => {
+            let (Some(parent), Some(name)) = (root.parent(), root.file_name()) else {
+                return refuse("the spaces root has no parent");
+            };
+            std::fs::canonicalize(parent)?.join(name)
+        }
+    };
+    let home = real(home);
+    if real_root == home {
+        return refuse("the spaces root is the home folder");
+    }
+    if real_root.starts_with(real(code_root)) {
+        return refuse("the spaces root is inside the code folder");
+    }
+    for dir in real_root.ancestors() {
+        let holds = |name: &&str| dir.join(name).exists();
+        if dir.join(".git").exists() {
+            return refuse("the spaces root is inside a git repository");
+        }
+        if INSTRUCTION_NAMES.iter().any(holds)
+            || (dir != home && SETTINGS_NAMES.iter().any(holds))
+        {
+            return refuse("a folder above the spaces root holds instructions");
+        }
+    }
+    let mut private = std::fs::DirBuilder::new();
+    private.mode(0o700);
+    if existing.is_none() {
+        private.create(root)?;
+    }
+    std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700))?;
+    // Not recursive: a name that already exists fails instead of being reused.
+    let folder = root.join(uuid::Uuid::new_v4().to_string());
+    private.create(&folder)?;
+    let empty = std::fs::read_dir(&folder).is_ok_and(|mut d| d.next().is_none());
+    if !empty {
+        return refuse("the new folder was not empty");
+    }
+    Ok(folder)
+}
+
 /// The longest title a user may give a conversation (the same as a focus label).
 pub const MAX_TITLE_CHARS: usize = 60;
 

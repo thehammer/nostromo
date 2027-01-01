@@ -24,7 +24,7 @@ pub mod merge;
 pub mod notice;
 pub mod ownership;
 pub mod readiness;
-mod safe_read;
+pub(crate) mod safe_read;
 pub mod snapshot;
 pub mod usage;
 pub mod verdicts;
