@@ -173,7 +173,7 @@ def paired_device_violations(rust_source, swift_source):
 # Act tier slice 4: the five signed Act verbs the phone may send, and nothing around them.
 RUST_ACT_RE = re.compile(r"const ACT_DEVICE_VERBS: &\[&str\] = &\[(.*?)\];", re.S)
 RUST_ACT_AHEAD_RE = re.compile(r"const ACT_DEVICE_VERBS_AHEAD_OF_THE_PHONE: &\[&str\] = &\[(.*?)\];", re.S)
-RUST_ACT_UNSENT_RE = re.compile(r"const ACT_DEVICE_VERBS_NO_PHONE_SENDS_YET: &\[&str\] = &\[(.*?)\];", re.S)
+RUST_ACT_UNSENT_RE = re.compile(r"const ACT_DEVICE_VERBS_NO_PHONE_SENDS_YET: &\[&str\] =\s*&\[(.*?)\];", re.S)
 SWIFT_ACT_RE = re.compile(r"static let actDeviceTypes: Set<String> = \[(.*?)\]", re.S)
 SWIFT_ALLOWS_RE = re.compile(r"static func allows\(type: String\) -> Bool \{(.*?)\}", re.S)
 ALLOWS_SETS = {"allowedTypes", "pairedDeviceTypes", "actDeviceTypes"}
