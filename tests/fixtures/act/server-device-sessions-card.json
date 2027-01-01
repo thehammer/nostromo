@@ -1,0 +1,6 @@
+{
+  "type": "device_sessions_card",
+  "host": "mac-b",
+  "supported": true,
+  "gate": "switched_off"
+}

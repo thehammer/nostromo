@@ -1,0 +1,152 @@
+{
+  "action_id": "9b1f6c52-8d14-4a70-b3ce-2f90a7d5e461",
+  "created_at_ms": 1795000000000,
+  "device_id": "dev-golden",
+  "host": "mac-b",
+  "vectors": [
+    {
+      "agent": "cody",
+      "body": "4:cody\n-\n-\n-\n-\n",
+      "effort": null,
+      "label": null,
+      "model": null,
+      "project": null,
+      "signed_bytes": "nostromo-act/1\nsession_create\ndev-golden\nmac-b\nnew_session\n9b1f6c52-8d14-4a70-b3ce-2f90a7d5e461\n1795000000000\n211hs3wg6ZM_Abw25RHgd726pgl1KCCTva05z1M_amk"
+    },
+    {
+      "agent": "cody",
+      "body": "4:cody\n4:blog\n-\n-\n-\n",
+      "effort": null,
+      "label": null,
+      "model": null,
+      "project": "blog",
+      "signed_bytes": "nostromo-act/1\nsession_create\ndev-golden\nmac-b\nnew_session\n9b1f6c52-8d14-4a70-b3ce-2f90a7d5e461\n1795000000000\ncaSERt96EVkHcn0aSJoPT1qS33KJIT1DvASqA1n_yD4"
+    },
+    {
+      "agent": "cody",
+      "body": "4:cody\n-\n6:sonnet\n-\n-\n",
+      "effort": null,
+      "label": null,
+      "model": "sonnet",
+      "project": null,
+      "signed_bytes": "nostromo-act/1\nsession_create\ndev-golden\nmac-b\nnew_session\n9b1f6c52-8d14-4a70-b3ce-2f90a7d5e461\n1795000000000\nvkgUjzNdsWoQHW9B3fJ_0pek9WR4tNpQ9gucwCSL6kI"
+    },
+    {
+      "agent": "cody",
+      "body": "4:cody\n4:blog\n6:sonnet\n-\n-\n",
+      "effort": null,
+      "label": null,
+      "model": "sonnet",
+      "project": "blog",
+      "signed_bytes": "nostromo-act/1\nsession_create\ndev-golden\nmac-b\nnew_session\n9b1f6c52-8d14-4a70-b3ce-2f90a7d5e461\n1795000000000\nQZmI2RP3IUbY3aLfssqVZNIH0dwTGPzIvKqeYT4hC_k"
+    },
+    {
+      "agent": "cody",
+      "body": "4:cody\n-\n-\n4:high\n-\n",
+      "effort": "high",
+      "label": null,
+      "model": null,
+      "project": null,
+      "signed_bytes": "nostromo-act/1\nsession_create\ndev-golden\nmac-b\nnew_session\n9b1f6c52-8d14-4a70-b3ce-2f90a7d5e461\n1795000000000\nvPz0_8QzsTA7s_G47HpXU_J7aU9pPJob67RpIOzWlS0"
+    },
+    {
+      "agent": "cody",
+      "body": "4:cody\n4:blog\n-\n4:high\n-\n",
+      "effort": "high",
+      "label": null,
+      "model": null,
+      "project": "blog",
+      "signed_bytes": "nostromo-act/1\nsession_create\ndev-golden\nmac-b\nnew_session\n9b1f6c52-8d14-4a70-b3ce-2f90a7d5e461\n1795000000000\nSFAyiUYWnvQZYbg60tXbLm8NueLD0bEDT14pbXu-tF8"
+    },
+    {
+      "agent": "cody",
+      "body": "4:cody\n-\n6:sonnet\n4:high\n-\n",
+      "effort": "high",
+      "label": null,
+      "model": "sonnet",
+      "project": null,
+      "signed_bytes": "nostromo-act/1\nsession_create\ndev-golden\nmac-b\nnew_session\n9b1f6c52-8d14-4a70-b3ce-2f90a7d5e461\n1795000000000\nxiK66Uaxj1biselRbXM255VWglI2v8KHcC5Otf03pa4"
+    },
+    {
+      "agent": "cody",
+      "body": "4:cody\n4:blog\n6:sonnet\n4:high\n-\n",
+      "effort": "high",
+      "label": null,
+      "model": "sonnet",
+      "project": "blog",
+      "signed_bytes": "nostromo-act/1\nsession_create\ndev-golden\nmac-b\nnew_session\n9b1f6c52-8d14-4a70-b3ce-2f90a7d5e461\n1795000000000\n-G-_J6viw2zq_8YfKCjR4bV5Yn2KYfNvsb_dQRalLZM"
+    },
+    {
+      "agent": "cody",
+      "body": "4:cody\n-\n-\n-\n11:Café notes\n",
+      "effort": null,
+      "label": "Café notes",
+      "model": null,
+      "project": null,
+      "signed_bytes": "nostromo-act/1\nsession_create\ndev-golden\nmac-b\nnew_session\n9b1f6c52-8d14-4a70-b3ce-2f90a7d5e461\n1795000000000\n6tX6lUXlvBy9Le4H21h0dK04d141nBEUxU4acwxYOs0"
+    },
+    {
+      "agent": "cody",
+      "body": "4:cody\n4:blog\n-\n-\n11:Café notes\n",
+      "effort": null,
+      "label": "Café notes",
+      "model": null,
+      "project": "blog",
+      "signed_bytes": "nostromo-act/1\nsession_create\ndev-golden\nmac-b\nnew_session\n9b1f6c52-8d14-4a70-b3ce-2f90a7d5e461\n1795000000000\nh7tRx9uCgwKF3A6ycJsAKVm3LhJa9o8vvFx5wSaLbU8"
+    },
+    {
+      "agent": "cody",
+      "body": "4:cody\n-\n6:sonnet\n-\n11:Café notes\n",
+      "effort": null,
+      "label": "Café notes",
+      "model": "sonnet",
+      "project": null,
+      "signed_bytes": "nostromo-act/1\nsession_create\ndev-golden\nmac-b\nnew_session\n9b1f6c52-8d14-4a70-b3ce-2f90a7d5e461\n1795000000000\n6jg7o8NwMtqk6aWmiPYGAVp2y4YqKQH6nKzzKW_Grnw"
+    },
+    {
+      "agent": "cody",
+      "body": "4:cody\n4:blog\n6:sonnet\n-\n11:Café notes\n",
+      "effort": null,
+      "label": "Café notes",
+      "model": "sonnet",
+      "project": "blog",
+      "signed_bytes": "nostromo-act/1\nsession_create\ndev-golden\nmac-b\nnew_session\n9b1f6c52-8d14-4a70-b3ce-2f90a7d5e461\n1795000000000\na2GNIfSTe12F52Jl-XrDIAlFlQzUp01OBM2jzcQl3vc"
+    },
+    {
+      "agent": "cody",
+      "body": "4:cody\n-\n-\n4:high\n11:Café notes\n",
+      "effort": "high",
+      "label": "Café notes",
+      "model": null,
+      "project": null,
+      "signed_bytes": "nostromo-act/1\nsession_create\ndev-golden\nmac-b\nnew_session\n9b1f6c52-8d14-4a70-b3ce-2f90a7d5e461\n1795000000000\neY9Ij_Wiq7T_9EWY-Epii18vpU8-kZXYyREey0cwd2I"
+    },
+    {
+      "agent": "cody",
+      "body": "4:cody\n4:blog\n-\n4:high\n11:Café notes\n",
+      "effort": "high",
+      "label": "Café notes",
+      "model": null,
+      "project": "blog",
+      "signed_bytes": "nostromo-act/1\nsession_create\ndev-golden\nmac-b\nnew_session\n9b1f6c52-8d14-4a70-b3ce-2f90a7d5e461\n1795000000000\n9jJC35Pxc8yYFKy2b7ZV69iwHpmux---yuo1eF8UfZI"
+    },
+    {
+      "agent": "cody",
+      "body": "4:cody\n-\n6:sonnet\n4:high\n11:Café notes\n",
+      "effort": "high",
+      "label": "Café notes",
+      "model": "sonnet",
+      "project": null,
+      "signed_bytes": "nostromo-act/1\nsession_create\ndev-golden\nmac-b\nnew_session\n9b1f6c52-8d14-4a70-b3ce-2f90a7d5e461\n1795000000000\nRDHoUVI9dKjjyqYwGjvFIb-vJha0L_i7QIwlMtwp2_s"
+    },
+    {
+      "agent": "cody",
+      "body": "4:cody\n4:blog\n6:sonnet\n4:high\n11:Café notes\n",
+      "effort": "high",
+      "label": "Café notes",
+      "model": "sonnet",
+      "project": "blog",
+      "signed_bytes": "nostromo-act/1\nsession_create\ndev-golden\nmac-b\nnew_session\n9b1f6c52-8d14-4a70-b3ce-2f90a7d5e461\n1795000000000\n2AzBC5JaE0H6syVneEToTI0Z_-4O9On17bS9gwYPfMA"
+    }
+  ]
+}
