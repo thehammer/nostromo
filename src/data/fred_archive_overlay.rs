@@ -35,6 +35,24 @@ pub enum EntryState {
     Unconfirmed,
 }
 
+/// One change of a message's place, which an unread count may or may not
+/// include.
+#[derive(Clone, Copy)]
+struct Move {
+    committed_at: Instant,
+    confirmed_at: Option<Instant>,
+    /// Whether the count already included the message before `committed_at`.
+    counted_before: bool,
+}
+
+impl Move {
+    /// Whether a count read that began at `read_start` includes this move.
+    fn reflected_by(self, read_start: Instant) -> bool {
+        self.confirmed_at
+            .is_some_and(|at| read_start >= at + RECONCILE_AFTER)
+    }
+}
+
 /// One message being archived or moved back.
 #[derive(Clone)]
 pub struct ArchiveEntry {
@@ -45,7 +63,7 @@ pub struct ArchiveEntry {
     pub archive_id: Option<String>,
     /// New Inbox id, once restored.
     pub inbox_id: Option<String>,
-    /// Start of the move the unread count has yet to reflect.
+    /// Start of the latest move.
     pub committed_at: Instant,
     pub confirmed_at: Option<Instant>,
     pub state: EntryState,
@@ -53,6 +71,9 @@ pub struct ArchiveEntry {
     counted_before: bool,
     /// An unread read has caught up with the confirmation.
     reconciled: bool,
+    /// Moves before the latest, oldest first. A count read older than one of
+    /// them may still be the one being adjusted.
+    earlier: Vec<Move>,
     /// The raw snapshot has listed `inbox_id`; never insert the row again.
     listed: bool,
     /// Ids of other messages that looked like this one when it turned
@@ -117,10 +138,35 @@ impl ArchiveEntry {
             && other.subject == self.item.subject
     }
 
-    /// Whether a count read that began at `read_start` includes this move.
-    fn reflected_by(&self, read_start: Instant) -> bool {
-        self.confirmed_at
-            .is_some_and(|at| read_start >= at + RECONCILE_AFTER)
+    fn latest_move(&self) -> Move {
+        Move {
+            committed_at: self.committed_at,
+            confirmed_at: self.confirmed_at,
+            counted_before: self.counted_before,
+        }
+    }
+
+    /// Every move, oldest first.
+    fn moves(&self) -> impl Iterator<Item = Move> + '_ {
+        self.earlier.iter().copied().chain([self.latest_move()])
+    }
+
+    /// Keep the latest move before it is overwritten.
+    fn save_move(&mut self) {
+        let latest = self.latest_move();
+        self.earlier.push(latest);
+    }
+
+    /// Once the count has caught up with the latest move, a further change is
+    /// a move of its own, starting at `at`. Until then it is part of the one
+    /// still outstanding. Call before changing `confirmed_at`.
+    fn new_move_if_reconciled(&mut self, at: Instant, counted_before: bool) {
+        if self.reconciled {
+            self.save_move();
+            self.committed_at = at;
+            self.counted_before = counted_before;
+            self.reconciled = false;
+        }
     }
 
     fn expired(&self, now: Instant) -> bool {
@@ -158,15 +204,19 @@ impl Inner {
         for i in (0..self.readings.len()).rev() {
             let started = self.readings[i].started;
             let needed = next.is_none_or(|next| {
-                self.entries
-                    .iter()
-                    .any(|e| started < e.committed_at && e.committed_at <= next)
+                self.moves()
+                    .any(|m| started < m.committed_at && m.committed_at <= next)
             });
             next = Some(started);
             if !needed {
                 self.readings.remove(i);
             }
         }
+    }
+
+    /// Every move of every entry.
+    fn moves(&self) -> impl Iterator<Item = Move> + '_ {
+        self.entries.iter().flat_map(ArchiveEntry::moves)
     }
 
     /// The reading to adjust while any entry is unreconciled: one that began
@@ -182,10 +232,9 @@ impl Inner {
         loop {
             let reading = *self.readings.iter().rev().find(|r| r.started < commit)?;
             let straddled = self
-                .entries
-                .iter()
-                .filter(|e| e.committed_at < commit && !e.reflected_by(reading.started))
-                .map(|e| e.committed_at)
+                .moves()
+                .filter(|m| m.committed_at < commit && !m.reflected_by(reading.started))
+                .map(|m| m.committed_at)
                 .min();
             match straddled {
                 Some(earlier) => commit = earlier,
@@ -257,13 +306,17 @@ impl Inner {
         };
         self.entries
             .iter()
-            .filter(|e| !e.item.is_read && !e.reflected_by(base.started))
-            .fold(base.count, |count, e| {
-                match (e.counted_before, e.in_inbox()) {
-                    (true, false) => count.saturating_sub(1),
-                    (false, true) => count.saturating_add(1),
-                    _ => count,
-                }
+            .filter(|e| !e.item.is_read)
+            // The oldest move the baseline lacks says whether it counts the
+            // message; with none, the baseline is already right.
+            .filter_map(|e| {
+                let missed = e.moves().find(|m| !m.reflected_by(base.started))?;
+                Some((missed.counted_before, e.in_inbox()))
+            })
+            .fold(base.count, |count, change| match change {
+                (true, false) => count.saturating_sub(1),
+                (false, true) => count.saturating_add(1),
+                _ => count,
             })
     }
 }
@@ -366,6 +419,7 @@ impl ArchiveOverlay {
             state: EntryState::Pending,
             counted_before: true,
             reconciled: false,
+            earlier: Vec::new(),
             listed: false,
             lookalikes: HashSet::new(),
         };
@@ -374,15 +428,18 @@ impl ArchiveOverlay {
             .iter()
             .position(|e| e.original_id == entry.original_id)
         {
-            let old = &inner.entries[i];
+            let old = &mut inner.entries[i];
             if !matches!(old.state, EntryState::Restored | EntryState::Unconfirmed) {
                 return false;
             }
-            // Back under the same id and not yet counted: still one move.
-            if !old.reconciled {
+            if old.reconciled {
+                old.save_move();
+            } else {
+                // Back under the same id and not yet counted: still one move.
                 entry.committed_at = old.committed_at;
                 entry.counted_before = old.counted_before;
             }
+            entry.earlier = std::mem::take(&mut old.earlier);
             inner.entries.remove(i);
         }
         inner.entries.push(entry);
@@ -447,13 +504,7 @@ impl ArchiveOverlay {
                     .filter(|i| e.looks_like(i))
                     .map(|i| i.id.clone())
                     .collect();
-                // Once the count has caught up, moving back is a new change.
-                // Until then it undoes the one still outstanding.
-                if e.reconciled {
-                    e.committed_at = at;
-                    e.counted_before = false;
-                    e.reconciled = false;
-                }
+                e.new_move_if_reconciled(at, false);
                 e.state = EntryState::MovingBack;
                 e.confirmed_at = None;
             })
@@ -498,11 +549,7 @@ impl ArchiveOverlay {
             (e.state != EntryState::Gone).then(|| {
                 // An archived message has already left the count's Inbox.
                 if e.state != EntryState::Archived {
-                    if e.reconciled {
-                        e.committed_at = at;
-                        e.counted_before = true;
-                        e.reconciled = false;
-                    }
+                    e.new_move_if_reconciled(at, true);
                     e.confirmed_at = Some(at);
                 }
                 e.state = EntryState::Gone;
@@ -524,7 +571,7 @@ impl ArchiveOverlay {
                 count: raw.unread_count,
             });
             for e in &mut inner.entries {
-                e.reconciled |= e.reflected_by(read_start);
+                e.reconciled |= e.latest_move().reflected_by(read_start);
                 e.listed |= raw.items.iter().any(|i| Some(&i.id) == e.inbox_id.as_ref());
             }
         }
