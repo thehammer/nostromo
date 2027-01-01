@@ -583,7 +583,14 @@ extension ActCopy {
     public static let newSessionNoAnswer = "No answer. Check Sessions before trying again."
     public static let newSessionNotSent = "Not sent: \(noConnection)"
     public static let newSessionNoMac = "No Mac can start a session from this device right now."
-    public static let newSessionWentAway = "No longer offered"
+    public static func newSessionWentAway(_ field: NewSessionForm.Field) -> String {
+        switch field {
+        case .agent:   return "The agent you chose is no longer offered"
+        case .project: return "The project you chose is no longer offered"
+        case .model:   return "The model you chose is no longer offered"
+        case .effort:  return "The effort you chose is no longer offered"
+        }
+    }
     public static let newSessionTruncated = "The Mac has more than it can list here."
     /// The system prompt of the sheet that opens an Act session for a Create.
     public static func newSessionReason(host: String) -> String { "Start a session on \(host)" }
