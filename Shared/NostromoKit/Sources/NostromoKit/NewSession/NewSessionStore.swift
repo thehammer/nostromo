@@ -12,6 +12,8 @@
 //   * One tap signs at most one action. While nothing is known of it, what goes again (a status that says
 //     the Mac never got it, a later tap within its minute) is the identical signed envelope. A reconnect
 //     only reads where it stands.
+//   * A sent Create with no outcome is not forgotten by closing the form or picking another Mac: the
+//     form says there was no answer. Only the form that sent it follows its outcome.
 //   * A cancelled Face ID sends nothing and keeps the form.
 //   * Choices count only for the Mac now picked and the read now waiting.
 //
@@ -92,6 +94,8 @@ public final class NewSessionStore: ObservableObject {
 
     private var signed: Signed?
     private var pendingRead: PendingRead?
+    /// The action whose outcome this form follows: nil once it was closed or moved to another Mac.
+    private var shown: String?
     /// The tap whose Face ID or signature is under way.
     private var tap: UUID?
     private var cards: [String: DeviceSessionsCardWire] = [:]
@@ -160,12 +164,20 @@ public final class NewSessionStore: ObservableObject {
         isOpen = true
         refreshHosts()
         if host != nil, options != .loading { requestOptions() }
+        if isUnresolved, !isInFlight, shown == nil {
+            create = .noAnswer
+            askAboutUnanswered()
+        }
     }
+
+    /// A Create went out and nothing has said how it ended.
+    private var isUnresolved: Bool { signed?.sentAt != nil }
 
     /// The form was closed. A signed Create whose outcome is unknown is kept for its minute.
     public func close() {
         isOpen = false
         tap = nil
+        shown = nil
         pendingRead = nil
         host = nil
         options = .idle
@@ -200,8 +212,9 @@ public final class NewSessionStore: ObservableObject {
     private func switchHost(to name: String?) {
         host = name
         pendingRead = nil
+        shown = nil
         form.clearChoices()
-        create = .idle
+        create = isUnresolved ? .noAnswer : .idle
         options = .idle
         if name != nil { requestOptions() }
     }
@@ -306,6 +319,7 @@ public final class NewSessionStore: ObservableObject {
             return putBack(mine, to: before)
         }
         tap = nil
+        shown = envelope.actionId
         let wentBefore = signed?.sentAt != nil
         if actClient.transmit(envelope) == nil {
             signed?.sentAt = clock.now()
@@ -359,10 +373,11 @@ public final class NewSessionStore: ObservableObject {
 
     private func apply(_ result: DeviceActResultWire) {
         guard let kept = signed, kept.envelope.actionId == result.actionId else { return }
+        let shows = shown == result.actionId
         switch result.state {
         case .sessionStarted:
             signed = nil
-            guard isOpen else { return }
+            guard shows else { return }
             tap = nil
             if let tag = result.tag, !tag.isEmpty {
                 create = .started(Started(host: kept.envelope.host, tag: tag, name: kept.name))
@@ -374,17 +389,17 @@ public final class NewSessionStore: ObservableObject {
             let aboutTheLaterCopy = kept.wasSentAgain
                 && [ActRefusalReason.hostUnreachable, .rateLimited, .expired].contains(result.reason ?? .unknown)
             if !aboutTheLaterCopy { signed = nil }
-            guard isOpen, kept.envelope.host == host else { return }
+            guard shows else { return }
             tap = nil
             create = aboutTheLaterCopy || result.reason == .mayHaveReached ? .noAnswer : .refused(result.reason)
             if result.reason == .choicesChanged { requestOptions() }
         case .lost:
-            guard isOpen, kept.envelope.host == host else { return }
+            guard shows else { return }
             tap = nil
             create = .noAnswer
         case .neverReceived:
             // Status only: the Mac never got it.
-            guard create == .sending else {
+            guard shows, create == .sending else {
                 if create != .authenticating { signed?.sentAt = nil }
                 return
             }

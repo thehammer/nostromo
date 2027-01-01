@@ -597,6 +597,45 @@ final class NewSessionStoreTests: XCTestCase {
         XCTAssertEqual(startedValue(setup)?.tag, "cody-1a2b3c4d")
     }
 
+    // MARK: - A form that was closed or moved on
+
+    func testClosingWhileSendingIsNotForgottenAndReopeningSaysThereWasNoAnswer() async throws {
+        let setup = try await ready()
+        let id = try await tapAndSend(setup)
+        setup.store.close()
+
+        setup.store.open()
+        await actSettle()
+
+        XCTAssertEqual(setup.store.create, .noAnswer)
+        XCTAssertEqual(statusReads(setup).last?["action_ids"] as? [String], [id])
+        XCTAssertEqual(creates(setup).count, 1)
+    }
+
+    func testALateStartDoesNotTakeOverAReopenedForm() async throws {
+        let setup = try await ready()
+        let id = try await tapAndSend(setup)
+        setup.store.close()
+        setup.store.open()
+        await actSettle()
+
+        await started(setup, id)
+
+        XCTAssertEqual(setup.store.create, .noAnswer)
+    }
+
+    func testALateStartFromAnotherMacDoesNotTakeOverTheForm() async throws {
+        let setup = try await ready(satellites: ["air", "mac-b"])
+        let id = try await makeNoAnswer(setup)
+        setup.store.selectHost("mac-b")
+        await actSettle()
+
+        await started(setup, id)
+
+        XCTAssertEqual(setup.store.host, "mac-b")
+        XCTAssertEqual(setup.store.create, .noAnswer)
+    }
+
     // MARK: - Refusals
 
     func testEveryRefusalKeepsTheFormAndSaysItsOwnSentence() async throws {
