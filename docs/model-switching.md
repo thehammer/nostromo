@@ -26,7 +26,8 @@ so such a request is refused. A choice is allowed when it is not an upgrade over
 - what the calling focus runs now (model and effort), or
 - what the new focus would run anyway: the per-agent default, else the persona's declared `model:`.
 
-Families rank haiku < sonnet < opus < fable, and an omitted effort counts as `medium`. A model of a family with no
+Families rank haiku < sonnet < opus < fable, and an omitted effort counts as `medium`. Versions within a family are
+not ranked, so an older pinned version that costs more per token than the alias is still allowed. A model of a family with no
 known price (including a suffixed alias such as `sonnet[1m]`) only vouches for itself. With neither baseline known,
 nothing is allowed. Setting `AGENT_UPGRADE_NEEDS_APPROVAL_IN_ALL_POSTURES` in `src/model/policy.rs` to `false`
 removes the ceiling.

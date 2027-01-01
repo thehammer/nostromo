@@ -1544,6 +1544,33 @@ async fn an_empty_string_for_model_or_effort_means_not_asked() {
 
 // CFM-5
 #[tokio::test]
+async fn an_effort_is_checked_for_a_model_named_by_its_resolved_full_name() {
+    let env = model_env().await;
+    let mut catalog = fixture_catalog();
+    let haiku = catalog
+        .families
+        .iter_mut()
+        .find(|e| e.value == "haiku")
+        .expect("the fixture lists haiku");
+    haiku.supports_effort = false;
+    let resolved = haiku.resolved_model.clone().expect("haiku resolves");
+    env.session_mgr.lock().unwrap().set_model_catalog(catalog);
+    let caller = caller_on(&env, "caller-cfm5r", "opus", None);
+    let title = "cfm-resolved-name-effort";
+
+    let out = create_focus(
+        &env.state,
+        &focus_args("cody", title, json!({"model": resolved, "effort": "low"})),
+        Some(&caller),
+    )
+    .await;
+
+    assert_eq!(out["error"], "invalid_args", "{out}");
+    assert_eq!(fake_starts(title), 0);
+}
+
+// CFM-5
+#[tokio::test]
 async fn an_empty_effort_beside_a_model_applies_the_model_alone() {
     let env = model_env().await;
     let caller = caller_on(&env, "caller-cfm5e", "opus", None);

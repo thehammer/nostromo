@@ -127,9 +127,10 @@ Either may be given alone. Without `model`, the effort applies to the agent's
 per-agent default, else its declared `model:`; if there is neither, the call is
 `invalid_args`. An empty string means absent.
 
-- They are recorded as the new focus's own choice, so the first start and every
-  restart pass `--model` / `--effort`, whatever a default says later. A start or
-  first message that fails undoes the record.
+- They are recorded as the new focus's own choice, the same as a model a person
+  picks, so the first start and later restarts pass `--model` / `--effort`,
+  whatever a default says later. A start or first message that fails undoes the
+  record.
 - A malformed value, a model the installed CLI does not offer or an effort it
   does not support is `invalid_args`. If the cached model list cannot be checked
   against the CLI, the call is `spawn_failed`; try again. Nothing starts.

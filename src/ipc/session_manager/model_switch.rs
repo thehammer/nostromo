@@ -1441,7 +1441,14 @@ fn validate_target(
     target: &ModelTarget,
     catalog: &ModelCatalog,
 ) -> std::result::Result<(), (&'static str, String)> {
-    let entry = catalog.entry(&target.model);
+    // A row may be named by its alias or by the full name it resolves to.
+    let entry = catalog.entry(&target.model).or_else(|| {
+        catalog
+            .families
+            .iter()
+            .chain(&catalog.pinned)
+            .find(|e| e.resolved_model.as_deref() == Some(target.model.as_str()))
+    });
     if !is_offered(&target.model, catalog) {
         let names = offered_names(catalog);
         let choices = if names.is_empty() {
