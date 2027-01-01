@@ -18,7 +18,9 @@ is strictly higher than the one the family alias resolves to (`ModelCatalog::new
 ## A model chosen by an agent
 
 `nostromo.create_focus` takes `model` and `effort` for the focus it creates (fields and replies:
-[agent layout](mcp/agent-layout.md)). It cannot switch a focus that is already running.
+[agent layout](mcp/agent-layout.md)). It cannot change the model of a focus that already exists, running or stopped.
+The model must be one the CLI's model list has, and a per-agent default applies however the agent's name is written
+(`perri`, `Perri`, `plugin:perri`).
 
 An agent asking for a costlier model or a higher effort needs the user's approval. There is no approval prompt yet,
 so such a request is refused. A choice is allowed when it is not an upgrade over either of:
