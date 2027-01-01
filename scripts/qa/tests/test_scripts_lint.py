@@ -9,7 +9,7 @@ QA_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # Older scenarios that already carry one SC2034 warning each (`W=0` assigned and never read); not part of this
 # work. Remove them from this set once they are cleaned up.
 KNOWN_DIRTY = {"mother-queue.sh", "mother-tabs.sh"}
-# PR checks pin shellcheck 0.11.0, which lacks SC2337, so a newer host version must not fail scripts they accept.
+# The Linux PR checks pin shellcheck 0.11.0, which lacks SC2337, so a newer host version must not fail scripts they accept.
 EXCLUDE = "SC2337"
 
 

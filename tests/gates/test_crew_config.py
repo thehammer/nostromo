@@ -107,7 +107,7 @@ class CrewConfigTests(unittest.TestCase):
 
     def test_python_gate_and_advisory_gates(self):
         by = {c["name"]: c for c in self.checks}
-        # Only the fast suites: PR checks already run everything. Runs on the HOST (macOS), not in the
+        # Only the fast suites: the PR checks (some only after the merge to main) run the rest. Runs on the HOST (macOS), not in the
         # Linux sandbox, so that it sees the same tools a developer's Mac has.
         self.assertEqual(by["python-test"]["run"], "make python-test-fast-par")
         self.assertEqual(by["python-test"]["where"], "any")

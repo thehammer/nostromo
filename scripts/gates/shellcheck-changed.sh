@@ -51,7 +51,7 @@ fi
 echo "shellcheck -x on:"
 printf '  %s\n' "${files[@]}"
 # `--` so a changed file named -x.sh is a file, not an option.
-# SC2337 is excluded: PR checks pin shellcheck 0.11.0, which lacks it, so a newer host version
+# SC2337 is excluded: the Linux PR checks pin shellcheck 0.11.0, which lacks it, so a newer host version
 # must not fail scripts the PR checks accept.
 "$tool" -x -e SC2337 -- "${files[@]}"
 rc=$?
