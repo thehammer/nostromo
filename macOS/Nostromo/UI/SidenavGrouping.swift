@@ -104,21 +104,19 @@ func buildNavRows(
         // No codebase: the session summary when there is one, else the words "No codebase".
         // Never a branch or a PR: there is no repo.
         let startedFrom = f.startedFrom.map(FocusRowText.startedFrom)
+        func line(_ parts: [String?]) -> String { parts.compactMap { $0 }.joined(separator: " · ") }
         if f.noCodebase {
-            return [startedFrom, f.resumedLabel, summaryOf(f) ?? FocusRowText.noCodebase]
-                .compactMap { $0 }.joined(separator: " · ")
+            return line([startedFrom, f.resumedLabel, summaryOf(f) ?? FocusRowText.noCodebase])
         }
         if f.agentTag.lowercased() == "perri" {
             let (repo, number) = prFor(f.sessionTag)
-            return [startedFrom, FocusPRLabel.secondary(repo: repo, number: number, fallback: nil)]
-                .compactMap { $0 }.joined(separator: " · ")
+            return line([startedFrom, FocusPRLabel.secondary(repo: repo, number: number, fallback: nil)])
         }
         if f.isBuiltIn, ["fred", "mother", "teri"].contains(f.agentTag.lowercased()),
            let detail = badgeDetailFor(f.sessionTag) {
             return detail
         }
-        return [startedFrom, f.resumedLabel, branchOf(f), summaryOf(f), idSuffix]
-            .compactMap { $0 }.joined(separator: " · ")
+        return line([startedFrom, f.resumedLabel, branchOf(f), summaryOf(f), idSuffix])
     }
 
     /// A focus row: the user's label when set, else `defaultLabel`.

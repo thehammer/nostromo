@@ -421,13 +421,17 @@ public final class NewSessionStore: ObservableObject {
 
     func connectionChanged(_ up: Bool) {
         guard up else { return }
-        askAboutUnanswered()
-        if isOpen, options == .noConnection { requestOptions() }
+        catchUp()
     }
 
     /// The app is in the foreground again.
     public func didBecomeActive() {
         checkTimeouts()
+        catchUp()
+    }
+
+    /// Reads again what a gap may have lost.
+    private func catchUp() {
         askAboutUnanswered()
         if isOpen, options == .noConnection { requestOptions() }
     }

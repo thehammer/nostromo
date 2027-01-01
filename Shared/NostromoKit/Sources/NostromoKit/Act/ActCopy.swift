@@ -610,7 +610,7 @@ extension ActCopy {
         case .notAccepted, .badProof: return notAccepted(host: host, device: device)
         case .revoked, .notAct:      return revokedOnThisDevice
         case .kindNotAllowed:        return "This \(device) can't start sessions"
-        case .egressMetadata:        return "\(host) doesn't take sessions from devices"
+        case .egressMetadata:        return newSessionNotFromDevices(host: host)
         case .hostUnreachable:       return hostUnreachable(host)
         case .expired:               return "Expired, try again"
         case .clockSkew:             return clockOff(host: host)

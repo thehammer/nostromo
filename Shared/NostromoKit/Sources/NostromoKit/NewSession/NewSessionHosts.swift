@@ -48,23 +48,19 @@ public enum NewSessionHosts {
             guard !host.isPrimary, host.egress == .personal else { return nil }
             let card = cards[host.name]
             if let card, !card.supported || card.gate == .notPersonal { return nil }
-            let availability: NewSessionHost.Availability
-            if !host.connected {
-                availability = .away
-            } else if let card, card.gate != .unknown {
-                if card.gate == .switchedOff {
-                    availability = .switchedOff
-                } else if card.gate == .notAccepted || !accepted.contains(host.name) {
-                    availability = .notAccepted
-                } else {
-                    availability = .eligible
-                }
-            } else {
-                availability = .needsUpdating
-            }
-            return NewSessionHost(name: host.name, availability: availability)
+            return NewSessionHost(name: host.name,
+                                  availability: availability(of: host, card: card, accepted: accepted))
         }
         .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+
+    private static func availability(of host: HostEntry, card: DeviceSessionsCardWire?,
+                                     accepted: [String]) -> NewSessionHost.Availability {
+        guard host.connected else { return .away }
+        guard let card, card.gate != .unknown else { return .needsUpdating }
+        if card.gate == .switchedOff { return .switchedOff }
+        if card.gate == .notAccepted || !accepted.contains(host.name) { return .notAccepted }
+        return .eligible
     }
 
     /// False only when there is nothing to choose and nothing to explain: one Mac, and it is eligible.
