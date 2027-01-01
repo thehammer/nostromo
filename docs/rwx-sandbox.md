@@ -45,6 +45,8 @@ A single test: `rwx sandbox exec -- cargo nextest run <name-filter>`.
 
 ## 3. Pre-PR check
 
+These are the full checks, for work done by hand without Mother. A Mother worker runs only the tests for its change and leaves the sandbox running: Mother runs the gates and stops the sandbox itself ([mother-crew.md](mother-crew.md)).
+
 ```bash
 rwx sandbox exec -- cargo clippy --all-targets -- -D warnings
 rwx sandbox exec -- cargo nextest run --no-fail-fast
@@ -85,13 +87,13 @@ RWX runs Linux only. These need macOS, Xcode or CryptoKit and run elsewhere:
 - the launch smoke
 - `make mac-load-test`
 
-See [`docs/ci.md`](ci.md) for how they run (a remote dispatch section is being added there; until then, the PR's CI).
+See [`docs/ci.md`](ci.md) for how they run: on `main` after the merge, or on a dispatched run ("[macOS checks run after merge](ci.md#macos-checks-run-after-merge)"). A pull request does not run them unless it has the `run-macos` label.
 
 **Python tooling on Linux.** PR checks run `make python-test-linux` on ubuntu-24.04: every suite minus an explicit registry of macOS-only tests (`tests/python_platforms.py`; about 62 tests, run on macOS by `make python-test-macos-only`). Excluded tests are never run-and-skipped. See "Python tooling on Linux and the macOS-only set" in [ci.md](ci.md). In the sandbox, install the pinned shellcheck 0.11.0 first (the image has 0.9; see the `Install pinned shellcheck` step in `.github/workflows/ci.yml`) and `python3-yaml` if `.mother/crew.yml` parsing has no ruby, then run `rwx sandbox exec -- make python-test-linux` with `CI=true`; the plain `make python-test` still works but runs the macOS-only tests too, which fail or skip on Linux.
 
 ## 6. `cargo fmt`
 
-CI checks formatting (the `Rust format` job runs `cargo fmt --check`, see [ci.md](ci.md)) and `main` is fmt-clean, so a branch that is not formatted fails the required `Build & Lint`. Run `cargo fmt` before pushing; it uses the pinned 1.100.0 toolchain, which `rustfmt` in the sandbox matches. Format only what you changed: the tree is already clean, so a whole-tree `cargo fmt` should touch nothing else.
+CI checks formatting (the `Rust format` job runs `cargo fmt --check`, see [ci.md](ci.md)) and `main` is fmt-clean, so a branch that is not formatted fails the required `Build & Lint`. Run `rwx sandbox exec -- cargo fmt` before pushing (in the sandbox, never on the Mac); it uses the pinned 1.100.0 toolchain, which `rustfmt` in the sandbox matches. Format only what you changed: the tree is already clean, so a whole-tree `cargo fmt` should touch nothing else.
 
 ## 7. TMPDIR
 
