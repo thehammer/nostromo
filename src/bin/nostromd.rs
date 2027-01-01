@@ -1655,7 +1655,7 @@ async fn main() -> Result<()> {
         ) {
             nostromo::data::relay_client::spawn(config.clone(), hub);
         }
-        if let Some(relay_rx) = authored_relay_rx {
+        let changes_source = authored_relay_rx.map(|relay_rx| {
             start_authored_prs(
                 &config,
                 relay_rx,
@@ -1669,8 +1669,16 @@ async fn main() -> Result<()> {
                     .unwrap_or_else(|| std::path::Path::new("."))
                     .to_path_buf(),
                 &notice_engine,
-            );
-        }
+            )
+        });
+        // Each Mac's open PRs for paired devices (`gate: off` when disabled).
+        server.configure_changes(
+            changes_source,
+            config
+                .uplink
+                .as_ref()
+                .is_some_and(|u| u.egress == nostromo::ipc::devices::Egress::Work),
+        );
     }
 
     // ── Mother pollers ────────────────────────────────────────────────────────
@@ -2688,7 +2696,7 @@ fn start_authored_prs(
     mut republish: tokio::sync::watch::Receiver<u64>,
     state_root: std::path::PathBuf,
     notice_engine: &Arc<nostromo::mother::notices::NoticeEngine>,
-) {
+) -> nostromo::ipc::changes_device::ChangesSource {
     use nostromo::data::authored_prs::{AuthoredPrsSource, Deps, FocusInfo};
     let exclude_orgs = nostromo::data::authored_prs::exclude::ExcludedOrgs::from_config(config);
     let github =
@@ -2767,6 +2775,7 @@ fn start_authored_prs(
             );
         }
     }
+    let changes_source = nostromo::ipc::changes_device::ChangesSource::of(&handle);
     let mut snapshot_rx = handle.snapshot;
     tokio::spawn(async move {
         let _keep_alive = handle.task;
@@ -2786,6 +2795,7 @@ fn start_authored_prs(
             }
         }
     });
+    changes_source
 }
 
 /// The wall clock the authored-PR daemon runs on: the real one, which keeps up

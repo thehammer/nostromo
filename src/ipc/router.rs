@@ -224,6 +224,7 @@ pub fn server_msg_host(msg: &ServerMsg) -> Option<Option<&str>> {
         | ServerMsg::ApprovalPending { host, .. }
         | ServerMsg::TrackerSummary { host, .. }
         | ServerMsg::PerriDeviceState { host, .. }
+        | ServerMsg::ChangesDeviceState { host, .. }
         | ServerMsg::PerriAutoStatus { host, .. }
         | ServerMsg::DeviceSessionsCard { host, .. }
         | ServerMsg::NewSessionOptions { host, .. }
@@ -441,6 +442,7 @@ pub fn server_msg_tag(msg: &ServerMsg) -> MsgTag<'_> {
         // Perri's device projection and a drafted review's text name no focus:
         // the satellite withholds both when its `perri` tag is sensitive.
         | ServerMsg::PerriDeviceState { .. }
+        | ServerMsg::ChangesDeviceState { .. }
         | ServerMsg::PerriReviewText { .. }
         | ServerMsg::DeviceSharingResult { .. }
         | ServerMsg::DeviceSharingState { .. }
@@ -994,6 +996,16 @@ struct Uplink {
     tx: UnboundedSender<UplinkFrame>,
 }
 
+/// A `ChangesWatch` needs no reply, so it has no id to be answered under.
+fn send_changes_watch(up: &Uplink, visible: bool, refresh: bool) {
+    let _ = up.tx.send(UplinkFrame::Request {
+        id: String::new(),
+        msg: ClientMsg::ChangesWatch { visible, refresh },
+        device_id: None,
+        replay_end: false,
+    });
+}
+
 struct Outstanding {
     requester: UnboundedSender<ServerMsg>,
     conn_key: String,
@@ -1037,6 +1049,11 @@ struct Inner {
     recent_shows: VecDeque<(String, Instant)>,
     /// Perri review reads per device (the status-read rate).
     perri_reads: HashMap<String, Bucket>,
+    /// Is any paired device looking at open PRs?
+    changes_live: bool,
+    /// The connected hosts that have published `changes_device_state`: only
+    /// they are told of it (an older satellite would not understand).
+    changes_hosts: HashSet<String>,
 }
 
 /// What the router did with a read that names a host.
@@ -1092,6 +1109,7 @@ impl Router {
             let mut inner = self.inner.lock().unwrap();
             inner.out.retain(|_, o| o.host != name);
             inner.published.remove(name);
+            inner.changes_hosts.remove(name);
             inner.hosts.insert(
                 name.to_string(),
                 Uplink {
@@ -1118,6 +1136,7 @@ impl Router {
                 inner.hosts.remove(name);
                 inner.out.retain(|_, o| o.host != name);
                 inner.published.remove(name);
+                inner.changes_hosts.remove(name);
                 true
             } else {
                 false
@@ -1181,6 +1200,36 @@ impl Router {
             .collect();
         hosts.sort();
         hosts
+    }
+
+    /// Pass on that paired devices are (or no longer are) looking at open PRs
+    /// to every personal satellite that has published its frame. Never to a
+    /// work host.
+    pub fn changes_watch(&self, live: bool, refresh: bool) {
+        let mut inner = self.inner.lock().unwrap();
+        let was = std::mem::replace(&mut inner.changes_live, live);
+        if !live && !was {
+            return;
+        }
+        for name in &inner.changes_hosts {
+            if let Some(up) = inner.hosts.get(name) {
+                send_changes_watch(up, live, refresh);
+            }
+        }
+    }
+
+    /// `name` published its frame: a device already looking is passed on.
+    pub fn changes_published(&self, name: &str) {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.hosts.get(name).map(|u| u.egress) != Some(Egress::Personal) {
+            return;
+        }
+        let new = inner.changes_hosts.insert(name.to_string());
+        if new && inner.changes_live {
+            if let Some(up) = inner.hosts.get(name) {
+                send_changes_watch(up, true, false);
+            }
+        }
     }
 
     /// Write `msg` to every connected **personal** satellite as an uplink

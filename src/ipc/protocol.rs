@@ -1468,6 +1468,11 @@ pub const FEATURE_PERRI_AUTO: &str = "perri_auto_v1";
 /// `device_act_perri_auto`. Advertised to network peers.
 pub const FEATURE_PERRI_AUTO_STATUS: &str = "perri_auto_status_v1";
 
+/// The primary sends paired iPhones and iPads each Mac's open PRs
+/// (`changes_device_state`) and takes `changes_watch`. Advertised to network
+/// peers. A connected personal host that publishes no frame needs updating.
+pub const FEATURE_CHANGES_DEVICE: &str = "changes_device_v1";
+
 /// The primary answers a decision of its own sessions for an accepted Act
 /// iPhone or iPad (`device_act_decide` with `host` = `Welcome.host`) and tells
 /// each device whether it may (`decision_request.you_may_answer`). The phone
@@ -3499,6 +3504,16 @@ pub enum ClientMsg {
     /// Ask for a full reconcile now. Same gate. Refused (shown as
     /// `refresh_blocked` in the snapshot) while one runs or while paused.
     AuthoredPrsRefresh {},
+    /// A paired iPhone or iPad is (or is no longer) looking at the Macs' open
+    /// PRs. A lease: repeated every 60 s, lapsed after 90. `refresh` asks for a
+    /// check now, within the daemon's bounds. It changes only how often the
+    /// daemon asks GitHub; nothing it does can act on a PR. The primary also
+    /// sends it to its personal satellites (`UplinkFrame::Request`).
+    ChangesWatch {
+        visible: bool,
+        #[serde(default)]
+        refresh: bool,
+    },
     /// Compose the message "Tell <focus>" would send for this PR, from facts
     /// only. Answered with `ServerMsg::AuthoredPrPreview`. Verified app only.
     AuthoredPrPreviewRequest {
@@ -6458,6 +6473,34 @@ pub enum ServerMsg {
         run: Option<crate::data::perri_decisions::device::PerriDeviceRun>,
         decisions: Vec<crate::data::perri_decisions::device::PerriDecisionCard>,
         updated_at_ms: i64,
+    },
+    /// One Mac's open PRs, redacted and read only, for paired iPhones and
+    /// iPads (`ipc::changes_device`, the only place it is built). One per
+    /// host, retained per host on the primary. A work Mac's holds `host` and
+    /// `gate: stays_on_host` and nothing else.
+    ChangesDeviceState {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
+        gate: crate::ipc::changes_device::ChangesGate,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        rows: Vec<crate::ipc::changes_device::ChangesRow>,
+        /// PRs in protected repositories: counted, never listed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        withheld_count: Option<u32>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        truncated: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        checked_at: Option<chrono::DateTime<chrono::Utc>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        poll: Option<crate::ipc::changes_device::ChangesPoll>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token: Option<crate::ipc::changes_device::ChangesToken>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        updated_at: Option<chrono::DateTime<chrono::Utc>>,
+        /// This primary's own frame. Never on the wire, so no satellite can
+        /// claim it.
+        #[serde(skip)]
+        local: bool,
     },
     /// Perri's auto mode on this Mac, in full: in reply to `perri_auto_get` /
     /// `_set` and to every following operator-app connection on a change.

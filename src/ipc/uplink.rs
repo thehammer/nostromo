@@ -480,6 +480,7 @@ fn cache_key(msg: &ServerMsg) -> Option<String> {
         | "mother_statusline"
         | "focus_registry_updated"
         | "perri_device_state"
+        | "changes_device_state"
         | "device_sessions_card"
         | "perri_auto_status" => Some(ty.to_string()),
         // An open decision is retained by request id (until it resolves), so a
@@ -500,7 +501,7 @@ fn cache_key(msg: &ServerMsg) -> Option<String> {
 
 /// The length of `msg` on the wire as an [`UplinkFrame::Publish`], measured
 /// through a reference (a queue can be megabytes; it is not copied to weigh it).
-fn publish_frame_len(msg: &ServerMsg) -> usize {
+pub(crate) fn publish_frame_len(msg: &ServerMsg) -> usize {
     #[derive(serde::Serialize)]
     #[serde(tag = "uplink", rename = "publish")]
     struct PublishRef<'a> {
@@ -1269,6 +1270,8 @@ pub struct UplinkRelay {
     perri: Mutex<Arc<super::device_perri::DevicePerriSwitch>>,
     /// The "New sessions from devices" switch (off until the daemon configures it).
     sessions: Mutex<Arc<super::device_sessions::DeviceSessionsSwitch>>,
+    /// This Mac's part of Changes: its frame and the primary's routed lease.
+    changes: std::sync::OnceLock<Arc<super::changes_device::ChangesCell>>,
     /// Perri's headless run (and through it her decisions), when this Mac has
     /// Perri wired.
     perri_runner: std::sync::OnceLock<Arc<crate::perri_run::PerriRunner>>,
@@ -1501,6 +1504,7 @@ impl UplinkRelay {
             decisions: Mutex::new(Arc::default()),
             perri: Mutex::new(Arc::default()),
             sessions: Mutex::new(Arc::default()),
+            changes: std::sync::OnceLock::new(),
             perri_runner: std::sync::OnceLock::new(),
             perri_auto: std::sync::OnceLock::new(),
             perri_tags: std::sync::OnceLock::new(),
@@ -1730,6 +1734,14 @@ impl UplinkRelay {
     /// Use the daemon's own "New sessions from devices" switch.
     pub fn use_sessions_switch(&self, switch: Arc<super::device_sessions::DeviceSessionsSwitch>) {
         *self.sessions.lock().unwrap() = switch;
+    }
+
+    pub(crate) fn use_changes(&self, changes: Arc<super::changes_device::ChangesCell>) {
+        let _ = self.changes.set(changes);
+    }
+
+    fn changes(&self) -> Option<&Arc<super::changes_device::ChangesCell>> {
+        self.changes.get()
     }
 
     /// The "New sessions from devices" switch.
@@ -2990,6 +3002,26 @@ fn spawn_with_clock(env: Env, clock: Clock) {
         Arc::clone(&env.relay),
         env.tx.clone(),
     ));
+    // This Mac's open PRs, redacted (a work host's says only that they stay).
+    if let Some(changes) = env.relay.changes() {
+        let phi_repos = env.setup.phi_repos.clone();
+        let dispatch = env.dispatch.clone();
+        tokio::spawn(
+            crate::ipc::changes_device::Publisher {
+                source: changes.subscribe_source(),
+                live: changes.leases().subscribe(),
+                tags: env.sensitive.clone(),
+                phi_repos,
+                focuses: Box::new(move || dispatch.focus_registry()),
+                work: env.setup.uplink.egress == Egress::Work,
+                host: None,
+                local: false,
+                tx: env.tx.clone(),
+                republish: None,
+            }
+            .run(),
+        );
+    }
     // The auto-mode status card, from a work host too: the filter rebuilds it as
     // the metadata a work host may publish.
     if let Some(auto) = env.relay.perri_auto() {
@@ -3863,6 +3895,10 @@ async fn run_session(env: &Env, shared: &Arc<Mutex<Shared>>, live: &Liveness) ->
     // lost, and every routed read's local connection is closed (the guard),
     // and only then the old stream is let go, with a deadline on the goodbye.
     drop(session);
+    // Nobody can be looking from the other end of a link that is gone.
+    if let Some(changes) = env.relay.changes() {
+        changes.drop_holder(crate::ipc::changes_device::UPLINK_HOLDER);
+    }
     // A manual-state write still waiting on the primary fails now, and the
     // copy of the primary's states is dropped if it stays down.
     if let Some(handle) = env.dispatch.perri_queue_handle() {
@@ -4526,6 +4562,22 @@ fn handle_request_from(
     device_id: Option<String>,
     replay_end: bool,
 ) {
+    // A paired device is (or is no longer) looking at open PRs: this Mac keeps
+    // its own lease, so a lost "stopped" cannot keep it polling. No reply.
+    if let ClientMsg::ChangesWatch { visible, refresh } = &msg {
+        match env.relay.changes() {
+            Some(changes) if personal => {
+                changes.leases().watch(
+                    crate::ipc::changes_device::UPLINK_HOLDER,
+                    None,
+                    *visible,
+                    *refresh,
+                );
+            }
+            _ => note_dropped("a changes watch this satellite does not honour"),
+        }
+        return;
+    }
     // A drafted review's text, for the one Act device the primary named: its
     // own gate and its own targeted reply (never a routed peer).
     if let ClientMsg::PerriReviewRead { decision_id, .. } = &msg {

@@ -16,6 +16,7 @@
 
 use sha2::{Digest, Sha256};
 
+use crate::ipc::changes_device::{gate_only, ChangesGate};
 use crate::ipc::peer::SensitiveTags;
 use crate::ipc::protocol::{DecisionChoice, FocusMeta, ServerMsg, SessionInfo};
 use crate::mother::crew::{
@@ -658,6 +659,12 @@ pub fn redact_for_uplink_metadata(
             host,
             auto: crate::perri_auto::card::for_work_host(auto),
         }),
+        // A work host's open PRs stay on it: the gate, and nothing else.
+        ServerMsg::ChangesDeviceState { host, .. } => Some(gate_only(
+            host,
+            false,
+            ChangesGate::StaysOnHost,
+        )),
         // A work host does not take part in new sessions from devices, and its
         // card says that and nothing else.
         ServerMsg::DeviceSessionsCard { host, .. } => Some(ServerMsg::DeviceSessionsCard {
@@ -1109,6 +1116,28 @@ pub fn is_uplink_metadata_shape(msg: &ServerMsg) -> bool {
         ServerMsg::DeviceSessionsCard {
             supported, gate, ..
         } => !supported && *gate == crate::ipc::protocol::NewSessionGate::NotPersonal,
+        ServerMsg::ChangesDeviceState {
+            host: _,
+            gate,
+            rows,
+            withheld_count,
+            truncated,
+            checked_at,
+            poll,
+            token,
+            updated_at,
+            local,
+        } => {
+            *gate == ChangesGate::StaysOnHost
+                && rows.is_empty()
+                && withheld_count.is_none()
+                && !truncated
+                && checked_at.is_none()
+                && poll.is_none()
+                && token.is_none()
+                && updated_at.is_none()
+                && !local
+        }
         _ => false,
     }
 }

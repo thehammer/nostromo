@@ -103,6 +103,9 @@ pub struct KindRules {
     pub may_stop_standing_permission: bool,
     /// May report numbers-only performance snapshots (`ipc::client_diag`).
     pub may_report_diagnostics: bool,
+    /// Is sent each Mac's open PRs and may say it is looking at them
+    /// (`ipc::changes_device`), at either tier.
+    pub may_see_changes: bool,
     /// The word the CLI and the Mac use for the kind.
     pub label: &'static str,
 }
@@ -125,6 +128,7 @@ impl DeviceKind {
             may_start_sessions: false,
             may_stop_standing_permission: false,
             may_report_diagnostics: false,
+            may_see_changes: false,
             label: "Device",
         };
         match self {
@@ -140,6 +144,7 @@ impl DeviceKind {
                 may_start_sessions: true,
                 may_stop_standing_permission: true,
                 may_report_diagnostics: true,
+                may_see_changes: true,
                 label: "iPhone",
                 ..BASE
             },
@@ -155,6 +160,7 @@ impl DeviceKind {
                 may_start_sessions: true,
                 may_stop_standing_permission: true,
                 may_report_diagnostics: true,
+                may_see_changes: true,
                 label: "iPad",
                 ..BASE
             },
@@ -3071,6 +3077,7 @@ mod tests {
             may_start_sessions: false,
             may_stop_standing_permission: false,
             may_report_diagnostics: false,
+            may_see_changes: false,
             label: "Device",
         };
         match kind {
@@ -3088,6 +3095,7 @@ mod tests {
                 may_start_sessions: true,
                 may_stop_standing_permission: true,
                 may_report_diagnostics: true,
+                may_see_changes: true,
                 label: "iPhone",
             },
             DeviceKind::Ipad => KindRules {
@@ -3104,6 +3112,7 @@ mod tests {
                 may_start_sessions: true,
                 may_stop_standing_permission: true,
                 may_report_diagnostics: true,
+                may_see_changes: true,
                 label: "iPad",
             },
             DeviceKind::Watch => KindRules {
@@ -3120,6 +3129,7 @@ mod tests {
                 may_start_sessions: false,
                 may_stop_standing_permission: false,
                 may_report_diagnostics: false,
+                may_see_changes: false,
                 label: "Apple Watch",
             },
             DeviceKind::Satellite => KindRules {

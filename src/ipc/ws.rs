@@ -881,6 +881,9 @@ impl UplinkSession {
                 match ingest_from_satellite(&self.record, msg, &self.tags) {
                     Ok(admitted) => {
                         router.observe_published(&name, &admitted);
+                        if matches!(admitted, ServerMsg::ChangesDeviceState { .. }) {
+                            router.changes_published(&name);
+                        }
                         hub.registry_published(&name, &admitted);
                         // The decision resolved, or its gate closed (the host stamped
                         // it again, `devices_may_answer` now false: the switch went

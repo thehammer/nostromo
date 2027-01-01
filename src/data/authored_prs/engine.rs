@@ -307,6 +307,7 @@ impl Engine {
             verdicts,
             api: api_slot,
             heads,
+            status,
         } = shared;
         let (api, token) = match &deps.github {
             Some(c) => (
@@ -342,7 +343,7 @@ impl Engine {
             acked_rx: inputs.acked_rx,
             merged_rx: inputs.merged_rx,
             look_rx: inputs.look_rx,
-            status_tx: shared.status,
+            status_tx: status,
             look_armed: false,
             look_bucket: Bucket::default(),
             looks_full_until: None,
@@ -772,6 +773,11 @@ impl Engine {
     }
 
     async fn tick(&mut self) {
+        // Before anything is searched: a look and the demand it came with wake
+        // the loop in either order, and the look must count the same way.
+        if self.look_rx.try_recv().is_ok() {
+            self.on_look();
+        }
         let now = Instant::now();
         let wall = self.clock.now();
         self.update_posture(now, wall);

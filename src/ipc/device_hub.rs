@@ -161,6 +161,8 @@ pub struct DeviceHub {
     pair_host: String,
     ws_port: u16,
     broadcast: OnceLock<broadcast::Sender<ServerMsg>>,
+    /// Who is looking at open PRs (set with the WebSocket listener).
+    changes: OnceLock<Arc<super::changes_device::ChangesCell>>,
     socket_ids: AtomicU64,
     /// Which satellites are connected, and the reads routed to them.
     router: Router,
@@ -378,6 +380,7 @@ impl DeviceHub {
             broadcast: OnceLock::new(),
             socket_ids: AtomicU64::new(1),
             router: Router::new(),
+            changes: OnceLock::new(),
             senders: Mutex::new(HashMap::new()),
             sender_ids: AtomicU64::new(1),
             accepted_by_host: Mutex::new(HashMap::new()),
@@ -1065,6 +1068,9 @@ impl DeviceHub {
         let revoked = self.registry.revoke(device_id, RevokedBy::Device);
         self.client_diag().forget(device_id);
         self.act_changed(device_id, None);
+        if let Some(changes) = self.changes.get() {
+            changes.drop_device(device_id);
+        }
         match revoked {
             Ok(_) => {
                 info!(device = %device_id, "device unpaired itself");
@@ -1199,6 +1205,13 @@ impl DeviceHub {
     /// Cancel every pairing a connection owns. Called when it goes away.
     pub fn drop_connection(&self, conn_key: &str) {
         self.pairing.lock().unwrap().drop_connection(conn_key);
+        if let Some(changes) = self.changes.get() {
+            changes.drop_holder(conn_key);
+        }
+    }
+
+    pub(crate) fn set_changes(&self, changes: Arc<super::changes_device::ChangesCell>) {
+        let _ = self.changes.set(changes);
     }
 
     /// [`Self::dispatch_on`] for a connection that is not TLS.
@@ -1260,6 +1273,22 @@ impl DeviceHub {
                 }
                 _ => Dispatched::NotHandled,
             };
+        }
+        // A paired iPhone or iPad looking at open PRs, at either tier.
+        if let ClientMsg::ChangesWatch { visible, refresh } = *msg {
+            let (PeerTrust::Paired, Some(id)) = (trust, ws_device) else {
+                return Dispatched::NotHandled;
+            };
+            let sees = self
+                .registry
+                .kind_of(id)
+                .is_some_and(|k| k.rules().may_see_changes);
+            if let (true, Some(changes)) = (sees, self.changes.get()) {
+                changes
+                    .leases()
+                    .watch(conn_key, Some(id), visible, refresh);
+            }
+            return Dispatched::Handled;
         }
         if let PeerTrust::Satellite { admin } = trust {
             return self.dispatch_satellite(msg, admin, ws_device, secure, conn_key, reply);
