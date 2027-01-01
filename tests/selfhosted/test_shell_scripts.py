@@ -88,7 +88,8 @@ class VmScriptRuleTests(unittest.TestCase):
         if exe is None:
             self.fail("shellcheck is not installed on this machine; install it (brew install shellcheck). "
                       "It is on both PR-check runners, so this must not be skipped.")
-        result = subprocess.run([exe, "-x"] + [os.path.basename(p) for p in shell_files()],
+        # SC2337 is newer than the 0.11.0 the Linux PR checks pin; a newer host must not fail what they accept.
+        result = subprocess.run([exe, "-x", "-e", "SC2337"] + [os.path.basename(p) for p in shell_files()],
                                 cwd=fk.VM_DIR, stdin=subprocess.DEVNULL, capture_output=True, text=True,
                                 timeout=120)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

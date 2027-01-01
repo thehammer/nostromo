@@ -802,14 +802,11 @@ The Linux part adds one `ubuntu-24.04` job per non-docs PR. Linux runners are no
 
 ### Mother gate timeouts (`.mother/crew.yml`)
 
-The `python-test` gate runs `make python-test` (~20 min serially on a loaded host) with
-`timeout_s: 1800` (was 900); it stays `where: any` because the suites need macOS tools
-(`codesign`/`lipo` in `tests/operator_pin`). The `swift-ci` gate runs
-`make ci-remote ONLY=swift` (~24 min) with `timeout_s: 2400` (was 1800). Both previously
-timed out and ended `unavailable`. The `swift-ci` gate waits on the PR's own run (it attaches
-instead of dispatching a duplicate), so a gate timeout leaves nothing extra running. To reproduce one area by hand use
-`make ci-remote ONLY=kit|ios|mac`. Mother snapshots `.mother/crew.yml` from a job's base
-ref, so changes apply only to jobs added after they merge.
+The `python-test` gate runs `make python-test-fast-par` with `timeout_s: 300`; `rust-test` runs
+`cargo test --lib` in the RWX sandbox. There is no Mother gate for the Swift jobs: the PR checks
+are the only report for them. Each gate and why it is there: [mother-crew.md](mother-crew.md).
+Mother snapshots `.mother/crew.yml` from a job's base ref, so changes apply only to jobs added
+after they merge.
 
 ### Measured and not shipped
 
@@ -1510,7 +1507,7 @@ check fires when the run, or any selected job, concluded `cancelled` and `git ls
 
 **Early stop.** With `ONLY` other than `all` the script does not wait for the whole run: it stops once every
 selected job has finished (`group_settled`), so an unrelated queued job (`Python tooling tests` on macOS,
-`Rust tests`) cannot push a Mother `swift-ci` gate past its timeout. A job counts as expected only once it
+`Rust tests`) does not hold up the answer. A job counts as expected only once it
 appears in the run (jobs behind `needs` are created late), so a missing aggregate or iOS job keeps the wait
 going; `Detect changed paths` finishing unsuccessfully also settles the group (every gated job then skips).
 The output:

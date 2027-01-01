@@ -68,7 +68,7 @@ class GateScriptTests(unittest.TestCase):
         r = self.run_gate(SHELLCHECK_GATE, "-x.sh\n")
         self.assertEqual(r.returncode, 0, r.stderr)
         args = self.passed_args()
-        self.assertEqual(args, ["-x", "--", "-x.sh"])
+        self.assertEqual(args, ["-x", "-e", "SC2337", "--", "-x.sh"])
 
     def test_a_git_quoted_path_is_reported_and_fails_instead_of_passing_silently(self):
         self.fake("shellcheck")
@@ -95,7 +95,7 @@ class GateScriptTests(unittest.TestCase):
         self.write("README.md", "hi\n")
         r = self.run_gate(SHELLCHECK_GATE, "a.sh\nbin/tool\nbin/posix\nbin/pytool\nREADME.md\n")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(self.passed_args(), ["-x", "--", "a.sh", "bin/tool", "bin/posix"])
+        self.assertEqual(self.passed_args(), ["-x", "-e", "SC2337", "--", "a.sh", "bin/tool", "bin/posix"])
         self.assertIn("a.sh", r.stdout)
 
     def test_deleted_files_are_skipped(self):
@@ -103,7 +103,7 @@ class GateScriptTests(unittest.TestCase):
         self.write("keep.sh", "echo hi\n")
         r = self.run_gate(SHELLCHECK_GATE, "gone.sh\nkeep.sh\n")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(self.passed_args(), ["-x", "--", "keep.sh"])
+        self.assertEqual(self.passed_args(), ["-x", "-e", "SC2337", "--", "keep.sh"])
 
     def test_only_deleted_files_exits_zero(self):
         self.fake("shellcheck")
