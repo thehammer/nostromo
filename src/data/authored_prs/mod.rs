@@ -100,6 +100,20 @@ pub struct DemandBoard {
     told_tx: mpsc::UnboundedSender<PrKey>,
     acked_tx: mpsc::UnboundedSender<PrKey>,
     merged_tx: mpsc::UnboundedSender<MergedInto>,
+    look_tx: mpsc::UnboundedSender<()>,
+}
+
+/// The one key paired devices' demand is held under. Not a connection key.
+const DEVICE_DEMAND: &str = "\0devices";
+
+/// What the engine can tell a device that the Mac's snapshot does not.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeviceStatus {
+    /// No check is made before this (GitHub's limits, the hourly cap, or the
+    /// bound on looks).
+    pub limited_until: Option<chrono::DateTime<chrono::Utc>>,
+    /// The last request failed.
+    pub failing: bool,
 }
 
 /// A PR was merged into `base` of `repo` by the Merge verb: the engine
@@ -115,6 +129,7 @@ pub(crate) struct DemandInputs {
     pub told_rx: mpsc::UnboundedReceiver<PrKey>,
     pub acked_rx: mpsc::UnboundedReceiver<PrKey>,
     pub merged_rx: mpsc::UnboundedReceiver<MergedInto>,
+    pub look_rx: mpsc::UnboundedReceiver<()>,
 }
 
 impl DemandBoard {
@@ -124,6 +139,7 @@ impl DemandBoard {
         let (told_tx, told_rx) = mpsc::unbounded_channel();
         let (acked_tx, acked_rx) = mpsc::unbounded_channel();
         let (merged_tx, merged_rx) = mpsc::unbounded_channel();
+        let (look_tx, look_rx) = mpsc::unbounded_channel();
         (
             Arc::new(DemandBoard {
                 levels: Mutex::new(HashMap::new()),
@@ -132,6 +148,7 @@ impl DemandBoard {
                 told_tx,
                 acked_tx,
                 merged_tx,
+                look_tx,
             }),
             DemandInputs {
                 demand_rx,
@@ -139,6 +156,7 @@ impl DemandBoard {
                 told_rx,
                 acked_rx,
                 merged_rx,
+                look_rx,
             },
         )
     }
@@ -168,6 +186,24 @@ impl DemandBoard {
         }
     }
 
+    /// Paired devices are (`live`) or are no longer looking. Held apart from
+    /// every connection's level, so it cannot change what the Mac app asks for.
+    pub fn set_device(&self, live: bool) {
+        let mut levels = self.levels.lock().unwrap_or_else(|e| e.into_inner());
+        if live {
+            levels.insert(DEVICE_DEMAND.to_owned(), Demand::Visible);
+        } else {
+            levels.remove(DEVICE_DEMAND);
+        }
+        self.publish(&levels);
+    }
+
+    /// A device just started looking, or asked again: check now if the list is
+    /// more than [`budget::LOOK_SEARCH_GAP`] old and the bounds allow it.
+    pub fn look(&self) {
+        let _ = self.look_tx.send(());
+    }
+
     /// Ask for a full reconcile now (the engine may refuse, and says so in the snapshot).
     pub fn refresh(&self) {
         let _ = self.refresh_tx.send(());
@@ -195,8 +231,15 @@ impl DemandBoard {
         });
     }
 
+    /// What this Mac's own connections ask for (devices not included).
     pub fn current(&self) -> Demand {
-        *self.tx.borrow()
+        let levels = self.levels.lock().unwrap_or_else(|e| e.into_inner());
+        levels
+            .iter()
+            .filter(|(k, _)| k.as_str() != DEVICE_DEMAND)
+            .map(|(_, v)| *v)
+            .max()
+            .unwrap_or(Demand::Idle)
     }
 }
 
@@ -306,6 +349,8 @@ pub struct AuthoredPrsHandle {
     pub exclude: exclude::ExcludedOrgs,
     /// The latest snapshot; `None` until the engine publishes its first.
     pub snapshot: watch::Receiver<Option<AuthoredPrsSnapshot>>,
+    /// Limits and failures, for the devices' frame.
+    pub device_status: watch::Receiver<DeviceStatus>,
     pub task: tokio::task::JoinHandle<()>,
 }
 
@@ -316,6 +361,7 @@ impl AuthoredPrsSource {
     pub fn spawn(deps: Deps) -> AuthoredPrsHandle {
         let (demand, inputs) = DemandBoard::new();
         let (tx, rx) = watch::channel(None);
+        let (status_tx, device_status) = watch::channel(DeviceStatus::default());
         let (store, memory, verdicts) = match &deps.state_root {
             Some(root) => (
                 Arc::new(links::AuthoredPrStore::open(root)),
@@ -351,6 +397,7 @@ impl AuthoredPrsSource {
                     verdicts: Arc::clone(&verdicts),
                     api: Arc::clone(&api),
                     heads: Arc::clone(&heads),
+                    status: status_tx,
                 },
             )
             .run(),
@@ -364,6 +411,7 @@ impl AuthoredPrsSource {
             heads,
             exclude,
             snapshot: rx,
+            device_status,
             task,
         }
     }

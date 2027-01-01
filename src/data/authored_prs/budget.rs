@@ -17,6 +17,11 @@ pub const HOUR: Duration = Duration::from_secs(3600);
 pub const MAX_RETRY_AFTER: Duration = Duration::from_secs(3600);
 /// Search never runs more often than this, in any posture.
 pub const MIN_SEARCH_GAP: Duration = Duration::from_secs(60);
+/// The one shorter gap: the search a device's look makes (`engine`, `on_look`).
+pub const LOOK_SEARCH_GAP: Duration = Duration::from_secs(15);
+/// How many looks may make such a search in a rolling hour, per daemon. They
+/// also count against the ordinary hourly cap and GitHub's own limits.
+pub const LOOKS_PER_HOUR: usize = 20;
 /// Relay events for one PR inside this window become one read.
 pub const RELAY_COALESCE: Duration = Duration::from_secs(2);
 /// After a merge into a base branch, merge-ready PRs on it are checked for
@@ -163,6 +168,18 @@ impl RateState {
             .map(|o| o.reset)
             .chain(self.pause_until)
             .min()
+    }
+
+    /// When GitHub's limits stop holding this back, whether or not anyone is
+    /// asking: the end of a pause, or the reset of a reading below a fifth.
+    pub fn limited_until(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        self.obs
+            .values()
+            .filter(|o| o.limit != 0 && o.reset > now)
+            .filter(|o| (o.remaining as f64 * 100.0 / o.limit as f64) < 20.0)
+            .map(|o| o.reset)
+            .chain(self.pause_until.filter(|p| *p > now))
+            .max()
     }
 
     /// The posture after demand and GitHub's limits are both applied, and the
