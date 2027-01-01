@@ -99,7 +99,8 @@ address. The response has no free-text field other than `name` and `host`.
 The app has one App Intent, "What needs me", with the phrases "Does anything need me in Nostromo", "What needs me in
 Nostromo" and "Nostromo status". It runs without opening the app and is allowed on a locked phone. It sends one
 request, pinned to the primary's key, with the pairing's current token and the saved address; it opens no session
-socket and changes nothing.
+socket and changes nothing. A launch of the app on a locked phone, for this or anything else, starts no store and no
+session socket until the phone is unlocked or the app is opened.
 
 It speaks counts only: how many things need the operator (the sum of the three groups' `count`) and how many Mother
 jobs are running, for example "Two things need you. Mother is running three jobs." When it has no count it says why:
