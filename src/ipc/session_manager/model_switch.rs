@@ -7,7 +7,7 @@
 //! See the model-switching design contract, section 2.2.
 
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{anyhow, Result};
@@ -30,7 +30,7 @@ use crate::model::catalog::{find_key, ModelCatalog};
 use crate::model::hub::{probe_before_use, ModelHub, FIRST_PROBE_WAIT};
 use crate::model::notes::{self, LedgerNote, NoteKind};
 use crate::model::store::{self as model_store, FocusModelRecord, ModelSource};
-use crate::model::{copy, policy, Actor, ModelTarget};
+use crate::model::{copy, cost, policy, Actor, ModelTarget};
 
 /// Identity of one session, fixed for its life.
 #[derive(Clone)]
@@ -209,6 +209,23 @@ impl SwitchTicket {
     }
 }
 
+/// Why an agent's choice of model for a new focus is not taken.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AgentChoiceError {
+    /// The values are wrong, or cost more than an agent may ask for.
+    Invalid(String),
+    /// The model could not be checked; trying again may work.
+    Unchecked(String),
+}
+
+/// Does `baseline` (a cost someone already accepted) cover `candidate`: is
+/// `candidate` no upgrade over it? A baseline of a family Nostromo has no price
+/// for ranks above every known one, so it vouches for its own model only.
+fn covers(baseline: &ModelTarget, candidate: &ModelTarget) -> bool {
+    (cost::known_family_of(&baseline.model).is_some() || baseline.model == candidate.model)
+        && policy::classify(baseline, candidate) != policy::CostChange::Upgrade
+}
+
 impl SessionManager {
     // ── model switching ───────────────────────────────────────────────────────
 
@@ -323,10 +340,7 @@ impl SessionManager {
         let record = model_store::focus_record(&hub.paths.focus_models, tag);
         let session = self.sessions.get(tag);
         let reported = session.and_then(|s| lock_recover(&s.shared.model).reported.clone());
-        // A switch of a stopped focus still being written is what it runs now.
-        let current = hub
-            .stored_target(tag)
-            .or_else(|| current_target(record.as_ref(), reported.as_deref(), &catalog));
+        let current = self.running_target(tag, record.as_ref(), reported.as_deref(), &catalog);
         let session_id = session
             .and_then(|s| s.session_id.clone())
             .or_else(|| load_id_store(&self.store_path).get(tag).cloned());
@@ -411,6 +425,148 @@ impl SessionManager {
         match session.filter(|s| s.alive()) {
             Some(session) => begin_switch(&session.shared.clone(), current, target, req.actor),
             None => self.switch_not_running(&ctx, current, target, req.actor),
+        }
+    }
+
+    /// What `tag` runs now: a switch of the stopped focus still being written,
+    /// else its record, else the family its session reports.
+    fn running_target(
+        &self,
+        tag: &str,
+        record: Option<&FocusModelRecord>,
+        reported: Option<&str>,
+        catalog: &ModelCatalog,
+    ) -> Option<ModelTarget> {
+        self.model_hub
+            .stored_target(tag)
+            .or_else(|| current_target(record, reported, catalog))
+    }
+
+    /// The model and effort a new `agent` focus starts on when the agent
+    /// `caller` asks for `model` and/or `effort` (at least one). Nothing is
+    /// written.
+    ///
+    /// The catalogue is vouched for first (a probe that can take seconds, so
+    /// it runs without the manager lock and off the async threads): a spawn on
+    /// an unverified one passes no `--model`.
+    pub(crate) async fn check_agent_model_choice(
+        manager: &Mutex<SessionManager>,
+        caller: Option<&str>,
+        agent: &str,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) -> std::result::Result<ModelTarget, AgentChoiceError> {
+        let hub = lock_recover(manager).model_hub();
+        if !hub.catalog().is_empty() && !hub.verified_this_run() {
+            let probe_hub = Arc::clone(&hub);
+            let probed =
+                tokio::task::spawn_blocking(move || probe_before_use(&probe_hub, FIRST_PROBE_WAIT))
+                    .await;
+            if probed.is_err() || !hub.verified_this_run() {
+                return Err(AgentChoiceError::Unchecked(
+                    "could not check the model; nothing was started; try again".into(),
+                ));
+            }
+        }
+        lock_recover(manager).judge_agent_model_choice(caller, agent, model, effort)
+    }
+
+    /// [`Self::check_agent_model_choice`] once the catalogue can be relied on:
+    /// the choice is resolved, checked against the catalogue and held to the
+    /// cost ceiling.
+    ///
+    /// The ceiling (while [`policy::AGENT_UPGRADE_NEEDS_APPROVAL_IN_ALL_POSTURES`]):
+    /// no upgrade over what `caller` runs, or none over what the new focus
+    /// would run anyway (per-agent default, else the declared model). With
+    /// neither known, nothing is allowed.
+    fn judge_agent_model_choice(
+        &self,
+        caller: Option<&str>,
+        agent: &str,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) -> std::result::Result<ModelTarget, AgentChoiceError> {
+        let hub = &self.model_hub;
+        let asked = ModelTarget {
+            model: model.unwrap_or_default().to_owned(),
+            effort: effort.map(str::to_owned),
+        };
+        let (model, effort, _) =
+            model_store::resolve_for_new_focus(&hub.paths.defaults, agent, Some(&asked));
+        let Some(model) = model else {
+            return Err(AgentChoiceError::Invalid(format!(
+                "{agent} has no default or declared model for this effort to apply to; pass model as well"
+            )));
+        };
+        let target = ModelTarget { model, effort };
+        let catalog = hub.catalog();
+        validate_target(&target, &catalog)
+            .map_err(|(_, message)| AgentChoiceError::Invalid(message))?;
+
+        if !policy::AGENT_UPGRADE_NEEDS_APPROVAL_IN_ALL_POSTURES {
+            return Ok(target);
+        }
+        let current = caller.and_then(|tag| {
+            let record = model_store::focus_record(&hub.paths.focus_models, tag);
+            let reported = self
+                .sessions
+                .get(tag)
+                .and_then(|s| lock_recover(&s.shared.model).reported.clone());
+            self.running_target(tag, record.as_ref(), reported.as_deref(), &catalog)
+        });
+        let (model, effort, _) =
+            model_store::resolve_for_new_focus(&hub.paths.defaults, agent, None);
+        let usual = model.map(|model| ModelTarget { model, effort });
+        if [current, usual]
+            .iter()
+            .flatten()
+            .any(|baseline| covers(baseline, &target))
+        {
+            return Ok(target);
+        }
+        Err(AgentChoiceError::Invalid(format!(
+            "over the cost ceiling: an agent may not ask for a costlier model or higher effort than \
+             both this focus runs and a new {agent} focus would run anyway. Drop model and effort, or \
+             ask the user to create the focus or to switch its model"
+        )))
+    }
+
+    /// Record an agent's checked `choice` for the new focus `tag`, before its
+    /// spawn reads it. Returns the record it replaced, for
+    /// [`Self::restore_model_record`] should the start fail. An error means the
+    /// choice would not reach the spawn, so nothing should be started.
+    pub(crate) fn record_agent_model_choice(
+        &self,
+        tag: &str,
+        agent: &str,
+        choice: &ModelTarget,
+    ) -> std::result::Result<Option<FocusModelRecord>, String> {
+        let hub = &self.model_hub;
+        if self.restrictions.contains_key(tag) {
+            return Err(format!("{tag}'s model can't be chosen"));
+        }
+        // It would outrank the record at the spawn, then overwrite it.
+        if hub.stored_target(tag).is_some() {
+            return Err(format!("a model change of {tag} is still being saved"));
+        }
+        let previous = model_store::focus_record(&hub.paths.focus_models, tag);
+        self.record_new_focus_model(tag, agent, Some(choice));
+        let recorded = model_store::focus_record(&hub.paths.focus_models, tag)
+            .is_some_and(|r| r.source == ModelSource::Focus && r.target() == *choice);
+        if !recorded {
+            return Err("could not save the model choice".into());
+        }
+        Ok(previous)
+    }
+
+    /// Put `tag`'s model record back to `previous` (`None`: no record).
+    pub(crate) fn restore_model_record(&self, tag: &str, previous: Option<FocusModelRecord>) {
+        let path = &self.model_hub.paths.focus_models;
+        if let Err(e) = model_store::update_focus_record(path, tag, |_| previous) {
+            warn!(
+                tag,
+                "could not undo the model choice of a failed start: {e:#}"
+            );
         }
     }
 
@@ -693,14 +849,15 @@ impl SessionManager {
     /// record is written only when the tag has none, so an existing focus's
     /// record is never touched by a later change of a default.
     ///
-    /// **`explicit` is a user's choice and nothing else.** Only the Mac's create
-    /// sheet may supply one (it arrives as `FocusMeta.initial_*`, through
-    /// [`Self::apply_initial_models`], from a local, non-network client). Nothing
-    /// a tool, an agent, a script or a network peer sends may reach this
-    /// parameter: a model it names could be a costlier upgrade that nobody
-    /// approved. M5 adds that approval; until it lands, any other caller
+    /// **`explicit` is a choice someone is entitled to make.** Two callers may
+    /// supply one: the Mac's create sheet (it arrives as `FocusMeta.initial_*`,
+    /// through [`Self::apply_initial_models`], from a local, non-network
+    /// client), and `create_focus`, only after its cost-ceiling check (see
+    /// [`Self::record_agent_model_choice`]). Nothing else a tool, an agent, a
+    /// script or a network peer sends may reach this parameter: a model it
+    /// names could be a costlier upgrade that nobody approved. Any other caller
     /// must pass `None`. (It is `pub` only because the integration tests drive
-    /// it; production passes `None` at the one spawn site.)
+    /// it.)
     ///
     /// Returns the declared model when that is what was resolved: the record
     /// is then an observed one (a restart passes no `--model`), but the first

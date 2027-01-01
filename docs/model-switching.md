@@ -14,3 +14,19 @@ On the wire, `model_catalog` carries these rows in an optional `newer` list, sha
 and `resolved` are both the full name. It is left out when empty, and a client that doesn't know it ignores it.
 A row qualifies when its name is `claude-<family>-<major>-<minor>` (optionally followed by a date) and its version
 is strictly higher than the one the family alias resolves to (`ModelCatalog::newer_wire`, `src/model/catalog.rs`).
+
+## A model chosen by an agent
+
+`nostromo.create_focus` takes `model` and `effort` for the focus it creates (fields and replies:
+[agent layout](mcp/agent-layout.md)). It cannot switch a focus that is already running.
+
+An agent asking for a costlier model or a higher effort needs the user's approval. There is no approval prompt yet,
+so such a request is refused. A choice is allowed when it is not an upgrade over either of:
+
+- what the calling focus runs now (model and effort), or
+- what the new focus would run anyway: the per-agent default, else the persona's declared `model:`.
+
+Families rank haiku < sonnet < opus < fable, and an omitted effort counts as `medium`. A model of a family with no
+known price (including a suffixed alias such as `sonnet[1m]`) only vouches for itself. With neither baseline known,
+nothing is allowed. Setting `AGENT_UPGRADE_NEEDS_APPROVAL_IN_ALL_POSTURES` in `src/model/policy.rs` to `false`
+removes the ceiling.

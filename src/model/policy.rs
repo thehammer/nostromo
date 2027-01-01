@@ -8,7 +8,9 @@ use super::ModelTarget;
 
 /// An agent asking for a more expensive model or a higher effort always needs
 /// the user's approval, whatever Bishop's posture (resolved decision; this is
-/// the one place to change it).
+/// the one place to change it). There is no approval flow yet, so
+/// `nostromo.create_focus` enforces it by refusing such a request (the ceiling
+/// in `SessionManager::check_agent_model_choice`); `false` removes the ceiling.
 pub const AGENT_UPGRADE_NEEDS_APPROVAL_IN_ALL_POSTURES: bool = true;
 
 /// Env var overriding the directory agent definitions are read from.

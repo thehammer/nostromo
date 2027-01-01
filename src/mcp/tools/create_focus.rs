@@ -27,9 +27,11 @@ use super::untrusted::{
 use crate::data::work::model::SentMarker;
 use crate::data::work::sent;
 use crate::ipc::protocol::{FocusMeta, PaneTree, ServerMsg};
-use crate::ipc::session_manager::AppLabel;
+use crate::ipc::session_manager::{AgentChoiceError, AppLabel};
 use crate::ipc::SessionManager;
 use crate::mcp::state::{DaemonMcpBackend, McpSharedState};
+use crate::model::cost::EFFORT_LEVELS;
+use crate::model::ModelTarget;
 use crate::mother::origin::{Stamp, Via};
 use crate::mother::{AddJobRequest, OriginBook};
 
@@ -86,11 +88,13 @@ pub struct CreateFocusRequest {
     /// Queued by the user in the app (Send to agent), not by an agent: a
     /// Mother job's origin is then recorded as "you" (`via: app`).
     pub queued_by_app: bool,
-    /// The model for the new focus. Parsed and validated only: not applied until
-    /// M5 adds upgrade approval for tool-created focuses, so a tool-created
-    /// focus resolves per-agent default > declared > CLI default.
+    /// The model the calling agent asks for, held to the cost ceiling (see
+    /// [`SessionManager::check_agent_model_choice`]) and applied only to a new
+    /// focus. `None` (with no `effort`): per-agent default > declared > CLI
+    /// default. Refused for a Mother job. Empty means `None`.
     pub model: Option<String>,
-    /// The effort for the new focus; `None`: the model's default.
+    /// The effort asked for, likewise. Without `model` it applies to the
+    /// default or declared one.
     pub effort: Option<String>,
     /// The tag to create the focus under, instead of one derived from the agent and title. For a caller
     /// whose title names something that must not reach a log line (a tag is logged). Absent from the MCP
@@ -128,6 +132,9 @@ pub struct CreateFocusOutcome {
     pub job_id: Option<String>,
     /// The label shown in "sent to <label>": the request's label, else its title.
     pub label: String,
+    /// Whether the requested model and effort were applied; `None` when
+    /// neither was requested.
+    pub model_applied: Option<bool>,
 }
 
 /// A refusal, with a stable snake_case `code()` for MCP and `WorkSend`.
@@ -270,18 +277,47 @@ async fn create(
     );
     let _serialized = lock_key(key).await;
 
+    // Judged before the duplicate lookup: a bad or refused value is an error
+    // even when a matching focus exists.
+    let choice = agent_choice(&daemon, &req).await?;
+
     if let Some(item) = req.source_item.as_ref().filter(|_| !req.allow_duplicate) {
-        if let Some(existing) = live_marker(&daemon, &item.id).await {
+        if let Some(mut existing) = live_marker(&daemon, &item.id).await {
+            existing.model_applied = choice.map(|_| false);
             return Ok(existing);
         }
     }
 
     match req.destination {
-        Destination::Focus => create_focus_session(&daemon, req, label).await,
+        Destination::Focus => create_focus_session(&daemon, req, label, choice).await,
         Destination::MotherJob { max_cost } => {
             queue_mother_job(&daemon, req, max_cost, label).await
         }
     }
+}
+
+/// The model a new focus is to start on, when the request (whose shape
+/// [`validate`] has checked) asks for a model or effort.
+async fn agent_choice(
+    daemon: &FocusHost,
+    req: &CreateFocusRequest,
+) -> Result<Option<ModelTarget>, CreateFocusError> {
+    if req.model.is_none() && req.effort.is_none() {
+        return Ok(None);
+    }
+    SessionManager::check_agent_model_choice(
+        &daemon.session_mgr,
+        req.caller.as_deref(),
+        &req.agent,
+        req.model.as_deref().map(str::trim),
+        req.effort.as_deref(),
+    )
+    .await
+    .map(Some)
+    .map_err(|e| match e {
+        AgentChoiceError::Invalid(detail) => CreateFocusError::InvalidArgs(detail),
+        AgentChoiceError::Unchecked(detail) => CreateFocusError::SpawnFailed(detail),
+    })
 }
 
 /// One-line, capped, control-free title / label / org: they reach a session
@@ -300,6 +336,9 @@ fn sanitize(mut req: CreateFocusRequest) -> CreateFocusRequest {
         .map(|o| one_line(&o, MAX_LINE_CHARS))
         .filter(|o| !o.is_empty());
     req.instruction = req.instruction.as_deref().and_then(sanitize_instruction);
+    // Empty means absent; whitespace alone is left for `validate` to refuse.
+    req.model = req.model.filter(|m| !m.is_empty());
+    req.effort = req.effort.filter(|e| !e.is_empty());
     if let Some(item) = &mut req.source_item {
         item.title = one_line(&item.title, MAX_FENCED_TITLE_CHARS);
     }
@@ -335,8 +374,24 @@ fn validate(req: &CreateFocusRequest) -> Result<(), CreateFocusError> {
             ));
         }
     }
-    if let Some(target) = choice_of(req) {
-        if !crate::model::store::is_plausible_choice(&target) {
+    if req.model.is_some() || req.effort.is_some() {
+        if matches!(req.destination, Destination::MotherJob { .. }) {
+            return Err(CreateFocusError::InvalidArgs(
+                "model and effort can't be set for destination 'mother_job': a job runs several agents, each with its own. Use mother.enqueue_job with a plan that carries suggested_config"
+                    .into(),
+            ));
+        }
+        let model_ok = req.model.as_deref().is_none_or(|model| {
+            crate::model::store::is_plausible_choice(&ModelTarget {
+                model: model.trim().to_owned(),
+                effort: None,
+            })
+        });
+        let effort_ok = req
+            .effort
+            .as_deref()
+            .is_none_or(|effort| EFFORT_LEVELS.contains(&effort));
+        if !model_ok || !effort_ok {
             return Err(CreateFocusError::InvalidArgs(
                 "model must be a model name (letters, digits, '-', '_', '.') and effort one of low, medium, high, xhigh, max"
                     .into(),
@@ -354,19 +409,6 @@ fn validate(req: &CreateFocusRequest) -> Result<(), CreateFocusError> {
         }
     }
     Ok(())
-}
-
-/// The model choice of a request: its model (with the effort), if it named one.
-fn choice_of(req: &CreateFocusRequest) -> Option<crate::model::ModelTarget> {
-    let model = req
-        .model
-        .as_deref()
-        .map(str::trim)
-        .filter(|m| !m.is_empty())?;
-    Some(crate::model::ModelTarget {
-        model: model.to_owned(),
-        effort: req.effort.clone(),
-    })
 }
 
 /// The newest live marker for `item_id`, as an `Existing` outcome.
@@ -397,6 +439,7 @@ async fn live_marker(daemon: &FocusHost, item_id: &str) -> Option<CreateFocusOut
                 focus_tag: is_focus.then(|| marker.target_id.clone()),
                 job_id: (!is_focus).then_some(marker.target_id),
                 label: marker.label,
+                model_applied: None,
             });
         }
     }
@@ -407,6 +450,7 @@ async fn create_focus_session(
     daemon: &FocusHost,
     req: CreateFocusRequest,
     label: String,
+    choice: Option<ModelTarget>,
 ) -> Result<CreateFocusOutcome, CreateFocusError> {
     let CreateFocusRequest {
         agent,
@@ -434,6 +478,7 @@ async fn create_focus_session(
             focus_tag: Some(tag),
             job_id: None,
             label,
+            model_applied: choice.as_ref().map(|_| false),
         })
     };
     if source_item.is_none() && daemon.session_mgr.lock().unwrap().has_live_session(&base) {
@@ -445,7 +490,9 @@ async fn create_focus_session(
     // for different items with the same title cannot pick the same tag.
     let org = resolve_org(org, cwd.as_deref()).await;
     let nonce = Uuid::new_v4().to_string();
-    let tag = {
+    // `replaced`: what to put back if a focus given a model fails to start, so
+    // a retry without one does not inherit it.
+    let (tag, replaced) = {
         let mut mgr = daemon.session_mgr.lock().unwrap();
         let tag = if !mgr.has_live_session(&base) {
             base
@@ -454,6 +501,13 @@ async fn create_focus_session(
         } else {
             first_free_tag(&base, |t| mgr.has_live_session(t))
         };
+        // Recorded before the spawn, which reads it for `--model`/`--effort`
+        // now and at every restart.
+        let replaced = choice
+            .as_ref()
+            .map(|choice| mgr.record_agent_model_choice(&tag, &agent, choice))
+            .transpose()
+            .map_err(|e| CreateFocusError::SpawnFailed(format!("{e}; nothing was started")))?;
         register_sensitivity(
             &mgr,
             &tag,
@@ -463,23 +517,33 @@ async fn create_focus_session(
 
         // Spawn the session (no remote control; daemon-hosted stream-json child).
         // `spawn_session` already initialises the focus's pane tree.
-        mgr.spawn_session(
+        if let Err(e) = mgr.spawn_session(
             tag.clone(),
             agent.clone(),
             title.clone(),
             cwd.clone(),
             None,
             false,
-        )
-        .map_err(|e| CreateFocusError::SpawnFailed(e.to_string()))?;
+        ) {
+            if let Some(previous) = replaced {
+                mgr.restore_model_record(&tag, previous);
+            }
+            return Err(CreateFocusError::SpawnFailed(e.to_string()));
+        }
         mgr.set_focus_nonce(&tag, nonce.clone());
-        tag
+        (tag, replaced)
     };
 
     // Seed the first turn: the user's instruction as the directive, the item's
     // text fenced as the untrusted data it is. If the seed does not reach the
     // agent the focus is useless (an empty session that looks started), so it
     // is stopped and nothing is announced or recorded as sent.
+    let abandon = |mgr: &mut SessionManager| {
+        mgr.stop(&tag);
+        if let Some(previous) = replaced.clone() {
+            mgr.restore_model_record(&tag, previous);
+        }
+    };
     if instruction.is_some() || initial_context.is_some() {
         let message = seeded_message(
             source_item.as_ref(),
@@ -489,7 +553,7 @@ async fn create_focus_session(
         let mut mgr = daemon.session_mgr.lock().unwrap();
         if let Err(e) = mgr.send_app_message(&tag, &message, &[], AppLabel::AgentSeed) {
             tracing::warn!(tag = %tag, "create_focus: failed to seed the first message: {e}");
-            mgr.stop(&tag);
+            abandon(&mut mgr);
             return Err(CreateFocusError::SeedFailed(format!(
                 "the agent started but its first message could not be delivered ({e}); nothing was sent"
             )));
@@ -500,7 +564,7 @@ async fn create_focus_session(
         let mut mgr = daemon.session_mgr.lock().unwrap();
         if let Err(e) = mgr.send_app_message(&tag, &first, &[], AppLabel::AgentSeed) {
             tracing::warn!("create_focus: failed to write the first message: {e}");
-            mgr.stop(&tag);
+            abandon(&mut mgr);
             return Err(CreateFocusError::SeedFailed(format!(
                 "the agent started but its first message could not be delivered ({e}); nothing was sent"
             )));
@@ -535,6 +599,7 @@ async fn create_focus_session(
         focus_tag: Some(tag),
         job_id: None,
         label,
+        model_applied: choice.map(|_| true),
     })
 }
 
@@ -706,6 +771,7 @@ async fn queue_mother_job(
         focus_tag: None,
         job_id: Some(job_id),
         label,
+        model_applied: None,
     })
 }
 
@@ -1037,7 +1103,7 @@ fn error_json(e: &CreateFocusError) -> Value {
     json!({ "error": e.code(), "detail": e.detail() })
 }
 
-/// `{ focus_id?, job_id?, kind, label }`; `focus_id` is kept for callers that predate `kind`.
+/// `{ focus_id?, job_id?, kind, label, model_applied?, note? }`; `focus_id` is kept for callers that predate `kind`.
 fn outcome_json(outcome: &CreateFocusOutcome) -> Value {
     let mut out = json!({ "kind": outcome.kind.as_str(), "label": outcome.label });
     if let Some(tag) = &outcome.focus_tag {
@@ -1045,6 +1111,14 @@ fn outcome_json(outcome: &CreateFocusOutcome) -> Value {
     }
     if let Some(job) = &outcome.job_id {
         out["job_id"] = json!(job);
+    }
+    if let Some(applied) = outcome.model_applied {
+        out["model_applied"] = json!(applied);
+        if !applied {
+            out["note"] = json!(
+                "model and effort were not applied: what already exists for this was left as it is"
+            );
+        }
     }
     out
 }
