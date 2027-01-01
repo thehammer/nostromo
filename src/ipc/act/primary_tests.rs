@@ -3723,3 +3723,51 @@ mod primary_decide_tests {
         }
     }
 }
+
+#[test]
+fn a_late_resend_of_a_forwarded_create_is_passed_on_and_a_late_new_one_is_expired() {
+    let mut r = rig();
+    *r.hub.kind.lock().unwrap() = Some(crate::ipc::devices::DeviceKind::Iphone);
+    let signed_at = r.clock.wall_ms();
+    let create = |r: &Rig, n: u32| {
+        let bytes = canonical(
+            "session_create",
+            DEVICE,
+            MAC_A,
+            "new_session",
+            &id(n),
+            signed_at,
+            "4:cody\n-\n-\n-\n-\n",
+        );
+        ClientMsg::DeviceActSessionCreate {
+            host: MAC_A.into(),
+            agent: "cody".into(),
+            project: None,
+            model: None,
+            effort: None,
+            label: None,
+            proof: ActProof {
+                action_id: id(n),
+                created_at_ms: signed_at,
+                sig: r.key.sign(&bytes),
+            },
+            extra: Default::default(),
+        }
+    };
+
+    let first = create(&r, 1);
+    r.router.handle(&r.hub, DEVICE, &first);
+    assert_eq!(r.acts_forwarded(), 1);
+
+    r.clock.advance(Duration::from_secs(90));
+    r.router.handle(&r.hub, DEVICE, &first);
+    assert_eq!(
+        r.acts_forwarded(),
+        1,
+        "the host holds the record to answer from"
+    );
+
+    let never_forwarded = create(&r, 2);
+    r.router.handle(&r.hub, DEVICE, &never_forwarded);
+    assert_eq!(r.acts_forwarded(), 0, "a new create that old is expired");
+}
