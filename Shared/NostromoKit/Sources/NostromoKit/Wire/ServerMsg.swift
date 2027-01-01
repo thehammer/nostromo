@@ -1253,6 +1253,7 @@ extension ServerMsg {
             staysOnHost = stays
         }
     }
+    private struct FocusCreatedWrapper: Decodable { let meta: FocusCreatedMeta }
     private struct DecisionResolvedWrapper:  Decodable {
         let tag: String
         let request_id: String
@@ -1445,8 +1446,8 @@ extension ServerMsg {
             }
 
         case "focus_created":
-            if let m = try? dec.decode(FocusCreatedMeta.self, from: data) {
-                return .focusCreated(meta: m)
+            if let m = try? dec.decode(FocusCreatedWrapper.self, from: data) {
+                return .focusCreated(meta: m.meta)
             }
 
         case "decision_request":
