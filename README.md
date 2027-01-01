@@ -44,6 +44,11 @@ reads the same env var and file, so launch it from a shell with the variable
 set, or use `config.toml`. Restart `nostromd` and relaunch the app after
 changing it.
 
+The folders there are also the projects a paired iPhone or iPad is offered when
+it starts a session, on a personal Mac with `[devices] sessions_from_devices =
+true` (off by default; see
+[docs/new-session-from-devices.md](docs/new-session-from-devices.md)).
+
 ### Agents
 
 [Huey](docs/huey.md) writes a short morning report of the news that affects the projects you have in flight (setup, interests, sources, budget modes and privacy are in that doc).
