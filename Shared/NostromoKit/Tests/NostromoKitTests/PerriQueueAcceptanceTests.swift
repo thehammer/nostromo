@@ -114,7 +114,7 @@ final class PerriQueueAcceptanceTests: XCTestCase {
 
         try assertHeader("2 need you · 5 waiting on author · 1 approved with replies · 5 held · 1 checks failing", rows)
         try assertBadge(2, rows)
-        XCTAssertEqual(TabBadges.perriLabel(count: 2), "Perri: 2 pull requests need your review")
+        XCTAssertEqual(TabBadges.perriLabel(count: 2), "Reviews: 2 pull requests need your review")
     }
 
     func testTheRowsAreBlockedInTheDaemonsOrderAndTheCollapsedOnesCarryTheirSpokenHeaders() throws {
@@ -170,7 +170,7 @@ final class PerriQueueAcceptanceTests: XCTestCase {
 
         try assertBadge(0, afterApproval)
         try assertHeader("0 need you · 1 bump ready · 5 waiting on author · 5 held · 1 checks failing", afterApproval)
-        XCTAssertEqual(TabBadges.perriLabel(count: 0), "Perri: no pull requests need your review")
+        XCTAssertEqual(TabBadges.perriLabel(count: 0), "Reviews: no pull requests need your review")
         XCTAssertTrue(try satelliteSection(afterApproval).needsYou.isEmpty)
     }
 

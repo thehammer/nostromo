@@ -1265,9 +1265,8 @@ def offer_view_violations(name, source):
 
 def screen_report_violations(sources):
     """`sources`: file name -> source. Each root view reports what it shows, so the Kit's rule can see a
-    work host's rows, a chat's host, Fred, Teri and Settings."""
+    work host's rows, a chat's host, Teri and Settings."""
     wanted = {
-        "FredView.swift": r"\.reportsScreen\(\.primaryTab\(\.fred\)\)",
         "TeriView.swift": r"\.reportsScreen\(\.primaryTab\(\.teri\)\)",
         "FocusListView.swift": r"\.reportsScreen\(\.list\(hosts:\s*Set\(sections\.filter\s*\{\s*!\$0\.host\.isPrimary\s*\}"
                                r"\.map\(\\\.host\.name\)\),\s*includesPrimary:\s*sections\.contains\s*\{\s*\$0\.host\.isPrimary\s*\}\)\)",
@@ -1309,13 +1308,13 @@ def shown_host_report_violations(sources):
 
 
 def offer_root_violations(source):
-    """NostromoApp.swift: the Fred and Teri tabs are refused whatever their views reported; the picture
+    """NostromoApp.swift: the Tasks (`.teri`) tab is refused whatever its view reported; the picture
     reaches a chat's tray only from the hand-off watcher, once the chat can answer; opening the chat is
     the approval route's own (`openSessionChat`)."""
     code = code_of(source)
     out = []
-    if not re.search(r"promptUp:\s*promptUp\(\)\s*\|\|\s*tab\s*==\s*\.fred\s*\|\|\s*tab\s*==\s*\.teri", code):
-        out.append("the Fred and Teri tabs are not refused at the root")
+    if not re.search(r"promptUp:\s*promptUp\(\)\s*\|\|\s*tab\s*==\s*\.teri\b", code):
+        out.append("the Tasks (.teri) tab is not refused at the root")
     if len(re.findall(r"\.attach\(", code)) != 1:
         out.append("expected the picture to be attached in exactly one place")
     watcher = re.search(r"struct ScreenshotHandoffWatcher\b[^{]*\{", code)
@@ -2290,12 +2289,14 @@ class ScreenshotOfferBitesTests(unittest.TestCase):
         for bad in ("actions.send(text: t)", "actions.attach(p)", "x.onLongPressGesture { }", "UIPasteboard.general.image = i"):
             self.assertTrue(offer_view_violations("SendScreenSheet.swift", real + "\nlet v = %s\n" % bad), bad)
 
-    def test_bites_when_fred_or_teri_are_offered_or_a_view_stops_reporting(self):
+    def test_bites_when_teri_is_offered_or_a_view_stops_reporting(self):
         real = _read(APP_FILE)
-        self.assertTrue(offer_root_violations(real.replace("promptUp: promptUp() || tab == .fred || tab == .teri", "promptUp: promptUp()")))
-        self.assertTrue(offer_root_violations(real.replace("promptUp() || tab == .fred || tab == .teri", "promptUp() || tab == .fred")))
+        for new in ("promptUp: promptUp()", "promptUp: promptUp() || tab == .perri"):
+            mutated = real.replace("promptUp: promptUp() || tab == .teri", new)
+            self.assertNotEqual(mutated, real, new)
+            self.assertTrue(offer_root_violations(mutated), new)
         files = dict(app_files())
-        for name, bad in (("FredView.swift", ".reportsScreen(.primaryTab(.fred))"), ("TeriView.swift", ".reportsScreen(.primaryTab(.teri))"),
+        for name, bad in (("TeriView.swift", ".reportsScreen(.primaryTab(.teri))"),
                           ("FocusListView.swift", ".reportsScreen(.list(hosts: Set(sections.filter { !$0.host.isPrimary }"),
                           ("MergedQueueList.swift", ".reportsScreen(.list(hosts: Set(rows.compactMap(\\.host))"),
                           ("PerriView.swift", ".reportsScreen(VisibleScreen.perri("),
@@ -2420,13 +2421,13 @@ class SourceLineWiringTests(unittest.TestCase):
                     "let s = VisibleScreen.list(hosts: [HostNames.primary], includesPrimary: false)",
                     "let p = p.withShownHosts([.satellite(HostNames.primary)])"):
             mutated = dict(files)
-            mutated["FredView.swift"] = files["FredView.swift"] + "\nlet v = %s\n" % bad
+            mutated["TeriView.swift"] = files["TeriView.swift"] + "\nlet v = %s\n" % bad
             self.assertTrue(shown_host_report_violations(mutated), bad)
 
     def test_the_label_in_a_comment_or_used_for_display_only_is_not_a_report(self):
         files = dict(app_files())
         mutated = dict(files)
-        mutated["FredView.swift"] = files["FredView.swift"] + "\n// .reportsScreen(.list(hosts: [HostNames.primary]))\nlet title = HostNames.primary\n"
+        mutated["TeriView.swift"] = files["TeriView.swift"] + "\n// .reportsScreen(.list(hosts: [HostNames.primary]))\nlet title = HostNames.primary\n"
         self.assertEqual(shown_host_report_violations(mutated), [])
 
     def test_the_tray_has_no_wording_of_its_own_for_the_line(self):

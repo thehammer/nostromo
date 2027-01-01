@@ -210,7 +210,7 @@ public struct WaitingList: Equatable {
         if answerHere {
             footnote = nil
         } else if item.kind == .review && !item.isGeneric {
-            footnote = "Review it in the Perri tab"
+            footnote = "Review it in the Reviews tab"
         } else {
             footnote = ReasonPhrases.answerOn(host: item.host, primaryAddress: display.primaryAddress)
         }

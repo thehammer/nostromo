@@ -250,7 +250,7 @@ as the last guard.
 
 **`push_waiting`: "Waiting on you".** The snapshot ends with exactly one `push_waiting {items, badge}` frame
 (`badge == items.len()`, unless it was [cut for the watch](#cut-for-the-watch)), appended after the session's frames: the push engine's list for **this watch**. The phone's
-app-icon badge (Sessions + Queue + Perri tab badges) is the count of its own `push_waiting` list, and a watch has no push
+app-icon badge (Sessions + Jobs + Reviews tab badges) is the count of its own `push_waiting` list, and a watch has no push
 registration, so asking the engine as a device would give the wrong list (no approvals, default switches). Instead the
 engine runs the **same single filter** a phone's list goes through, for the watch:
 
@@ -279,7 +279,7 @@ the frame is omitted and the watch shows "–". Item fields are the phone's: `it
 `ref?`, `may_answer?`, `agent_class?`, `since?`, `deadline?`, `request_id?`, `tag?`.
 
 **What the wrist count covers.** The phone's app-icon badge is the count of the primary's `push_waiting` list for
-that phone: the Sessions, Queue and Perri tab badges together (`TabBadges.sessions`, `.queue` and `.perri`). The
+that phone: the Sessions, Jobs and Reviews tab badges together (`TabBadges.sessions`, `.queue` and `.perri`). The
 snapshot's `push_waiting.badge` is that count computed for the watch as above, so the wrist count equals the phone's
 app-icon badge at the same moment for every item the watch itself may see (see the differences above: a read-only
 watch or a host that does not accept it shows fewer approvals, and a host whose uplink is down is not counted). It

@@ -1,17 +1,13 @@
 // Nostromo iOS — FredView.swift
 //
-// Fred tab. In v1 mail, calendar and todos stay on the Mac for every device, with no way to turn
-// sharing on (Q2, PRD AC34, AC56), so this tab only says so: no spinner, no empty list that looks
-// like "no mail".
+// In v1 mail, calendar and todos stay on the Mac for every device, with no way to turn sharing on
+// (Q2, PRD AC34, AC56), so the Tasks tab only says so: no spinner, no empty list that looks like "no mail".
+// The phone has no Fred tab.
 
 import SwiftUI
 import NostromoKit
 
-struct FredView: View {
-    var body: some View { NotSharedView().reportsScreen(.primaryTab(.fred)) }
-}
-
-/// The Q2 line, shared by the Fred and Teri tabs.
+/// The Q2 line, shown by the Tasks tab.
 struct NotSharedView: View {
     var body: some View {
         VStack(spacing: 12) {

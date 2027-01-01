@@ -141,7 +141,7 @@ final class OneHomePerItemTests: XCTestCase {
     func testAReviewIsListedWithThePerriHomeAndPointsToThePerriTab() {
         let list = WaitingList.make(waiting: [review()], departed: [], home: .perri, now: now)
         XCTAssertEqual(list.count, 1)
-        XCTAssertEqual(list.needsMac.first?.footnote, "Review it in the Perri tab")
+        XCTAssertEqual(list.needsMac.first?.footnote, "Review it in the Reviews tab")
     }
 
     // MARK: (c) After the answer, nothing is waiting anywhere and the session says how it ended

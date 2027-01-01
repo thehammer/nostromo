@@ -81,17 +81,17 @@ public enum TabBadges {
         return seen.count
     }
 
-    /// What VoiceOver says for the Perri tab: "Perri: 2 pull requests need your review".
+    /// What VoiceOver says for the Reviews tab: "Reviews: 2 pull requests need your review".
     public static func perriLabel(count: Int) -> String {
         switch count {
-        case 0:  return "Perri: no pull requests need your review"
-        case 1:  return "Perri: 1 pull request needs your review"
-        default: return "Perri: \(count) pull requests need your review"
+        case 0:  return "Reviews: no pull requests need your review"
+        case 1:  return "Reviews: 1 pull request needs your review"
+        default: return "Reviews: \(count) pull requests need your review"
         }
     }
 
-    /// What VoiceOver says for the Queue tab: "Queue: 3 waiting on you".
-    public static func queueLabel(count: Int) -> String { "Queue: \(count) waiting on you" }
+    /// What VoiceOver says for the Jobs tab: "Jobs: 3 waiting on you".
+    public static func queueLabel(count: Int) -> String { "Jobs: \(count) waiting on you" }
 
     /// What VoiceOver says for the Sessions tab: "Sessions: 1 needs you".
     public static func sessionsLabel(count: Int) -> String {

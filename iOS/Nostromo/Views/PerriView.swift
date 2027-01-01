@@ -645,7 +645,7 @@ private extension String {
 #Preview {
     NavigationStack {
         PerriView()
-            .navigationTitle("Perri")
+            .navigationTitle("Reviews")
             .environmentObject({
                 let client = NetworkClient(host: "127.0.0.1", port: 47100)
                 let store  = DaemonStore(client: client)

@@ -236,15 +236,15 @@ final class TabBadgesTests: XCTestCase {
     // MARK: Spoken labels
 
     func testThePerriTabSaysHowManyPullRequestsNeedYourReview() {
-        XCTAssertEqual(TabBadges.perriLabel(count: 2), "Perri: 2 pull requests need your review")
-        XCTAssertEqual(TabBadges.perriLabel(count: 1), "Perri: 1 pull request needs your review")
-        XCTAssertEqual(TabBadges.perriLabel(count: 0), "Perri: no pull requests need your review")
-        XCTAssertEqual(TabBadges.perriLabel(count: 14), "Perri: 14 pull requests need your review")
+        XCTAssertEqual(TabBadges.perriLabel(count: 2), "Reviews: 2 pull requests need your review")
+        XCTAssertEqual(TabBadges.perriLabel(count: 1), "Reviews: 1 pull request needs your review")
+        XCTAssertEqual(TabBadges.perriLabel(count: 0), "Reviews: no pull requests need your review")
+        XCTAssertEqual(TabBadges.perriLabel(count: 14), "Reviews: 14 pull requests need your review")
     }
 
     func testTheQueueTabSaysHowManyAreWaitingOnYou() {
-        XCTAssertEqual(TabBadges.queueLabel(count: 3), "Queue: 3 waiting on you")
-        XCTAssertEqual(TabBadges.queueLabel(count: 0), "Queue: 0 waiting on you")
+        XCTAssertEqual(TabBadges.queueLabel(count: 3), "Jobs: 3 waiting on you")
+        XCTAssertEqual(TabBadges.queueLabel(count: 0), "Jobs: 0 waiting on you")
     }
 }
 

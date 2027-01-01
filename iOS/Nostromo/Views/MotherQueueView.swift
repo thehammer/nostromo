@@ -160,7 +160,7 @@ struct MotherQueueView: View {
 #Preview {
     NavigationStack {
         MotherQueueView()
-            .navigationTitle("Queue")
+            .navigationTitle("Jobs")
             .environmentObject({
                 let client = NetworkClient(host: "127.0.0.1", port: 47100)
                 let store  = DaemonStore(client: client)
