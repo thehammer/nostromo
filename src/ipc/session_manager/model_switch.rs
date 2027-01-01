@@ -26,7 +26,7 @@ use crate::ipc::protocol::{
 };
 use crate::ipc::stream_json::{load_scrollback, SessionState, TurnBlock};
 use crate::model::activity::{self as model_activity, ModelActivity, ModelActivityKind, Outcome};
-use crate::model::catalog::{find_key, ModelCatalog};
+use crate::model::catalog::{find_key, ModelCatalog, ModelEntry};
 use crate::model::hub::{probe_before_use, ModelHub, FIRST_PROBE_WAIT};
 use crate::model::notes::{self, LedgerNote, NoteKind};
 use crate::model::store::{self as model_store, FocusModelRecord, ModelSource};
@@ -457,7 +457,7 @@ impl SessionManager {
         effort: Option<&str>,
     ) -> std::result::Result<ModelTarget, AgentChoiceError> {
         let hub = lock_recover(manager).model_hub();
-        if !hub.catalog().is_empty() && !hub.verified_this_run() {
+        if !hub.verified_this_run() {
             let probe_hub = Arc::clone(&hub);
             let probed =
                 tokio::task::spawn_blocking(move || probe_before_use(&probe_hub, FIRST_PROBE_WAIT))
@@ -473,7 +473,9 @@ impl SessionManager {
 
     /// [`Self::check_agent_model_choice`] once the catalogue can be relied on:
     /// the choice is resolved, checked against the catalogue and held to the
-    /// cost ceiling.
+    /// cost ceiling. Unlike a person's choice, the model must be a row the
+    /// catalogue lists or the name a row resolves to: a `claude-…` name
+    /// nothing vouches for would be passed to `--model` at every start.
     ///
     /// The ceiling (while [`policy::AGENT_UPGRADE_NEEDS_APPROVAL_IN_ALL_POSTURES`]):
     /// no upgrade over what `caller` runs, or none over what the new focus
@@ -502,6 +504,18 @@ impl SessionManager {
         let catalog = hub.catalog();
         validate_target(&target, &catalog)
             .map_err(|(_, message)| AgentChoiceError::Invalid(message))?;
+        if catalog.is_empty() {
+            return Err(AgentChoiceError::Unchecked(
+                "could not check the model; nothing was started; try again".into(),
+            ));
+        }
+        if listed_row(&target.model, &catalog).is_none() {
+            return Err(AgentChoiceError::Invalid(format!(
+                "{} is not in the model list; choose one of {}",
+                target.model,
+                offered_names(&catalog)
+            )));
+        }
 
         if !policy::AGENT_UPGRADE_NEEDS_APPROVAL_IN_ALL_POSTURES {
             return Ok(target);
@@ -531,38 +545,43 @@ impl SessionManager {
         )))
     }
 
-    /// Record an agent's checked `choice` for the new focus `tag`, before its
-    /// spawn reads it. Returns the record it replaced, for
-    /// [`Self::restore_model_record`] should the start fail. An error means the
-    /// choice would not reach the spawn, so nothing should be started.
+    /// Does `tag` already belong to a focus: a session (live, exited or only
+    /// its stored id) or a model record? An agent's choice is then not applied,
+    /// since it could overwrite what a person chose.
+    pub(crate) fn has_prior_focus_state(&self, tag: &str) -> bool {
+        let hub = &self.model_hub;
+        self.has_session_entry(tag)
+            || self.current_session_id(tag).is_some()
+            || hub.stored_target(tag).is_some()
+            || model_store::focus_record(&hub.paths.focus_models, tag).is_some()
+    }
+
+    /// Record an agent's checked `choice` for the new focus `tag` (one without
+    /// [prior state](Self::has_prior_focus_state)), before its spawn reads it.
+    /// [`Self::forget_model_record`] undoes it should the start fail. An error
+    /// means the choice would not reach the spawn, so nothing should be started.
     pub(crate) fn record_agent_model_choice(
         &self,
         tag: &str,
         agent: &str,
         choice: &ModelTarget,
-    ) -> std::result::Result<Option<FocusModelRecord>, String> {
-        let hub = &self.model_hub;
+    ) -> std::result::Result<(), String> {
         if self.restrictions.contains_key(tag) {
             return Err(format!("{tag}'s model can't be chosen"));
         }
-        // It would outrank the record at the spawn, then overwrite it.
-        if hub.stored_target(tag).is_some() {
-            return Err(format!("a model change of {tag} is still being saved"));
-        }
-        let previous = model_store::focus_record(&hub.paths.focus_models, tag);
         self.record_new_focus_model(tag, agent, Some(choice));
-        let recorded = model_store::focus_record(&hub.paths.focus_models, tag)
+        let recorded = model_store::focus_record(&self.model_hub.paths.focus_models, tag)
             .is_some_and(|r| r.source == ModelSource::Focus && r.target() == *choice);
         if !recorded {
             return Err("could not save the model choice".into());
         }
-        Ok(previous)
+        Ok(())
     }
 
-    /// Put `tag`'s model record back to `previous` (`None`: no record).
-    pub(crate) fn restore_model_record(&self, tag: &str, previous: Option<FocusModelRecord>) {
+    /// Remove `tag`'s model record.
+    pub(crate) fn forget_model_record(&self, tag: &str) {
         let path = &self.model_hub.paths.focus_models;
-        if let Err(e) = model_store::update_focus_record(path, tag, |_| previous) {
+        if let Err(e) = model_store::update_focus_record(path, tag, |_| None) {
             warn!(
                 tag,
                 "could not undo the model choice of a failed start: {e:#}"
@@ -991,8 +1010,7 @@ impl SessionManager {
         if offered {
             return (Some(record.target()), None);
         }
-        let replacement = model_store::load_defaults(&hub.paths.defaults)
-            .remove(agent)
+        let replacement = model_store::default_for(&hub.paths.defaults, agent)
             .filter(|d| is_offered(&d.model, &catalog))
             .map(|d| {
                 (
@@ -1417,11 +1435,18 @@ fn is_offered(model: &str, catalog: &ModelCatalog) -> bool {
     if catalog.stale {
         return model.starts_with("claude-");
     }
-    catalog
-        .families
-        .iter()
-        .chain(&catalog.pinned)
-        .any(|e| e.resolved_model.as_deref() == Some(model))
+    listed_row(model, catalog).is_some()
+}
+
+/// The row `model` names, by its alias or by the full name it resolves to.
+fn listed_row<'a>(model: &str, catalog: &'a ModelCatalog) -> Option<&'a ModelEntry> {
+    catalog.entry(model).or_else(|| {
+        catalog
+            .families
+            .iter()
+            .chain(&catalog.pinned)
+            .find(|e| e.resolved_model.as_deref() == Some(model))
+    })
 }
 
 /// The names a catalogue offers, for an error message.
@@ -1441,14 +1466,7 @@ fn validate_target(
     target: &ModelTarget,
     catalog: &ModelCatalog,
 ) -> std::result::Result<(), (&'static str, String)> {
-    // A row may be named by its alias or by the full name it resolves to.
-    let entry = catalog.entry(&target.model).or_else(|| {
-        catalog
-            .families
-            .iter()
-            .chain(&catalog.pinned)
-            .find(|e| e.resolved_model.as_deref() == Some(target.model.as_str()))
-    });
+    let entry = listed_row(&target.model, catalog);
     if !is_offered(&target.model, catalog) {
         let names = offered_names(catalog);
         let choices = if names.is_empty() {

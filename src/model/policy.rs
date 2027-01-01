@@ -57,20 +57,38 @@ pub fn agents_dir() -> PathBuf {
 }
 
 /// The `model:` an agent declares in its definition's YAML front matter
-/// (`~/.claude/agents/<agent>.md`). A plugin-qualified name (`teri:teri`) is
-/// looked up by its bare name. A missing file or field gives `None`.
+/// (`~/.claude/agents/<agent>.md`), looked up by its [`agent_key`]. A missing
+/// file or field gives `None`.
 pub fn declared_model(agent: &str) -> Option<String> {
     declared_model_in(&agents_dir(), agent)
 }
 
 /// [`declared_model`] reading from `dir`.
 pub fn declared_model_in(dir: &Path, agent: &str) -> Option<String> {
-    let bare = agent.trim().rsplit(':').next()?.trim();
-    if bare.is_empty() || bare.contains('/') || bare.starts_with('.') {
+    let key = agent_key(agent);
+    if key.is_empty() || key.contains('/') || key.starts_with('.') {
         return None;
     }
-    let text = std::fs::read_to_string(dir.join(format!("{bare}.md"))).ok()?;
+    let file = format!("{key}.md");
+    let text = std::fs::read_to_string(dir.join(&file)).ok().or_else(|| {
+        let entry = std::fs::read_dir(dir)
+            .ok()?
+            .flatten()
+            .find(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(&file))?;
+        std::fs::read_to_string(entry.path()).ok()
+    })?;
     front_matter_model(&text)
+}
+
+/// The form of an agent's name that its definition and the user's default for
+/// it are found by: without a plugin qualifier (`teri:teri`), in lower case.
+pub fn agent_key(agent: &str) -> String {
+    agent
+        .rsplit(':')
+        .next()
+        .unwrap_or(agent)
+        .trim()
+        .to_ascii_lowercase()
 }
 
 /// Every agent in `dir` that declares a model, as `(agent, model)`.

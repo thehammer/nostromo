@@ -490,9 +490,9 @@ async fn create_focus_session(
     // for different items with the same title cannot pick the same tag.
     let org = resolve_org(org, cwd.as_deref()).await;
     let nonce = Uuid::new_v4().to_string();
-    // `replaced`: what to put back if a focus given a model fails to start, so
-    // a retry without one does not inherit it.
-    let (tag, replaced) = {
+    // `applied`: the choice was recorded for this start. A start that fails
+    // forgets it, so a retry without one does not inherit it.
+    let (tag, applied) = {
         let mut mgr = daemon.session_mgr.lock().unwrap();
         let tag = if !mgr.has_live_session(&base) {
             base
@@ -503,11 +503,13 @@ async fn create_focus_session(
         };
         // Recorded before the spawn, which reads it for `--model`/`--effort`
         // now and at every restart.
-        let replaced = choice
-            .as_ref()
-            .map(|choice| mgr.record_agent_model_choice(&tag, &agent, choice))
-            .transpose()
-            .map_err(|e| CreateFocusError::SpawnFailed(format!("{e}; nothing was started")))?;
+        // A stopped focus under this tag is resumed as it was left.
+        let to_apply = choice.as_ref().filter(|_| !mgr.has_prior_focus_state(&tag));
+        if let Some(choice) = to_apply {
+            mgr.record_agent_model_choice(&tag, &agent, choice)
+                .map_err(|e| CreateFocusError::SpawnFailed(format!("{e}; nothing was started")))?;
+        }
+        let applied = to_apply.is_some();
         register_sensitivity(
             &mgr,
             &tag,
@@ -525,13 +527,13 @@ async fn create_focus_session(
             None,
             false,
         ) {
-            if let Some(previous) = replaced {
-                mgr.restore_model_record(&tag, previous);
+            if applied {
+                mgr.forget_model_record(&tag);
             }
             return Err(CreateFocusError::SpawnFailed(e.to_string()));
         }
         mgr.set_focus_nonce(&tag, nonce.clone());
-        (tag, replaced)
+        (tag, applied)
     };
 
     // Seed the first turn: the user's instruction as the directive, the item's
@@ -540,8 +542,8 @@ async fn create_focus_session(
     // is stopped and nothing is announced or recorded as sent.
     let abandon = |mgr: &mut SessionManager| {
         mgr.stop(&tag);
-        if let Some(previous) = replaced.clone() {
-            mgr.restore_model_record(&tag, previous);
+        if applied {
+            mgr.forget_model_record(&tag);
         }
     };
     if instruction.is_some() || initial_context.is_some() {
@@ -599,7 +601,7 @@ async fn create_focus_session(
         focus_tag: Some(tag),
         job_id: None,
         label,
-        model_applied: choice.map(|_| true),
+        model_applied: choice.map(|_| applied),
     })
 }
 

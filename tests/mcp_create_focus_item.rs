@@ -1907,6 +1907,269 @@ async fn a_focus_found_by_source_item_keeps_its_model_and_the_reply_says_none_wa
     .await;
 }
 
+/// A focus that already has something stored keeps it: the choice is reported as not applied.
+fn assert_not_applied(out: &Value) {
+    assert!(out.get("error").is_none(), "resumed, not refused: {out}");
+    assert_eq!(out["model_applied"], false, "{out}");
+    assert!(
+        out["note"].as_str().is_some_and(|n| !n.is_empty()),
+        "says why: {out}"
+    );
+}
+
+/// A new daemon over the same stores, with a verified catalogue.
+fn restart_daemon(env: &Env) {
+    let mut mgr = env.session_mgr.lock().unwrap();
+    mgr.kill_all_on_shutdown();
+    *mgr = SessionManager::with_store_path(env.dir.path().join("sessions.json"));
+    mgr.set_model_catalog(fixture_catalog());
+}
+
+// CFM-10
+#[tokio::test]
+async fn a_stopped_focus_keeps_its_model_when_created_again_with_a_dearer_one() {
+    let env = model_env().await;
+    let caller = caller_on(&env, "caller-stopped", "opus", Some("max"));
+    let title = "cfm-stopped-keeps";
+    let first = create_focus(
+        &env.state,
+        &focus_args("cody", title, json!({"model": "haiku"})),
+        Some(&caller),
+    )
+    .await;
+    assert_applied(&first);
+    let tag = first["focus_id"].as_str().expect("focus_id").to_owned();
+    assert_eq!(started_with(title, 1).await, flags("haiku", None));
+    let chosen = record_of(&env, &tag);
+    let dearer = focus_args("cody", title, json!({"model": "opus"}));
+
+    env.close_focus(&tag);
+    let resumed = create_focus(&env.state, &dearer, Some(&caller)).await;
+
+    assert_not_applied(&resumed);
+    assert_eq!(resumed["focus_id"], tag.as_str());
+    assert_eq!(started_with(title, 2).await, flags("haiku", None));
+    assert_eq!(record_of(&env, &tag), chosen);
+
+    env.close_focus(&tag);
+    restart_daemon(&env);
+    let reloaded = create_focus(&env.state, &dearer, Some(&caller)).await;
+
+    assert_not_applied(&reloaded);
+    assert_eq!(started_with(title, 3).await, flags("haiku", None));
+    assert_eq!(record_of(&env, &tag), chosen);
+}
+
+// CFM-10
+#[tokio::test]
+async fn a_stopped_focus_with_a_session_but_no_model_record_is_not_given_one() {
+    let env = model_env().await;
+    let caller = caller_on(&env, "caller-sessiononly", "opus", None);
+    let title = "cfm-stopped-session-only";
+    let args = focus_args("cody", title, json!({}));
+    let first = create_focus(&env.state, &args, Some(&caller)).await;
+    assert_eq!(first["kind"], "created", "{first}");
+    let tag = first["focus_id"].as_str().expect("focus_id").to_owned();
+    started_with(title, 1).await;
+    env.close_focus(&tag);
+    assert_eq!(record_of(&env, &tag), None, "precondition: no model record");
+    let sessions = std::fs::read_to_string(env.dir.path().join("sessions.json")).unwrap();
+    assert!(
+        sessions.contains(&tag),
+        "precondition: a stored session: {sessions}"
+    );
+
+    let again = create_focus(
+        &env.state,
+        &focus_args("cody", title, json!({"model": "haiku"})),
+        Some(&caller),
+    )
+    .await;
+
+    assert_not_applied(&again);
+    assert_eq!(started_with(title, 2).await, (None, None));
+    assert_eq!(record_of(&env, &tag), None);
+}
+
+// CFM-10
+#[tokio::test]
+async fn a_tag_with_only_a_model_record_keeps_it_when_a_focus_is_created_on_it() {
+    let env = model_env().await;
+    let caller = caller_on(&env, "caller-recordonly", "opus", None);
+    let title = "cfm-record-only";
+    let tag = "cody-cfm-record-only";
+    put_record(
+        &env,
+        tag,
+        "haiku",
+        None,
+        nostromo::model::store::ModelSource::Focus,
+    );
+    let before = record_of(&env, tag);
+
+    let out = create_focus(
+        &env.state,
+        &focus_args("cody", title, json!({"model": "opus"})),
+        Some(&caller),
+    )
+    .await;
+
+    assert_not_applied(&out);
+    assert_eq!(out["focus_id"], tag);
+    assert_eq!(started_with(title, 1).await, flags("haiku", None));
+    assert_eq!(record_of(&env, tag), before);
+}
+
+/// An unlisted `claude-…` name: plausible, and priced as the dearest thing a caller could cover.
+const UNLISTED: &str = "claude-opus-9-9";
+
+fn stale_catalog() -> nostromo::model::catalog::ModelCatalog {
+    let mut catalog = fixture_catalog();
+    catalog.stale = true;
+    catalog
+}
+
+// CFM-5, CFM-6
+#[tokio::test]
+async fn an_unlisted_claude_name_is_refused_on_a_stale_catalogue_but_a_listed_one_is_not() {
+    let env = model_env().await;
+    env.session_mgr
+        .lock()
+        .unwrap()
+        .set_model_catalog(stale_catalog());
+    let caller = caller_on(&env, "caller-stale", "fable", Some("max"));
+
+    let out = create_focus(
+        &env.state,
+        &focus_args("cody", "cfm-stale-unlisted", json!({"model": UNLISTED})),
+        Some(&caller),
+    )
+    .await;
+
+    assert_eq!(out["error"], "invalid_args", "{out}");
+    assert!(env.session_mgr.lock().unwrap().list().is_empty(), "{out}");
+    assert_eq!(record_of(&env, "cody-cfm-stale-unlisted"), None);
+
+    // A row's resolved name is as good as its alias, stale or not.
+    let listed = create_focus(
+        &env.state,
+        &focus_args(
+            "cody",
+            "cfm-stale-listed",
+            json!({"model": "claude-opus-5-5"}),
+        ),
+        Some(&caller),
+    )
+    .await;
+    assert_applied(&listed);
+}
+
+// CFM-6
+#[tokio::test]
+async fn an_unlisted_claude_name_is_refused_when_there_is_no_model_list_to_check_it_against() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut env = Env::new().await;
+    without_agent_models(&mut env);
+    // No cached catalogue, and a CLI that cannot be asked for one.
+    let broken = env.dir.path().join("broken-claude");
+    std::fs::write(&broken, "#!/bin/sh\nexit 1\n").unwrap();
+    std::fs::set_permissions(&broken, std::fs::Permissions::from_mode(0o755)).unwrap();
+    env.set_env(CLAUDE_BIN_ENV, broken.as_os_str());
+    *env.session_mgr.lock().unwrap() =
+        SessionManager::with_store_path(env.dir.path().join("sessions.json"));
+    let caller = caller_on(&env, "caller-nolist", "fable", Some("max"));
+
+    let out = create_focus(
+        &env.state,
+        &focus_args("cody", "cfm-nolist", json!({"model": UNLISTED})),
+        Some(&caller),
+    )
+    .await;
+
+    assert_eq!(out["error"], "spawn_failed", "{out}");
+    assert!(env.session_mgr.lock().unwrap().list().is_empty(), "{out}");
+    assert_eq!(record_of(&env, "cody-cfm-nolist"), None);
+}
+
+// Guard: the stricter rule is for agents, not for a person's own switch.
+#[tokio::test]
+async fn a_person_can_still_switch_to_an_unlisted_claude_name_on_a_stale_catalogue() {
+    let env = model_env().await;
+    let tag = caller_on(&env, "cfm-person", "opus", None);
+    let ticket = {
+        let mut mgr = env.session_mgr.lock().unwrap();
+        mgr.set_model_catalog(stale_catalog());
+        mgr.request_switch(
+            &tag,
+            nostromo::ipc::session_manager::SwitchRequest {
+                model: Some(UNLISTED.into()),
+                effort: None,
+                actor: nostromo::model::Actor::User,
+                set_as_agent_default: false,
+                request_id: None,
+            },
+        )
+    };
+
+    let outcome = ticket.outcome().await;
+
+    assert_eq!(outcome.code, None, "{outcome:?}");
+}
+
+// CFM-7
+#[tokio::test]
+async fn the_per_agent_default_caps_a_choice_however_the_agent_s_name_is_written() {
+    let env = model_env().await;
+    declare(&env, "perri", "opus");
+    set_agent_default(&env, "perri", "haiku", None);
+    let caller = caller_on(&env, "caller-variants", "haiku", None);
+    let mut wrong = Vec::new();
+    for (agent, title) in [("x:perri", "cfm-qualified"), ("Perri", "cfm-capitalised")] {
+        let args = focus_args(agent, title, json!({"model": "opus"}));
+
+        let out = create_focus(&env.state, &args, Some(&caller)).await;
+
+        let refused = out["error"] == "invalid_args"
+            && out["detail"]
+                .as_str()
+                .is_some_and(|m| m.contains("ceiling"));
+        if !refused {
+            wrong.push(format!("{args} -> {out}"));
+        }
+    }
+    assert!(wrong.is_empty(), "above the ceiling:\n{}", wrong.join("\n"));
+    assert!(env.session_mgr.lock().unwrap().list().is_empty());
+}
+
+// CFM-8
+#[tokio::test]
+async fn a_per_agent_default_and_a_declared_model_are_found_whatever_the_case_of_the_name() {
+    let env = model_env().await;
+    set_agent_default(&env, "cfm-defaultcase", "opus", None);
+    // The file's own case differs from the request's, which no filesystem setting forgives
+    // on Linux.
+    declare(&env, "Cfm-DeclaredCase", "opus");
+    let caller = caller_on(&env, "caller-case", "haiku", None);
+    let mut wrong = Vec::new();
+    for (agent, title) in [
+        ("CFM-DefaultCase", "cfm-case-default"),
+        ("cfm-declaredcase", "cfm-case-declared"),
+    ] {
+        let args = focus_args(agent, title, json!({"model": "opus"}));
+
+        let out = create_focus(&env.state, &args, Some(&caller)).await;
+
+        if out["model_applied"] != true {
+            wrong.push(format!("{args} -> {out}"));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "the agent's own model was not found:\n{}",
+        wrong.join("\n")
+    );
+}
+
 // CFM-11
 #[tokio::test]
 async fn a_reply_says_nothing_about_models_when_none_was_asked_for() {
@@ -1950,7 +2213,7 @@ async fn a_failed_seed_leaves_no_model_record_behind() {
 
 // CFM-12
 #[tokio::test]
-async fn a_failed_seed_puts_back_the_record_the_tag_already_had() {
+async fn a_failed_seed_leaves_the_record_the_tag_already_had() {
     let env = model_env().await;
     let tag = "seed-die-cfm-seed-record";
     put_record(
