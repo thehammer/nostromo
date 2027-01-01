@@ -162,12 +162,20 @@ final class SidebarKeyboardFlowTests: XCTestCase {
         rig.window.sendEvent(event)
     }
 
-    /// The focus row the list's keyboard highlight is drawn over (nil: no highlight). The highlight is one overlay
-    /// in the list's document view whose frame is the row's.
-    private func highlightedFocusId(_ rig: Rig) -> String? {
+    /// The list's keyboard highlight: one overlay in the list's document view.
+    private func highlightOverlay(_ rig: Rig) -> NSView? {
         let overlays = allViews(in: rig.tabBar).filter { String(describing: type(of: $0)).contains("ClickThroughView") }
         guard let overlay = overlays.first, overlay.superview != nil else { return nil }
-        return descendants(of: rig.tabBar, NavTabItem.self).first { $0.frame == overlay.frame }?.focus.id
+        return overlay
+    }
+
+    /// The focus row the highlight is drawn over (nil: no highlight). The overlay has the row's top, bottom and
+    /// trailing edge; its leading edge starts after the row's bar slots.
+    private func highlightedFocusId(_ rig: Rig) -> String? {
+        guard let overlay = highlightOverlay(rig) else { return nil }
+        return descendants(of: rig.tabBar, NavTabItem.self).first {
+            $0.frame.minY == overlay.frame.minY && $0.frame.maxY == overlay.frame.maxY && $0.frame.maxX == overlay.frame.maxX
+        }?.focus.id
     }
 
     private func item(_ focus: Focus, in rig: Rig) throws -> NavTabItem {
@@ -667,5 +675,179 @@ final class SidebarKeyboardFlowTests: XCTestCase {
         XCTAssertFalse(rig.window.firstResponder === rig.list)
         XCTAssertFalse(firstResponder(of: rig, isInside: currentContent(rig.layout)), "nothing was placed in the new focus")
         XCTAssertTrue(rig.terminal.keyCodes.isEmpty)
+    }
+
+    // MARK: Reordering with ⌥⌘↑ / ⌥⌘↓
+
+    private final class Heard { var lines: [String] = [] }
+
+    /// Gives the rig's sidebar a defaults-backed organisation store and records what it announces.
+    private func attachOrganization(to rig: Rig) -> (defaults: UserDefaults, heard: Heard) {
+        let suite = "SidebarKeyboardFlowTests-organization-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
+        rig.tabBar.organizationStore = FocusListOrganizationStore(defaults: defaults)
+        let heard = Heard()
+        rig.tabBar.announce = { heard.lines.append($0) }
+        settle(rig.layout)
+        return (defaults, heard)
+    }
+
+    private func reorder(_ code: UInt16, in rig: Rig) {
+        press(code, flags: [.option, .command, .numericPad, .function], in: rig)
+        flushMain()
+        settle(rig.layout)
+    }
+
+    private var testRepoSection: String { FocusListOrder.sectionKey(org: "Carefeed", repo: "Nostromo Kbflow Test") }
+
+    /// The three dynamic focuses, in the order the list shows them.
+    private func dynamicOrder(_ rig: Rig) -> [String] {
+        let mine = [focusA.id, focusB.id, focusZ.id]
+        return rig.tabBar.focusRowIds.filter { mine.contains($0) }
+    }
+
+    // FL1a-9
+    func testOptionCommandDownMovesTheHighlightedFocusAndTheHighlightFollowsIt() throws {
+        let rig = try makeRig(state: SidebarState(isOpen: true, isPinned: true))
+        let (defaults, heard) = attachOrganization(to: rig)
+        rig.layout.showSidebarFromMenu()
+        XCTAssertEqual(highlightedFocusId(rig), focusA.id)
+
+        reorder(downKey, in: rig)
+
+        XCTAssertEqual(dynamicOrder(rig), [focusB.id, focusA.id, focusZ.id])
+        XCTAssertEqual(highlightedFocusId(rig), focusA.id, "the highlight goes with the focus")
+        XCTAssertEqual(heard.lines, ["Moved to 2 of 2 in Nostromo Kbflow Test"])
+        XCTAssertEqual(FocusListOrganizationStore(defaults: defaults).byRepo.members[testRepoSection],
+                       [focusB.id, focusA.id], "saved")
+        XCTAssertTrue(rig.layout.sidebar.listHasKeyboard)
+        XCTAssertEqual(rig.layout.activeFocusTag, focusA.sessionTag, "moving switches nothing")
+        XCTAssertTrue(rig.terminal.keyCodes.isEmpty)
+
+        // The plain arrows still only move the highlight, over the new order.
+        press(upKey, in: rig)
+        XCTAssertEqual(highlightedFocusId(rig), focusB.id)
+        press(downKey, in: rig)
+        XCTAssertEqual(highlightedFocusId(rig), focusA.id)
+        press(downKey, in: rig)
+        XCTAssertEqual(highlightedFocusId(rig), focusZ.id)
+        XCTAssertEqual(dynamicOrder(rig), [focusB.id, focusA.id, focusZ.id])
+    }
+
+    // FL1a-4, FL1a-9
+    func testOptionCommandArrowsAtTheEndOfASectionOrOnABuiltInDoNothing() throws {
+        let rig = try makeRig(state: SidebarState(isOpen: true, isPinned: true))
+        let (_, heard) = attachOrganization(to: rig)
+        rig.layout.showSidebarFromMenu()
+        let ids = rig.tabBar.focusRowIds
+
+        reorder(upKey, in: rig)   // A is first in its group
+        XCTAssertEqual(rig.tabBar.focusRowIds, ids)
+        XCTAssertEqual(highlightedFocusId(rig), focusA.id)
+
+        press(downKey, in: rig)
+        reorder(downKey, in: rig)   // B is last in its group, and does not spill into Z's
+        XCTAssertEqual(rig.tabBar.focusRowIds, ids)
+        XCTAssertEqual(highlightedFocusId(rig), focusB.id)
+
+        press(upKey, in: rig)
+        press(upKey, in: rig)
+        let builtIn = highlightedFocusId(rig)
+        XCTAssertEqual(builtIn, "teri", "precondition: a built-in is highlighted")
+        reorder(upKey, in: rig)
+        reorder(downKey, in: rig)
+        XCTAssertEqual(rig.tabBar.focusRowIds, ids)
+        XCTAssertEqual(highlightedFocusId(rig), builtIn)
+        XCTAssertTrue(heard.lines.isEmpty, "\(heard.lines)")
+    }
+
+    // FL1a-3
+    func testOptionCommandUpOnALoneRepoFocusMovesItsRepoGroup() throws {
+        let rig = try makeRig(state: SidebarState(isOpen: true, isPinned: true))
+        let (_, heard) = attachOrganization(to: rig)
+        rig.layout.showSidebarFromMenu()
+        press(downKey, in: rig)
+        press(downKey, in: rig)
+        XCTAssertEqual(highlightedFocusId(rig), focusZ.id)
+
+        reorder(upKey, in: rig)
+
+        XCTAssertEqual(dynamicOrder(rig), [focusZ.id, focusA.id, focusB.id])
+        XCTAssertEqual(highlightedFocusId(rig), focusZ.id)
+        XCTAssertEqual(heard.lines, ["Moved to 1 of 2 in Carefeed"])
+    }
+
+    // MARK: The highlight stays with its focus
+
+    // FL1a-11
+    func testARowInsertedAboveLeavesTheHighlightOnTheSameFocus() throws {
+        let rig = try makeRig(state: SidebarState(isOpen: true, isPinned: true))
+        rig.layout.showSidebarFromMenu()
+        press(downKey, in: rig)
+        XCTAssertEqual(highlightedFocusId(rig), focusB.id)
+
+        // A no-repo focus is drawn above every repo group.
+        let added = Focus(id: "kbflow-new", agentTag: "aaa", projectPath: nil, isBuiltIn: false, org: "Carefeed")
+        focusStore.add(added)
+        let tabBar = rig.tabBar
+        waitUntil { tabBar.focusRowIds.contains("kbflow-new") }
+        flushMain()
+        settle(rig.layout)
+        XCTAssertLessThan(try XCTUnwrap(tabBar.focusRowIds.firstIndex(of: added.id)),
+                          try XCTUnwrap(tabBar.focusRowIds.firstIndex(of: focusB.id)), "precondition: inserted above")
+
+        XCTAssertEqual(highlightedFocusId(rig), focusB.id)
+        press(returnKey, in: rig)
+        XCTAssertEqual(rig.layout.activeFocusTag, focusB.sessionTag, "Return opens the highlighted focus")
+    }
+
+    // FL1a-11
+    func testRemovingTheHighlightedFocusMovesTheHighlightToANeighbouringRow() throws {
+        let rig = try makeRig(state: SidebarState(isOpen: true, isPinned: true))
+        rig.layout.showSidebarFromMenu()
+        press(downKey, in: rig)
+        XCTAssertEqual(highlightedFocusId(rig), focusB.id)
+
+        focusStore.remove(focusB)
+        let tabBar = rig.tabBar
+        let removed = focusB.id
+        waitUntil { !tabBar.focusRowIds.contains(removed) }
+        flushMain()
+        settle(rig.layout)
+
+        let highlighted = try XCTUnwrap(highlightedFocusId(rig), "the highlight is still on a row")
+        XCTAssertTrue([focusA.id, focusZ.id].contains(highlighted), "a neighbour of the removed row: \(highlighted)")
+        XCTAssertTrue(rig.layout.sidebar.listHasKeyboard)
+        let index = try XCTUnwrap(tabBar.focusRowIds.firstIndex(of: highlighted))
+        press(upKey, in: rig)
+        XCTAssertEqual(highlightedFocusId(rig), tabBar.focusRowIds[index - 1], "and the arrows go on from there")
+    }
+
+    // MARK: The highlight does not cover the bars
+
+    // FL1a-13
+    func testTheHighlightLeavesAllFourBarSlotsUncovered() throws {
+        let rig = try makeRig(state: SidebarState(isOpen: true, isPinned: true))
+        rig.layout.showSidebarFromMenu()
+
+        func check(_ id: String) throws {
+            rig.window.contentView?.layoutSubtreeIfNeeded()
+            XCTAssertEqual(highlightedFocusId(rig), id)
+            let overlay = try XCTUnwrap(highlightOverlay(rig))
+            let row = try XCTUnwrap(descendants(of: rig.tabBar, NavTabItem.self).first { $0.focus.id == id })
+            XCTAssertEqual(row.barSlotFrames.count, 4)
+            for (slot, frame) in row.barSlotFrames.enumerated() {
+                XCTAssertFalse(overlay.frame.intersects(row.convert(frame, to: overlay.superview)),
+                               "\(id): the highlight covers bar slot \(slot)")
+            }
+            XCTAssertEqual(overlay.frame.minX, row.frame.minX + NavTabItem.barsWidth, "\(id): it starts just after the bars")
+            XCTAssertEqual(overlay.frame.maxX, row.frame.maxX, "\(id): and still covers the rest of the row")
+            XCTAssertEqual(overlay.frame.height, row.frame.height, id)
+        }
+
+        try check(focusA.id)     // an indented row
+        press(upKey, in: rig)
+        try check("teri")        // a built-in row
     }
 }

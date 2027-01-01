@@ -7,6 +7,8 @@ final class SidebarListKeyView: NSView {
 
     var isEngaged = false
     var onMove: ((Int) -> Void)?
+    /// ⌥⌘↑ (-1) or ⌥⌘↓ (1): move the highlighted focus.
+    var onReorder: ((Int) -> Void)?
     /// Return or Enter, with the key code (the controller silences that key's auto-repeat).
     var onCommit: ((UInt16) -> Void)?
     var onEscape: (() -> Void)?
@@ -29,6 +31,8 @@ final class SidebarListKeyView: NSView {
                                            isRepeat: event.isARepeat) {
         case .up: onMove?(-1)
         case .down: onMove?(1)
+        case .moveUp: onReorder?(-1)
+        case .moveDown: onReorder?(1)
         case .commit: onCommit?(event.keyCode)
         case .escape: onEscape?()
         case .swallow: break

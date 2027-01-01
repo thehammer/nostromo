@@ -110,6 +110,8 @@
 		B1000000000000000000E0A8 /* ScreenCaptureTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000E0A7 /* ScreenCaptureTests.swift */; };
 		B1000000000000000000E0CA /* ScreenshotOfferCenterTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000E0C9 /* ScreenshotOfferCenterTests.swift */; };
 		B10000000000000000000B02 /* PushAppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000B01 /* PushAppDelegate.swift */; };
+		E10000000000000000000002 /* NeedsMeIntent.swift in Sources */ = {isa = PBXBuildFile; fileRef = E10000000000000000000001 /* NeedsMeIntent.swift */; };
+		E10000000000000000000004 /* NostromoShortcuts.swift in Sources */ = {isa = PBXBuildFile; fileRef = E10000000000000000000003 /* NostromoShortcuts.swift */; };
 		B10000000000000000000B04 /* PushItemView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000B03 /* PushItemView.swift */; };
 		B10000000000000000000F02 /* WaitingOnYouSection.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000F01 /* WaitingOnYouSection.swift */; };
 		B10000000000000000000F22 /* DenyConfirmView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000F21 /* DenyConfirmView.swift */; };
@@ -319,6 +321,8 @@
 		B1000000000000000000E0A7 /* ScreenCaptureTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScreenCaptureTests.swift; sourceTree = "<group>"; };
 		B1000000000000000000E0C9 /* ScreenshotOfferCenterTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScreenshotOfferCenterTests.swift; sourceTree = "<group>"; };
 		B10000000000000000000B01 /* PushAppDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PushAppDelegate.swift; sourceTree = "<group>"; };
+		E10000000000000000000001 /* NeedsMeIntent.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NeedsMeIntent.swift; sourceTree = "<group>"; };
+		E10000000000000000000003 /* NostromoShortcuts.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NostromoShortcuts.swift; sourceTree = "<group>"; };
 		B10000000000000000000B03 /* PushItemView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PushItemView.swift; sourceTree = "<group>"; };
 		B10000000000000000000F01 /* WaitingOnYouSection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WaitingOnYouSection.swift; sourceTree = "<group>"; };
 		B10000000000000000000F21 /* DenyConfirmView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DenyConfirmView.swift; sourceTree = "<group>"; };
@@ -456,6 +460,7 @@
 				B1000000000000000000E0C3 /* VisibleScreenRegistry.swift */,
 				B1000000000000000000E0C1 /* ScreenshotOfferCenter.swift */,
 				CD2000000000000000000012 /* Diagnostics */,
+				E10000000000000000000005 /* Intents */,
 				B10000000000000000000B01 /* PushAppDelegate.swift */,
 				5318BC592FD5A28A00957D5C /* Assets.xcassets */,
 				GI0000000000000000000001 /* AppIcon.icon */,
@@ -649,6 +654,15 @@
 				TV1000000000000000000004 /* TvSettingsView.swift */,
 			);
 			path = Pairing;
+			sourceTree = "<group>";
+		};
+		E10000000000000000000005 /* Intents */ = {
+			isa = PBXGroup;
+			children = (
+				E10000000000000000000001 /* NeedsMeIntent.swift */,
+				E10000000000000000000003 /* NostromoShortcuts.swift */,
+			);
+			path = Intents;
 			sourceTree = "<group>";
 		};
 		CD2000000000000000000012 /* Diagnostics */ = {
@@ -953,6 +967,8 @@
 				B10000000000000000000F02 /* WaitingOnYouSection.swift in Sources */,
 				B10000000000000000000F22 /* DenyConfirmView.swift in Sources */,
 				B10000000000000000000B02 /* PushAppDelegate.swift in Sources */,
+				E10000000000000000000002 /* NeedsMeIntent.swift in Sources */,
+				E10000000000000000000004 /* NostromoShortcuts.swift in Sources */,
 				B10000000000000000000117 /* MergedQueueList.swift in Sources */,
 				B10000000000000000000115 /* DeviceSettingsView.swift in Sources */,
 				CD200000000000000000000D /* PerformanceSettingsView.swift in Sources */,

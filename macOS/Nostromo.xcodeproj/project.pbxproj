@@ -270,6 +270,14 @@
 		AA0000020000000000000104 /* AppStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000020000000000000004 /* AppStore.swift */; };
 		AA0000020000000000000105 /* Theme.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000020000000000000005 /* Theme.swift */; };
 		AA0000020000000000000106 /* TabBarView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000020000000000000006 /* TabBarView.swift */; };
+		FLOA00000000000000000001 /* FocusListOrder.swift in Sources */ = {isa = PBXBuildFile; fileRef = FLOR00000000000000000001 /* FocusListOrder.swift */; };
+		FLOA00000000000000000002 /* FocusListOrganizationStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = FLOR00000000000000000002 /* FocusListOrganizationStore.swift */; };
+		FLOT00000000000000000001 /* FocusListOrder.swift in TestSources */ = {isa = PBXBuildFile; fileRef = FLOR00000000000000000001 /* FocusListOrder.swift */; };
+		FLOT00000000000000000002 /* FocusListOrganizationStore.swift in TestSources */ = {isa = PBXBuildFile; fileRef = FLOR00000000000000000002 /* FocusListOrganizationStore.swift */; };
+		FLOU00000000000000000001 /* FocusListOrderTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = FLOR00000000000000000003 /* FocusListOrderTests.swift */; };
+		FLOU00000000000000000002 /* FocusListOrganizationStoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = FLOR00000000000000000004 /* FocusListOrganizationStoreTests.swift */; };
+		FLOU00000000000000000003 /* FocusListAccessibilityTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = FLOR00000000000000000005 /* FocusListAccessibilityTests.swift */; };
+		FLOU00000000000000000004 /* FocusListPrivacyTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = FLOR00000000000000000006 /* FocusListPrivacyTests.swift */; };
 		NT0000000000000000000002 /* NavTabItem.swift in Sources */ = {isa = PBXBuildFile; fileRef = NT0000000000000000000001 /* NavTabItem.swift */; };
 		SRS02B000000000000000000 /* SidebarRowStyleRenderer.swift in Sources */ = {isa = PBXBuildFile; fileRef = SRS02F000000000000000000 /* SidebarRowStyleRenderer.swift */; };
 		SRS01B000000000000000000 /* SidebarRowStyleSpec.swift in Sources */ = {isa = PBXBuildFile; fileRef = SRS01F000000000000000000 /* SidebarRowStyleSpec.swift */; };
@@ -1422,6 +1430,12 @@
 		AA0000020000000000000004 /* AppStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppStore.swift; sourceTree = "<group>"; };
 		AA0000020000000000000005 /* Theme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Theme.swift; sourceTree = "<group>"; };
 		AA0000020000000000000006 /* TabBarView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TabBarView.swift; sourceTree = "<group>"; };
+		FLOR00000000000000000001 /* FocusListOrder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FocusListOrder.swift; sourceTree = "<group>"; };
+		FLOR00000000000000000002 /* FocusListOrganizationStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FocusListOrganizationStore.swift; sourceTree = "<group>"; };
+		FLOR00000000000000000003 /* FocusListOrderTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FocusListOrderTests.swift; sourceTree = "<group>"; };
+		FLOR00000000000000000004 /* FocusListOrganizationStoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FocusListOrganizationStoreTests.swift; sourceTree = "<group>"; };
+		FLOR00000000000000000005 /* FocusListAccessibilityTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FocusListAccessibilityTests.swift; sourceTree = "<group>"; };
+		FLOR00000000000000000006 /* FocusListPrivacyTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FocusListPrivacyTests.swift; sourceTree = "<group>"; };
 		NT0000000000000000000001 /* NavTabItem.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NavTabItem.swift; sourceTree = "<group>"; };
 		SRS02F000000000000000000 /* SidebarRowStyleRenderer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SidebarRowStyleRenderer.swift; sourceTree = "<group>"; };
 		SRS01F000000000000000000 /* SidebarRowStyleSpec.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SidebarRowStyleSpec.swift; sourceTree = "<group>"; };
@@ -2400,6 +2414,8 @@
 				ZZ0000000000000000TF0400 /* TranscriptViewMenu.swift */,
 				AA0000020000000000000005 /* Theme.swift */,
 				AA0000020000000000000006 /* TabBarView.swift */,
+				FLOR00000000000000000001 /* FocusListOrder.swift */,
+				FLOR00000000000000000002 /* FocusListOrganizationStore.swift */,
 				NT0000000000000000000001 /* NavTabItem.swift */,
 				SBA000000000000000000G01 /* Sidebar */,
 				AA0000020000000000000007 /* StatusBarView.swift */,
@@ -2720,6 +2736,10 @@
 				CC00000000000000000000A0 /* PerriModelTests.swift */,
 				DD00000000000000000000A0 /* SessionHealthTests.swift */,
 				FF00000000000000000000B1 /* SidenavGroupingTests.swift */,
+				FLOR00000000000000000003 /* FocusListOrderTests.swift */,
+				FLOR00000000000000000004 /* FocusListOrganizationStoreTests.swift */,
+				FLOR00000000000000000005 /* FocusListAccessibilityTests.swift */,
+				FLOR00000000000000000006 /* FocusListPrivacyTests.swift */,
 				GG00000000000000000000B1 /* ProcessRunnerTests.swift */,
 				RO00000000000000000000A4 /* RepoOrgTests.swift */,
 				ML0000000000000000000011 /* BranchProviderTests.swift */,
@@ -3514,6 +3534,8 @@
 				AA0000020000000000000104 /* AppStore.swift in Sources */,
 				AA0000020000000000000105 /* Theme.swift in Sources */,
 				AA0000020000000000000106 /* TabBarView.swift in Sources */,
+				FLOA00000000000000000001 /* FocusListOrder.swift in Sources */,
+				FLOA00000000000000000002 /* FocusListOrganizationStore.swift in Sources */,
 				NT0000000000000000000002 /* NavTabItem.swift in Sources */,
 				SRS02B000000000000000000 /* SidebarRowStyleRenderer.swift in Sources */,
 				SRS01B000000000000000000 /* SidebarRowStyleSpec.swift in Sources */,
@@ -4091,6 +4113,10 @@
 				FF00000000000000000000A3 /* SidenavGrouping.swift in TestSources */,
 				SAA2C0010003000000000000 /* SessionAutostartCopy.swift in TestSources */,
 				FF00000000000000000000B2 /* SidenavGroupingTests.swift in Sources */,
+				FLOU00000000000000000001 /* FocusListOrderTests.swift in Sources */,
+				FLOU00000000000000000002 /* FocusListOrganizationStoreTests.swift in Sources */,
+				FLOU00000000000000000003 /* FocusListAccessibilityTests.swift in Sources */,
+				FLOU00000000000000000004 /* FocusListPrivacyTests.swift in Sources */,
 				GG00000000000000000000A3 /* ProcessRunner.swift in TestSources */,
 				RO00000000000000000000A3 /* RepoOrg.swift in TestSources */,
 				RO00000000000000000000A6 /* CreateFocusSheet.swift in TestSources */,
@@ -4434,6 +4460,8 @@
 				WCO000000000000000000015 /* SessionHealthStatusView.swift in TestSources */,
 				WCO000000000000000000016 /* StatusBarView.swift in TestSources */,
 				WCO000000000000000000017 /* TabBarView.swift in TestSources */,
+				FLOT00000000000000000001 /* FocusListOrder.swift in TestSources */,
+				FLOT00000000000000000002 /* FocusListOrganizationStore.swift in TestSources */,
 				WCO000000000000000000018 /* TeriBindings.swift in TestSources */,
 				WCO000000000000000000019 /* TicketContentView.swift in TestSources */,
 				HY0000000000000000000202 /* DocumentContentView.swift in TestSources */,

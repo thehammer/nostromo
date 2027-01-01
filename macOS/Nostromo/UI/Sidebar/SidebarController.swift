@@ -43,7 +43,10 @@ final class SidebarController {
     private let listKeyView = SidebarListKeyView()
     /// Where the keyboard was when the list took it; Esc puts it back there.
     private weak var responderBeforeList: NSResponder?
-    private var highlightIndex: Int?
+    /// The highlighted focus, by id: a rebuild that adds rows above it must not move the highlight onto
+    /// another focus. `highlightIndex` is only where it was last seen, for when that focus goes away.
+    private var highlightId: String?
+    private var highlightIndex = 0
     private var clickMonitor: Any?
     private var accessibilityObserver: NSObjectProtocol?
     private var approvalCancellable: AnyCancellable?
@@ -76,6 +79,11 @@ final class SidebarController {
 
         container.addSubview(listKeyView)
         listKeyView.onMove = { [weak self] delta in self?.moveHighlight(by: delta) }
+        listKeyView.onReorder = { [weak self] delta in self?.reorderHighlight(by: delta) }
+        tabBar.onRebuild = { [weak self] in
+            guard let self, self.listKeyView.isEngaged else { return }
+            self.showHighlight()
+        }
         listKeyView.onCommit = { [weak self] keyCode in self?.commitHighlight(keyCode: keyCode) }
         listKeyView.onEscape = { [weak self] in self?.escapeFromList() }
         listKeyView.onLostKeyboard = { [weak self] in self?.keyboardWasTaken() }
@@ -173,27 +181,44 @@ final class SidebarController {
             return
         }
         responderBeforeList = before === listKeyView ? nil : before
-        highlightIndex = SidebarListNavigator(ids: tabBar.focusRowIds).start(activeId: tabBar.activeFocus?.id)
+        let navigator = SidebarListNavigator(ids: tabBar.focusRowIds)
+        highlightId = navigator.start(activeId: tabBar.activeFocus?.id).map { navigator.ids[$0] }
         showHighlight()
     }
 
+    /// Draws the highlight on the focus it tracks, wherever that row is now. If the focus is gone, the
+    /// highlight goes to the row now nearest to where it was (the same position, clamped to the list).
     private func showHighlight() {
-        let ids = tabBar.focusRowIds
-        tabBar.setKeyboardHighlight(focusId: highlightIndex.flatMap { ids.indices.contains($0) ? ids[$0] : nil })
+        let navigator = SidebarListNavigator(ids: tabBar.focusRowIds)
+        if let id = highlightId {
+            if let index = navigator.index(of: id) {
+                highlightIndex = index
+            } else if !navigator.ids.isEmpty {
+                highlightIndex = navigator.move(highlightIndex, by: 0)
+                highlightId = navigator.ids[highlightIndex]
+            }
+        }
+        tabBar.setKeyboardHighlight(focusId: highlightId)
     }
 
     private func moveHighlight(by delta: Int) {
-        guard let index = highlightIndex else { return }
-        highlightIndex = SidebarListNavigator(ids: tabBar.focusRowIds).move(index, by: delta)
+        let navigator = SidebarListNavigator(ids: tabBar.focusRowIds)
+        guard let id = highlightId, let index = navigator.index(of: id) else { return }
+        highlightId = navigator.ids[navigator.move(index, by: delta)]
         showHighlight()
+    }
+
+    /// The row moves, and the highlight (which tracks the focus) goes with it. At the end of its section
+    /// nothing happens.
+    private func reorderHighlight(by delta: Int) {
+        guard let id = highlightId else { return }
+        tabBar.moveFocusRow(id: id, by: delta)
     }
 
     private func commitHighlight(keyCode: UInt16) {
         // The keyboard is about to be handed to a pane: a held Return must not auto-repeat into it.
         (container.window as? NostromoWindow)?.swallowKeyRepeats(of: keyCode)
-        let ids = tabBar.focusRowIds
-        guard let index = highlightIndex, ids.indices.contains(index) else { return }
-        let id = ids[index]
+        guard let id = highlightId, tabBar.focusRowIds.contains(id) else { return }
         if id == tabBar.activeFocus?.id { escapeFromList(); return }
         let outgoing = takeOutgoingResponderForSwitch()
         switchToFocus?(id, outgoing)
@@ -220,7 +245,7 @@ final class SidebarController {
 
     private func disengageList() {
         listKeyView.isEngaged = false
-        highlightIndex = nil
+        highlightId = nil
         tabBar.setKeyboardHighlight(focusId: nil)
         if let window = container.window, window.firstResponder === listKeyView { window.makeFirstResponder(nil) }
     }
@@ -229,7 +254,7 @@ final class SidebarController {
     private func keyboardWasTaken() {
         listKeyView.isEngaged = false
         responderBeforeList = nil
-        highlightIndex = nil
+        highlightId = nil
         tabBar.setKeyboardHighlight(focusId: nil)
     }
 

@@ -41,6 +41,21 @@ class TabBarView: NSView {
 
     /// The rows last built, so an attention change can re-flag them without a rebuild.
     private var currentRows: [NavRow] = []
+
+    /// The operator's saved order, shared by every window; tests assign their own.
+    var organizationStore: FocusListOrganizationStore = .forNewSidebar() {
+        didSet {
+            observeOrganization()
+            setFocuses(currentFocuses)
+        }
+    }
+    private var orderSubscription: AnyCancellable?
+    /// The order `currentRows` were built with, so a change this view already shows is ignored.
+    private var builtOrder = FocusListOrder.empty
+    /// Says a move's result to VoiceOver; tests replace it.
+    var announce: (String) -> Void = { _ in }
+    /// Called after the rows were torn down and built again.
+    var onRebuild: (() -> Void)?
     private var badges = SidebarBadgeModel()
 
     /// What each focus's quiet activity bar says (a half-height bar, a full-height bar, or the red bar for a
@@ -138,6 +153,15 @@ class TabBarView: NSView {
     private func setup() {
         wantsLayer = true
         layer?.backgroundColor = Theme.bgBar.cgColor
+
+        announce = { [weak self] message in
+            let element: NSObject = self?.window ?? NSApplication.shared
+            NSAccessibility.post(element: element, notification: .announcementRequested, userInfo: [
+                .announcement: message,
+                .priority: NSAccessibilityPriorityLevel.high.rawValue,
+            ])
+        }
+        observeOrganization()
 
         // Right border — 1px, full height, always on top
         let border = NSView()
@@ -377,7 +401,11 @@ class TabBarView: NSView {
             return
         }
         documentView.layoutSubtreeIfNeeded()
-        keyboardHighlight.frame = item.frame
+        // Starts after the bar slots, so neither the border nor the tint covers a bar.
+        var frame = item.frame
+        frame.origin.x += NavTabItem.barsWidth
+        frame.size.width -= NavTabItem.barsWidth
+        keyboardHighlight.frame = frame
         if keyboardHighlight.superview !== documentView { documentView.addSubview(keyboardHighlight) }
         documentView.scrollToVisible(item.frame)
     }
@@ -395,6 +423,8 @@ class TabBarView: NSView {
 
         let perriDetailByTag = AppStore.shared.perriDetailByTag
         let branches = BranchProvider.shared.branches
+        let order = organizationStore.reconciled(with: focuses)
+        builtOrder = order
         let rows = buildNavRows(
             focuses,
             prFor: { tag in
@@ -402,7 +432,8 @@ class TabBarView: NSView {
                 return (detail?.repo, detail?.prNumber)
             },
             branchFor: { $0.projectPath.flatMap { branches[$0] } },
-            badgeDetailFor: { [badges] in badges.badge(for: $0)?.detail }
+            badgeDetailFor: { [badges] in badges.badge(for: $0)?.detail },
+            order: order
         )
         // The same rows again builds the same views again. That used to happen on every publish of
         // `perriDetailByTag` (the daemon sends a `perri_state` frame per focus every queue poll, and a
@@ -424,7 +455,7 @@ class TabBarView: NSView {
         var prev: NSView? = nil
         var isFirstOrg = true
 
-        for row in rows {
+        for (rowIndex, row) in rows.enumerated() {
             let view: NSView
 
             switch row {
@@ -433,7 +464,7 @@ class TabBarView: NSView {
                 isFirstOrg = false
 
             case .repoHeader(let name):
-                view = RepoGroupView(name: name)
+                view = makeRepoHeader(name, following: rows[(rowIndex + 1)...])
 
             case .focus(let focus, let label, let secondary, let indented):
                 let item = NavTabItem(focus: focus, label: label, secondary: secondary, indented: indented)
@@ -491,6 +522,9 @@ class TabBarView: NSView {
                     menu.addItem(removeItem)
 
                     item.menu = menu
+                    item.setAccessibilityCustomActions(moveActions { [weak self] delta in
+                        self?.moveFocusRow(id: focus.id, by: delta) ?? false
+                    })
                 }
 
                 items[focus.id] = item
@@ -536,6 +570,93 @@ class TabBarView: NSView {
         updateEnvironmentBadges()
         refreshActivity()
         if keyboardHighlightId != nil { placeKeyboardHighlight() }
+        onRebuild?()
+    }
+
+    // MARK: - Reordering
+
+    private struct RepoGroupMove {
+        let org: String
+        let repo: String
+        let delta: Int
+    }
+
+    private static let moveSteps: [(title: String, delta: Int)] = [("Move Up", -1), ("Move Down", 1)]
+
+    private func observeOrganization() {
+        orderSubscription = organizationStore.$byRepo
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] order in
+                guard let self, order != self.builtOrder else { return }
+                self.setFocuses(self.currentFocuses)
+            }
+    }
+
+    /// Moves a focus one place within its section (a repo's only focus moves the repo group).
+    /// False when it could not move: nothing is announced.
+    @discardableResult
+    func moveFocusRow(id: String, by delta: Int) -> Bool {
+        finishMove(organizationStore.moveFocus(id: id, by: delta))
+    }
+
+    @discardableResult
+    func moveRepoGroup(org: String, repo: String, by delta: Int) -> Bool {
+        finishMove(organizationStore.moveRepoGroup(org: org, repo: repo, by: delta))
+    }
+
+    /// Every move ends here: this window shows it at once (the others hear from the store) and says it.
+    private func finishMove(_ result: FocusListOrder.MoveResult) -> Bool {
+        guard case let .moved(position, count, name) = result else { return false }
+        setFocuses(currentFocuses)
+        announce("Moved to \(position) of \(count) in \(name)")
+        return true
+    }
+
+    /// The VoiceOver equivalents of moving a row or a repo group.
+    private func moveActions(_ move: @escaping (Int) -> Bool) -> [NSAccessibilityCustomAction] {
+        Self.moveSteps.map { step in
+            NSAccessibilityCustomAction(name: step.title) { move(step.delta) }
+        }
+    }
+
+    /// A repo header is one VoiceOver element that can move its whole group, by action or context menu.
+    /// `following` are the rows after it: its own are the indented ones, which also say its org.
+    private func makeRepoHeader(_ name: String, following: ArraySlice<NavRow>) -> NSView {
+        var org = ""
+        var count = 0
+        for row in following {
+            guard case .focus(let focus, _, _, true) = row else { break }
+            org = focus.effectiveOrg
+            count += 1
+        }
+
+        let header = RepoGroupView(name: name)
+        header.setAccessibilityElement(true)
+        header.setAccessibilityRole(.group)
+        header.setAccessibilityLabel("\(name), repository, \(count) focuses")
+        header.setAccessibilityCustomActions(moveActions { [weak self] delta in
+            self?.moveRepoGroup(org: org, repo: name, by: delta) ?? false
+        })
+
+        let repos = builtOrder.repoGroups[org] ?? []
+        let place = repos.firstIndex(of: name)
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        for step in Self.moveSteps {
+            let item = NSMenuItem(title: step.title, action: #selector(moveRepoGroupTapped(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = RepoGroupMove(org: org, repo: name, delta: step.delta)
+            item.isEnabled = place.map { repos.indices.contains($0 + step.delta) } ?? false
+            menu.addItem(item)
+        }
+        header.menu = menu
+        return header
+    }
+
+    @objc private func moveRepoGroupTapped(_ sender: NSMenuItem) {
+        guard let move = sender.representedObject as? RepoGroupMove else { return }
+        moveRepoGroup(org: move.org, repo: move.repo, by: move.delta)
     }
 
     @objc private func renameTapped(_ sender: NSMenuItem) {
@@ -830,7 +951,7 @@ private class OrgHeaderView: NSView {
 
 // MARK: - RepoGroupView
 
-/// Non-interactive repo-group header shown when a repo has ≥2 agent sessions.
+/// Repo-group header shown when a repo has ≥2 agent sessions. Not clickable; it can be moved.
 private class RepoGroupView: NSView {
 
     init(name: String) {
@@ -845,6 +966,8 @@ private class RepoGroupView: NSView {
         label.isBordered    = false
         label.drawsBackground = false
         label.translatesAutoresizingMaskIntoConstraints = false
+        // The header as a whole is the VoiceOver element, and its label says this name.
+        label.cell?.setAccessibilityElement(false)
         addSubview(label)
         NSLayoutConstraint.activate([
             label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: Theme.navRepoHeaderLeading),

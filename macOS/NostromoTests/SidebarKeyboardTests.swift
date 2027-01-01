@@ -73,6 +73,43 @@ final class SidebarKeyboardClassifyTests: XCTestCase {
             XCTAssertEqual(SidebarKeyboard.classify(keyCode: code, modifiers: []), .swallow, "key code \(code)")
         }
     }
+
+    // MARK: Reordering (⌥⌘↑ / ⌥⌘↓)
+
+    func testOptionCommandUpAndDownReorder() {
+        // A real arrow key also carries .numericPad and .function; Caps Lock does not matter.
+        let flags: [NSEvent.ModifierFlags] = [
+            [.option, .command], [.option, .command, .numericPad, .function], [.option, .command, .capsLock],
+        ]
+        for modifiers in flags {
+            for isRepeat in [false, true] {
+                XCTAssertEqual(SidebarKeyboard.classify(keyCode: 126, modifiers: modifiers, isRepeat: isRepeat), .moveUp,
+                               "up with \(modifiers.rawValue), repeat \(isRepeat)")
+                XCTAssertEqual(SidebarKeyboard.classify(keyCode: 125, modifiers: modifiers, isRepeat: isRepeat), .moveDown,
+                               "down with \(modifiers.rawValue), repeat \(isRepeat)")
+            }
+        }
+    }
+
+    func testAnyOtherModifierCombinationDoesNotReorder() {
+        let others: [NSEvent.ModifierFlags] = [
+            .command, .option, .control, [.command, .shift], [.option, .shift], [.command, .control], [.option, .control],
+            [.option, .command, .shift], [.option, .command, .control], [.option, .command, .control, .shift],
+        ]
+        for code: UInt16 in [126, 125] {
+            for modifiers in others {
+                XCTAssertEqual(SidebarKeyboard.classify(keyCode: code, modifiers: modifiers.union([.numericPad, .function])),
+                               .swallow, "key code \(code) with \(modifiers.rawValue)")
+            }
+        }
+    }
+
+    func testOptionCommandWithAnyOtherKeyIsSwallowed() {
+        for code in UInt16(0) ... 127 where code != 125 && code != 126 {
+            XCTAssertEqual(SidebarKeyboard.classify(keyCode: code, modifiers: [.option, .command]), .swallow,
+                           "key code \(code)")
+        }
+    }
 }
 
 final class SidebarListNavigatorTests: XCTestCase {
@@ -137,6 +174,15 @@ final class SidebarListNavigatorTests: XCTestCase {
         let nav = SidebarListNavigator(ids: ["only"])
         XCTAssertEqual(nav.move(0, by: 1), 0)
         XCTAssertEqual(nav.move(0, by: -1), 0)
+    }
+
+    // MARK: Finding a focus again
+
+    func testItFindsAnIdsPlaceSoAHighlightCanFollowItsFocus() {
+        let nav = SidebarListNavigator(ids: ["x", "y", "z"])
+        XCTAssertEqual(nav.index(of: "x"), 0)
+        XCTAssertEqual(nav.index(of: "z"), 2)
+        XCTAssertNil(nav.index(of: "gone"))
     }
 
     // MARK: Built from the real rows

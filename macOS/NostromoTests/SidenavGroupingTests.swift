@@ -958,3 +958,65 @@ final class SidenavGroupingTests: XCTestCase {
         XCTAssertEqual(focusRow("fred", in: rows([fred]))?.secondary, "Triaging inbox")
     }
 }
+
+// MARK: - A saved order
+
+extension SidenavGroupingTests {
+
+    private func ids(_ rows: [NavRow]) -> [String] {
+        rows.map { row in
+            switch row {
+            case .orgHeader(let title): return "org:\(title)"
+            case .repoHeader(let name): return "repo:\(name)"
+            case .focus(let focus, _, _, _): return focus.id
+            }
+        }
+    }
+
+    private var orderedFixture: [Focus] {
+        [
+            makeFocus(id: "np-a", agent: "alpha", org: "Carefeed"),
+            makeFocus(id: "np-b", agent: "beta", org: "Carefeed"),
+            makeFocus(id: "a-1", agent: "cody", path: "/tmp/ordered-nonexistent/alpha"),
+            makeFocus(id: "a-2", agent: "dora", path: "/tmp/ordered-nonexistent/alpha"),
+            makeFocus(id: "m-1", agent: "cody", path: "/tmp/ordered-nonexistent/mid"),
+            makeFocus(id: "z-1", agent: "cody", path: "/tmp/ordered-nonexistent/zeta"),
+        ]
+    }
+
+    func testAnOrderPlacesRepoGroupsAndTheirMembers() {
+        let order = FocusListOrder(
+            repoGroups: ["Carefeed": ["Zeta", "Alpha", "Mid"]],
+            members: [
+                FocusListOrder.sectionKey(org: "Carefeed"): ["np-b", "np-a"],
+                FocusListOrder.sectionKey(org: "Carefeed", repo: "Alpha"): ["a-2", "a-1"],
+            ])
+
+        XCTAssertEqual(ids(buildNavRows(orderedFixture, order: order)),
+                       ["org:CAREFEED", "np-b", "np-a", "z-1", "repo:Alpha", "a-2", "a-1", "m-1"])
+    }
+
+    func testWhatTheOrderDoesNotListFollowsWhatItDoesInTodaysOrder() {
+        let order = FocusListOrder(
+            repoGroups: ["Carefeed": ["Zeta"]],
+            members: [
+                FocusListOrder.sectionKey(org: "Carefeed"): ["np-b"],
+                FocusListOrder.sectionKey(org: "Carefeed", repo: "Alpha"): ["a-2"],
+            ])
+
+        XCTAssertEqual(ids(buildNavRows(orderedFixture, order: order)),
+                       ["org:CAREFEED", "np-b", "np-a", "z-1", "repo:Alpha", "a-2", "a-1", "m-1"])
+    }
+
+    func testAnOrderNeverChangesWhatARowSays() {
+        let order = FocusListOrder(
+            repoGroups: ["Carefeed": ["Zeta", "Mid", "Alpha"]],
+            members: [FocusListOrder.sectionKey(org: "Carefeed", repo: "Alpha"): ["a-2", "a-1"]])
+        let plain = buildNavRows(orderedFixture)
+        let ordered = buildNavRows(orderedFixture, order: order)
+
+        XCTAssertNotEqual(ordered, plain, "precondition: the order took effect")
+        XCTAssertEqual(ordered.count, plain.count)
+        for row in plain { XCTAssertTrue(ordered.contains(row), "same label, second line and indent: \(row)") }
+    }
+}
