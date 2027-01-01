@@ -53,9 +53,10 @@ branch, alone or in groups; see "Running CI on a branch (dispatch)" below.
 pull request which Mac test classes a coverage map says the change touches; see "Test selection
 (advisory)" below.
 
-`make mac-test` and `make kit-test` remain the local commands; the Swift jobs
-run exactly those Makefile targets (the shards add `SHARD=<n>`), so a local
-failure and a PR-checks failure are the same failure.
+The Swift jobs run exactly the Makefile targets `make mac-test` and
+`make kit-test` (the shards add `SHARD=<n>`), so a local failure and a
+PR-checks failure are the same failure. To run them without using this Mac,
+use `make ci-remote`; see "Running CI on a branch (dispatch)" below.
 
 ### macOS checks run after merge
 

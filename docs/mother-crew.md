@@ -42,6 +42,8 @@ Both `gates.mode` and `lenses.mode` are `observe`: results are recorded and show
 mother gates run
 ```
 
+This is for a person checking by hand. A Mother worker does not run it: it runs only the tests for its change, and Mother runs the gates after the push.
+
 Run it from the job worktree with HEAD pushed. Sandbox gates also need a clean tree and a pushed HEAD (built-in blocking pre-checks); a missing CLI or a timeout reports `unavailable`, never `passed`.
 
 ## Host prerequisites for `where: any` gates
