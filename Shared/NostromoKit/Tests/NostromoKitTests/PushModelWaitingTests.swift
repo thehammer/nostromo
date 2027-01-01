@@ -681,4 +681,67 @@ final class PushModelWaitingTests: XCTestCase {
         XCTAssertEqual(threeBadgeSum(model), model.badge)
         XCTAssertEqual(TabBadges.queue(waiting: model.waiting), 1, "the unknown kind lands on Queue")
     }
+
+    // MARK: - Rows saved by an earlier run
+
+    /// What the cache keeps: no request id, tag or permission to answer.
+    private let savedDecision = PushWaitingItemWire(itemRef: "dec-1", kind: .decision, host: "mac-a", ref: nil, since: t0)
+    private let savedJob = PushWaitingItemWire(itemRef: "job-1", kind: .mother, host: "mac-b", ref: "Job 0000aaaa")
+
+    private func makeWithSaved() async -> (PushModel, WaitingTransport) {
+        let transport = WaitingTransport()
+        let clock = self.clock
+        let model = PushModel(transport: transport, reconcileTimeout: 5, detailTimeout: 60, highlightDuration: 60,
+                              saved: SavedWaiting(items: [savedDecision, savedJob], badge: 2), now: { clock.now })
+        return (model, transport)
+    }
+
+    func testTheSavedRowsAndBadgeAreThereAtCreationButAreNotThePrimarysAnswer() async {
+        let (model, _) = await makeWithSaved()
+        XCTAssertEqual(model.waiting, [savedDecision, savedJob])   // before the main loop has turned
+        XCTAssertEqual(model.badge, 2)
+        XCTAssertFalse(model.hasWaiting)
+        await letMainLoopTurn()
+        XCTAssertEqual(model.badge, 2)
+        XCTAssertFalse(model.hasWaiting)
+        XCTAssertTrue(model.departed.isEmpty)
+    }
+
+    func testSavedRowsAreNotAnnouncedAsNewsUntilThePrimaryAnswers() async {
+        let (model, transport) = await makeWithSaved()
+        var heard: [(refs: [String], badge: Int)] = []
+        let watch = model.$waiting.combineLatest(model.$badge).dropFirst()
+            .sink { heard.append((refs: $0.0.map(\.itemRef), badge: $0.1)) }
+        await letMainLoopTurn()
+        await connect(transport)
+        XCTAssertTrue(heard.isEmpty, "the app icon badge and delivered notifications are left alone: \(heard)")
+
+        await deliver([motherItem("job-2")], via: transport)
+        XCTAssertEqual(heard.last?.refs, ["job-2"])
+        XCTAssertEqual(heard.last?.badge, 1)
+        watch.cancel()
+    }
+
+    func testASavedRowGoneFromTheFirstAnswerIsNotJustAnsweredButLaterDeparturesAre() async {
+        let (model, transport) = await makeWithSaved()
+        await connect(transport)
+        await deliver([motherItem("job-2")], via: transport)
+        XCTAssertEqual(model.waiting.map(\.itemRef), ["job-2"])
+        XCTAssertEqual(model.badge, 1)
+        XCTAssertTrue(model.hasWaiting)
+        XCTAssertTrue(model.departed.isEmpty, "this phone does not know when or whether a saved row ended")
+
+        await deliver([], via: transport)
+        XCTAssertEqual(model.departed.map(\.item.itemRef), ["job-2"])
+    }
+
+    func testTappingASavedDecisionAsksThePrimary() async {
+        let (model, transport) = await makeWithSaved()
+        await letMainLoopTurn()
+        await connect(transport)
+        model.tap(payload(.decision, item: "dec-1", host: "mac-a"))
+        XCTAssertEqual(detailQuestions(transport), ["dec-1"])
+        XCTAssertTrue(untouched(model, except: "none"), "nothing opens from a saved row")
+        XCTAssertTrue(model.departed.isEmpty)
+    }
 }

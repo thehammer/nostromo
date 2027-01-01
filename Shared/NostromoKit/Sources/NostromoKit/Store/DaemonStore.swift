@@ -137,6 +137,9 @@ public final class DaemonStore: ObservableObject {
     /// moment of a drop. Cleared when a connection is made.
     @Published public private(set) var lastKnownAt: Date? = nil
 
+    /// The waiting list as the cache had it at launch, for `PushModel` to start from.
+    public private(set) var savedWaiting: SavedWaiting?
+
     /// The client is remaking a link the app ended on purpose: content stays live-looking (no dimming,
     /// not stale) until that ends without a connection.
     @Published public private(set) var isReconnectingQuietly: Bool = false
@@ -809,6 +812,7 @@ public final class DaemonStore: ObservableObject {
                 let wasConnected = self?.connected ?? false
                 self?.connected = isConnected
                 if isConnected {
+                    self?.cache?.linkRestored()
                     self?.isWiped = false
                     self?.isStale = false
                     self?.lastKnownAt = nil
@@ -827,6 +831,7 @@ public final class DaemonStore: ObservableObject {
                     // The daemon dropped this device's reports with the old connection.
                     if let self { for report in self.drawnReports.values { self.client.send(report) } }
                 } else {
+                    if wasConnected, let self { self.cache?.linkDropped(at: self.now()) }
                     self?.listInFlight.removeAll()
                     self?.sessionListRefresher.connectionChanged(false)
                     // With a cache, the cached collections are last-known content: keep them on
@@ -947,6 +952,10 @@ public final class DaemonStore: ObservableObject {
             if case .approvalPending(let tag, let count) = hosted.msg,
                let host = hosted.host, HostName.isValid(host) {
                 cachedApprovalCounts[host, default: [:]][tag] = count
+                continue
+            }
+            if case .pushWaiting(let items, let badge) = hosted.msg, hosted.host == nil {
+                savedWaiting = SavedWaiting(items: items, badge: badge)
                 continue
             }
             handle(hosted.msg, host: hosted.host)
@@ -1082,6 +1091,7 @@ public final class DaemonStore: ObservableObject {
         forgetMissedUpdates()
         approvalGates = [:]
         cache?.wipe()
+        savedWaiting = nil
         hostedChat?.store.retire()
         hostedChat?.actions.wipe()
         hostedChat?.actions.retire()
@@ -1972,7 +1982,11 @@ extension DaemonStore {
     /// coming back to `.active` settles what never went out.
     public func scenePhaseChanged(to phase: ScenePhase) {
         actSession.scenePhaseChanged(to: phase)
-        if phase == .background { actDrafts?.flush() }
+        if phase == .background {
+            actDrafts?.flush()
+            // The process may end before the cache's write delay does.
+            cache?.flush()
+        }
         if phase == .active {
             hostedChat?.actions.didBecomeActive()
             for kept in retainedActions { kept.didBecomeActive() }

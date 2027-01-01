@@ -20,6 +20,17 @@
 import Foundation
 import Combine
 
+/// The waiting list as the content cache kept it: what to show before the primary has answered.
+public struct SavedWaiting: Equatable, Sendable {
+    public let items: [PushWaitingItemWire]
+    public let badge: Int
+
+    public init(items: [PushWaitingItemWire], badge: Int) {
+        self.items = items
+        self.badge = badge
+    }
+}
+
 @MainActor
 public final class PushModel: ObservableObject {
 
@@ -125,6 +136,8 @@ public final class PushModel: ObservableObject {
     /// True once a connect has held the first screen and that hold has ended (answered, timed out, or
     /// the link dropped). Later reconnects reconcile again but never hold the screen back.
     private var firstScreenReleased = false
+    /// `waiting` is still the saved list: the primary has not answered since this model was made.
+    private var showsSaved = false
     private var gateArmed = false
     /// Taps the primary has not answered yet, by `item_ref`.
     private var pendingTaps: [String: PendingTap] = [:]
@@ -142,6 +155,7 @@ public final class PushModel: ObservableObject {
                 highlightDuration: TimeInterval = 6,
                 capabilities: PushCapabilitiesWire = PushCapabilitiesWire(),
                 shared: SharedPushState? = nil,
+                saved: SavedWaiting? = nil,
                 now: @escaping () -> Date = Date.init) {
         self.transport = transport
         self.now = now
@@ -152,6 +166,12 @@ public final class PushModel: ObservableObject {
         self.capabilities = capabilities
         self.shared = shared
         self.enrichment = shared?.enrichment ?? EnrichmentPrefs()
+        // Before anything subscribes: a subscriber that drops the first value acts only on live answers.
+        if let saved {
+            waiting = saved.items
+            badge = saved.badge
+            showsSaved = true
+        }
         transport.framePublisher
             .receive(on: DispatchQueue.main)
             .sink { [weak self] in self?.handle($0) }
@@ -309,7 +329,9 @@ public final class PushModel: ObservableObject {
             shared?.hostClasses = status.hostClasses
             acknowledge(status.prefs)
         case .pushWaiting(let items, let badge):
-            noteDeparted(from: waiting, to: items)
+            // The phone did not see a saved row end, so it is not "Just answered".
+            noteDeparted(from: showsSaved ? [] : waiting, to: items)
+            showsSaved = false
             waiting = items
             hasWaiting = true
             self.badge = badge
