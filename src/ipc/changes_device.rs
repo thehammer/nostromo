@@ -599,7 +599,8 @@ impl Publisher {
             SourceState::On(source) if !self.narrowed => source,
             _ => return Some(gate_only(host, self.local, ChangesGate::Off)),
         };
-        let mut phi = PhiScope::new(self.phi_repos.clone());
+        let phi_repos = self.phi_repos.clone();
+        let mut phi = PhiScope::new(phi_repos);
         phi.refresh(&(self.focuses)());
         let tags = self.tags.for_devices();
         let read_host = match self.share_transcripts {
