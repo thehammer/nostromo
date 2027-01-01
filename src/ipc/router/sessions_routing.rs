@@ -174,3 +174,80 @@ impl Router {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
+
+    /// A read of `mac-b` routed for one device: the router, what the asking
+    /// connection hears, and the id the host was asked under.
+    fn routed() -> (Router, UnboundedReceiver<ServerMsg>, String) {
+        let router = Router::new();
+        let (uplink, mut asked) = unbounded_channel();
+        router.register("mac-b", Egress::Personal, uplink);
+        let (requester, heard) = unbounded_channel();
+        let ask = OptionsAsk {
+            host: "mac-b",
+            request_id: "r1",
+            device_id: "dev-1",
+            conn_key: "conn-1",
+        };
+        router
+            .route_new_session_options(&ask, &requester, Instant::now())
+            .expect("routed");
+        let id = std::iter::from_fn(|| asked.try_recv().ok())
+            .find_map(|frame| match frame {
+                UplinkFrame::Request { id, .. } => Some(id),
+                _ => None,
+            })
+            .expect("the host was asked");
+        (router, heard, id)
+    }
+
+    fn reply(
+        router: &Router,
+        id: &str,
+        device_still_may: bool,
+    ) -> std::result::Result<(), ReplyDrop> {
+        let record = SatelliteRecord {
+            name: "mac-b".into(),
+            egress: Egress::Personal,
+        };
+        let mut msg = closed_options("mac-b", "r1", NewSessionGate::Open);
+        if let ServerMsg::NewSessionOptions { projects, .. } = &mut msg {
+            projects.push("blog".into());
+        }
+        router.accept_new_session_options(&record, id, msg, Instant::now(), &|_| device_still_may)
+    }
+
+    fn projects_heard(heard: &mut UnboundedReceiver<ServerMsg>) -> (NewSessionGate, Vec<String>) {
+        match heard.try_recv().expect("the asking connection was told") {
+            ServerMsg::NewSessionOptions { gate, projects, .. } => (gate, projects),
+            other => panic!("not a new-session list: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_answer_reaches_the_asking_connection_once() {
+        let (router, mut heard, id) = routed();
+        assert!(reply(&router, &id, true).is_ok());
+        assert_eq!(
+            projects_heard(&mut heard),
+            (NewSessionGate::Open, vec!["blog".to_string()])
+        );
+        assert!(reply(&router, &id, true).is_err());
+        assert!(heard.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_device_that_lost_act_or_acceptance_while_waiting_is_given_no_names() {
+        let (router, mut heard, id) = routed();
+        assert!(reply(&router, &id, false).is_err());
+        assert_eq!(
+            projects_heard(&mut heard),
+            (NewSessionGate::NotAccepted, Vec::new())
+        );
+        assert!(heard.try_recv().is_err());
+    }
+}

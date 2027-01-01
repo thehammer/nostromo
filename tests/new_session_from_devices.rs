@@ -75,9 +75,13 @@ struct Ask<'a> {
     agent: &'a str,
     project: Option<&'a str>,
     label: Option<&'a str>,
+    model: Option<&'a str>,
+    effort: Option<&'a str>,
 }
 
 const CODY_IN_BLOG: Ask<'static> = Ask {
+    model: None,
+    effort: None,
     agent: "cody",
     project: Some("blog"),
     label: None,
@@ -168,12 +172,15 @@ impl Mac {
             Some(v) => format!("{}:{v}\n", v.len()),
             None => "-\n".to_string(),
         };
-        let body = format!(
-            "{}{}-\n-\n{}",
-            field(Some(ask.agent)),
-            field(ask.project),
-            field(ask.label)
-        );
+        let body = [
+            Some(ask.agent),
+            ask.project,
+            ask.model,
+            ask.effort,
+            ask.label,
+        ]
+        .map(field)
+        .concat();
         let id = fresh_action_id();
         let proof = Signer::new(&self.key, &self.phone.id).proof(
             "session_create",
@@ -187,8 +194,8 @@ impl Mac {
             host: host.into(),
             agent: ask.agent.into(),
             project: ask.project.map(str::to_string),
-            model: None,
-            effort: None,
+            model: ask.model.map(str::to_string),
+            effort: ask.effort.map(str::to_string),
             label: ask.label.map(str::to_string),
             proof,
             extra: Default::default(),
@@ -558,6 +565,7 @@ async fn a_session_with_no_codebase_runs_in_a_new_private_folder_under_its_clean
             agent: "cody",
             project: None,
             label: Some("  tidy\nnotes "),
+            ..Ask::default()
         },
     );
     let tag = tag_of(&mac.run(&create).await);
@@ -614,6 +622,7 @@ async fn a_protected_repository_a_path_or_a_built_in_agent_is_never_accepted() {
                 agent,
                 project,
                 label: None,
+                ..Ask::default()
             },
         );
         assert_eq!(
@@ -690,4 +699,91 @@ async fn the_primary_itself_and_a_work_mac_are_refused_and_asked_nothing() {
         "a work Mac was asked for its choices: {:#?}",
         work.seen
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_change_of_the_switch_is_audited() {
+    let mac = Mac::with_switch_on().await;
+    let day = chrono::Duration::days(1);
+    let now = chrono::Utc::now();
+    let audit = mac
+        .sat
+        .broker
+        .audit()
+        .read(
+            now - day..now + day,
+            &nostromo::approvals::audit::AuditFilter::default(),
+        )
+        .unwrap();
+    let switched = audit
+        .iter()
+        .filter(|e| {
+            matches!(
+                &e.event,
+                nostromo::approvals::audit::Event::DeviceSessionsSwitched { enabled: true, by }
+                    if by == "operator_app"
+            )
+        })
+        .count();
+    assert_eq!(switched, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_chosen_model_is_the_new_focuses_own_and_an_untouched_choice_records_nothing() {
+    let mut mac = Mac::with_switch_on().await;
+    // A catalogue the installed CLI has vouched for, as a probe would leave it.
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/model_catalog_initialize.json");
+    let reply = serde_json::from_slice(&std::fs::read(fixture).unwrap()).unwrap();
+    let catalog = nostromo::model::catalog::ModelCatalog::from_initialize_response(
+        &reply,
+        chrono::Utc::now(),
+    )
+    .expect("the fixture has models");
+    mac.sat
+        .session_mgr
+        .lock()
+        .unwrap()
+        .model_hub()
+        .set_catalog(catalog);
+    let offered = match mac.options(HOST).await {
+        ServerMsg::NewSessionOptions { models, .. } => models,
+        other => panic!("not a list: {other:?}"),
+    };
+    let row = offered
+        .iter()
+        .rfind(|row| !row.efforts.is_empty())
+        .expect("the catalogue offers a model with efforts");
+    let effort = row.efforts.last().map(String::as_str);
+    let records = mac
+        .sat
+        .session_mgr
+        .lock()
+        .unwrap()
+        .model_hub()
+        .paths
+        .focus_models
+        .clone();
+
+    let create = mac.create(
+        HOST,
+        Ask {
+            model: Some(&row.alias),
+            effort,
+            ..CODY_IN_BLOG
+        },
+    );
+    let chosen = tag_of(&mac.run(&create).await);
+    let create = mac.create(HOST, CODY_IN_BLOG);
+    let untouched = tag_of(&mac.run(&create).await);
+
+    let recorded = nostromo::model::store::focus_record(&records, &chosen)
+        .expect("the choice was recorded")
+        .target();
+    assert_eq!(recorded.model, row.alias);
+    assert_eq!(recorded.effort.as_deref(), effort);
+    // Nothing chosen is recorded for the other: at most the default that any
+    // new focus starts on.
+    let other = nostromo::model::store::focus_record(&records, &untouched);
+    assert!(other.is_none_or(|r| r.source != nostromo::model::store::ModelSource::Focus));
 }
