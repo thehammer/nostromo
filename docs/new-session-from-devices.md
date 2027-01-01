@@ -4,8 +4,8 @@ An accepted **Act** iPhone or iPad can **start a new session** on a personal Mac
 codebase), and optionally a model, an effort and a label, then signs one Create. This page is the contract: the rule,
 the wire, the checks, what the Mac records, the limits and the install order.
 
-This is the daemon and wire half. The Mac's Settings switch and the phone's form are the next job; until they merge, no
-shipped app asks for choices or sends a Create.
+In the apps, the switch is in the Mac's **Settings → Devices** and the form is behind **New session** on the iPhone's
+and iPad's Sessions tab. The Mac shows who started such a session.
 
 Code:
 - `src/ipc/device_sessions.rs`: the switch, the choices and the checks on a device's choice.
