@@ -187,7 +187,7 @@ public final class DeviceActClient {
         let body = ActProof.sessionCreateBody(agent: request.agent, project: request.project, model: request.model,
                                               effort: request.effort, label: request.label)
         let (id, at, sig) = try sign(.sessionCreate, host: host, tag: tag, body: body, signer: signer)
-        let message = ClientDeviceActSessionCreate(
+        let message = ClientDeviceActCreateSession(
             host: host, agent: request.agent, project: request.project, model: request.model,
             effort: request.effort, label: request.label, proof: ActProofWire(actionId: id, createdAtMs: at, sig: sig))
         return ActEnvelope(kind: .sessionCreate, host: host, tag: tag, actionId: id, createdAtMs: at,

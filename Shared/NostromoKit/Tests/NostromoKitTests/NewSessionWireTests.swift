@@ -148,7 +148,7 @@ final class NewSessionWireTests: XCTestCase {
     func testTheCreateThePhoneEncodesIsTheDaemonsFixtureWithWhatWasLeftAloneSentAsNull() throws {
         let golden = try fixture("client-device-act-session-create")
         let proof = try XCTUnwrap(golden["proof"] as? [String: Any])
-        let message = ClientDeviceActSessionCreate(
+        let message = ClientDeviceActCreateSession(
             host: "mac-b", agent: "cody", project: nil, model: "sonnet", effort: nil, label: "Café notes",
             proof: ActProofWire(actionId: try XCTUnwrap(proof["action_id"] as? String),
                                 createdAtMs: 1_795_000_000_000,
@@ -158,7 +158,7 @@ final class NewSessionWireTests: XCTestCase {
     }
 
     func testEveryAbsentOptionIsPresentAsNullNotLeftOut() throws {
-        let message = ClientDeviceActSessionCreate(
+        let message = ClientDeviceActCreateSession(
             host: "mac-b", agent: "cody", project: nil, model: nil, effort: nil, label: nil,
             proof: ActProofWire(actionId: "a", createdAtMs: 1, sig: "s"))
 

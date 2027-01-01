@@ -746,7 +746,7 @@ struct ClientNewSessionOptionsGet: Codable, Equatable {
 }
 
 /// Start a session on `host`. An untouched choice is an explicit null, which the signature covers as absent.
-struct ClientDeviceActSessionCreate: Codable, Equatable {
+struct ClientDeviceActCreateSession: Codable, Equatable {
     var type_ = "device_act_session_create"
     let host: String
     let agent: String

@@ -142,7 +142,12 @@ public final class NewSessionStore: ObservableObject {
     public var canCreate: Bool {
         guard isOpen, isAvailable, options == .loaded, form.request != nil, !isInFlight else { return false }
         if case .started = create { return false }
-        return hosts.contains { $0.name == host && $0.isEligible }
+        return maySend(to: host)
+    }
+
+    /// The Mac can be picked, and it still accepts this device.
+    private func maySend(to name: String?) -> Bool {
+        hosts.contains { $0.name == name && $0.isEligible && actStore.hostsAccepted.contains($0.name) }
     }
 
     /// The sentence under Create; nil while there is nothing to say.
@@ -309,7 +314,8 @@ public final class NewSessionStore: ObservableObject {
         let active = await session.waitUntilActive()
         // Closed, wiped, or the Create sent before was answered while the sheet was up.
         guard tap == mine, create == .authenticating else { return }
-        guard active, session.isUnlocked else { return putBack(mine, to: before) }
+        // Act withdrawn, or the Mac gone from what may be sent to, while the sheet was up.
+        guard active, session.isUnlocked, isAvailable, maySend(to: host) else { return putBack(mine, to: before) }
         guard clock.isWithinApproveWindow(since: tappedAt) else {
             tap = nil
             create = .refused(.expired)
