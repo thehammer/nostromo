@@ -84,6 +84,8 @@ struct Focus: Codable, Hashable, Identifiable {
     /// "Keep Session Running": the daemon keeps a session up for this focus. On unless the operator opts out.
     /// A `focuses.json` written before this existed decodes as `true`.
     var keepRunning: Bool = true
+    /// The name of the paired device that started this session. Nil for every other focus.
+    var startedFrom: String? = nil
 
     /// Where this focus's session, and a new Terminal, run: the repo, or a no-codebase focus's folder.
     /// Nil makes the daemon use the home folder. Never use this for "the repo": that is `projectPath`.
@@ -98,7 +100,7 @@ struct Focus: Codable, Hashable, Identifiable {
     }
 
     /// Longest label the UI accepts.
-    static let maxLabelLength = 60
+    static let maxLabelLength = FocusNaming.maxLabelLength
 
     /// Is this a Perri focus: its agent's bare name (through a plugin qualifier,
     /// case-insensitive) is `perri`. The daemon's `is_perri_agent` rule.
@@ -108,25 +110,9 @@ struct Focus: Codable, Hashable, Identifiable {
         return bare.trimmingCharacters(in: .whitespaces).lowercased() == "perri"
     }
 
-    /// Cleans, trims, caps at `maxLabelLength` characters, and maps blank to nil.
-    /// Cleaning: line breaks and tabs become spaces; other control, bidi, zero-width and
-    /// line-separator characters are dropped (a label is one visible line). Trim happens
-    /// before the cap so leading spaces never eat the budget; a cut can leave trailing
-    /// whitespace, so trim again.
+    /// A label as it is kept and shown; blank is nil. The rules are the phone's and the daemon's (`FocusNaming`).
     static func normalizedLabel(_ raw: String?) -> String? {
-        guard let raw else { return nil }
-        var cleaned = String.UnicodeScalarView()
-        for scalar in raw.unicodeScalars {
-            switch scalar.value {
-            case 0x0A, 0x0D, 0x09, 0x2028, 0x2029: cleaned.append(" ")
-            case 0x00...0x1F, 0x7F...0x9F, 0x200B...0x200F, 0x202A...0x202E, 0x2060...0x206F, 0xFEFF: continue
-            default: cleaned.append(scalar)
-            }
-        }
-        let trimmed = String(cleaned).trimmingCharacters(in: .whitespacesAndNewlines)
-        let capped = String(trimmed.prefix(maxLabelLength))
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        return capped.isEmpty ? nil : capped
+        FocusNaming.normalizedLabel(raw)
     }
 
     /// Repo display name derived from the last path component of `projectPath`,
@@ -246,6 +232,8 @@ extension Focus {
         workingDirectory = try c.decodeIfPresent(String.self, forKey: .workingDirectory)
         // Additive: absent in every `focuses.json` written before Keep Session Running (= kept running).
         keepRunning      = try c.decodeIfPresent(Bool.self, forKey: .keepRunning) ?? true
+        // Additive: absent in every `focuses.json` written before sessions could be started from a device.
+        startedFrom      = try c.decodeIfPresent(String.self, forKey: .startedFrom)
 
         // Self-heal a daemon-created focus persisted before `daemonTag` existed.
         //

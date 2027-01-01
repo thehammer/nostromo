@@ -26,7 +26,7 @@ struct NewSessionButton: View {
 struct NewSessionView: View {
     @ObservedObject var model: NewSessionStore
     /// A session was started: the caller closes the form and opens its chat.
-    let started: (NewSessionStore.Started) -> Void
+    let started: (FocusScreenSelection) -> Void
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -51,7 +51,9 @@ struct NewSessionView: View {
         .onAppear { model.open() }
         .onDisappear { model.close() }
         .onChange(of: model.create) { _, phase in
-            if case .started(let session) = phase { started(session) }
+            if case .started(let session) = phase {
+                started(FocusScreenSelection(host: session.host, tag: session.tag, label: session.name))
+            }
         }
     }
 

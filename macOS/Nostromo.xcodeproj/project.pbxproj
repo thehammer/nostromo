@@ -761,15 +761,19 @@
 		DAP03B000000000000000000 /* DeviceApprovalsSettingsSection.swift in Sources */ = {isa = PBXBuildFile; fileRef = DAP03F000000000000000000 /* DeviceApprovalsSettingsSection.swift */; };
 		DDS03B000000000000000000 /* DeviceDecisionsSettingsSection.swift in Sources */ = {isa = PBXBuildFile; fileRef = DDS03F000000000000000000 /* DeviceDecisionsSettingsSection.swift */; };
 		DPS01B000000000000000000 /* DevicePerriSettingsSection.swift in Sources */ = {isa = PBXBuildFile; fileRef = DPS01F000000000000000000 /* DevicePerriSettingsSection.swift */; };
+		DSN01B000000000000000000 /* DeviceSessionsSettingsSection.swift in Sources */ = {isa = PBXBuildFile; fileRef = DSN01F000000000000000000 /* DeviceSessionsSettingsSection.swift */; };
 		PA7B00000000000000000701 /* PerriAutoSettingsSection.swift in Sources */ = {isa = PBXBuildFile; fileRef = PA7B00000000000000000700 /* PerriAutoSettingsSection.swift */; };
 		DAP03T000000000000000000 /* DeviceApprovalsSettingsSection.swift in TestSources */ = {isa = PBXBuildFile; fileRef = DAP03F000000000000000000 /* DeviceApprovalsSettingsSection.swift */; };
 		DDS03T000000000000000000 /* DeviceDecisionsSettingsSection.swift in TestSources */ = {isa = PBXBuildFile; fileRef = DDS03F000000000000000000 /* DeviceDecisionsSettingsSection.swift */; };
 		DPS01T000000000000000000 /* DevicePerriSettingsSection.swift in TestSources */ = {isa = PBXBuildFile; fileRef = DPS01F000000000000000000 /* DevicePerriSettingsSection.swift */; };
+		DSN01T000000000000000000 /* DeviceSessionsSettingsSection.swift in TestSources */ = {isa = PBXBuildFile; fileRef = DSN01F000000000000000000 /* DeviceSessionsSettingsSection.swift */; };
 		PA7B00000000000000000702 /* PerriAutoSettingsSection.swift in TestSources */ = {isa = PBXBuildFile; fileRef = PA7B00000000000000000700 /* PerriAutoSettingsSection.swift */; };
 		DAP02B000000000000000000 /* DeviceApprovalsSwitchTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DAP02F000000000000000000 /* DeviceApprovalsSwitchTests.swift */; };
 		DDT02B000000000000000000 /* DecisionAnsweredFromDeviceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DDT02F000000000000000000 /* DecisionAnsweredFromDeviceTests.swift */; };
 		DDT01B000000000000000000 /* DeviceDecisionsSwitchTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DDT01F000000000000000000 /* DeviceDecisionsSwitchTests.swift */; };
 		DPT01B000000000000000000 /* DevicePerriSwitchTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DPT01F000000000000000000 /* DevicePerriSwitchTests.swift */; };
+		FDS01B000000000000000000 /* FocusDeviceStartedTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = FDS01F000000000000000000 /* FocusDeviceStartedTests.swift */; };
+		DST01B000000000000000000 /* DeviceSessionsSwitchTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DST01F000000000000000000 /* DeviceSessionsSwitchTests.swift */; };
 		SBC04T000000000000000000 /* KeyboardSettingsViewController.swift in TestSources */ = {isa = PBXBuildFile; fileRef = SBC04F000000000000000000 /* KeyboardSettingsViewController.swift */; };
 		SBC05B000000000000000000 /* ShortcutRecorderView.swift in Sources */ = {isa = PBXBuildFile; fileRef = SBC05F000000000000000000 /* ShortcutRecorderView.swift */; };
 		SBC05T000000000000000000 /* ShortcutRecorderView.swift in TestSources */ = {isa = PBXBuildFile; fileRef = SBC05F000000000000000000 /* ShortcutRecorderView.swift */; };
@@ -1778,11 +1782,14 @@
 		DAP03F000000000000000000 /* DeviceApprovalsSettingsSection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceApprovalsSettingsSection.swift; sourceTree = "<group>"; };
 		DDS03F000000000000000000 /* DeviceDecisionsSettingsSection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceDecisionsSettingsSection.swift; sourceTree = "<group>"; };
 		DPS01F000000000000000000 /* DevicePerriSettingsSection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DevicePerriSettingsSection.swift; sourceTree = "<group>"; };
+		DSN01F000000000000000000 /* DeviceSessionsSettingsSection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceSessionsSettingsSection.swift; sourceTree = "<group>"; };
 		PA7B00000000000000000700 /* PerriAutoSettingsSection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PerriAutoSettingsSection.swift; sourceTree = "<group>"; };
 		DAP02F000000000000000000 /* DeviceApprovalsSwitchTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceApprovalsSwitchTests.swift; sourceTree = "<group>"; };
 		DDT02F000000000000000000 /* DecisionAnsweredFromDeviceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DecisionAnsweredFromDeviceTests.swift; sourceTree = "<group>"; };
 		DDT01F000000000000000000 /* DeviceDecisionsSwitchTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceDecisionsSwitchTests.swift; sourceTree = "<group>"; };
 		DPT01F000000000000000000 /* DevicePerriSwitchTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DevicePerriSwitchTests.swift; sourceTree = "<group>"; };
+		FDS01F000000000000000000 /* FocusDeviceStartedTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FocusDeviceStartedTests.swift; sourceTree = "<group>"; };
+		DST01F000000000000000000 /* DeviceSessionsSwitchTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceSessionsSwitchTests.swift; sourceTree = "<group>"; };
 		SBC05F000000000000000000 /* ShortcutRecorderView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShortcutRecorderView.swift; sourceTree = "<group>"; };
 		SBC20F000000000000000000 /* KeyShortcutTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyShortcutTests.swift; sourceTree = "<group>"; };
 		SBC21F000000000000000000 /* ShortcutRulesTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShortcutRulesTests.swift; sourceTree = "<group>"; };
@@ -2351,6 +2358,7 @@
 				DAP03F000000000000000000 /* DeviceApprovalsSettingsSection.swift */,
 				DDS03F000000000000000000 /* DeviceDecisionsSettingsSection.swift */,
 				DPS01F000000000000000000 /* DevicePerriSettingsSection.swift */,
+				DSN01F000000000000000000 /* DeviceSessionsSettingsSection.swift */,
 				PA7B00000000000000000700 /* PerriAutoSettingsSection.swift */,
 			);
 			path = Settings;
@@ -2812,6 +2820,8 @@
 				DDT02F000000000000000000 /* DecisionAnsweredFromDeviceTests.swift */,
 				DDT01F000000000000000000 /* DeviceDecisionsSwitchTests.swift */,
 				DPT01F000000000000000000 /* DevicePerriSwitchTests.swift */,
+				FDS01F000000000000000000 /* FocusDeviceStartedTests.swift */,
+				DST01F000000000000000000 /* DeviceSessionsSwitchTests.swift */,
 				FIX02F000000000000000000 /* TerminalOpacityGateTests.swift */,
 				FIX03F000000000000000000 /* ColourPanelLifetimeTests.swift */,
 				SBA000000000000000000F13 /* SidebarGlassContrastTests.swift */,
@@ -3747,6 +3757,7 @@
 				DAP03B000000000000000000 /* DeviceApprovalsSettingsSection.swift in Sources */,
 				DDS03B000000000000000000 /* DeviceDecisionsSettingsSection.swift in Sources */,
 				DPS01B000000000000000000 /* DevicePerriSettingsSection.swift in Sources */,
+				DSN01B000000000000000000 /* DeviceSessionsSettingsSection.swift in Sources */,
 				PA7B00000000000000000701 /* PerriAutoSettingsSection.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -4293,6 +4304,8 @@
 				DDT02B000000000000000000 /* DecisionAnsweredFromDeviceTests.swift in Sources */,
 				DDT01B000000000000000000 /* DeviceDecisionsSwitchTests.swift in Sources */,
 				DPT01B000000000000000000 /* DevicePerriSwitchTests.swift in Sources */,
+				FDS01B000000000000000000 /* FocusDeviceStartedTests.swift in Sources */,
+				DST01B000000000000000000 /* DeviceSessionsSwitchTests.swift in Sources */,
 				FIX02B000000000000000000 /* TerminalOpacityGateTests.swift in Sources */,
 				FIX03B000000000000000000 /* ColourPanelLifetimeTests.swift in Sources */,
 				SBA000000000000000000B13 /* SidebarGlassContrastTests.swift in Sources */,
@@ -4605,6 +4618,7 @@
 				DAP03T000000000000000000 /* DeviceApprovalsSettingsSection.swift in TestSources */,
 				DDS03T000000000000000000 /* DeviceDecisionsSettingsSection.swift in TestSources */,
 				DPS01T000000000000000000 /* DevicePerriSettingsSection.swift in TestSources */,
+				DSN01T000000000000000000 /* DeviceSessionsSettingsSection.swift in TestSources */,
 				PA7B00000000000000000702 /* PerriAutoSettingsSection.swift in TestSources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

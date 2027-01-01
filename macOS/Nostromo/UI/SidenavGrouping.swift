@@ -103,18 +103,22 @@ func buildNavRows(
     func secondaryLine(for f: Focus, idSuffix: String?) -> String {
         // No codebase: the session summary when there is one, else the words "No codebase".
         // Never a branch or a PR: there is no repo.
+        let startedFrom = f.startedFrom.map(FocusRowText.startedFrom)
         if f.noCodebase {
-            return [f.resumedLabel, summaryOf(f) ?? FocusRowText.noCodebase].compactMap { $0 }.joined(separator: " · ")
+            return [startedFrom, f.resumedLabel, summaryOf(f) ?? FocusRowText.noCodebase]
+                .compactMap { $0 }.joined(separator: " · ")
         }
         if f.agentTag.lowercased() == "perri" {
             let (repo, number) = prFor(f.sessionTag)
-            return FocusPRLabel.secondary(repo: repo, number: number, fallback: nil)
+            return [startedFrom, FocusPRLabel.secondary(repo: repo, number: number, fallback: nil)]
+                .compactMap { $0 }.joined(separator: " · ")
         }
         if f.isBuiltIn, ["fred", "mother", "teri"].contains(f.agentTag.lowercased()),
            let detail = badgeDetailFor(f.sessionTag) {
             return detail
         }
-        return [f.resumedLabel, branchOf(f), summaryOf(f), idSuffix].compactMap { $0 }.joined(separator: " · ")
+        return [startedFrom, f.resumedLabel, branchOf(f), summaryOf(f), idSuffix]
+            .compactMap { $0 }.joined(separator: " · ")
     }
 
     /// A focus row: the user's label when set, else `defaultLabel`.
@@ -194,6 +198,8 @@ func buildNavRows(
 /// Words the sidebar row says for a no-codebase focus (also what VoiceOver reads).
 enum FocusRowText {
     static let noCodebase = "No codebase"
+    /// On the row of a session a paired device started, in its tooltip and VoiceOver label.
+    static func startedFrom(_ device: String) -> String { "Started from \(device)" }
 }
 
 /// Canonical sort rank for org names: Carefeed = 0, Personal = 1, others = 2 + alpha.

@@ -118,17 +118,24 @@ struct FocusCreatedMeta: Decodable {
     let projectPath:    String?
     /// `client_id` whose windows should select this focus when it appears.
     let selectForClient: String?
+    /// The focus has no codebase: it runs in `cwd`. Local connection only, like the two below.
+    let noCodebase: Bool?
+    let cwd: String?
+    /// The name of the device that started this session, for a session a paired device started.
+    let startedFrom: String?
 
     // Explicit so the additive fields default to nil for callers (and tests)
     // that predate them — the compiler-synthesized memberwise init has no defaults
     // for `let` properties.
     init(tag: String, displayName: String, agentName: String, projectName: String?,
          org: String?, isBuiltIn: Bool, sessionSummary: String?,
-         label: String? = nil, projectPath: String? = nil, selectForClient: String? = nil) {
+         label: String? = nil, projectPath: String? = nil, selectForClient: String? = nil,
+         noCodebase: Bool? = nil, cwd: String? = nil, startedFrom: String? = nil) {
         self.tag = tag; self.displayName = displayName; self.agentName = agentName
         self.projectName = projectName; self.org = org; self.isBuiltIn = isBuiltIn
         self.sessionSummary = sessionSummary; self.label = label
         self.projectPath = projectPath; self.selectForClient = selectForClient
+        self.noCodebase = noCodebase; self.cwd = cwd; self.startedFrom = startedFrom
     }
 
     enum CodingKeys: String, CodingKey {
@@ -142,6 +149,9 @@ struct FocusCreatedMeta: Decodable {
         case label
         case projectPath    = "project_path"
         case selectForClient = "select_for_client"
+        case noCodebase     = "no_codebase"
+        case cwd
+        case startedFrom    = "started_from"
     }
 
     /// Convert to a `Focus` model for insertion into `FocusStore`.
@@ -161,7 +171,10 @@ struct FocusCreatedMeta: Decodable {
             org:         org,
             sessionSummary: sessionSummary,
             daemonTag:   tag,
-            label:       Focus.normalizedLabel(label)
+            label:       Focus.normalizedLabel(label),
+            noCodebase:  noCodebase ?? false,
+            workingDirectory: noCodebase == true ? cwd : nil,
+            startedFrom: Focus.normalizedLabel(startedFrom)
         )
     }
 }
@@ -1742,6 +1755,29 @@ class NostromodClient {
     var supportsDevicePerri: Bool {
         sendLock.lock(); defer { sendLock.unlock() }
         return advertisedFeatures.contains(NostromodClient.devicePerriFeature)
+    }
+
+    /// "New sessions from devices" (`device_sessions_v1`): same rule as approvals.
+    @discardableResult
+    func deviceSessionsSet(requestId: String, enabled: Bool) -> Bool {
+        guard supportsDeviceSessions else { return false }
+        return sendOperatorNonceVerb("device_sessions_set") {
+            ClientDeviceSessionsSet(requestId: requestId, enabled: enabled, operatorNonce: $0)
+        }
+    }
+
+    @discardableResult
+    func deviceSessionsGet(requestId: String) -> Bool {
+        guard supportsDeviceSessions else { return false }
+        return sendOperatorNonceVerb("device_sessions_get") { _ in ClientDeviceSessionsGet(requestId: requestId) }
+    }
+
+    static let deviceSessionsFeature = "device_sessions_v1"
+
+    /// Whether the current connection's daemon advertised `device_sessions_v1`.
+    var supportsDeviceSessions: Bool {
+        sendLock.lock(); defer { sendLock.unlock() }
+        return advertisedFeatures.contains(NostromodClient.deviceSessionsFeature)
     }
 
     /// The `welcome.features` entry that says the daemon lets an accepted device answer a held request.
@@ -3339,6 +3375,14 @@ class NostromodClient {
                 return .deviceApprovalsState(m)
             }
             log.error("failed to decode device_perri_state")
+
+        case "device_sessions_state":
+            // Rides the approvals case too: the device model splits on the flag.
+            if var m = try? decoder.decode(DeviceApprovalsStateWire.self, from: raw) {
+                m.forSessions = true
+                return .deviceApprovalsState(m)
+            }
+            log.error("failed to decode device_sessions_state")
 
         case "authored_prs":
             if let m = try? decoder.decode(AuthoredPrsFrame.self, from: raw) {

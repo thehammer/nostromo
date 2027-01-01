@@ -972,7 +972,7 @@ final class PerriAutoPlacementTests: MouseQueueTestCase {
         let vc = DevicesSettingsViewController(sharing: DeviceSharingStore(transport: DSSTransport()),
                                                approvals: approvals, auto: makeStore(transport), gate: PersonGate())
         _ = vc.view
-        XCTAssertEqual(vc.sections.count, 5)
+        XCTAssertEqual(vc.sections.count, 6)
         XCTAssertTrue(vc.sections[3] === vc.perriSection)
         XCTAssertTrue(vc.sections[4] === vc.autoSection)
     }

@@ -42,15 +42,15 @@ struct FocusListView: View {
         // By identity: the primary as the primary, never under its "This Mac" label.
         .reportsScreen(.list(hosts: Set(sections.filter { !$0.host.isPrimary }.map(\.host.name)),
                              includesPrimary: sections.contains { $0.host.isPrimary }))
+        .toolbar { ToolbarItem(placement: .topBarLeading) { HostScopePicker() } }
         .toolbar {
-            ToolbarItem(placement: .topBarLeading) { HostScopePicker() }
             ToolbarItem(placement: .topBarTrailing) {
                 NewSessionButton(model: store.newSessionStore, act: store.deviceActStore) { showNewSession = true }
             }
         }
         .sheet(isPresented: $showNewSession, onDismiss: openStartedSession) {
             NewSessionView(model: store.newSessionStore) { started in
-                startedSession = FocusScreenSelection(host: started.host, tag: started.tag, label: started.name)
+                startedSession = started
                 showNewSession = false
             }
         }

@@ -2363,8 +2363,10 @@ class AppStore: ObservableObject {
         case .focusCreated(let meta):
             // An agent-spawned focus was created — add it to FocusStore so the
             // tab appears, and seed an empty layout so DynamicFocusView has state.
-            let focus = meta.toFocus()
-            FocusStore.shared.add(focus)
+            // A session already here (the daemon announces it again on reconnect) is not added twice.
+            let known = FocusStore.shared.focuses.first { $0.sessionTag == meta.tag }
+            let focus = known ?? meta.toFocus()
+            if known == nil { FocusStore.shared.add(focus) }
             if focusLayouts[meta.tag] == nil {
                 focusLayouts[meta.tag] = FocusLayoutModel.initial
             }
