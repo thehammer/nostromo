@@ -753,7 +753,7 @@ async fn a_work_primary_says_only_that_its_prs_stay_there() {
 /// A current-thread runtime, so the hour can be paused time.
 #[tokio::test]
 async fn however_a_device_stops_looking_github_is_left_alone_for_the_next_hour() {
-    let mut f = fleet().await;
+    let f = fleet().await;
     let mut admin = f.primary.unix(vec![Topic::Devices], false).await;
     let mut leaves = f.phone;
     let mut disconnects = Phone::new(&f.primary, "Chen iPhone").await;
