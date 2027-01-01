@@ -3,7 +3,8 @@ import AppKit
 import NostromoKit
 
 // The order is this Mac's preference and nobody else's: it never reaches the daemon, the wire, the MCP tools or
-// `focuses.json`.
+// `focuses.json`. (That no daemon, wire or MCP source names the store or its key is a source scan:
+// tests/state_path_policy/test_focus_order_privacy.py, which also runs on a Rust-only change.)
 
 final class FocusListPrivacyTests: XCTestCase {
 
@@ -44,41 +45,5 @@ final class FocusListPrivacyTests: XCTestCase {
         XCTAssertEqual(defaults.persistentDomain(forName: suite).map { Array($0.keys) }, [key])
         XCTAssertEqual(UserDefaults.standard.data(forKey: key), standardBefore,
                        "an injected store writes nowhere else")
-    }
-
-    // FL1a-12
-    func testNoDaemonWireOrMCPSourceKnowsAboutTheOrganisation() throws {
-        // …/macOS/NostromoTests/FocusListPrivacyTests.swift -> the repo root
-        let root = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-        let forbidden = ["FocusListOrganizationStore", "nostromo.sidebar.organization"]
-
-        func files(under path: String, where include: (URL) -> Bool) throws -> [URL] {
-            let directory = root.appendingPathComponent(path)
-            let enumerator = try XCTUnwrap(FileManager.default.enumerator(at: directory, includingPropertiesForKeys: [.isRegularFileKey]))
-            return enumerator.compactMap { $0 as? URL }.filter {
-                (try? $0.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true && include($0)
-            }
-        }
-
-        let daemon = try files(under: "src") { _ in true }   // the daemon, and the MCP tool definitions
-        let kit = try files(under: "Shared/NostromoKit/Sources") { $0.pathExtension == "swift" }
-        let macWire = try files(under: "macOS/Nostromo") {
-            $0.lastPathComponent.hasPrefix("NostromodClient") || $0.lastPathComponent.hasPrefix("Daemon")
-        }
-        XCTAssertTrue(daemon.contains { $0.path.hasSuffix("src/mcp/tools/mod.rs") }, "the scan sees the MCP tools")
-        XCTAssertTrue(macWire.contains { $0.lastPathComponent == "NostromodClient.swift" }, "and the daemon client")
-        XCTAssertFalse(kit.isEmpty)
-
-        let store = try String(contentsOf: root.appendingPathComponent("macOS/Nostromo/UI/FocusListOrganizationStore.swift"),
-                               encoding: .utf8)
-        for word in forbidden { XCTAssertTrue(store.contains(word), "control: the scan looks for the right words (\(word))") }
-
-        for url in daemon + kit + macWire {
-            guard let text = try? String(contentsOf: url, encoding: .utf8) else { continue }
-            for word in forbidden {
-                XCTAssertFalse(text.contains(word), "\(url.path.dropFirst(root.path.count + 1)) references \(word)")
-            }
-        }
     }
 }
