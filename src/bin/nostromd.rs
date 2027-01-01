@@ -978,6 +978,30 @@ async fn main() -> Result<()> {
         }
     }
 
+    // ── New sessions from devices ─────────────────────────────────────────────
+    // Off unless `[devices] sessions_from_devices = true`; only the Mac app's
+    // switch (a person's click, with the operator nonce) changes it live.
+    server.device_sessions().configure(
+        config.devices.sessions_from_devices,
+        nostromo::config::default_config_path().ok(),
+    );
+    if config.devices.sessions_from_devices {
+        info!("New sessions from devices is ON (config.toml)");
+        if let Some(broker) = session_mgr.lock().unwrap().approvals() {
+            broker.record_device_sessions_switched(true, "config");
+        }
+    }
+    // Focuses a device started that no Mac app has seen yet.
+    if let Some(dir) = nostromo::config::default_config_path()
+        .ok()
+        .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
+    {
+        session_mgr
+            .lock()
+            .unwrap()
+            .configure_device_focus_store(dir.join("device-focuses.json"));
+    }
+
     // ── Satellite uplink ──────────────────────────────────────────────────────
     if let Some(setup) = satellite {
         info!(host = %setup.host, egress = ?setup.uplink.egress, "satellite mode: dialing the primary");

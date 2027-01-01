@@ -481,7 +481,8 @@ class ActDeviceVerbPolicyTests(unittest.TestCase):
 
     def test_every_verb_the_daemon_takes_from_a_device_is_one_the_phone_sends(self):
         unsent = rust_act_unsent_verbs(_read(PEER_RS))
-        self.assertEqual(unsent, set())
+        # The daemon half of "New session from the phone": the app half sends these.
+        self.assertEqual(unsent, {"device_act_session_create", "new_session_options_get"})
         phone = swift_act_device_types(_read(WS_CLIENT))
         self.assertTrue(phone, "the phone's act set must have been found")
         self.assertEqual(unsent & phone, set(),

@@ -604,6 +604,49 @@ pub struct FocusMeta {
     /// running. `None` or `Some(true)`: eligible. Local only, like `cwd`.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub keep_running: Option<bool>,
+    /// The name of the device that started this focus
+    /// (`docs/new-session-from-devices.md`). Local only, like `cwd`.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub started_from: Option<String>,
+}
+
+// ── new session from devices ─────────────────────────────────────────────────
+
+/// Where a device stands with a Mac's "New sessions from devices".
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NewSessionGate {
+    /// The device may read the choices and start a session.
+    Open,
+    /// The Mac's switch is off.
+    #[default]
+    SwitchedOff,
+    /// The Mac is not a personal satellite.
+    NotPersonal,
+    /// The Mac has not accepted the device.
+    NotAccepted,
+    #[serde(other)]
+    Unknown,
+}
+
+/// One agent a new session can be started with, and what it would start on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewSessionAgent {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+}
+
+/// Why `device_sessions_state` carries no new state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceSessionsError {
+    NotOperatorApp,
+    SaveFailed,
+    #[serde(other)]
+    Unknown,
 }
 
 // ── session autostart ──────────────────────────────────────────────────────────
@@ -1396,6 +1439,12 @@ pub const FEATURE_DEVICE_DECISIONS: &str = "device_decisions_v1";
 /// `device_perri_state`: the Mac's "Perri from devices" switch (verified Mac
 /// app only; `docs/perri-from-devices.md`). Advertised to local peers only.
 pub const FEATURE_DEVICE_PERRI: &str = "device_perri_v1";
+
+/// The daemon takes `device_sessions_get` / `device_sessions_set` and sends
+/// `device_sessions_state`: the Mac's "New sessions from devices" switch
+/// (verified Mac app only; `docs/new-session-from-devices.md`). Advertised to
+/// local peers only.
+pub const FEATURE_DEVICE_SESSIONS: &str = "device_sessions_v1";
 
 /// The daemon takes `perri_decisions_get` / `perri_decision_answer` and sends
 /// `perri_decisions` / `perri_decision_answer_result`: Perri's review decisions
@@ -3969,6 +4018,47 @@ pub enum ClientMsg {
     DevicePerriGet {
         request_id: String,
     },
+    /// The Mac's "New sessions from devices" switch (operator app only, with
+    /// the connection's nonce). Answered `DeviceSessionsState`.
+    DeviceSessionsSet {
+        request_id: String,
+        enabled: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operator_nonce: Option<String>,
+    },
+    /// Ask for that switch's state (operator app only). Answered `DeviceSessionsState`.
+    DeviceSessionsGet {
+        request_id: String,
+    },
+    /// An accepted Act iPhone or iPad asks what a new session on a personal
+    /// satellite can be started with. Answered `new_session_options` to that
+    /// connection only; never broadcast, never retained.
+    NewSessionOptionsGet {
+        host: String,
+        request_id: String,
+    },
+    /// Start a session on a personal satellite (`docs/new-session-from-devices.md`).
+    /// Signed with kind `session_create` and tag `new_session`; the body covers
+    /// every field below but `host`, which the signature already names.
+    DeviceActSessionCreate {
+        host: String,
+        agent: String,
+        /// `None`: a session with no codebase.
+        #[serde(default)]
+        project: Option<String>,
+        /// `None`: untouched (the Mac's defaults apply).
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default)]
+        effort: Option<String>,
+        #[serde(default)]
+        label: Option<String>,
+        proof: crate::ipc::act::ActProof,
+        /// Anything else in the frame: the signature does not cover it, so the
+        /// frame is `malformed`.
+        #[serde(flatten, skip_serializing)]
+        extra: std::collections::BTreeMap<String, serde_json::Value>,
+    },
     /// Ask for Perri's review decisions (operator app only; `docs/perri-decisions.md`).
     /// Answered `PerriDecisions`; the connection then follows the list.
     PerriDecisionsGet {
@@ -6171,6 +6261,9 @@ pub enum ServerMsg {
         /// With `run_started` / `run_in_progress`: the run's id.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         run_id: Option<String>,
+        /// With `session_started`: the new session's tag.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tag: Option<String>,
     },
     /// To the phone that sent `DeviceActPairWatch` (that connection only): a
     /// single-use code, locked to a watch, that the watch redeems over HTTP
@@ -6309,6 +6402,47 @@ pub enum ServerMsg {
         enabled: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<DevicePerriError>,
+    },
+    /// The Mac's "New sessions from devices" switch, to the operator app: in
+    /// reply to `device_sessions_get` / `_set` and broadcast on a change.
+    /// `LocalOnly`.
+    DeviceSessionsState {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        /// The switch. Omitted on a refusal (`not_operator_app`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        enabled: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<DeviceSessionsError>,
+    },
+    /// What a new session on a satellite can be started with, to the one
+    /// device connection that asked (`new_session_options_get`). Names only,
+    /// never a path. The lists are empty unless `gate` is `open`.
+    NewSessionOptions {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
+        request_id: String,
+        gate: NewSessionGate,
+        #[serde(default)]
+        agents: Vec<NewSessionAgent>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        default_agent: Option<String>,
+        #[serde(default)]
+        models: Vec<ModelFamilyWire>,
+        #[serde(default)]
+        projects: Vec<String>,
+        /// A list was cut short to fit.
+        #[serde(default)]
+        truncated: bool,
+    },
+    /// Whether a satellite takes part, to paired devices, so a form can say
+    /// "switched off" or "needs updating" (no card) without waiting. No names
+    /// of anything; retained per host on the primary.
+    DeviceSessionsCard {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
+        supported: bool,
+        gate: NewSessionGate,
     },
     /// A personal satellite's Perri, as its paired devices see it (THE DEVICE
     /// WIRE, `docs/perri-from-devices.md`): the gate, the queue's size, the run
@@ -7735,6 +7869,7 @@ mod tests {
             select_for_client: None,
             cwd: None,
             keep_running: None,
+            started_from: None,
         };
         let json = serde_json::to_string(&full).unwrap();
         let back: FocusMeta = serde_json::from_str(&json).unwrap();
@@ -7757,6 +7892,7 @@ mod tests {
             select_for_client: None,
             cwd: None,
             keep_running: None,
+            started_from: None,
         };
         let json = serde_json::to_string(&minimal).unwrap();
         let back: FocusMeta = serde_json::from_str(&json).unwrap();
@@ -7881,6 +8017,7 @@ mod tests {
             select_for_client: None,
             cwd: None,
             keep_running: None,
+            started_from: None,
         };
 
         round_trip_client(ClientMsg::FocusRegistryPush {
@@ -7966,6 +8103,7 @@ mod tests {
                 select_for_client: None,
                 cwd: None,
                 keep_running: None,
+                started_from: None,
             },
             host: None,
         });
@@ -14337,6 +14475,7 @@ mod act_send_wire_tests {
             choice: None,
             revision: None,
             run_id: None,
+            tag: None,
         });
         assert_eq!(r["type"], "device_act_result");
         assert_eq!(r["state"], "refused");

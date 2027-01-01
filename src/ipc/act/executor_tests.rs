@@ -522,7 +522,8 @@ impl Draft {
             | ActKind::PerriQueue
             | ActKind::PerriStart
             | ActKind::PerriDecide
-            | ActKind::PerriAuto => {
+            | ActKind::PerriAuto
+            | ActKind::SessionCreate => {
                 unreachable!("answers, approves and decides are drafted in their own tests")
             }
         };
@@ -561,7 +562,8 @@ impl Draft {
             | ActKind::PerriQueue
             | ActKind::PerriStart
             | ActKind::PerriDecide
-            | ActKind::PerriAuto => {
+            | ActKind::PerriAuto
+            | ActKind::SessionCreate => {
                 unreachable!("answers, approves and decides are drafted in their own tests")
             }
         }

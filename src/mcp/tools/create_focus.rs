@@ -589,6 +589,7 @@ async fn create_focus_session(
         select_for_client,
         cwd: None,
         keep_running: None,
+        started_from: None,
     };
     announce_focus(daemon, meta);
 
@@ -603,6 +604,112 @@ async fn create_focus_session(
         label,
         model_applied: choice.map(|_| applied),
     })
+}
+
+/// A session a paired device asked for, every choice already checked
+/// (`docs/new-session-from-devices.md`).
+pub struct DeviceFocusRequest {
+    /// The tag proposed; another is taken if it is in use.
+    pub tag: String,
+    pub agent: String,
+    /// The focus's display name.
+    pub title: String,
+    pub label: Option<String>,
+    /// The project folder, or the no-codebase focus's own folder.
+    pub cwd: PathBuf,
+    pub no_codebase: bool,
+    /// Already read from the project's git config: no git process runs.
+    pub org: Option<String>,
+    /// The model the person chose; `None` records nothing.
+    pub target: Option<ModelTarget>,
+    /// The device's name.
+    pub started_from: String,
+}
+
+/// A fresh tag for a device-started focus. Never derived from anything typed:
+/// tags are logged.
+pub fn device_tag(agent: &str) -> String {
+    let agent = agent.to_ascii_lowercase().replace(':', "-");
+    let random = Uuid::new_v4().simple().to_string();
+    format!("{agent}-{}", &random[..8])
+}
+
+/// Start a device's session and register its focus; the tag. All of it or
+/// none: a failure leaves no session, model record or registry entry. The
+/// caller owns `cwd`.
+///
+/// A person signed this choice, so the agents' cost ceiling does not apply.
+pub fn create_device_focus(
+    daemon: &FocusHost,
+    req: DeviceFocusRequest,
+) -> Result<String, CreateFocusError> {
+    let nonce = Uuid::new_v4().to_string();
+    let (tag, meta) = {
+        let mut mgr = daemon.session_mgr.lock().unwrap();
+        // Never "the same focus": a tag in use, live or stopped, is not taken.
+        let mut tag = req.tag;
+        while mgr.has_live_session(&tag) || mgr.has_prior_focus_state(&tag) {
+            tag = device_tag(&req.agent);
+        }
+        if let Some(target) = &req.target {
+            mgr.record_agent_model_choice(&tag, &req.agent, target)
+                .map_err(|e| CreateFocusError::SpawnFailed(format!("{e}; nothing was started")))?;
+        }
+        register_sensitivity(&mgr, &tag, None, false);
+        let path = req.cwd.to_string_lossy().into_owned();
+        let meta = FocusMeta {
+            tag: tag.clone(),
+            display_name: req.title.clone(),
+            agent_name: req.agent.clone(),
+            project_name: (!req.no_codebase)
+                .then(|| project_name_from(&req.cwd))
+                .flatten(),
+            org: req.org,
+            is_built_in: false,
+            session_summary: None,
+            label: req.label,
+            project_path: (!req.no_codebase).then(|| path.clone()),
+            select_for_client: None,
+            initial_model: None,
+            initial_effort: None,
+            no_codebase: req.no_codebase.then_some(true),
+            cwd: Some(path),
+            keep_running: None,
+            started_from: Some(req.started_from),
+        };
+        let started = mgr
+            .spawn_session(
+                tag.clone(),
+                req.agent,
+                req.title,
+                Some(req.cwd),
+                None,
+                false,
+            )
+            .map(|_| ())
+            .and_then(|()| {
+                mgr.add_device_focus(meta.clone()).map_err(|e| {
+                    mgr.stop(&tag);
+                    e.into()
+                })
+            });
+        if let Err(e) = started {
+            mgr.forget_model_record(&tag);
+            return Err(CreateFocusError::SpawnFailed(e.to_string()));
+        }
+        mgr.set_focus_nonce(&tag, nonce.clone());
+        (tag, meta)
+    };
+    let _ = daemon
+        .broadcast_tx
+        .send(ServerMsg::FocusCreated { meta, host: None });
+    let _ = daemon.broadcast_tx.send(ServerMsg::FocusLayout {
+        tag: tag.clone(),
+        tree: PaneTree::repl_leaf(),
+        focused_pane: None,
+    });
+    sent::ledger().supersede_focus(&tag, &nonce);
+    Ok(tag)
 }
 
 /// The first message of a seeded focus: the user's instruction (the directive,

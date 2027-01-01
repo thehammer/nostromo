@@ -40,6 +40,7 @@ fn meta(tag: &str, agent: &str, cwd: Option<&Path>) -> FocusMeta {
         no_codebase: None,
         cwd: cwd.map(|p| p.to_string_lossy().into_owned()),
         keep_running: None,
+        started_from: None,
     }
 }
 

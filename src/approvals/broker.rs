@@ -1994,6 +1994,17 @@ impl ApprovalBroker {
         ));
     }
 
+    /// Record a change of the "New sessions from devices" switch.
+    pub fn record_device_sessions_switched(&self, enabled: bool, by: &str) {
+        self.inner.append(Entry::new(
+            Event::DeviceSessionsSwitched {
+                enabled,
+                by: by.to_owned(),
+            },
+            Utc::now(),
+        ));
+    }
+
     /// Record a change of the "Approvals from devices" switch.
     pub fn record_device_approvals_switched(&self, enabled: bool, by: &str) {
         self.inner.append(Entry::new(

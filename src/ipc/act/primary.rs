@@ -572,6 +572,7 @@ impl ActRouter {
                     choice: answered.then(|| "off".to_string()),
                     revision: None,
                     run_id: None,
+                    tag: None,
                 },
             );
         };
@@ -668,6 +669,13 @@ impl ActRouter {
             && !hub
                 .device_kind(device_id)
                 .is_some_and(|k| k.rules().may_arm_standing_permission)
+        {
+            return Err(ActRefusal::KindNotAllowed);
+        }
+        if action.kind == ActKind::SessionCreate
+            && !hub
+                .device_kind(device_id)
+                .is_some_and(|k| k.rules().may_start_sessions)
         {
             return Err(ActRefusal::KindNotAllowed);
         }
@@ -775,6 +783,7 @@ impl ActRouter {
                             choice: None,
                             revision: None,
                             run_id: None,
+                            tag: None,
                         },
                     );
                     return Ok(());
@@ -856,6 +865,7 @@ impl ActRouter {
                 choice: None,
                 revision: None,
                 run_id: None,
+                tag: None,
             },
         );
         // Every refusal is counted in the log, and a flood (a copied token
@@ -899,6 +909,10 @@ impl ActRouter {
             image_count: 0,
             image_bytes: 0,
             op: None,
+            agent: action
+                .session
+                .filter(|c| super::session::is_agent_name(c.agent))
+                .map(|c| c.agent.to_string()),
         });
         // The host it named hears it too, if it is a connected personal one.
         if hub.router().host_egress(action.host) == Some(Egress::Personal) {
@@ -1038,6 +1052,7 @@ impl ActRouter {
             by,
             choice,
             run_id,
+            tag,
             ..
         } = msg
         else {
@@ -1102,6 +1117,10 @@ impl ActRouter {
                     matches!(state, ActState::RunStarted | ActState::RunInProgress)
                         && crate::data::perri_decisions::valid_id(id)
                 }),
+                // A session's tag only with its own state, and only as a tag.
+                tag: tag.filter(|t| {
+                    state == ActState::SessionStarted && super::session::is_session_tag(t)
+                }),
             },
         ))
     }
@@ -1127,6 +1146,7 @@ fn is_final_on_refusal(kind: ActKind) -> bool {
             | ActKind::PerriStart
             | ActKind::PerriDecide
             | ActKind::PerriAuto
+            | ActKind::SessionCreate
     )
 }
 
@@ -1169,6 +1189,7 @@ mod refused_cap_tests {
             perri_queue: None,
             perri_decide: None,
             perri_auto: None,
+            session: None,
             images: &[],
             checked: None,
             proof,
@@ -1276,6 +1297,7 @@ mod refused_cap_tests {
             choice: None,
             revision: None,
             run_id: None,
+            tag: None,
         };
         let work = SatelliteRecord {
             name: "w".into(),
@@ -1319,6 +1341,7 @@ mod refused_cap_tests {
             perri_queue: None,
             perri_decide: None,
             perri_auto: None,
+            session: None,
             images: &images,
             checked: None,
             proof: &p,

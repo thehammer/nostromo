@@ -805,7 +805,7 @@ struct UplinkSession {
 /// What reading one uplink frame decided.
 enum Inbound {
     /// Hand this to `handle_client` (the satellite's own verb).
-    Client(ClientMsg),
+    Client(Box<ClientMsg>),
     /// Dealt with (admitted, or dropped and counted).
     Done,
     /// A `client` frame over the rate limit: tell the satellite, do not run it.
@@ -846,7 +846,7 @@ impl UplinkSession {
                         hub.apply_uplink_report(&self.record, &accepted);
                         Inbound::Done
                     }
-                    msg => Inbound::Client(msg),
+                    msg => Inbound::Client(Box::new(msg)),
                 },
                 Verdict::Drop => Inbound::Refused,
                 Verdict::Close => Inbound::Close,
@@ -944,6 +944,23 @@ impl UplinkSession {
                     {
                         router.drops.reply.fetch_add(1, Ordering::Relaxed);
                         router.note_drop(&name, "perri_review_reply", &format!("{why:?}"));
+                    }
+                    return Inbound::Done;
+                }
+                // What a new session can be started with: the same, for the one
+                // connection that asked.
+                if matches!(msg, ServerMsg::NewSessionOptions { .. }) {
+                    let host = self.record.name.clone();
+                    if let Err(why) =
+                        router.accept_new_session_options(&self.record, &id, msg, now, &|device| {
+                            ActHub::act_key(hub, device).is_some()
+                                && ActHub::device_kind(hub, device)
+                                    .is_some_and(|k| k.rules().may_start_sessions)
+                                && ActHub::host_accepts(hub, &host, device)
+                        })
+                    {
+                        router.drops.reply.fetch_add(1, Ordering::Relaxed);
+                        router.note_drop(&name, "new_session_reply", &format!("{why:?}"));
                     }
                     return Inbound::Done;
                 }

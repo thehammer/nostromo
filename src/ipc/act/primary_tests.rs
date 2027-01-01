@@ -299,6 +299,7 @@ fn result_msg(host: &str, action_id: &str, state: ActState) -> ServerMsg {
         choice: None,
         revision: None,
         run_id: None,
+        tag: None,
     }
 }
 
@@ -431,7 +432,8 @@ impl Draft {
             ActKind::PerriQueue
             | ActKind::PerriStart
             | ActKind::PerriDecide
-            | ActKind::PerriAuto => {
+            | ActKind::PerriAuto
+            | ActKind::SessionCreate => {
                 unreachable!("the Perri verbs are drafted in their own tests")
             }
         };
@@ -504,7 +506,8 @@ impl Draft {
             ActKind::PerriQueue
             | ActKind::PerriStart
             | ActKind::PerriDecide
-            | ActKind::PerriAuto => {
+            | ActKind::PerriAuto
+            | ActKind::SessionCreate => {
                 unreachable!("the Perri verbs are drafted in their own tests")
             }
         }
@@ -1708,6 +1711,7 @@ fn answer_result(
         choice: Some(choice.into()),
         revision: None,
         run_id: None,
+        tag: None,
     }
 }
 

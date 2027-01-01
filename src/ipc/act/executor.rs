@@ -36,6 +36,13 @@
 //!     broker from a two-value answer (`allow_once` or `deny`), never a kind,
 //!     a rule or a note.
 //!
+//! A **session_create** (`docs/new-session-from-devices.md`) names no focus:
+//! after step 5 come the switch (`sessions_off`), its own limit (3 a minute,
+//! 20 an hour per device) and the choices, checked against a freshly built
+//! list (`choices_changed`). Only iPhones and iPads (`kind_not_allowed`), and
+//! every refusal of a signed one is final. The session is started after `run`
+//! has returned.
+//!
 //! A `received` record with no later state, found when the daemon starts, is
 //! `lost`: reported so, and never acted on again.
 //!
@@ -45,7 +52,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
 
 use tokio::sync::mpsc;
@@ -62,7 +69,8 @@ use super::images::{self, CheckedImage};
 use super::perri::{PerriGate, PerriStartResult};
 use super::perri_queue::{actor_label, closed_op, queue_op, refusal_of, validate_content};
 use super::proof::{self, PublicKey};
-use super::rules::{check_fresh_for, check_text, Action, DeviceLimits};
+use super::rules::{check_fresh_for, check_text, Action, DeviceLimits, SessionStarts};
+use super::session::{is_agent_name, SessionChoice, SessionDone, SessionPlan};
 use super::{
     loggable, ActKind, ActRefusal, ActState, ActivityEntry, ActivityKind, ACT_DEDUPE_TTL,
     ACT_MAX_STATUS_IDS, LOG_ACTION_ID_MAX, LOG_DEVICE_ID_MAX, LOG_TAG_MAX,
@@ -76,7 +84,9 @@ use crate::data::perri_decisions::{Answer, DeviceAnswer, DeviceAnswerResult as P
 use crate::ipc::chat_safe::{self, QUESTION_TEXT_CAP};
 use crate::ipc::client_build::ClientBuild;
 use crate::ipc::devices::{DeviceKind, Egress};
-use crate::ipc::protocol::{ClientMsg, DeviceApproveAnswer, DeviceDecisionAnswer, ServerMsg};
+use crate::ipc::protocol::{
+    ClientMsg, DeviceApproveAnswer, DeviceDecisionAnswer, NewSessionGate, ServerMsg,
+};
 use crate::ipc::session_manager::{DeviceOutcome, DeviceSender, OutcomeHook};
 use crate::perri_auto::AutoOp;
 
@@ -244,6 +254,22 @@ pub trait ActTarget: Send + Sync {
     /// `images` are the checked pictures of a send (empty for a text-only
     /// one, and for a card's option sent as text): the target stages each as a
     /// file for the session to read and deletes it if the send fails.
+    /// Where `device_id` stands with this Mac's "New sessions from devices".
+    fn sessions_gate(&self, _device_id: &str) -> NewSessionGate {
+        NewSessionGate::SwitchedOff
+    }
+
+    /// Check a device's choices against what is on offer now, reading only.
+    fn plan_session(&self, _choice: &SessionChoice<'_>) -> Result<SessionPlan, ActRefusal> {
+        Err(ActRefusal::ChoicesChanged)
+    }
+
+    /// Start a planned session and tell `done` how it ended. It must not hold
+    /// the caller up: slow work goes elsewhere. A failure leaves nothing.
+    fn start_session(&self, _plan: SessionPlan, done: SessionDone) {
+        done.finish(Err(ActRefusal::StartFailed));
+    }
+
     fn send(
         &self,
         tag: &str,
@@ -294,6 +320,8 @@ struct Seen {
     /// For a Perri verb: the line kind of its non-refused lines (which answer
     /// a decide gave), the decision's label, and the run a start named.
     perri: Option<PerriFacts>,
+    /// For a `session_create`: the agent asked for.
+    agent: Option<String>,
 }
 
 impl Seen {
@@ -322,6 +350,8 @@ struct ExecState {
     /// stands. A second answer to the same card is told that state. Pruned with
     /// the `seen` record it points at, so never while that has no last word.
     answered_cards: HashMap<(String, String, u32), (String, String)>,
+    /// Each device's session starts, limited on their own.
+    session_starts: HashMap<String, SessionStarts>,
     /// Which refusal and status lines are written: a flood is counted.
     gate: RefusalGate,
 }
@@ -345,6 +375,8 @@ pub struct ActExecutor {
     /// The build the primary named for the device whose frame is being run
     /// (set and cleared inside `run_with_build`, under `run_lock`).
     run_build: Mutex<Option<ClientBuild>>,
+    /// For what finishes after `run` has returned (a session's start).
+    me: Weak<ActExecutor>,
 }
 
 impl ActExecutor {
@@ -360,7 +392,8 @@ impl ActExecutor {
         target: Arc<dyn ActTarget>,
     ) -> (Arc<Self>, mpsc::UnboundedReceiver<OutcomeMsg>) {
         let (outcomes, rx) = mpsc::unbounded_channel();
-        let exec = Arc::new(Self {
+        let exec = Arc::new_cyclic(|me| Self {
+            me: me.clone(),
             host,
             egress,
             clock,
@@ -453,6 +486,7 @@ impl ActExecutor {
                     op: e.op.as_deref().and_then(closed_op),
                     revision: None,
                     perri: perri_facts_of(e.kind, e.focus_label.as_deref()),
+                    agent: e.agent.clone(),
                 });
             } else if state == ActState::Refused
                 && matches!(
@@ -467,6 +501,7 @@ impl ActExecutor {
                         | ActivityKind::LeftReview
                         | ActivityKind::AutoModeOn
                         | ActivityKind::AutoModeReconfirmed
+                        | ActivityKind::StartedSession
                 )
                 && !st.seen.contains_key(&key)
             {
@@ -489,10 +524,14 @@ impl ActExecutor {
                         op: e.op.as_deref().and_then(closed_op),
                         revision: None,
                         perri: perri_facts_of(e.kind, e.focus_label.as_deref()),
+                        agent: e.agent.clone(),
                     },
                 );
             } else if let Some(seen) = st.seen.get_mut(&key) {
                 if !seen.state.is_terminal() {
+                    if state == ActState::SessionStarted {
+                        seen.tag = e.tag.clone();
+                    }
                     seen.state = state;
                     // A `lost` line written before the reason existed has none.
                     seen.reason = match state {
@@ -530,6 +569,7 @@ impl ActExecutor {
                 Some(ActRefusal::MayHaveReached),
                 (seen.images, seen.op),
                 seen.perri.as_ref().and_then(|p| p.focus.clone()),
+                seen.agent.clone(),
             );
         }
     }
@@ -563,6 +603,17 @@ impl ActExecutor {
         // and the unsigned auto-mode off, which can only stop it posting, and
         // nothing else: any other act (a status read included) is dropped and
         // counted, as it always was.
+        if let (false, ClientMsg::DeviceActSessionCreate { proof, .. }) =
+            (self.egress == Egress::Personal, msg)
+        {
+            let id = Some(proof.action_id.as_str()).filter(|id| proof::is_action_id(id));
+            return self.answer(
+                id.unwrap_or_default(),
+                ActState::Refused,
+                Some(ActRefusal::EgressMetadata),
+                self.clock.wall_ms(),
+            );
+        }
         if self.egress != Egress::Personal
             && !matches!(
                 msg,
@@ -634,6 +685,7 @@ impl ActExecutor {
                 | ActKind::PerriStart
                 | ActKind::PerriDecide
                 | ActKind::PerriAuto
+                | ActKind::SessionCreate
         ) {
             if let Err(reason) = action.check_shape() {
                 return refuse(reason);
@@ -699,6 +751,17 @@ impl ActExecutor {
                 false,
             );
         }
+        // Nor any other kind to start a session from.
+        if action.kind == ActKind::SessionCreate && !kind.rules().may_start_sessions {
+            let verified = action.verify(&key, device_id, &self.host);
+            return self.refuse_approve(
+                device_id,
+                &name,
+                &action,
+                ActRefusal::KindNotAllowed,
+                verified,
+            );
+        }
         // 4. Signed by the pinned key, for this host.
         if !action.verify(&key, device_id, &self.host) {
             return refuse(ActRefusal::BadProof);
@@ -729,6 +792,7 @@ impl ActExecutor {
                 let (state, reason, at_ms) = (seen.state, seen.reason, seen.at_ms);
                 let revision = seen.revision.filter(|_| state == ActState::Answered);
                 let run_id = seen.perri.as_ref().and_then(|p| p.run_id.clone());
+                let tag = (state == ActState::SessionStarted).then(|| seen.tag.clone());
                 // Who answered and what only with an answer's own states.
                 let (by, choice) = match seen.state {
                     ActState::Answered | ActState::AnsweredElsewhere => {
@@ -748,6 +812,7 @@ impl ActExecutor {
                         choice,
                         revision,
                         run_id,
+                        tag,
                     },
                 );
             }
@@ -760,7 +825,25 @@ impl ActExecutor {
         ) {
             return self.refuse_approve(device_id, &name, &action, reason, true);
         }
-        // 7. This device's limits on this Mac.
+        // 7. A session: the switch, then its own limit. Then this device's
+        // limits on this Mac.
+        if action.kind == ActKind::SessionCreate {
+            if let Some(reason) = self.target.sessions_gate(device_id).refusal() {
+                return self.refuse_approve(device_id, &name, &action, reason, true);
+            }
+            let allowed = self
+                .state
+                .lock()
+                .unwrap()
+                .session_starts
+                .entry(device_id.to_string())
+                .or_default()
+                .take(now);
+            if !allowed {
+                let reason = ActRefusal::RateLimited;
+                return self.refuse_approve(device_id, &name, &action, reason, true);
+            }
+        }
         {
             let mut st = self.state.lock().unwrap();
             st.limits.retain(|_, l| !l.is_idle(now));
@@ -782,7 +865,21 @@ impl ActExecutor {
         // 8. The focus, then the text. An approve is judged by the one approvals
         // gate (the same function that decides whether a card is shown).
         let mut not_before_ms = 0;
-        if action.kind == ActKind::Approve {
+        let mut plan = None;
+        if let Some(c) = action.session {
+            let choice = SessionChoice {
+                agent: c.agent,
+                project: c.project,
+                model: c.model,
+                effort: c.effort,
+                label: c.label,
+                device_name: &name,
+            };
+            match self.target.plan_session(&choice) {
+                Ok(planned) => plan = Some(planned),
+                Err(reason) => return self.refuse_approve(device_id, &name, &action, reason, true),
+            }
+        } else if action.kind == ActKind::Approve {
             let gate_refusal = match self.target.approval_gate(action.tag, device_id) {
                 ApprovalsGate::Open => None,
                 ApprovalsGate::SwitchedOff => Some(ActRefusal::ApprovalsOff),
@@ -851,10 +948,16 @@ impl ActExecutor {
         // 9. Recorded, durably, before anything is done.
         let at_ms = self.clock.wall_ms();
         let perri = self.perri_facts(&action, true);
+        // A session's lines name the tag it will have, not the signed word.
+        let tag = plan
+            .as_ref()
+            .map_or(action.tag, |p| p.tag.as_str())
+            .to_string();
+        let agent = action.session.map(|c| c.agent.to_string());
         let mut entry = self.entry(
             device_id,
             &name,
-            action.tag,
+            &tag,
             match (action.approve, perri.as_ref().and_then(|p| p.line)) {
                 (Some(a), _) => approve_activity_kind(a.answer, ActState::Received),
                 (None, Some(line)) => line,
@@ -871,6 +974,7 @@ impl ActExecutor {
         entry.image_bytes = image_bytes;
         let op = action.perri_queue.and_then(|q| q.op_word());
         entry.op = op.map(str::to_owned);
+        entry.agent = agent.clone();
         if let Err(e) = self.log.append_durable(&entry) {
             warn!(%action_id, "a device action was refused: it could not be recorded: {e}");
             return self.refuse_approve(device_id, &name, &action, ActRefusal::SessionEnded, true);
@@ -883,7 +987,7 @@ impl ActExecutor {
                 at_ms,
                 changed: now,
                 kind: action.kind,
-                tag: action.tag.to_string(),
+                tag,
                 device_name: name.clone(),
                 by: None,
                 choice: action.answer.map(|a| a.option_label.to_string()),
@@ -892,6 +996,7 @@ impl ActExecutor {
                 op,
                 revision: None,
                 perri,
+                agent,
             },
         );
         self.answer(action_id, ActState::Received, None, at_ms);
@@ -946,7 +1051,36 @@ impl ActExecutor {
             ActKind::PerriStart => self.do_perri_start(device_id, &name, &action),
             ActKind::PerriDecide => self.do_perri_decide(device_id, &name, &action),
             ActKind::PerriAuto => self.do_perri_auto(device_id, &name, &action),
+            ActKind::SessionCreate => {
+                let Some(plan) = plan else { return };
+                let me = self.me.clone();
+                let (dev, act) = (device_id.to_string(), action_id.to_string());
+                let done = SessionDone::new(move |result| {
+                    if let Some(exec) = me.upgrade() {
+                        exec.session_ended(&dev, &act, result);
+                    }
+                });
+                self.target.start_session(plan, done);
+            }
         }
+    }
+
+    /// A session's start has ended: its tag, or why there is no session.
+    fn session_ended(&self, device_id: &str, action_id: &str, result: Result<String, ActRefusal>) {
+        let (state, reason) = match result {
+            Ok(tag) => {
+                let key = (device_id.to_string(), action_id.to_string());
+                if let Some(seen) = self.state.lock().unwrap().seen.get_mut(&key) {
+                    if !seen.state.is_terminal() {
+                        seen.tag = tag;
+                    }
+                }
+                (ActState::SessionStarted, None)
+            }
+            Err(ActRefusal::MayHaveReached) => (ActState::Lost, Some(ActRefusal::MayHaveReached)),
+            Err(reason) => (ActState::Refused, Some(reason)),
+        };
+        self.settle(device_id, action_id, state, reason);
     }
 
     /// The line kind and label of a Perri verb's lines (`None` for any other).
@@ -1107,6 +1241,7 @@ impl ActExecutor {
                 op: None,
                 revision: None,
                 perri: None,
+                agent: None,
             },
         );
     }
@@ -1634,7 +1769,7 @@ impl ActExecutor {
         choice: Option<String>,
     ) {
         let at_ms = self.clock.wall_ms();
-        let (kind, tag, name, by, choice, own, images, op, revision, perri) = {
+        let (kind, tag, name, by, choice, own, images, op, revision, perri, agent) = {
             let mut st = self.state.lock().unwrap();
             let Some(seen) = st
                 .seen
@@ -1666,9 +1801,11 @@ impl ActExecutor {
                 seen.op,
                 seen.revision,
                 seen.perri.clone(),
+                seen.agent.clone(),
             )
         };
         let line_kind = match (kind, own, perri.as_ref().and_then(|p| p.line)) {
+            (ActKind::SessionCreate, ..) => ActivityKind::StartedSession,
             _ if state == ActState::Refused => ActivityKind::RefusedAction,
             (ActKind::Approve, Some(own), _) => approve_activity_kind(own, state),
             // A Perri decide's lines say what it answered.
@@ -1679,6 +1816,7 @@ impl ActExecutor {
         let mut line = self.entry(device_id, &name, &tag, line_kind, action_id, result, reason);
         (line.image_count, line.image_bytes) = images;
         line.op = op.map(str::to_owned);
+        line.agent = agent;
         if let Some(p) = &perri {
             line.focus_label = p.focus.clone();
         }
@@ -1695,6 +1833,7 @@ impl ActExecutor {
                 choice: choice.filter(|_| answered),
                 revision: revision.filter(|_| state == ActState::Answered),
                 run_id: perri.and_then(|p| p.run_id).filter(|_| started),
+                tag: (state == ActState::SessionStarted).then_some(tag),
             },
         );
     }
@@ -1754,7 +1893,13 @@ impl ActExecutor {
         let decided = action.decide.is_some() && action.kind == ActKind::Decide;
         let queued = action.perri_queue.is_some() && action.kind == ActKind::PerriQueue;
         let perri = self.perri_facts(action, verified);
-        if approve.is_none() && !decided && !queued && perri.is_none() {
+        // The agent only in the form of one: a refusal may come before any check.
+        let agent = action
+            .session
+            .map(|c| c.agent.to_string())
+            .filter(|a| is_agent_name(a));
+        let creating = action.kind == ActKind::SessionCreate;
+        if approve.is_none() && !decided && !queued && !creating && perri.is_none() {
             return self.refuse(device_id, name, action, reason);
         }
         let action_id = action.proof.action_id.as_str();
@@ -1776,6 +1921,7 @@ impl ActExecutor {
             (Some(DeviceApproveAnswer::Deny), _) => ActivityKind::DeniedRequest,
             (Some(_), _) => ActivityKind::ApprovedRequest,
             (None, Some(line)) => line,
+            (None, None) if creating => ActivityKind::StartedSession,
             (None, None) if queued => ActivityKind::ChangedReviewQueue,
             (None, None) => ActivityKind::AnsweredDecision,
         };
@@ -1805,6 +1951,7 @@ impl ActExecutor {
                     op,
                     revision: None,
                     perri,
+                    agent: agent.clone(),
                 });
         }
         let line = |kind| {
@@ -1820,6 +1967,7 @@ impl ActExecutor {
             line.op = op
                 .filter(|_| kind == ActivityKind::ChangedReviewQueue)
                 .map(str::to_owned);
+            line.agent = agent.clone();
             if kind == kept_kind && focus.is_some() {
                 line.focus_label = focus.clone();
             }
@@ -1856,7 +2004,7 @@ impl ActExecutor {
     /// device's own actions only; `unknown` for an id never received here.
     fn status(&self, device_id: &str, host: &str, action_ids: &[String]) {
         let now = self.clock.mono();
-        let answers: Vec<(String, ActState, Option<ActRefusal>, u64)> = {
+        let answers: Vec<StatusAnswer> = {
             let mut st = self.state.lock().unwrap();
             let limits = st
                 .limits
@@ -1870,8 +2018,17 @@ impl ActExecutor {
                 .take(ACT_MAX_STATUS_IDS)
                 .map(
                     |id| match st.seen.get(&(device_id.to_string(), id.clone())) {
-                        Some(s) => (id.clone(), s.state, s.reason, s.at_ms),
-                        None => (id.clone(), ActState::Unknown, None, self.clock.wall_ms()),
+                        Some(s) => {
+                            let tag = (s.state == ActState::SessionStarted).then(|| s.tag.clone());
+                            (id.clone(), s.state, s.reason, s.at_ms, tag)
+                        }
+                        None => (
+                            id.clone(),
+                            ActState::Unknown,
+                            None,
+                            self.clock.wall_ms(),
+                            None,
+                        ),
                     },
                 )
                 .collect()
@@ -1891,8 +2048,12 @@ impl ActExecutor {
                 None,
             ));
         }
-        for (id, state, reason, at_ms) in answers {
-            self.answer(&id, state, reason, at_ms);
+        for (id, state, reason, at_ms, tag) in answers {
+            let extra = Extra {
+                tag,
+                ..Extra::default()
+            };
+            self.answer_with(&id, state, reason, at_ms, extra);
         }
     }
 
@@ -1926,6 +2087,7 @@ impl ActExecutor {
             choice,
             revision,
             run_id,
+            tag,
         }: Extra,
     ) {
         // An id too long to be one is not echoed back.
@@ -1945,6 +2107,7 @@ impl ActExecutor {
             choice: choice.map(|c| chat_safe::redacted_name(c, QUESTION_TEXT_CAP, &self.host)),
             revision,
             run_id,
+            tag,
         };
         let reply = self.reply.lock().unwrap().clone();
         match reply {
@@ -1972,7 +2135,10 @@ impl ActExecutor {
             device_name: loggable(device_name, LOG_DEVICE_ID_MAX),
             host: self.host.clone(),
             tag: loggable(tag, LOG_TAG_MAX),
-            focus_label: (!tag.is_empty() && tag.len() <= LOG_TAG_MAX)
+            // Never for a session's start: its label and project are not logged.
+            focus_label: (kind != ActivityKind::StartedSession
+                && !tag.is_empty()
+                && tag.len() <= LOG_TAG_MAX)
                 .then(|| self.target.focus_label(tag))
                 .flatten(),
             kind,
@@ -1983,6 +2149,7 @@ impl ActExecutor {
             image_count: 0,
             image_bytes: 0,
             op: None,
+            agent: None,
         }
     }
 
@@ -2048,11 +2215,13 @@ impl ActExecutor {
         reason: Option<ActRefusal>,
         (images, op): ((u32, u64), Option<&'static str>),
         focus: Option<String>,
+        agent: Option<String>,
     ) {
         let result = (state != ActState::Unknown).then_some(state);
         let mut entry = self.entry(device_id, device_name, tag, kind, action_id, result, reason);
         (entry.image_count, entry.image_bytes) = images;
         entry.op = op.map(str::to_owned);
+        entry.agent = agent;
         if focus.is_some() {
             entry.focus_label = focus;
         }
@@ -2063,6 +2232,7 @@ impl ActExecutor {
 /// The log kind of an action's line in `state`.
 fn activity_kind(kind: ActKind, state: ActState) -> ActivityKind {
     match (kind, state) {
+        (ActKind::SessionCreate, _) => ActivityKind::StartedSession,
         (_, ActState::Refused) => ActivityKind::RefusedAction,
         (ActKind::Send, _) => ActivityKind::SentMessage,
         (ActKind::Stop, _) => ActivityKind::StoppedTurn,
@@ -2103,6 +2273,10 @@ fn perri_facts_of(kind: ActivityKind, focus: Option<&str>) -> Option<PerriFacts>
     })
 }
 
+/// One `DeviceActStatus` answer: id, state, reason, when, and a started
+/// session's tag.
+type StatusAnswer = (String, ActState, Option<ActRefusal>, u64, Option<String>);
+
 /// What an answer to the device carries beyond its state.
 #[derive(Debug, Clone, Default)]
 struct Extra {
@@ -2110,6 +2284,7 @@ struct Extra {
     choice: Option<String>,
     revision: Option<u64>,
     run_id: Option<String>,
+    tag: Option<String>,
 }
 
 /// The log kind of an approve's line: what this device itself answered.
@@ -2144,6 +2319,7 @@ fn kind_of(kind: ActivityKind) -> Option<ActKind> {
             Some(ActKind::PerriDecide)
         }
         ActivityKind::AutoModeOn | ActivityKind::AutoModeReconfirmed => Some(ActKind::PerriAuto),
+        ActivityKind::StartedSession => Some(ActKind::SessionCreate),
         // An off, and what auto mode did by itself, are single lines: no
         // `received` line opens them.
         ActivityKind::AutoModeOff

@@ -1004,6 +1004,16 @@ const PERRI_AUTO_FIXTURES: &[&str] = &[
     "server-device-act-result-perri-auto.json",
 ];
 
+/// The new-session fixtures `tests/act_session_golden.rs` commits here (its
+/// `NAMES`).
+const SESSION_FIXTURES: &[&str] = &[
+    "session-create-signed-bytes.json",
+    "client-device-act-session-create.json",
+    "server-new-session-options.json",
+    "server-device-sessions-card.json",
+    "server-device-act-result-session.json",
+];
+
 #[tokio::test]
 async fn the_fixture_directory_holds_exactly_the_files_built_here() {
     let f = fixtures().await;
@@ -1026,6 +1036,8 @@ async fn the_fixture_directory_holds_exactly_the_files_built_here() {
         .chain(PERRI_DEVICE_FIXTURES.iter().map(|s| s.to_string()))
         // Built by `tests/perri_auto_golden.rs`.
         .chain(PERRI_AUTO_FIXTURES.iter().map(|s| s.to_string()))
+        // Built by `tests/act_session_golden.rs`.
+        .chain(SESSION_FIXTURES.iter().map(|s| s.to_string()))
         // Built by `images_golden`.
         .chain(images_golden::NAMES.iter().map(|s| s.to_string()))
         // Built by `perri_queue_golden`.
@@ -1566,6 +1578,7 @@ mod slice2 {
                 choice,
                 revision: None,
                 run_id: None,
+                tag: None,
             } => {
                 assert!(at_ms > 1_700_000_000_000 && server_time_ms > 1_700_000_000_000);
                 ServerMsg::DeviceActResult {
@@ -1579,6 +1592,7 @@ mod slice2 {
                     choice,
                     revision: None,
                     run_id: None,
+                    tag: None,
                 }
             }
             other => panic!("not a result: {other:?}"),
@@ -2531,6 +2545,7 @@ fn the_device_activity_vocabulary_matches_the_committed_file() {
             ActState::Lost => "lost",
             ActState::RunStarted => "run_started",
             ActState::RunInProgress => "run_in_progress",
+            ActState::SessionStarted => "session_started",
             ActState::Unknown => "unknown",
         }
     }
@@ -2548,6 +2563,7 @@ fn the_device_activity_vocabulary_matches_the_committed_file() {
         ActState::RunStarted,
         ActState::RunInProgress,
         ActState::Unknown,
+        ActState::SessionStarted,
     ];
     let refusals = [
         ActRefusal::NotAct,
@@ -2588,6 +2604,9 @@ fn the_device_activity_vocabulary_matches_the_committed_file() {
         ActRefusal::ScopeChanged,
         ActRefusal::NotConfiguredAtMac,
         ActRefusal::KindNotAllowed,
+        ActRefusal::SessionsOff,
+        ActRefusal::ChoicesChanged,
+        ActRefusal::StartFailed,
         ActRefusal::Unknown,
     ];
     // The names the daemon writes are serde's, not the ones above: check they agree.
@@ -2619,6 +2638,7 @@ fn the_device_activity_vocabulary_matches_the_committed_file() {
         nostromo::ipc::act::ActivityKind::AutoModeLapsed,
         nostromo::ipc::act::ActivityKind::AutoPosted,
         nostromo::ipc::act::ActivityKind::AutoSkippedOwnPr,
+        nostromo::ipc::act::ActivityKind::StartedSession,
     ]
     .iter()
     .map(|k| serde_json::to_value(k).unwrap())
@@ -2886,6 +2906,7 @@ mod images_golden {
             choice: None,
             revision: None,
             run_id: None,
+            tag: None,
         };
         json!({
             "too_many_images": result(ActRefusal::TooManyImages),
@@ -3178,6 +3199,7 @@ mod perri_queue_golden {
                 choice: None,
                 revision,
                 run_id: None,
+                tag: None,
             }
         };
         let refused = |r| result(ActState::Refused, Some(r), None);

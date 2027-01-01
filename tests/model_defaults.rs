@@ -289,6 +289,7 @@ fn meta(tag: &str, agent: &str, model: Option<&str>, effort: Option<&str>) -> Fo
         no_codebase: None,
         cwd: None,
         keep_running: None,
+        started_from: None,
     }
 }
 

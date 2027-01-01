@@ -742,6 +742,7 @@ fn results() -> Value {
         choice: choice.map(str::to_owned),
         revision: None,
         run_id: run_id.map(str::to_owned),
+        tag: None,
     };
     let run = "RunRunRunRunRunRunRun0";
     let refused = |r| result(ActState::Refused, Some(r), None, None, None, DECIDE_ID);

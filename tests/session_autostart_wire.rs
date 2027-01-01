@@ -80,6 +80,7 @@ fn focus(tag: &str, name: &str, cwd: Option<&str>) -> FocusMeta {
         no_codebase: None,
         cwd: cwd.map(str::to_owned),
         keep_running: None,
+        started_from: None,
     }
 }
 

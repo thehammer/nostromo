@@ -254,6 +254,7 @@ fn focus(tag: &str, agent: &str, is_built_in: bool, dir: &Path) -> FocusMeta {
         no_codebase: None,
         cwd: Some(dir.to_string_lossy().into_owned()),
         keep_running: None,
+        started_from: None,
     }
 }
 

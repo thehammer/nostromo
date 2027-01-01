@@ -780,6 +780,7 @@ async fn opaque_id_of(t: &mut Tokyo, tag: &str, agent: &str) -> String {
                 select_for_client: None,
                 cwd: None,
                 keep_running: None,
+                started_from: None,
             }],
         })
         .await;

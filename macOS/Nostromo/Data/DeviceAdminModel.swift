@@ -175,6 +175,7 @@ enum DeviceAdminCopy {
         case "refused_action": return "Refused an action"
         case "status": return "Checked status"
         case "added_watch": return "Added an Apple Watch"
+        case "started_session": return "Started a session"
         case "changed_review_queue": return "Changed the review queue"
         case "started_review": return "Started Perri's review"
         case "approved_pr": return "Approved a PR"
@@ -206,6 +207,7 @@ enum DeviceAdminCopy {
         "lost": "Lost: the text may have gone in. Check the session before sending it again",
         "run_started": "Review started",
         "run_in_progress": "A review was already running",
+        "session_started": "Session started",
         "unknown": "Not known",
     ]
 
@@ -251,6 +253,9 @@ enum DeviceAdminCopy {
         "scope_changed": "Auto mode's rules changed",
         "not_configured_at_mac": "Turn auto mode on at this Mac first",
         "kind_not_allowed": "Not from this kind of device",
+        "sessions_off": "New sessions from devices are turned off on this Mac",
+        "choices_changed": "What was chosen is no longer on offer",
+        "start_failed": "The session could not be started",
         "unknown": "a reason this version does not know",
     ]
 

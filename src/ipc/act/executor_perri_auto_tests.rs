@@ -995,6 +995,7 @@ impl Primary {
                 choice: Some("off".into()),
                 revision: None,
                 run_id: None,
+                tag: None,
             },
         )
     }

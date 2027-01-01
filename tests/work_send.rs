@@ -2685,6 +2685,7 @@ fn registry_meta(tag: &str) -> FocusMeta {
         select_for_client: None,
         cwd: None,
         keep_running: None,
+        started_from: None,
     }
 }
 

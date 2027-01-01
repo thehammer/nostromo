@@ -37,6 +37,8 @@ use crate::ipc::act::decide::{DecisionsGate, DeviceDecide, DeviceDecideResult};
 use crate::ipc::act::executor::{
     ActExecutor, ActTarget, CardView, HeldQuestion, LaterTurn, StopResult,
 };
+use crate::ipc::act::session::{SessionChoice, SessionDone, SessionPlan};
+use crate::ipc::act::ActRefusal;
 use crate::ipc::chat_safe::{self, is_chat_safe};
 use crate::ipc::device_sharing::KeptWire;
 use crate::ipc::devices::{Egress, SatelliteAdmin};
@@ -45,8 +47,8 @@ use crate::ipc::peer::{
     SensitiveTags,
 };
 use crate::ipc::protocol::{
-    AttachRefusal, ClientMsg, DecisionStay, HelloRole, ServerMsg, Topic, UplinkSecurity,
-    PROTOCOL_VERSION,
+    AttachRefusal, ClientMsg, DecisionStay, HelloRole, NewSessionGate, ServerMsg, Topic,
+    UplinkSecurity, PROTOCOL_VERSION,
 };
 use crate::ipc::router::{
     ingest_from_satellite, server_msg_host, server_msg_tag, MsgTag, SatelliteRecord,
@@ -478,6 +480,7 @@ fn cache_key(msg: &ServerMsg) -> Option<String> {
         | "mother_statusline"
         | "focus_registry_updated"
         | "perri_device_state"
+        | "device_sessions_card"
         | "perri_auto_status" => Some(ty.to_string()),
         // An open decision is retained by request id (until it resolves), so a
         // reconnect sends it again and a change of what may be said of it is
@@ -1264,6 +1267,8 @@ pub struct UplinkRelay {
     decisions: Mutex<Arc<super::device_decisions::DeviceDecisionsSwitch>>,
     /// The "Perri from devices" switch (off until the daemon configures it).
     perri: Mutex<Arc<super::device_perri::DevicePerriSwitch>>,
+    /// The "New sessions from devices" switch (off until the daemon configures it).
+    sessions: Mutex<Arc<super::device_sessions::DeviceSessionsSwitch>>,
     /// Perri's headless run (and through it her decisions), when this Mac has
     /// Perri wired.
     perri_runner: std::sync::OnceLock<Arc<crate::perri_run::PerriRunner>>,
@@ -1495,6 +1500,7 @@ impl UplinkRelay {
             approvals: Mutex::new(Arc::default()),
             decisions: Mutex::new(Arc::default()),
             perri: Mutex::new(Arc::default()),
+            sessions: Mutex::new(Arc::default()),
             perri_runner: std::sync::OnceLock::new(),
             perri_auto: std::sync::OnceLock::new(),
             perri_tags: std::sync::OnceLock::new(),
@@ -1719,6 +1725,16 @@ impl UplinkRelay {
     /// Is the "Perri from devices" switch on?
     pub fn perri_switch_enabled(&self) -> bool {
         self.perri.lock().unwrap().enabled()
+    }
+
+    /// Use the daemon's own "New sessions from devices" switch.
+    pub fn use_sessions_switch(&self, switch: Arc<super::device_sessions::DeviceSessionsSwitch>) {
+        *self.sessions.lock().unwrap() = switch;
+    }
+
+    /// The "New sessions from devices" switch.
+    pub fn sessions_switch(&self) -> Arc<super::device_sessions::DeviceSessionsSwitch> {
+        Arc::clone(&self.sessions.lock().unwrap())
     }
 
     /// Use this Mac's Perri run (once, at start-up).
@@ -2933,6 +2949,7 @@ fn spawn_with_clock(env: Env, clock: Clock) {
         shared: Arc::clone(&shared),
         dispatch: env.dispatch.clone(),
         images_dir,
+        sessions: sessions_device::SessionSources::of(&env),
     });
     let log = Arc::new(ActivityLog::open(log_path));
     let (executor, outcomes) = ActExecutor::new(
@@ -2964,6 +2981,12 @@ fn spawn_with_clock(env: Env, clock: Clock) {
     // Perri's device projection: broadcast here, shaped and retained by the
     // filter above like every other state frame (a personal host's only).
     tokio::spawn(perri_device::publisher_task(
+        Arc::clone(&env.relay),
+        env.tx.clone(),
+    ));
+    // Whether this Mac takes part in new sessions from devices (from a work
+    // host too, which says only that it does not).
+    tokio::spawn(sessions_device::publisher_task(
         Arc::clone(&env.relay),
         env.tx.clone(),
     ));
@@ -4043,9 +4066,27 @@ struct SatelliteTarget {
     dispatch: LocalDispatch,
     /// Where a send's pictures are staged (`act::image_staging`).
     images_dir: std::path::PathBuf,
+    /// What a new session's choices are read from.
+    sessions: sessions_device::SessionSources,
 }
 
 impl ActTarget for SatelliteTarget {
+    fn sessions_gate(&self, device_id: &str) -> NewSessionGate {
+        self.relay
+            .upgrade()
+            .map_or(NewSessionGate::SwitchedOff, |r| {
+                sessions_device::device_sessions_gate(&r, device_id)
+            })
+    }
+
+    fn plan_session(&self, choice: &SessionChoice<'_>) -> Result<SessionPlan, ActRefusal> {
+        self.sessions.plan(choice)
+    }
+
+    fn start_session(&self, plan: SessionPlan, done: SessionDone) {
+        self.sessions.start(plan, done);
+    }
+
     fn standing(&self, device_id: &str) -> acceptances::Standing {
         self.relay
             .upgrade()
@@ -4493,6 +4534,16 @@ fn handle_request_from(
             return;
         }
         perri_device::answer_review_read(env, out, id, decision_id, device_id.as_deref());
+        return;
+    }
+    // The choices a new session may be started with, for the one device the
+    // primary named: its own gate, answered to it alone.
+    if let ClientMsg::NewSessionOptionsGet { request_id, .. } = &msg {
+        if !personal || id.is_empty() || id.len() > MAX_ROUTED_ID {
+            note_dropped("a new-session read this satellite does not answer");
+            return;
+        }
+        sessions_device::answer_options(env, out, id, request_id, device_id.as_deref());
         return;
     }
     // Only a `personal` satellite answers, and only the six read verbs. A
@@ -5304,6 +5355,9 @@ fn after(msg: &ServerMsg, delivery: Delivery) -> AfterDelivery {
 #[path = "uplink_perri.rs"]
 mod perri_device;
 pub(crate) use perri_device::device_perri_gate;
+
+#[path = "uplink_sessions.rs"]
+mod sessions_device;
 
 #[cfg(test)]
 #[path = "uplink_push_facts_tests.rs"]
