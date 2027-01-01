@@ -25,7 +25,7 @@ final class ProbeState: ObservableObject {
         let context = LAContext()
         context.touchIDAuthenticationAllowableReuseDuration = 0
         do {
-            _ = try await context.evaluatePolicy(.deviceOwnerAuthentication,
+            _ = try await context.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics,
                                                  localizedReason: "Make the three test keys")
             try ProbeKeys.makeAll(context: context)
             // From here on the held context can be used but can never prompt.

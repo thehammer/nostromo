@@ -116,5 +116,9 @@ func describeError(_ error: Error) -> String {
     if let inner = outer.userInfo[NSUnderlyingErrorKey] as? NSError {
         text += " (under: \(inner.domain) \(inner.code))"
     }
+    // CryptoKit keeps its underlying status in the case itself.
+    if let crypto = error as? CryptoKitError {
+        text += " [\(crypto)]"
+    }
     return text
 }

@@ -62,6 +62,11 @@ struct ProbeRun {
         return run
     }
 
+    /// A line part way through, so a killed run shows how far it got.
+    func note(_ stage: String) {
+        end(stage)
+    }
+
     func end(_ outcome: String) {
         ResultsLog.shared.append(check: check, run: id,
                                  took: Date().timeIntervalSince(started), outcome: outcome)

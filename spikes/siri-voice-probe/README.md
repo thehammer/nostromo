@@ -13,7 +13,7 @@ From a clean clone, on a Mac with Xcode 26 and an iPhone on iOS 26 or later with
 4. Connect the iPhone, pick it as the run destination and press Run.
 5. Open the app once, so iOS learns the Siri phrases.
 
-Then tap **Arm** (it asks for Face ID and makes three test keys).
+Then tap **Arm** (it asks for Face ID, not the passcode, and makes three test keys).
 
 ## Remove
 

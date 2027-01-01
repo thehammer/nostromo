@@ -68,6 +68,7 @@ struct ConversationIntent: AppIntent {
             var readCount = 0
             while true {
                 asked = Date()
+                await run.note("asking the three way question")
                 let choice = try await requestChoice(between: [next, readAll, replyOption, .cancel],
                                                      dialog: "\(question)")
                 if choice == replyOption { break }
@@ -89,18 +90,21 @@ struct ConversationIntent: AppIntent {
 
             stage = "dictation"
             asked = Date()
+            await run.note("asking for dictation")
             let dictated: String? = try await $reply.requestValue("What is your reply?")
             guard let dictated, !dictated.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                await run.end("silence: empty reply")
+                await run.end("empty reply (silence, or nothing heard)")
                 return .result(dialog: "I heard nothing. Nothing was sent.")
             }
 
             stage = "send question"
             asked = Date()
+            await run.note("asking whether to send")
             try await requestConfirmation(actionName: .send,
                                           dialog: "Your reply is: \(dictated). Send it?")
 
             stage = "sign with C"
+            asked = Date()
             try await MainActor.run {
                 try ProbeKeys.signTest(.c, context: ProbeKeys.silentContext())
             }
@@ -109,9 +113,13 @@ struct ConversationIntent: AppIntent {
         } catch {
             // Only the domain and code are logged. A no, a cancel and silence are told apart by the
             // stage, the code and how long it waited.
-            let kind = error is CancellationError ? "task cancelled" : "not confirmed or ended"
             let waited = String(format: "%.1f", Date().timeIntervalSince(asked))
-            await run.end("\(kind) at \(stage) after waiting \(waited)s: \(describeError(error))")
+            if stage == "sign with C" {
+                await run.end("confirmed, then signing with C failed: \(describeError(error))")
+            } else {
+                let kind = error is CancellationError ? "task cancelled" : "ended without an answer"
+                await run.end("\(kind) at \(stage) after waiting \(waited)s: \(describeError(error))")
+            }
             throw error
         }
     }
@@ -132,7 +140,7 @@ struct FaceIDIntent: AppIntent {
             stage = "Face ID"
             let context = LAContext()
             context.touchIDAuthenticationAllowableReuseDuration = 0
-            _ = try await context.evaluatePolicy(.deviceOwnerAuthentication,
+            _ = try await context.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics,
                                                  localizedReason: "Sign the test message with key A")
             context.interactionNotAllowed = true
             stage = "sign with A"
@@ -159,23 +167,25 @@ struct WaitingIntent: AppIntent {
 
     func perform() async throws -> some IntentResult & ProvidesDialog {
         let run = await ProbeRun.begin("waiting")
-        var asked = 0
+        var asked: Int?
         do {
             let answer: Int? = try await $seconds.requestValue("How many seconds?")
-            asked = min(max(answer ?? 0, 0), 900)
+            let wait = min(max(answer ?? 0, 0), 900)
+            asked = wait
             // A second line with the number, so a killed run shows how long it was asked to wait.
-            let sleep = await ProbeRun.begin("waiting sleep", "start, \(asked)s asked")
+            let sleep = await ProbeRun.begin("waiting sleep", "start, \(wait)s asked")
             do {
-                try await Task.sleep(for: .seconds(asked))
-                await sleep.end("slept \(asked)s")
+                try await Task.sleep(for: .seconds(wait))
+                await sleep.end("slept \(wait)s")
             } catch {
                 await sleep.end("cut off: \(describeError(error))")
                 throw error
             }
-            await run.end("waited \(asked)s, speaking")
-            return .result(dialog: "I waited \(asked) seconds.")
+            await run.end("waited \(wait)s and returned the reply; note whether Siri spoke it")
+            return .result(dialog: "I waited \(wait) seconds.")
         } catch {
-            await run.end("cut off or cancelled, \(asked)s asked: \(describeError(error))")
+            let number = asked.map { "\($0)s asked" } ?? "no number given"
+            await run.end("cut off or cancelled, \(number): \(describeError(error))")
             throw error
         }
     }
