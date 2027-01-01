@@ -249,11 +249,6 @@ pub trait ActTarget: Send + Sync {
         let _ = device_name;
         Err(ActRefusal::AutoUnavailable)
     }
-    /// Queue or write `text` to `tag`'s session as `sender`'s.
-    ///
-    /// `images` are the checked pictures of a send (empty for a text-only
-    /// one, and for a card's option sent as text): the target stages each as a
-    /// file for the session to read and deletes it if the send fails.
     /// Where `device_id` stands with this Mac's "New sessions from devices".
     fn sessions_gate(&self, _device_id: &str) -> NewSessionGate {
         NewSessionGate::SwitchedOff
@@ -270,6 +265,11 @@ pub trait ActTarget: Send + Sync {
         done.finish(Err(ActRefusal::StartFailed));
     }
 
+    /// Queue or write `text` to `tag`'s session as `sender`'s.
+    ///
+    /// `images` are the checked pictures of a send (empty for a text-only
+    /// one, and for a card's option sent as text): the target stages each as a
+    /// file for the session to read and deletes it if the send fails.
     fn send(
         &self,
         tag: &str,
@@ -828,19 +828,7 @@ impl ActExecutor {
         // 7. A session: the switch, then its own limit. Then this device's
         // limits on this Mac.
         if action.kind == ActKind::SessionCreate {
-            if let Some(reason) = self.target.sessions_gate(device_id).refusal() {
-                return self.refuse_approve(device_id, &name, &action, reason, true);
-            }
-            let allowed = self
-                .state
-                .lock()
-                .unwrap()
-                .session_starts
-                .entry(device_id.to_string())
-                .or_default()
-                .take(now);
-            if !allowed {
-                let reason = ActRefusal::RateLimited;
+            if let Err(reason) = self.admit_session_start(device_id, now) {
                 return self.refuse_approve(device_id, &name, &action, reason, true);
             }
         }
@@ -1060,9 +1048,28 @@ impl ActExecutor {
                         exec.session_ended(&dev, &act, result);
                     }
                 });
+                let me = self.me.clone();
+                let dev = device_id.to_string();
+                let done = done.rechecked_by(move || match me.upgrade() {
+                    Some(exec) => exec.target.sessions_gate(&dev).refusal(),
+                    None => Some(ActRefusal::StartFailed),
+                });
                 self.target.start_session(plan, done);
             }
         }
+    }
+
+    /// The switch, then one of the device's session starts.
+    fn admit_session_start(&self, device_id: &str, now: Instant) -> Result<(), ActRefusal> {
+        if let Some(reason) = self.target.sessions_gate(device_id).refusal() {
+            return Err(reason);
+        }
+        let mut st = self.state.lock().unwrap();
+        let starts = st.session_starts.entry(device_id.to_string()).or_default();
+        if !starts.take(now) {
+            return Err(ActRefusal::RateLimited);
+        }
+        Ok(())
     }
 
     /// A session's start has ended: its tag, or why there is no session.

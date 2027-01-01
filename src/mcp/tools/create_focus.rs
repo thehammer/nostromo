@@ -677,23 +677,23 @@ pub fn create_device_focus(
             keep_running: None,
             started_from: Some(req.started_from),
         };
+        // The focus is written down before anything is spawned: a stopped
+        // session cannot be unmade, a record can.
         let started = mgr
-            .spawn_session(
-                tag.clone(),
-                req.agent,
-                req.title,
-                Some(req.cwd),
-                None,
-                false,
-            )
-            .map(|_| ())
+            .add_device_focus(meta.clone())
+            .map_err(anyhow::Error::from)
             .and_then(|()| {
-                mgr.add_device_focus(meta.clone()).map_err(|e| {
-                    mgr.stop(&tag);
-                    e.into()
-                })
+                mgr.spawn_session(
+                    tag.clone(),
+                    req.agent,
+                    req.title,
+                    Some(req.cwd),
+                    None,
+                    false,
+                )
             });
         if let Err(e) = started {
+            mgr.drop_device_focus(&tag);
             mgr.forget_model_record(&tag);
             return Err(CreateFocusError::SpawnFailed(e.to_string()));
         }

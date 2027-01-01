@@ -109,15 +109,28 @@ pub struct SessionPlan {
 }
 
 type Finish = Box<dyn FnOnce(Result<String, ActRefusal>) + Send>;
+type Recheck = Box<dyn Fn() -> Option<ActRefusal> + Send>;
 
 /// Told how a start ended: the session's tag, or why there is none. Dropped
 /// without being told (a panic, a shutdown), it says `may_have_reached`, which
 /// the device is told as `lost`.
-pub struct SessionDone(Option<Finish>);
+pub struct SessionDone(Option<Finish>, Option<Recheck>);
 
 impl SessionDone {
     pub fn new(f: impl FnOnce(Result<String, ActRefusal>) + Send + 'static) -> Self {
-        Self(Some(Box::new(f)))
+        Self(Some(Box::new(f)), None)
+    }
+
+    /// Ask `gate` again when the start is about to make something.
+    pub fn rechecked_by(mut self, gate: impl Fn() -> Option<ActRefusal> + Send + 'static) -> Self {
+        self.1 = Some(Box::new(gate));
+        self
+    }
+
+    /// May the session still be made? Preparing it can take seconds, long
+    /// enough to switch the feature off or revoke the device.
+    pub fn still_allowed(&self) -> Result<(), ActRefusal> {
+        self.1.as_ref().and_then(|gate| gate()).map_or(Ok(()), Err)
     }
 
     pub fn finish(mut self, result: Result<String, ActRefusal>) {

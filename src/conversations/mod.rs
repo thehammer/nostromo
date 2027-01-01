@@ -242,10 +242,34 @@ pub fn create_space_folder(
 ) -> std::io::Result<std::path::PathBuf> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
+    let existing = std::fs::symlink_metadata(root).ok();
+    check_spaces_root(root, existing.as_ref(), home, code_root)?;
+    let mut private = std::fs::DirBuilder::new();
+    private.mode(0o700);
+    if existing.is_none() {
+        private.create(root)?;
+    }
+    std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700))?;
+    // Not recursive: a name that already exists fails instead of being reused.
+    let folder = root.join(uuid::Uuid::new_v4().to_string());
+    private.create(&folder)?;
+    let empty = std::fs::read_dir(&folder).is_ok_and(|mut d| d.next().is_none());
+    if !empty {
+        return Err(std::io::Error::other("the new folder was not empty"));
+    }
+    Ok(folder)
+}
+
+/// May folders be made under `root`? `existing` is what is there now, unfollowed.
+fn check_spaces_root(
+    root: &std::path::Path,
+    existing: Option<&std::fs::Metadata>,
+    home: &std::path::Path,
+    code_root: &std::path::Path,
+) -> std::io::Result<()> {
     let refuse = |why: &'static str| Err(std::io::Error::other(why));
     let real = |p: &std::path::Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    let existing = std::fs::symlink_metadata(root).ok();
-    let real_root = match &existing {
+    let real_root = match existing {
         Some(m) if m.file_type().is_symlink() => return refuse("the spaces root is a symlink"),
         Some(m) if !m.is_dir() => return refuse("the spaces root is not a folder"),
         Some(_) => std::fs::canonicalize(root)?,
@@ -273,20 +297,7 @@ pub fn create_space_folder(
             return refuse("a folder above the spaces root holds instructions");
         }
     }
-    let mut private = std::fs::DirBuilder::new();
-    private.mode(0o700);
-    if existing.is_none() {
-        private.create(root)?;
-    }
-    std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700))?;
-    // Not recursive: a name that already exists fails instead of being reused.
-    let folder = root.join(uuid::Uuid::new_v4().to_string());
-    private.create(&folder)?;
-    let empty = std::fs::read_dir(&folder).is_ok_and(|mut d| d.next().is_none());
-    if !empty {
-        return refuse("the new folder was not empty");
-    }
-    Ok(folder)
+    Ok(())
 }
 
 /// The longest title a user may give a conversation (the same as a focus label).

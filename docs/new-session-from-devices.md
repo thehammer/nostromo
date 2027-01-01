@@ -73,7 +73,9 @@ The lists are empty unless the gate is `open`.
 - **Projects:** the direct, non-hidden folders of `code_root`, sorted, as the Mac's New Session dialog lists them.
   Folders without git are included. A worktree (`.git` is a file) is not. **Names only, never a path.**
 - **Protected repositories** are left out twice over: by the folder's path (and where a symlink leads), and by the
-  repository names in the remotes of `.git/config`, read without running git.
+  repository names in the remotes of `.git/config`, read without running git. A symlink into a subfolder is judged by
+  every folder from its target up to `code_root`, so it cannot reach into a protected repository or a worktree.
+  A plain folder that merely *contains* a protected clone (`code_root/acme/<repo>`) is not looked into and is offered.
 - **Anything that cannot be decided is left out:** a symlink out of `code_root`, a name the plain-text filter would
   change, or a git config with an `include`, a `url` rewrite, or a line that needs more than git's plain form to read.
   Nothing says how many were left out.
@@ -122,6 +124,11 @@ work host `egress_metadata`) → accepted by that host → shape, signature, fre
    a symlink out of `code_root`, or a project that has since become protected is refused. Nothing is substituted.
 10. A durable `received` record, fsynced, before anything is made.
 
+The switch and the acceptance are asked again just before the session is made (checking a model can take seconds).
+The primary passes on a resend of a create it has already forwarded even when the signature has since gone stale, so
+the phone is told what happened and not `expired`. Once the primary has forgotten the action (a restart, or a while
+after its last word) a late resend is `expired`: ask with `device_act_status` before signing a new Create.
+
 A refusal is final for its action id: to try again, the phone signs a new one. After a daemon restart, a `received`
 action with no result is `lost` and is never re-run.
 
@@ -151,6 +158,13 @@ holds each device-started focus until a push names it, keeps it over a restart (
 Once a push includes it, it is an ordinary focus: closing it on the Mac removes it.
 
 Until that first push there is no other way to close it: open the Mac app.
+
+The app is told neither that a session has no codebase nor (then) which folder it runs in, so its pushes leave both
+out. The daemon keeps its record for as long as the focus exists and puts `cwd`, `no_codebase` and `started_from` back
+on every push, and uses the recorded folder for a start that names none.
+
+**A limit:** after a daemon restart with the Mac app still closed, the focus is listed but its session is not running,
+like every other focus on that Mac. The phone cannot attach or send until the app has connected.
 
 ## What the Mac records
 

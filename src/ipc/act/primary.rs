@@ -712,11 +712,17 @@ impl ActRouter {
         if !action.verify(&key, device_id, action.host) {
             return Err(ActRefusal::BadProof);
         }
-        check_fresh_for(
+        let fresh = check_fresh_for(
             action.kind,
             action.proof.created_at_ms,
             self.clock.wall_ms(),
-        )?;
+        );
+        // A create already passed on is answered from the satellite's record
+        // however old its signature has grown: told `expired`, a phone would
+        // sign a second one for a session that may have started.
+        if action.kind != ActKind::SessionCreate {
+            fresh?;
+        }
 
         // A watch's Allow only for a card this primary served it as Allow-able
         // after running the wrist rule itself: a satellite on an older daemon
@@ -796,6 +802,7 @@ impl ActRouter {
             info!(%action_id, "a device action sent again: forwarded as it is");
             return self.forward(hub, device_id, action.host, msg);
         }
+        fresh?;
         if wrist_refused {
             return Err(ActRefusal::DenyOnly);
         }

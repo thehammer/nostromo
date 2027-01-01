@@ -3749,7 +3749,7 @@ pub(super) fn targeted_outbound(
     // A drafted review's text (or why not), or what a new session can be
     // started with, for the one Act device that asked: the router put it here
     // after its own Act, acceptance and host checks.
-    let is_review_text_for_device = trust == PeerTrust::Paired
+    let is_read_answer_for_device = trust == PeerTrust::Paired
         && matches!(
             msg,
             ServerMsg::PerriReviewText { .. } | ServerMsg::NewSessionOptions { .. }
@@ -3758,7 +3758,7 @@ pub(super) fn targeted_outbound(
         || is_watch_pair_outcome
         || is_visual_for_device
         || is_diag_result_for_device
-        || is_review_text_for_device
+        || is_read_answer_for_device
     {
         Some(msg)
     } else {
@@ -4731,6 +4731,11 @@ fn handle_client_msg(
             // Only the verified app's schema-2 list is a complete picture with
             // run facts: the one thing the auto-start book is written from.
             let from_app_v2 = trust == PeerTrust::OperatorApp && schema == Some(2);
+            let mut focuses = focuses;
+            session_mgr
+                .lock()
+                .unwrap()
+                .restore_device_focus_facts(&mut focuses);
             let pushed_for_book = if from_app_v2 { focuses.clone() } else { Vec::new() };
             let (updated, departed, reconcilable, pane_registry) = {
                 let mut mgr = session_mgr.lock().unwrap();

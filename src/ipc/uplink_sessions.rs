@@ -158,24 +158,18 @@ impl SessionSources {
         let sources = self.clone();
         match tokio::runtime::Handle::try_current() {
             Ok(runtime) => {
-                runtime.spawn_blocking(move || done.finish(sources.start_now(plan)));
+                runtime.spawn_blocking(move || {
+                    let result = sources.start_now(plan, &done);
+                    done.finish(result);
+                });
             }
             Err(_) => done.finish(Err(ActRefusal::StartFailed)),
         }
     }
 
-    fn start_now(&self, plan: SessionPlan) -> Result<String, ActRefusal> {
+    fn start_now(&self, plan: SessionPlan, done: &SessionDone) -> Result<String, ActRefusal> {
         if plan.target.is_some() {
-            // The choice reaches `--model` only once the installed CLI has
-            // vouched for the catalogue: otherwise start nothing.
-            let hub = self.hub();
-            if !hub.catalog().is_empty() && !hub.verified_this_run() {
-                probe_before_use(&hub, FIRST_PROBE_WAIT);
-                if !hub.verified_this_run() {
-                    warn!("a device's session was not started: its model could not be checked");
-                    return Err(ActRefusal::StartFailed);
-                }
-            }
+            self.vouch_for_catalogue()?;
         }
         let project_name = plan
             .project
@@ -189,13 +183,7 @@ impl SessionSources {
                 (folder.clone(), Some(folder))
             }
         };
-        // Read from the git config itself: no git process to wait for.
-        let org = plan
-            .project
-            .as_deref()
-            .and_then(|p| read_small_file(&p.join(".git").join("config")))
-            .and_then(|config| origin_url(&config))
-            .and_then(|url| org_from_remote_url(&url));
+        let org = plan.project.as_deref().and_then(project_org);
         let title = plan
             .label
             .clone()
@@ -211,14 +199,31 @@ impl SessionSources {
             target: plan.target,
             started_from: plan.started_from,
         };
-        create_device_focus(&self.dispatch.focus_host(), request).map_err(|e| {
-            warn!("a device's session could not be started: {}", e.code());
-            if let Some(folder) = folder {
-                // Only ever an empty folder made a moment ago.
-                let _ = std::fs::remove_dir(folder);
+        let created = done.still_allowed().and_then(|()| {
+            create_device_focus(&self.dispatch.focus_host(), request).map_err(|e| {
+                warn!("a device's session could not be started: {}", e.code());
+                ActRefusal::StartFailed
+            })
+        });
+        if let (Err(_), Some(folder)) = (&created, folder) {
+            // Only ever an empty folder made a moment ago.
+            let _ = std::fs::remove_dir(folder);
+        }
+        created
+    }
+
+    /// A chosen model reaches `--model` only once the installed CLI has
+    /// vouched for the catalogue: otherwise start nothing.
+    fn vouch_for_catalogue(&self) -> Result<(), ActRefusal> {
+        let hub = self.hub();
+        if !hub.catalog().is_empty() && !hub.verified_this_run() {
+            probe_before_use(&hub, FIRST_PROBE_WAIT);
+            if !hub.verified_this_run() {
+                warn!("a device's session was not started: its model could not be checked");
+                return Err(ActRefusal::StartFailed);
             }
-            ActRefusal::StartFailed
-        })
+        }
+        Ok(())
     }
 
     fn space_folder(&self) -> Result<PathBuf, ActRefusal> {
@@ -231,6 +236,13 @@ impl SessionSources {
             ActRefusal::StartFailed
         })
     }
+}
+
+/// The owner of a project's origin remote, read from the git config itself: no
+/// git process to wait for.
+fn project_org(project: &Path) -> Option<String> {
+    let config = read_small_file(&project.join(".git").join("config"))?;
+    org_from_remote_url(&origin_url(&config)?)
 }
 
 /// The card this Mac publishes: whether it takes part, and nothing else.

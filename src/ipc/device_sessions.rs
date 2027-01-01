@@ -236,7 +236,16 @@ fn project_is_offered(dir: &Path, real_root: &Path, scope: &PhiScope) -> bool {
     if scope.path_is_phi(&dir.to_string_lossy()) || scope.path_is_phi(&real.to_string_lossy()) {
         return false;
     }
-    let dot_git = real.join(".git");
+    // A link into a subfolder is still that repository: every folder from
+    // the target up to the code root is judged by its own `.git`.
+    real.ancestors()
+        .take_while(|folder| *folder != real_root)
+        .all(|folder| git_allows(folder, scope))
+}
+
+/// Does `folder`'s own `.git`, if it has one, leave it free to be offered?
+fn git_allows(folder: &Path, scope: &PhiScope) -> bool {
+    let dot_git = folder.join(".git");
     match std::fs::metadata(&dot_git) {
         // A folder without git is a project too.
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,

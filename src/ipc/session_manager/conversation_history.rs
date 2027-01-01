@@ -438,6 +438,7 @@ impl SessionManager {
                             .filter(|f| f.no_codebase == Some(true))
                             .filter_map(|f| Some((f.cwd?, true))),
                     )
+                    .chain(self.device_focuses.space_folders().map(|p| (p, true)))
                     .collect(),
             ),
             spaces_root: crate::conversations::spaces_root_for_wire(),

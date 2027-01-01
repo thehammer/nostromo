@@ -576,3 +576,60 @@ fn an_unacknowledged_device_focus_is_kept_over_a_restart_in_a_private_file() {
         Some("Rivera iPhone")
     );
 }
+
+#[test]
+fn a_link_into_a_subfolder_of_a_protected_repository_or_a_worktree_is_left_out() {
+    let mac = Mac::new();
+    let records = mac.code().join("records");
+    std::fs::create_dir_all(records.join(".git")).unwrap();
+    std::fs::create_dir_all(records.join("tools")).unwrap();
+    std::fs::write(
+        records.join(".git").join("config"),
+        format!("[remote \"origin\"]\n\turl = git@host:acme/{PROTECTED}.git\n"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(records.join("tools"), mac.code().join("tools")).unwrap();
+    let branch = mac.code().join("branch");
+    std::fs::create_dir_all(branch.join("docs")).unwrap();
+    std::fs::write(branch.join(".git"), "gitdir: /elsewhere\n").unwrap();
+    std::os::unix::fs::symlink(branch.join("docs"), mac.code().join("docs")).unwrap();
+
+    let projects = mac.choices().projects;
+
+    for name in ["records", "tools", "branch", "docs"] {
+        assert!(!projects.iter().any(|p| p == name), "{name}: {projects:?}");
+    }
+}
+
+/// The app is told neither the folder of a session with no codebase nor that it
+/// has none, so its pushes leave both out.
+#[test]
+fn a_push_from_the_mac_does_not_lose_a_device_focuses_folder_or_origin() {
+    let mut d = Daemon::new();
+    let mut meta = focus("new-1");
+    meta.cwd = Some("/spaces/one".into());
+    meta.no_codebase = Some(true);
+    meta.started_from = Some("Rivera iPhone".into());
+    d.mgr.add_device_focus(meta).unwrap();
+
+    for _ in 0..2 {
+        d.push(&["mac-1", "new-1"]);
+        let kept = d.registry().remove("new-1").unwrap();
+        assert_eq!(kept.cwd.as_deref(), Some("/spaces/one"));
+        assert_eq!(kept.no_codebase, Some(true));
+        assert_eq!(kept.started_from.as_deref(), Some("Rivera iPhone"));
+    }
+    let mut d = d.restart();
+    d.push(&["new-1"]);
+    assert_eq!(d.registry()["new-1"].cwd.as_deref(), Some("/spaces/one"));
+}
+
+#[test]
+fn a_device_focus_that_cannot_be_written_down_leaves_nothing_behind() {
+    let mut d = Daemon::new();
+    // A directory where the file belongs: the write fails.
+    std::fs::create_dir_all(d.tmp.path().join("device-focuses.json")).unwrap();
+    assert!(d.mgr.add_device_focus(focus("new-1")).is_err());
+    assert!(!d.registry().contains_key("new-1"));
+    assert!(d.unacknowledged().is_empty());
+}
