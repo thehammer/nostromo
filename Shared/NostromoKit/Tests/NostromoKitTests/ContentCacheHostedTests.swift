@@ -335,4 +335,17 @@ final class ContentCacheHostedTests: XCTestCase {
         XCTAssertFalse(fileExists)
         XCTAssertFalse(fileText().contains("PENDING-MARKER"))
     }
+
+    // MARK: - What waits is the primary's alone
+
+    func testAHostNameKeepsWhatWaitsOffDisk() throws {
+        let cache = makeCache()
+        let waiting = #"{"type":"push_waiting","badge":1,"items":[{"item_ref":"HOSTED-WAITING-MARKER","kind":"mother","host":"mac-b"}]}"#
+        cache.record(host: "mac-b", raw: data(waiting))
+        cache.record(host: "mac-b", raw: data(perri("f-1")))   // proves the file is written at all
+        cache.flush()
+
+        XCTAssertEqual(try slots(), [Slot(type: "perri_state", host: "mac-b", key: "f-1")])
+        XCTAssertFalse(fileText().contains("HOSTED-WAITING-MARKER"))
+    }
 }
