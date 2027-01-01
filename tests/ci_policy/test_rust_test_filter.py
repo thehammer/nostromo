@@ -620,6 +620,7 @@ READS_ONLY_OTHER_PATHS = {
     "tests/huey_run.rs": "lists temp state dirs",
     "tests/lambert_link_sources.rs": "copies tests/fixtures/lambert/mother_root to a temp dir",
     "tests/linux_startup.rs": "lists a temp log dir; reads dist/systemd/nostromd.service by name",
+    "tests/mcp_create_focus_item.rs": "lists temp fake-mother plan dirs; reads the model catalogue fixture by name",
     "tests/mcp_tracker.rs": "lists temp board dirs; includes fixture text",
     "tests/model_switch.rs": "lists temp store dirs",
     "tests/mother_origin.rs": "lists src/ipc/session_manager and temp backup dirs",
