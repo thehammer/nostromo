@@ -3,7 +3,7 @@
 // The Apple Watch complication answers "does anything need me, how badly":
 //
 //   - A count and red (filled) / amber (outline) / quiet (dashed), never a name.
-//   - Marked stale once the data is 10 minutes old; "–" with no data or once it is an hour old. An unknown
+//   - Marked stale once the data is 30 minutes old; "–" with no data or once it is an hour old. An unknown
 //     count is never "0".
 //   - The number is the list's number.
 //   - The widget is reloaded only when what it would draw has changed, including across a relaunch.
@@ -134,17 +134,17 @@ final class ComplicationStateTests: XCTestCase {
 
     // MARK: - Stale
 
-    func testDataIsMarkedStaleFromTenMinutesOld() {
-        XCTAssertEqual(ComplicationState.staleAfter, 600)
-        XCTAssertFalse(made(2, .red, age: 599).isStale)
-        XCTAssertTrue(made(2, .red, age: 600).isStale)
-        XCTAssertEqual(made(2, .red, age: 600), .value(count: 2, state: .red, stale: true))
+    func testDataIsMarkedStaleFromThirtyMinutesOld() {
+        XCTAssertEqual(ComplicationState.staleAfter, 1800)
+        XCTAssertFalse(made(2, .red, age: 1799).isStale)
+        XCTAssertTrue(made(2, .red, age: 1800).isStale)
+        XCTAssertEqual(made(2, .red, age: 1800), .value(count: 2, state: .red, stale: true))
         XCTAssertEqual(made(2, .red, age: 3599), .value(count: 2, state: .red, stale: true))
-        XCTAssertEqual(made(0, .quiet, age: 600), .value(count: 0, state: .quiet, stale: true))
+        XCTAssertEqual(made(0, .quiet, age: 1800), .value(count: 0, state: .quiet, stale: true))
     }
 
     func testStaleDataKeepsItsNumberAndShape() {
-        let found = made(2, .red, age: 1200)
+        let found = made(2, .red, age: 2400)
 
         XCTAssertEqual(found.text, "2")
         XCTAssertEqual(found.shape, .filled)
@@ -170,7 +170,7 @@ final class ComplicationStateTests: XCTestCase {
         ]
         for c in cases {
             XCTAssertEqual(made(c.count, c.state).accessibilityLabel, c.label)
-            XCTAssertEqual(made(c.count, c.state, age: 600).accessibilityLabel, c.label + ", may be out of date")
+            XCTAssertEqual(made(c.count, c.state, age: 1800).accessibilityLabel, c.label + ", may be out of date")
         }
     }
 
@@ -209,9 +209,9 @@ final class ComplicationStateTests: XCTestCase {
 
     // MARK: - Over time
 
-    func testTheFaceChangesTenMinutesAndAnHourAfterTheData() {
+    func testTheFaceChangesThirtyMinutesAndAnHourAfterTheData() {
         XCTAssertEqual(ComplicationState.timelineDates(asOf: asOf),
-                       [asOf.addingTimeInterval(600), asOf.addingTimeInterval(3600)])
+                       [asOf.addingTimeInterval(1800), asOf.addingTimeInterval(3600)])
     }
 
     private func assertTimeline(age: TimeInterval, is expected: [(age: TimeInterval, state: ComplicationState)],
@@ -225,9 +225,9 @@ final class ComplicationStateTests: XCTestCase {
         let fresh = ComplicationState.value(count: 2, state: .red, stale: false)
         let stale = ComplicationState.value(count: 2, state: .red, stale: true)
 
-        assertTimeline(age: 10, is: [(10, fresh), (600, stale), (3600, .unknown)])
-        assertTimeline(age: 600, is: [(600, stale), (3600, .unknown)])
-        assertTimeline(age: 700, is: [(700, stale), (3600, .unknown)])
+        assertTimeline(age: 10, is: [(10, fresh), (1800, stale), (3600, .unknown)])
+        assertTimeline(age: 1800, is: [(1800, stale), (3600, .unknown)])
+        assertTimeline(age: 1900, is: [(1900, stale), (3600, .unknown)])
         assertTimeline(age: 3600, is: [(3600, .unknown)])
         assertTimeline(age: 7200, is: [(7200, .unknown)])
     }
@@ -392,7 +392,7 @@ final class ComplicationStateTests: XCTestCase {
         try put(summary(2, .red), in: directory)
         reloader.update()
 
-        for age in [700.0, 4000.0] {
+        for age in [1900.0, 4000.0] {
             face.now = asOf.addingTimeInterval(age)
             reloader.update()
         }
@@ -411,10 +411,10 @@ final class ComplicationStateTests: XCTestCase {
         try put(summary(2, .red, at: 300), in: directory)
         reloader.update()
 
-        face.now = asOf.addingTimeInterval(700)
+        face.now = asOf.addingTimeInterval(1900)
         reloader.update()
 
-        XCTAssertEqual(face.reloads, 2, "the face says stale, the data is under ten minutes old")
+        XCTAssertEqual(face.reloads, 2, "the face says stale, the data is under thirty minutes old")
     }
 
     func testARemovedSummaryReloadsOnceIncludingAfterTheModelsOwnCleanUp() throws {
