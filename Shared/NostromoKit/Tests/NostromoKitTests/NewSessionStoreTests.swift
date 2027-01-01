@@ -5,7 +5,8 @@
 //   * the form only ever fills with the chosen Mac's answer to the latest read;
 //   * a device that may not act, or a Mac that has not accepted it, sends no create;
 //   * one tap is one signed `device_act_session_create`; a lost answer or a reconnect signs nothing more;
-//   * success says the new session at once; every refusal keeps the form and says why.
+//   * success says the new session once the Mac's focus list has it, so its chat is never opened early;
+//     after 15 s without it the form says where to look; every refusal keeps the form and says why.
 //
 // Nothing here uses the wall clock: the rig's clocks move by hand.
 
@@ -29,6 +30,16 @@ private final class Macs {
     }
 }
 
+/// The focus lists the phone holds, as `hasFocus` reads them. By default every started session is already
+/// listed; a test of the wait turns that off and lists focuses by hand.
+private final class Focuses {
+    var listsEverything = true
+    private var listed: Set<String> = []
+
+    func add(_ host: String, _ tag: String) { listed.insert("\(host)|\(tag)") }
+    func has(_ host: String, _ tag: String) -> Bool { listsEverything || listed.contains("\(host)|\(tag)") }
+}
+
 @MainActor
 final class NewSessionStoreTests: XCTestCase {
 
@@ -38,6 +49,7 @@ final class NewSessionStoreTests: XCTestCase {
         let rig: ActRig
         let store: NewSessionStore
         let macs: Macs
+        let focuses: Focuses
         let defaults: UserDefaults
     }
 
@@ -57,12 +69,14 @@ final class NewSessionStoreTests: XCTestCase {
         rig.transport.primaryHostName = "studio"
         rig.feedState(tier: tier, keyId: rig.keyId, hostsAccepted: accepted ?? satellites)
         let macs = Macs(satellites)
+        let focuses = Focuses()
         let kept = try defaults ?? makeDefaults()
         let store = NewSessionStore(transport: rig.transport, client: rig.client, store: rig.store,
                                     session: rig.session, clock: rig.clock, defaults: kept,
-                                    hostEntries: { macs.entries })
+                                    hostEntries: { macs.entries },
+                                    hasFocus: { focuses.has($0, $1) })
         await actPump()
-        let setup = Setup(rig: rig, store: store, macs: macs, defaults: kept)
+        let setup = Setup(rig: rig, store: store, macs: macs, focuses: focuses, defaults: kept)
         if cards {
             for name in satellites { await deliver(setup, card(name)) }
         }
@@ -181,6 +195,7 @@ final class NewSessionStoreTests: XCTestCase {
         XCTAssertEqual(NewSessionStore.optionsWindow, .seconds(20))
         XCTAssertEqual(NewSessionStore.answerWindow, .seconds(30))
         XCTAssertEqual(NewSessionStore.statusAfter, .seconds(8))
+        XCTAssertEqual(NewSessionStore.focusWindow, .seconds(15))
     }
 
     func testOpeningAsksTheOnlyEligibleMacForItsChoicesAndNeedsNoFaceID() async throws {
@@ -547,7 +562,7 @@ final class NewSessionStoreTests: XCTestCase {
 
     // MARK: - Success
 
-    func testTheDaemonsSessionStartedAnswerSaysTheNewSessionAtOnce() async throws {
+    func testTheDaemonsSessionStartedAnswerForAFocusAlreadyListedSaysTheNewSessionAtOnce() async throws {
         let setup = try await ready()
         let id = try await tapAndSend(setup)
         var url = URL(fileURLWithPath: #filePath)
@@ -556,7 +571,7 @@ final class NewSessionStoreTests: XCTestCase {
         var object = try actJSONObject(try Data(contentsOf: url))
         object["action_id"] = id
 
-        // No focus list, no focus_created, no wait: the answer alone.
+        // The focus list already has it (its focus_created came first): the answer alone is enough.
         await deliver(setup, ServerMsg.decodeHosted(from: try JSONSerialization.data(withJSONObject: object)))
 
         let value = startedValue(setup)
@@ -595,6 +610,124 @@ final class NewSessionStoreTests: XCTestCase {
         await started(setup, id)
 
         XCTAssertEqual(startedValue(setup)?.tag, "cody-1a2b3c4d")
+    }
+
+    // MARK: - The answer can overtake the Mac's focus
+
+    private static let startedTag = "cody-1a2b3c4d"
+
+    private var awaited: NewSessionStore.Started {
+        NewSessionStore.Started(host: "mac-b", tag: Self.startedTag, name: "Cody in Blog")
+    }
+
+    /// A Create answered `session_started` for a focus the phone has not heard of yet.
+    private func startedBeforeItsFocus(satellites: [String] = ["mac-b"]) async throws -> Setup {
+        let setup = try await ready(satellites: satellites)
+        setup.focuses.listsEverything = false
+        // `ready` loads the first Mac by name; the create goes to mac-b.
+        if setup.store.host != "mac-b" {
+            setup.store.selectHost("mac-b")
+            await actSettle()
+            await deliver(setup, choices(try requestId(setup)))
+        }
+        await started(setup, try await tapAndSend(setup))
+        return setup
+    }
+
+    private func focusArrives(_ setup: Setup, host: String = "mac-b", tag: String = startedTag) {
+        setup.focuses.add(host, tag)
+        setup.store.noteFocusesChanged()
+    }
+
+    private func assertHoldsTheForm(_ setup: Setup, _ label: String, file: StaticString = #filePath,
+                                    line: UInt = #line) async {
+        XCTAssertFalse(setup.store.canCreate, label, file: file, line: line)
+        XCTAssertFalse(setup.store.isInFlight, label, file: file, line: line)
+        let phase = setup.store.create
+        let sent = creates(setup).count
+        let asked = setup.rig.authenticator.callCount
+        let host = setup.store.host
+
+        setup.store.createTapped()
+        setup.store.selectHost("air")
+        await actSettle()
+
+        XCTAssertEqual(creates(setup).count, sent, "\(label): no second create", file: file, line: line)
+        XCTAssertEqual(setup.rig.authenticator.callCount, asked, label, file: file, line: line)
+        XCTAssertEqual(setup.store.host, host, "\(label): the Mac stays", file: file, line: line)
+        XCTAssertEqual(setup.store.create, phase, label, file: file, line: line)
+    }
+
+    func testASessionStartedBeforeItsFocusIsListedIsSaidOnlyOnceTheFocusArrives() async throws {
+        let setup = try await startedBeforeItsFocus()
+        XCTAssertEqual(setup.store.create, .waitingForFocus(awaited), "opening the chat now would be refused")
+        XCTAssertNil(setup.store.createMessage)
+
+        focusArrives(setup)
+
+        XCTAssertEqual(setup.store.create, .started(awaited))
+        XCTAssertNil(setup.store.createMessage)
+    }
+
+    func testOnlyTheStartedSessionsOwnFocusOnItsOwnMacEndsTheWait() async throws {
+        let setup = try await startedBeforeItsFocus()
+
+        focusArrives(setup, tag: "cody-ffffffff")
+        focusArrives(setup, host: "air")
+
+        XCTAssertEqual(setup.store.create, .waitingForFocus(awaited))
+    }
+
+    func testWhileWaitingForTheFocusNothingMoreCanBeCreatedAndTheMacCannotBeChanged() async throws {
+        let setup = try await startedBeforeItsFocus(satellites: ["air", "mac-b"])
+
+        await assertHoldsTheForm(setup, "waiting")
+    }
+
+    func testAFocusThatNeverArrivesSaysWhereToLookAfterFifteenSeconds() async throws {
+        let setup = try await startedBeforeItsFocus(satellites: ["air", "mac-b"])
+
+        setup.rig.time.advance(milliseconds: 14_999)
+        setup.store.checkTimeouts()
+        XCTAssertEqual(setup.store.create, .waitingForFocus(awaited))
+        setup.rig.time.advance(milliseconds: 1)
+        setup.store.checkTimeouts()
+
+        XCTAssertEqual(setup.store.create, .startedNotListed)
+        XCTAssertEqual(setup.store.createMessage, "Started on mac-b. Look for it under Sessions.")
+        XCTAssertEqual(setup.store.createMessage, ActCopy.newSessionStartedNotListed(host: "mac-b"))
+        await assertHoldsTheForm(setup, "started, not listed")
+    }
+
+    func testTheWaitForTheFocusEndsByItselfWithNoViewDrivingIt() async throws {
+        let setup = try await startedBeforeItsFocus()
+
+        setup.rig.time.advance(seconds: 16)
+
+        await actEventually("the store gives up on its own") { setup.store.create == .startedNotListed }
+    }
+
+    func testAFocusThatArrivesTooLateDoesNotOpenTheSession() async throws {
+        let setup = try await startedBeforeItsFocus()
+        setup.rig.time.advance(seconds: 16)
+        setup.store.checkTimeouts()
+
+        focusArrives(setup)
+        setup.store.checkTimeouts()
+
+        XCTAssertEqual(setup.store.create, .startedNotListed)
+    }
+
+    func testClosingWhileWaitingForTheFocusForgetsTheWait() async throws {
+        let setup = try await startedBeforeItsFocus()
+
+        setup.store.close()
+        XCTAssertEqual(setup.store.create, .idle)
+        focusArrives(setup)
+        setup.rig.time.advance(seconds: 16)
+        setup.store.checkTimeouts()
+
+        XCTAssertEqual(setup.store.create, .idle)
     }
 
     // MARK: - A form that was closed or moved on

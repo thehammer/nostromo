@@ -563,6 +563,9 @@ public final class DaemonStore: ObservableObject {
         hostEntries: { [weak self] in
             guard let self else { return [] }
             return self.hostEntries(primaryName: self.deviceActClient.primaryHostName ?? "")
+        },
+        hasFocus: { [weak self] host, tag in
+            self?.hostedFocuses[host]?.contains { $0.tag == tag } ?? false
         })
     #endif
 
@@ -1080,6 +1083,12 @@ public final class DaemonStore: ObservableObject {
         #endif
     }
 
+    private func noteNewSessionFocuses() {
+        #if !os(watchOS)
+        newSessionStore.noteFocusesChanged()
+        #endif
+    }
+
     private func scheduleAutoRefresh(after interval: TimeInterval) {
         cancelAutoRefreshTimer?()
         cancelAutoRefreshTimer = autoRefreshSchedule(interval, false) { [weak self] in
@@ -1218,6 +1227,11 @@ public final class DaemonStore: ObservableObject {
                 state.currents = state.currents.filter { live.contains($0.key) }
                 hostedPerri[host] = state
             }
+            noteNewSessionFocuses()
+        case .focusCreated(let meta):
+            let others = (hostedFocuses[host] ?? []).filter { $0.tag != meta.tag }
+            hostedFocuses[host] = others + [meta.toFocusMeta()]
+            noteNewSessionFocuses()
         case .perriState(let tag, let queue, let current, let queueHidden, let curation):
             var state = hostedPerri[host] ?? HostedPerriState()
             state.queue = queue

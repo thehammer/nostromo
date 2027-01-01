@@ -8,7 +8,9 @@
 //     deleted, the Act session is locked, the unsent drafts are wiped (file gone) and the open
 //     actions object's draft and messages are blank;
 //   * the app's scene phase and the screen locking reach the Act session: only `.background` and the
-//     screen locking end it, `.inactive` does not.
+//     screen locking end it, `.inactive` does not;
+//   * the New session form says a session started on a satellite only once that satellite's focus list
+//     has it, whether a `focus_created` or a whole list brings it.
 
 import XCTest
 import CryptoKit
@@ -25,6 +27,7 @@ final class DaemonStoreActTests: XCTestCase {
         let authenticator: FakeAuthenticator
         let drafts: ActDraftStore
         let draftsURL: URL
+        let keyId: String
     }
 
     private func makeRig() throws -> Rig {
@@ -33,7 +36,8 @@ final class DaemonStoreActTests: XCTestCase {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         addTeardownBlock { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
         let transport = ActFakeTransport()
-        let keyStore = SoftwareActKeyStore(key: P256.Signing.PrivateKey())
+        let key = P256.Signing.PrivateKey()
+        let keyStore = SoftwareActKeyStore(key: key)
         let authenticator = FakeAuthenticator()
         let draftsURL = directory.appendingPathComponent("act-drafts.json")
         let drafts = ActDraftStore(url: draftsURL)
@@ -43,7 +47,8 @@ final class DaemonStoreActTests: XCTestCase {
                                 actKeyStore: keyStore, actAuthenticator: authenticator,
                                 actCredential: { credential }, actDrafts: drafts)
         return Rig(store: store, transport: transport, keyStore: keyStore, authenticator: authenticator,
-                   drafts: drafts, draftsURL: draftsURL)
+                   drafts: drafts, draftsURL: draftsURL,
+                   keyId: ActFingerprint.keyId(key.publicKey.x963Representation))
     }
 
     private func unlock(_ rig: Rig) async {
@@ -91,6 +96,75 @@ final class DaemonStoreActTests: XCTestCase {
         XCTAssertTrue(chat === chatAgain)
         XCTAssertEqual(actions.host, chat.host)
         XCTAssertEqual(actions.tag, chat.tag)
+    }
+
+    // MARK: - A new session on a satellite
+
+    private func deliver(_ rig: Rig, _ frame: HostedServerMsg) async {
+        rig.transport.frames.send(frame)
+        await actPump()
+    }
+
+    private func deliver(_ rig: Rig, json: String) async {
+        await deliver(rig, ServerMsg.decodeHosted(from: Data(json.utf8)))
+    }
+
+    /// Create tapped on mac-b and answered `session_started`, with no focus of that tag heard of yet.
+    private func startOnSatellite(_ rig: Rig) async throws {
+        rig.transport.primaryHostName = "studio"
+        await actPump()
+        rig.store.scenePhaseChanged(to: .active)
+        await deliver(rig, HostedServerMsg(host: nil, msg: .deviceActState(
+            DeviceActStateWire(tier: .act, keyId: rig.keyId, hostsAccepted: ["mac-b"],
+                               serverTimeMs: ActRig.serverTimeMs, alert: nil))))
+        await deliver(rig, json: #"{"type":"hosts","hosts":[{"name":"studio","egress":"personal"},{"name":"mac-b","egress":"personal"}]}"#)
+        await deliver(rig, HostedServerMsg(host: "mac-b", msg: .deviceSessionsCard(
+            DeviceSessionsCardWire(host: "mac-b", supported: true, gate: .open))))
+
+        let form = rig.store.newSessionStore
+        form.open()
+        await actEventually("the choices are asked for") { !rig.transport.sends("new_session_options_get").isEmpty }
+        let requestId = try XCTUnwrap(rig.transport.sends("new_session_options_get").last?["request_id"] as? String)
+        await deliver(rig, HostedServerMsg(host: "mac-b", msg: .newSessionOptions(NewSessionOptionsWire(
+            host: "mac-b", requestId: requestId, gate: .open, agents: [NewSessionAgentWire(name: "cody")],
+            defaultAgent: "cody", models: [], projects: ["blog"]))))
+        form.createTapped()
+        await actEventually("the create is sent") { !rig.transport.sends("device_act_session_create").isEmpty }
+        let proof = try XCTUnwrap(rig.transport.sends("device_act_session_create").last?["proof"] as? [String: Any])
+        let actionId = try XCTUnwrap(proof["action_id"] as? String)
+        await deliver(rig, HostedServerMsg(host: "mac-b", msg: .deviceActResult(
+            DeviceActResultWire(actionId: actionId, host: "mac-b", state: .sessionStarted, tag: "cody-1a2b3c4d"))))
+
+        guard case .waitingForFocus = form.create else {
+            XCTFail("expected to wait for the focus, was \(form.create)")
+            return
+        }
+    }
+
+    private func assertStarted(_ rig: Rig, file: StaticString = #filePath, line: UInt = #line) {
+        guard case .started(let value) = rig.store.newSessionStore.create else {
+            return XCTFail("expected started, was \(rig.store.newSessionStore.create)", file: file, line: line)
+        }
+        XCTAssertEqual(value.host, "mac-b", file: file, line: line)
+        XCTAssertEqual(value.tag, "cody-1a2b3c4d", file: file, line: line)
+    }
+
+    func testTheSatellitesFocusCreatedEndsTheNewSessionsWait() async throws {
+        let rig = try makeRig()
+        try await startOnSatellite(rig)
+
+        await deliver(rig, json: #"{"type":"focus_created","host":"mac-b","meta":{"tag":"cody-1a2b3c4d","display_name":"Cody in Blog","agent_name":"cody","is_built_in":false}}"#)
+
+        assertStarted(rig)
+    }
+
+    func testTheSatellitesWholeFocusListEndsTheNewSessionsWaitToo() async throws {
+        let rig = try makeRig()
+        try await startOnSatellite(rig)
+
+        await deliver(rig, json: #"{"type":"focus_registry_updated","host":"mac-b","focuses":[{"tag":"cody-1a2b3c4d","display_name":"Cody in Blog","agent_name":"cody","is_built_in":false}]}"#)
+
+        assertStarted(rig)
     }
 
     // MARK: - wipeAll

@@ -581,6 +581,9 @@ extension ActCopy {
     public static let newSessionTryAgain = "Try again"
     public static let newSessionLoading = "Loading choices…"
     public static let newSessionNoAnswer = "No answer. Check Sessions before trying again."
+    public static func newSessionStartedNotListed(host: String) -> String {
+        "Started on \(host). Look for it under Sessions."
+    }
     public static let newSessionNotSent = "Not sent: \(noConnection)"
     public static let newSessionNoMac = "No Mac can start a session from this device right now."
     public static func newSessionWentAway(_ field: NewSessionForm.Field) -> String {

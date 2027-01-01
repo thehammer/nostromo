@@ -32,18 +32,24 @@ struct NewSessionView: View {
     var body: some View {
         NavigationStack {
             Form {
-                hostSection
-                optionsStatus
-                if model.form.isLoaded {
-                    choices
-                    createSection
+                if case .waitingForFocus(let session) = model.create {
+                    waiting(for: session)
+                } else if model.create == .startedNotListed {
+                    startedNotListed
+                } else {
+                    hostSection
+                    optionsStatus
+                    if model.form.isLoaded {
+                        choices
+                        createSection
+                    }
                 }
             }
             .navigationTitle(ActCopy.newSession)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }
+                    Button(model.isStarted ? "Done" : "Cancel") { dismiss() }
                 }
             }
         }
@@ -54,6 +60,25 @@ struct NewSessionView: View {
             if case .started(let session) = phase {
                 started(FocusScreenSelection(host: session.host, tag: session.tag, label: session.name))
             }
+        }
+    }
+
+    // MARK: - Started
+
+    private func waiting(for session: NewSessionStore.Started) -> some View {
+        Section {
+            HStack(spacing: 8) {
+                ProgressView()
+                Text(session.name)
+            }
+            .accessibilityElement(children: .combine)
+        }
+    }
+
+    @ViewBuilder private var startedNotListed: some View {
+        if let sentence = model.createMessage {
+            Section { Text(sentence) }
+                .onAppear { AccessibilityNotification.Announcement(sentence).post() }
         }
     }
 

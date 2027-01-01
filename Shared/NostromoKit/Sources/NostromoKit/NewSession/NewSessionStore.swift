@@ -9,6 +9,9 @@
 //   open → pick a Mac → read its choices → Create → Face ID if no Act session is open → sign → send
 //        → started | refused | not sent | no answer
 //
+//   * A started session is opened only once its Mac's focus list has it. The result can overtake that
+//     frame, and a chat opened early is refused for good ("This focus stays on <Mac>").
+//
 //   * One tap signs at most one action. While nothing is known of it, what goes again (a status that says
 //     the Mac never got it, a later tap within its minute) is the identical signed envelope. A reconnect
 //     only reads where it stands.
@@ -54,6 +57,10 @@ public final class NewSessionStore: ObservableObject {
         case notSent
         case noAnswer
         case refused(ActRefusalReason?)
+        /// Started, but the Mac's focus list does not have it yet.
+        case waitingForFocus(Started)
+        /// Started, and the focus list did not get it in time.
+        case startedNotListed
         case started(Started)
     }
 
@@ -63,6 +70,8 @@ public final class NewSessionStore: ObservableObject {
     public static let answerWindow: Duration = .seconds(30)
     /// When a sent Create with no answer is first asked about.
     public static let statusAfter: Duration = .seconds(8)
+    /// How long a started session may take to appear in its Mac's focus list.
+    public static let focusWindow: Duration = .seconds(15)
     static let checkInterval: Duration = .seconds(1)
     static let lastHostKey = "newSessionLastHost"
 
@@ -93,6 +102,7 @@ public final class NewSessionStore: ObservableObject {
     }
 
     private var signed: Signed?
+    private var waitingSince: ContinuousClock.Instant?
     private var pendingRead: PendingRead?
     /// The action whose outcome this form follows: nil once it was closed or moved to another Mac.
     private var shown: String?
@@ -108,12 +118,14 @@ public final class NewSessionStore: ObservableObject {
     private let clock: ActClock
     private let defaults: UserDefaults
     private let hostEntries: () -> [HostEntry]
+    private let hasFocus: (_ host: String, _ tag: String) -> Bool
     private var cancellables = Set<AnyCancellable>()
     private var checkTask: Task<Void, Never>?
 
     public init(transport: any DaemonTransport, client: DeviceActClient, store: DeviceActStore,
                 session: ActSession, clock: ActClock, defaults: UserDefaults,
-                hostEntries: @escaping () -> [HostEntry]) {
+                hostEntries: @escaping () -> [HostEntry],
+                hasFocus: @escaping (_ host: String, _ tag: String) -> Bool) {
         self.transport = transport
         self.actClient = client
         self.actStore = store
@@ -121,6 +133,7 @@ public final class NewSessionStore: ObservableObject {
         self.clock = clock
         self.defaults = defaults
         self.hostEntries = hostEntries
+        self.hasFocus = hasFocus
         transport.framePublisher
             .receive(on: RunLoop.main)
             .sink { [weak self] frame in MainActor.assumeIsolated { self?.handle(frame) } }
@@ -139,9 +152,18 @@ public final class NewSessionStore: ObservableObject {
 
     public var isInFlight: Bool { create == .authenticating || create == .sending }
 
+    /// The Mac said it started the session: this form has nothing left to send.
+    public var isStarted: Bool {
+        switch create {
+        case .waitingForFocus, .startedNotListed, .started: return true
+        case .idle, .authenticating, .sending, .notSent, .noAnswer, .refused: return false
+        }
+    }
+
     public var canCreate: Bool {
-        guard isOpen, isAvailable, options == .loaded, form.request != nil, !isInFlight else { return false }
-        if case .started = create { return false }
+        guard isOpen, isAvailable, options == .loaded, form.request != nil, !isInFlight, !isStarted else {
+            return false
+        }
         return maySend(to: host)
     }
 
@@ -153,7 +175,8 @@ public final class NewSessionStore: ObservableObject {
     /// The sentence under Create; nil while there is nothing to say.
     public var createMessage: String? {
         switch create {
-        case .idle, .authenticating, .sending, .started: return nil
+        case .idle, .authenticating, .sending, .waitingForFocus, .started: return nil
+        case .startedNotListed: return ActCopy.newSessionStartedNotListed(host: host ?? "the Mac")
         case .notSent:  return ActCopy.newSessionNotSent
         case .noAnswer: return ActCopy.newSessionNoAnswer
         case .refused(let reason):
@@ -188,10 +211,11 @@ public final class NewSessionStore: ObservableObject {
         options = .idle
         form = NewSessionForm()
         create = .idle
+        waitingSince = nil
     }
 
     public func selectHost(_ name: String) {
-        guard !isInFlight, name != host, hosts.contains(where: { $0.name == name && $0.isEligible }) else { return }
+        guard !isInFlight, !isStarted, name != host, hosts.contains(where: { $0.name == name && $0.isEligible }) else { return }
         switchHost(to: name)
     }
 
@@ -386,7 +410,7 @@ public final class NewSessionStore: ObservableObject {
             guard shows else { return }
             tap = nil
             if let tag = result.tag, !tag.isEmpty {
-                create = .started(Started(host: kept.envelope.host, tag: tag, name: kept.name))
+                wait(for: Started(host: kept.envelope.host, tag: tag, name: kept.name))
             } else {
                 create = .noAnswer
             }
@@ -423,6 +447,22 @@ public final class NewSessionStore: ObservableObject {
         }
     }
 
+    // MARK: - The started session
+
+    private func wait(for session: Started) {
+        create = .waitingForFocus(session)
+        waitingSince = clock.now()
+        noteFocusesChanged()
+        scheduleChecks()
+    }
+
+    /// A Mac's focus list changed.
+    public func noteFocusesChanged() {
+        guard case .waitingForFocus(let session) = create, hasFocus(session.host, session.tag) else { return }
+        waitingSince = nil
+        create = .started(session)
+    }
+
     // MARK: - Waiting
 
     func connectionChanged(_ up: Bool) {
@@ -449,6 +489,10 @@ public final class NewSessionStore: ObservableObject {
             pendingRead = nil
             options = .timedOut
         }
+        if let since = waitingSince, clock.now() - since >= Self.focusWindow {
+            waitingSince = nil
+            create = .startedNotListed
+        }
         guard create == .sending, let kept = signed, let sentAt = kept.sentAt else { return }
         let waited = clock.now() - sentAt
         if waited >= Self.answerWindow {
@@ -473,7 +517,8 @@ public final class NewSessionStore: ObservableObject {
     private func scheduleChecks() {
         guard checkTask == nil else { return }
         checkTask = Task { @MainActor [weak self] in
-            while let self, self.pendingRead != nil || self.create == .sending, !Task.isCancelled {
+            while let self, self.pendingRead != nil || self.create == .sending || self.waitingSince != nil,
+                  !Task.isCancelled {
                 try? await Task.sleep(for: Self.checkInterval)
                 self.checkTimeouts()
             }

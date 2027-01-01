@@ -200,6 +200,36 @@ final class DaemonStoreHostedTests: XCTestCase {
         store.hostEntries(primaryName: primaryName).first { $0.name == name }
     }
 
+    // MARK: - A satellite announces one new focus
+
+    private func createdFrame(host: String, tag: String, name: String) -> String {
+        #"{"type":"focus_created","host":"\#(host)","meta":{"tag":"\#(tag)","display_name":"\#(name)","agent_name":"cody","is_built_in":false}}"#
+    }
+
+    func testASatellitesNewFocusJoinsThatHostsListAndNotThePrimarys() async throws {
+        let (store, transport) = await makeStore()
+        await deliver(focusFrame(host: "studio", tags: ["f-1"]), via: transport)
+
+        await deliver(createdFrame(host: "studio", tag: "cody-new", name: "New"), via: transport)
+        await deliver(createdFrame(host: "kobe", tag: "cody-first", name: "First"), via: transport)
+
+        XCTAssertEqual(store.hostedFocuses["studio"]?.map(\.tag), ["f-1", "cody-new"])
+        XCTAssertEqual(store.hostedFocuses["kobe"]?.map(\.tag), ["cody-first"], "a host with no list yet")
+        XCTAssertNil(store.focuses["cody-new"])
+        XCTAssertNil(store.focusLayouts["cody-new"])
+    }
+
+    func testHearingOfASatellitesFocusAgainReplacesItWithoutADuplicate() async throws {
+        let (store, transport) = await makeStore()
+        await deliver(focusFrame(host: "studio", tags: ["f-1"]), via: transport)
+
+        await deliver(createdFrame(host: "studio", tag: "cody-new", name: "Old name"), via: transport)
+        await deliver(createdFrame(host: "studio", tag: "cody-new", name: "New name"), via: transport)
+
+        XCTAssertEqual(store.hostedFocuses["studio"]?.map(\.tag), ["f-1", "cody-new"])
+        XCTAssertEqual(store.hostedFocuses["studio"]?.last?.displayName, "New name")
+    }
+
     // MARK: - Hosted frames never touch the primary's state
 
     func testHostedWorkFramesLandUnderTheirHostAndNeverTouchThePrimarysSameTaggedState() async throws {

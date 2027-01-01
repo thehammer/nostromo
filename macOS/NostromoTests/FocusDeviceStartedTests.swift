@@ -75,6 +75,27 @@ final class FocusDeviceStartedTests: XCTestCase {
         XCTAssertNil(focus.startedFrom)
     }
 
+    private func rowSecondary(_ focus: Focus) -> String? {
+        for row in buildNavRows([focus]) {
+            if case let .focus(_, _, secondary, _) = row { return secondary }
+        }
+        return nil
+    }
+
+    func testTheSidebarRowSaysWhichDeviceStartedTheSession() throws {
+        let bare = try announced(noCodebase)
+        let project = try announced(["project_path": "/Users/ada/Code/blog", "started_from": "Ada's iPad"])
+
+        XCTAssertEqual(rowSecondary(bare), "Started from Ada's iPhone · No codebase")
+        XCTAssertEqual(rowSecondary(project), "Started from Ada's iPad")
+    }
+
+    func testTheSidebarRowOfASessionNoDeviceStartedSaysNothingOfOne() throws {
+        let focus = try announced(["project_path": "/Users/ada/Code/blog"])
+
+        XCTAssertFalse((rowSecondary(focus) ?? "").contains("Started from"))
+    }
+
     func testHearingOfTheSameSessionAgainAddsNothing() throws {
         let url = try storageURL()
         let store = FocusStore(storageURL: url)
