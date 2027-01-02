@@ -73,6 +73,8 @@ const SHELL_WRITE_CLASSIFICATION: &[(&str, ShellWrite, &str)] = &[
     ("lambert.session_log", Never, "events of one stored session log, never a terminal; it writes plan files or nothing, never a shell"),
     ("lambert.summarize_lineage", Never, "summarizes a lineage (not yet supported); it writes plan files or nothing, never a shell"),
     ("lambert.job_plan", Never, "writes a ready task's job plan file and links it; it writes plan files or nothing, never a shell"),
+    ("lambert.joins", Never, "a goal's joins and pull-request warnings; it writes plan files or nothing, never a shell"),
+    ("lambert.join_settle", Never, "answers one join; it writes plan files or nothing, never a shell"),
     ("teri.list_todos", Never, "reads todos"),
     ("teri.list_work_items", Never, "reads work items"),
     ("teri.get_work_item", Never, "reads a work item"),

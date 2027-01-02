@@ -44,6 +44,7 @@ pub mod perri_queue_targeted;
 pub mod perri_review_rules;
 pub mod perri_suppress;
 pub mod power_source;
+pub mod pr_contents;
 pub mod pr_states;
 pub mod rate_limits;
 pub mod relay_client;

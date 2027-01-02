@@ -144,7 +144,7 @@ fn render(notice: &RunNotice) -> String {
 /// `s` safe inside a double-quoted attribute or a line of text: markup
 /// characters escaped, control characters (a newline could forge a line)
 /// replaced by a space.
-fn escape(s: &str) -> String {
+pub(super) fn escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match c {

@@ -580,6 +580,7 @@ async fn prn10_a_finishing_job_and_its_ready_pr_are_one_message_after_a_fresh_re
         Arc::clone(&engine),
         Arc::clone(&rig.actions),
         rig.snap.clone(),
+        None,
     );
 
     rig.visible_and_settled().await;

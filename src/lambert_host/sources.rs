@@ -7,16 +7,23 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
-use lambert_core::sources::{DocPrint, JobFacts, JobState, Landed, LinkSources, PrFacts, PrStatus};
+use lambert_core::sources::{
+    DocPrint, JobFacts, JobState, Landed, LinkSources, LooseEndsFact, PrFacts, PrNamesFact,
+    PrStatus,
+};
 
 use super::LambertHost;
+use crate::data::pr_contents::PrContents;
 use crate::data::pr_states::{self, PrRef, PrStateCache};
 use crate::mother::history::{HistoricJob, HistorySnapshot};
 use crate::mother::plan_fingerprint::{Fingerprint, FingerprintCache};
 use crate::mother::plan_sources::PlanSourceLedger;
 use crate::mother::MotherJob;
+
+/// What an adapter given no cache of pull-request contents answers from.
+static NO_CONTENTS: LazyLock<PrContents> = LazyLock::new(PrContents::default);
 
 /// The job and pull-request facts Lambert links work through, as of the moment
 /// it was built. Jobs are translated up front; plan and PR lookups answer from
@@ -25,6 +32,7 @@ pub struct NostromoSources<'a> {
     jobs: Vec<JobFacts>,
     fingerprints: &'a FingerprintCache,
     prs: &'a PrStateCache,
+    contents: &'a PrContents,
 }
 
 impl<'a> NostromoSources<'a> {
@@ -65,7 +73,14 @@ impl<'a> NostromoSources<'a> {
             jobs,
             fingerprints,
             prs,
+            contents: &NO_CONTENTS,
         }
+    }
+
+    /// Answers what pull requests hold from `contents`.
+    pub fn with_contents(mut self, contents: &'a PrContents) -> Self {
+        self.contents = contents;
+        self
     }
 }
 
@@ -84,6 +99,14 @@ impl LinkSources for NostromoSources<'_> {
 
     fn pr(&self, canonical_url: &str) -> Option<PrFacts> {
         pr_facts(self.prs, canonical_url)
+    }
+
+    fn pr_names(&self, canonical_url: &str) -> PrNamesFact {
+        self.contents.pr_names(canonical_url)
+    }
+
+    fn loose_ends(&self, canonical_url: &str) -> LooseEndsFact {
+        self.contents.loose_ends(canonical_url)
     }
 }
 
@@ -119,6 +142,14 @@ impl LinkSources for OwnedSources {
 
     fn pr(&self, canonical_url: &str) -> Option<PrFacts> {
         pr_facts(&self.host.prs, canonical_url)
+    }
+
+    fn pr_names(&self, canonical_url: &str) -> PrNamesFact {
+        self.host.contents.pr_names(canonical_url)
+    }
+
+    fn loose_ends(&self, canonical_url: &str) -> LooseEndsFact {
+        self.host.contents.loose_ends(canonical_url)
     }
 }
 
@@ -202,5 +233,6 @@ fn doc_print(fp: Fingerprint) -> DocPrint {
         sha256: fp.sha256,
         first_heading: fp.first_heading,
         node_ids: fp.node_ids,
+        asks_for_loose_ends: fp.asks_for_loose_ends,
     }
 }

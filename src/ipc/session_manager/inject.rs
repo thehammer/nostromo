@@ -103,17 +103,23 @@ pub const TERMINAL_FOLLOW_KEY_PREFIX: &str = "terminal-follow:";
 /// for finished) starts with this (then the focus tag, `#` and the run id).
 pub const LAMBERT_FRAME_KEY_PREFIX: &str = "lambert-frame:";
 
+/// The coalesce key of every Lambert join-warning notice (a pull request of a
+/// job the focus queued has a new warning) starts with this (then the focus
+/// tag, `#` and a generation).
+pub const LAMBERT_JOINS_KEY_PREFIX: &str = "lambert-joins:";
+
 /// The kinds of message the event plane writes. Each is its own class in a
 /// session's queue: one is combined (or replaced) only with a waiting message
 /// of its own kind, never with another kind or anything else, because a turn
 /// carries one origin and each kind is drawn as its own.
-const NOTICE_KEY_PREFIXES: [&str; 6] = [
+const NOTICE_KEY_PREFIXES: [&str; 7] = [
     MOTHER_NOTICE_KEY_PREFIX,
     PR_NOTICE_KEY_PREFIX,
     TERMINAL_FOLLOW_KEY_PREFIX,
     REVIEW_REQUEST_KEY_PREFIX,
     SUBSCRIPTION_KEY_PREFIX,
     LAMBERT_FRAME_KEY_PREFIX,
+    LAMBERT_JOINS_KEY_PREFIX,
 ];
 
 /// The notice class of `key` (its prefix); `None` when it is not a notice's.

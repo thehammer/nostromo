@@ -23,6 +23,16 @@ pub enum JobEnd {
     Cancelled,
 }
 
+/// What a ready-to-merge notice may say of the PR's place in a Lambert plan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Joins {
+    /// Nothing is known for this head.
+    NotChecked,
+    Clean,
+    /// Open warnings and joins, this many in all.
+    Warnings(usize),
+}
+
 /// What a ready-to-merge notice may say.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReadyFacts {
@@ -32,6 +42,8 @@ pub struct ReadyFacts {
     pub review_blocks: bool,
     /// How the job that opened the PR ended; `None` for a PR with no job.
     pub job_ended: Option<JobEnd>,
+    /// `None` for a PR linked to no plan.
+    pub joins: Option<Joins>,
 }
 
 /// The reason line of a ready-to-merge notice: fixed words and the short head.
@@ -44,6 +56,13 @@ pub fn ready_reason(facts: &ReadyFacts) -> String {
     };
     if facts.review_blocks {
         out.push_str("; GitHub still requires a review");
+    }
+    match facts.joins {
+        Some(Joins::NotChecked) => out.push_str("; joins: not checked"),
+        Some(Joins::Clean) => out.push_str("; joins: clean"),
+        Some(Joins::Warnings(1)) => out.push_str("; joins: 1 warning"),
+        Some(Joins::Warnings(n)) => out.push_str(&format!("; joins: {n} warnings")),
+        None => {}
     }
     match facts.job_ended {
         Some(JobEnd::Failed) => out.push_str("; the job failed"),
@@ -756,7 +775,8 @@ mod tests {
 
 #[cfg(test)]
 mod ready_reason_tests {
-    use super::{ready_reason, JobEnd, ReadyFacts};
+    use super::{ready_reason, JobEnd, Joins, ReadyFacts};
+    use crate::mother::notices::element::REASON_MAX_CHARS;
 
     #[test]
     fn a_ready_notice_says_why_in_fixed_words_and_the_short_head() {
@@ -766,6 +786,7 @@ mod ready_reason_tests {
                 none_required,
                 review_blocks,
                 job_ended,
+                joins: None,
             })
         };
         let passed = "required checks passed (head 1a2b3c4d)";
@@ -782,6 +803,56 @@ mod ready_reason_tests {
         assert_eq!(
             say(true, true, Some(JobEnd::Cancelled)),
             format!("{none}{review}; the job was cancelled")
+        );
+    }
+
+    fn with_joins(joins: Joins) -> ReadyFacts {
+        ReadyFacts {
+            head: "1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b".to_owned(),
+            none_required: false,
+            review_blocks: true,
+            job_ended: Some(JobEnd::Failed),
+            joins: Some(joins),
+        }
+    }
+
+    #[test]
+    fn the_joins_phrase_comes_after_the_review_and_before_how_the_job_ended() {
+        for (joins, phrase) in [
+            (Joins::NotChecked, "; joins: not checked"),
+            (Joins::Clean, "; joins: clean"),
+            (Joins::Warnings(1), "; joins: 1 warning"),
+            (Joins::Warnings(3), "; joins: 3 warnings"),
+        ] {
+            assert_eq!(
+                ready_reason(&with_joins(joins)),
+                format!(
+                    "required checks passed (head 1a2b3c4d); GitHub still requires a review\
+                     {phrase}; the job failed"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn the_longest_ready_line_there_can_be_is_not_cut() {
+        let line = ready_reason(&ReadyFacts {
+            none_required: true,
+            job_ended: Some(JobEnd::Cancelled),
+            ..with_joins(Joins::Warnings(usize::MAX))
+        });
+
+        assert!(
+            line.ends_with(&format!(
+                "; joins: {} warnings; the job was cancelled",
+                usize::MAX
+            )),
+            "{line}"
+        );
+        assert!(
+            line.chars().count() <= REASON_MAX_CHARS,
+            "{} chars: {line}",
+            line.chars().count()
         );
     }
 }

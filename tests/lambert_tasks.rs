@@ -464,13 +464,15 @@ fn api_factory(server: &MockServer) -> ApiFactory {
     })
 }
 
-/// Per request GitHub has seen, the PR numbers it asked about.
+/// Per state query GitHub has seen, the PR numbers it asked about. The reads
+/// of what a pull request holds (`lambert_pr_contents.rs`) are left out.
 async fn asked(server: &MockServer) -> Vec<Vec<u64>> {
     server
         .received_requests()
         .await
         .expect("request recording is on")
         .iter()
+        .filter(|r| r.url.path() == "/graphql")
         .map(|r| {
             let mut n = numbers_asked(r);
             n.sort_unstable();

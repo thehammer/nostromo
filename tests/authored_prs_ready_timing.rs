@@ -178,6 +178,7 @@ impl World {
             Arc::clone(&engine),
             Arc::clone(&rig.actions),
             rig.snap.clone(),
+            None,
         );
         let synced = rig.elapsed;
         World {

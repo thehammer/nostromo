@@ -1344,7 +1344,7 @@ dependencies = [
 [[package]]
 name = "lambert-core"
 version = "0.1.0"
-source = "git+https://github.com/thehammer/lambert?rev=4434905aff82f0e8a4a6cd3115477c10c1b501fe#4434905aff82f0e8a4a6cd3115477c10c1b501fe"
+source = "git+https://github.com/thehammer/lambert?rev=0ea492b9595d6742cb88b07fbb5a336f61904c38#0ea492b9595d6742cb88b07fbb5a336f61904c38"
 dependencies = [
  "async-trait",
  "chrono",

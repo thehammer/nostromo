@@ -1438,6 +1438,8 @@ async fn main() -> Result<()> {
     // mutations are applied to `pane_registry` and broadcast as `FocusLayout` /
     // `PaneContent` / `FocusCreated` to all clients. Bind failure is non-fatal —
     // the daemon keeps running without the layout surface.
+    // What a ready-to-merge notice says of a PR's place in a plan.
+    let mut lambert_joins = None;
     let _mcp_server: Option<McpServer> = match mcp_config {
         Some(_) => {
             // ── ticket provider registry (W4 — curated-agent-views) ─────────────
@@ -1516,8 +1518,12 @@ async fn main() -> Result<()> {
                             &session_mgr,
                         )),
                     );
+                    let host = host.with_join_notices(Arc::new(
+                        nostromo::lambert_host::notifier::ManagerNoticePort::new(&session_mgr),
+                    ));
                     let host = Arc::new(host);
                     state.lambert = Some(Arc::clone(&host));
+                    lambert_joins = Some(joins_lookup(Arc::clone(&host)));
                     nostromo::lambert_host::tasks::start(host, state.mother_jobs_rx.clone());
                 }
                 Err(e) => tracing::warn!(error = %e, "Lambert is off: the engine did not open"),
@@ -1669,6 +1675,7 @@ async fn main() -> Result<()> {
                     .unwrap_or_else(|| std::path::Path::new("."))
                     .to_path_buf(),
                 &notice_engine,
+                lambert_joins,
             )
         });
         // Each Mac's open PRs for paired devices (`gate: off` when disabled).
@@ -2696,6 +2703,7 @@ fn start_authored_prs(
     mut republish: tokio::sync::watch::Receiver<u64>,
     state_root: std::path::PathBuf,
     notice_engine: &Arc<nostromo::mother::notices::NoticeEngine>,
+    joins: Option<nostromo::data::authored_prs::auto_tell::JoinsLookup>,
 ) -> nostromo::ipc::changes_device::ChangesSource {
     use nostromo::data::authored_prs::{AuthoredPrsSource, Deps, FocusInfo};
     let exclude_orgs = nostromo::data::authored_prs::exclude::ExcludedOrgs::from_config(config);
@@ -2772,6 +2780,7 @@ fn start_authored_prs(
                 Arc::clone(notice_engine),
                 actions,
                 handle.snapshot.clone(),
+                joins,
             );
         }
     }
@@ -2800,6 +2809,12 @@ fn start_authored_prs(
 
 /// The wall clock the authored-PR daemon runs on: the real one, which keeps up
 /// when the Mac sleeps. (`TokioClock` is for tests: it stops while asleep.)
+fn joins_lookup(
+    host: Arc<nostromo::lambert_host::LambertHost>,
+) -> nostromo::data::authored_prs::auto_tell::JoinsLookup {
+    Arc::new(move |url: &str, head: &str| host.joins_of(url, head))
+}
+
 fn authored_prs_clock() -> Arc<dyn nostromo::data::authored_prs::Clock> {
     Arc::new(nostromo::data::authored_prs::SystemClock)
 }
