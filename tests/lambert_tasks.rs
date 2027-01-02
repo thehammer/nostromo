@@ -105,8 +105,14 @@ enum Seed {
     OpenStale,
     /// Open, fetched at the start of the test.
     OpenFresh,
-    /// Merged: final, never refetched.
+    /// Merged into the default branch: final, never refetched.
     Merged,
+    /// Merged, written by a daemon that never asked where to.
+    MergedUnchecked,
+    /// Stored with this status word, last fetched at this time.
+    Stored(&'static str, &'static str),
+    /// Merged somewhere other than the default branch, last fetched then.
+    NotLanded(&'static str),
 }
 
 struct Spec {
@@ -114,6 +120,13 @@ struct Spec {
     api: Option<ApiFactory>,
     /// PR number and how the cache knows it; all linked from `demo.task-b`.
     prs: Vec<(u64, Seed)>,
+    /// Text in `demo.task-b`'s `prs:` that is not a pull request.
+    notes: Vec<String>,
+    /// Written over `pr-states.json` as it is, before the cache is opened.
+    cache_bytes: Option<&'static [u8]>,
+    /// The engine already remembers `demo.task-b` as `done`, as an upgraded
+    /// daemon's `derived-status.json` does.
+    remembers_done: bool,
 }
 
 impl Spec {
@@ -122,6 +135,9 @@ impl Spec {
             availability: Availability::Available,
             api: None,
             prs: vec![],
+            notes: vec![],
+            cache_bytes: None,
+            remembers_done: false,
         }
     }
 }
@@ -154,6 +170,7 @@ impl Rig {
             .prs
             .iter()
             .map(|(n, _)| format!("\"{}\"", pr_url(*n)))
+            .chain(spec.notes.iter().map(|t| format!("\"{t}\"")))
             .collect();
         let mut linked = text.replacen("title: Task B\n", &format!("title: {NODE_TITLE}\n"), 1);
         if !links.is_empty() {
@@ -172,15 +189,22 @@ impl Rig {
                 Seed::OpenStale => ("open", "2020-01-01T00:00:00Z".to_owned()),
                 Seed::OpenFresh => ("open", base.to_rfc3339()),
                 Seed::Merged => ("merged", base.to_rfc3339()),
+                Seed::MergedUnchecked => ("merged", "2020-01-01T00:00:00Z".to_owned()),
+                Seed::Stored(status, at) => (*status, (*at).to_owned()),
+                Seed::NotLanded(at) => ("merged", (*at).to_owned()),
             };
-            seeded.insert(
-                pr_url(*n),
-                json!({
-                    "url": pr_url(*n), "number": n, "repo": "acme/widgets",
-                    "title": format!("Cached title {n}"), "status": status,
-                    "merged_at": null, "updated_at": null, "fetched_at": fetched,
-                }),
-            );
+            let mut entry = json!({
+                "url": pr_url(*n), "number": n, "repo": "acme/widgets",
+                "title": format!("Cached title {n}"), "status": status,
+                "merged_at": null, "updated_at": null, "fetched_at": fetched,
+            });
+            if matches!(seed, Seed::Merged) {
+                entry["landed"] = json!("yes");
+            }
+            if matches!(seed, Seed::NotLanded(_)) {
+                entry["landed"] = json!({"no": {"branch": "stack/part-1"}});
+            }
+            seeded.insert(pr_url(*n), entry);
         }
         if !seeded.is_empty() {
             fs::write(
@@ -190,24 +214,25 @@ impl Rig {
             .unwrap();
         }
 
+        if let Some(bytes) = spec.cache_bytes {
+            fs::write(prs_dir.path().join("pr-states.json"), bytes).unwrap();
+        }
+        if spec.remembers_done {
+            let file = tree.path().join("state/derived-status.json");
+            let mut last: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+            last["demo.task-b"] = json!("done");
+            fs::write(&file, last.to_string()).unwrap();
+        }
+
         let clock = Arc::new(TestClock(Mutex::new(base)));
-        let engine = Engine::open(EngineConfig {
-            root,
-            state_dir: tree.path().join("state"),
-            clock: clock.clone(),
-            settings: LambertSettings::default(),
-        })
-        .expect("the engine opens");
-        let host = Arc::new(LambertHost::new(
-            engine,
+        let host = open_host(
+            tree.path(),
+            mother.path(),
+            prs_dir.path(),
+            clock.clone(),
             spec.availability,
-            JobHistory::new(mother.path()),
-            FingerprintCache::default(),
-            None,
-            PrStateCache::open(prs_dir.path()),
             spec.api,
-            Arc::new(|| None),
-        ));
+        );
         let (live_tx, live_rx) = watch::channel(vec![]);
         Rig {
             tree,
@@ -218,6 +243,18 @@ impl Rig {
             _live_tx: live_tx,
             live_rx,
         }
+    }
+
+    /// A new daemon over the same tree, Mother root and PR-state directory.
+    fn restart(&mut self, api: Option<ApiFactory>) {
+        self.host = open_host(
+            self.tree.path(),
+            self.mother.path(),
+            self.prs_dir.path(),
+            self.clock.clone(),
+            Availability::Available,
+            api,
+        );
     }
 
     /// Starts the daemon's tasks and lets them begin their timers, so the
@@ -290,6 +327,33 @@ impl Rig {
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_else(|| json!({}))
     }
+}
+
+fn open_host(
+    tree: &Path,
+    mother: &Path,
+    prs_dir: &Path,
+    clock: Arc<TestClock>,
+    availability: Availability,
+    api: Option<ApiFactory>,
+) -> Arc<LambertHost> {
+    let engine = Engine::open(EngineConfig {
+        root: tree.join("root"),
+        state_dir: tree.join("state"),
+        clock,
+        settings: LambertSettings::default(),
+    })
+    .expect("the engine opens");
+    Arc::new(LambertHost::new(
+        engine,
+        availability,
+        JobHistory::new(mother),
+        FingerprintCache::default(),
+        None,
+        PrStateCache::open(prs_dir),
+        api,
+        Arc::new(|| None),
+    ))
 }
 
 /// Lets blocking work that is already under way finish, then returns without
@@ -445,6 +509,14 @@ impl LogBuf {
 /// Captures what the test's own thread logs (the tasks run on it) until the
 /// guard drops.
 fn capture_logs() -> (LogBuf, tracing::subscriber::DefaultGuard) {
+    // A test with no subscriber that reaches a log line first would otherwise
+    // have that line cached as disabled for every thread.
+    static EVERY_THREAD: std::sync::Once = std::sync::Once::new();
+    EVERY_THREAD.call_once(|| {
+        let _ = tracing::subscriber::set_global_default(
+            tracing_subscriber::fmt().with_writer(io::sink).finish(),
+        );
+    });
     let buf = LogBuf::default();
     let writer = buf.clone();
     let subscriber = tracing_subscriber::fmt()
@@ -737,6 +809,633 @@ async fn logs_across_a_failed_and_a_successful_refresh_name_no_pr_url_pr_title_o
         "Cached title",
         NODE_TITLE,
         "Demo widget line",
+    ] {
+        assert!(
+            !logs.contains(secret),
+            "{secret:?} leaked into the logs:\n{logs}"
+        );
+    }
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// the one-time check of merged PRs an older daemon never asked about
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// Answers every PR asked about as merged into `base`, in a repository whose
+/// default branch is `default`.
+#[derive(Clone)]
+struct EveryPrMerged {
+    base: &'static str,
+    default: &'static str,
+}
+
+const ON_MAIN: EveryPrMerged = EveryPrMerged {
+    base: "main",
+    default: "main",
+};
+
+impl Respond for EveryPrMerged {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        let mut data = Map::new();
+        for (i, n) in numbers_asked(request).into_iter().enumerate() {
+            data.insert(
+                format!("p{i}"),
+                json!({"pullRequest": {
+                    "number": n, "title": format!("{PR_TITLE_PREFIX} {n}"),
+                    "state": "MERGED", "merged": true, "mergedAt": "2026-12-24T10:00:00Z",
+                    "updatedAt": "2026-12-24T10:00:00Z", "url": pr_url(n),
+                    "baseRefName": self.base,
+                    "mergeCommit": {"oid": format!("{n:040x}")},
+                    "repository": {"defaultBranchRef": {"name": self.default}},
+                }}),
+            );
+        }
+        ResponseTemplate::new(200).set_body_json(json!({ "data": data }))
+    }
+}
+
+/// GitHub answering merged-on-main, except that after `good` requests it
+/// answers the next `bad_times` with `bad`.
+async fn github_failing_after(good: u64, bad: ResponseTemplate, bad_times: u64) -> MockServer {
+    let server = MockServer::start().await;
+    if good > 0 {
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .respond_with(ON_MAIN)
+            .up_to_n_times(good)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+    }
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .respond_with(bad)
+        .up_to_n_times(bad_times)
+        .with_priority(2)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .respond_with(ON_MAIN)
+        .with_priority(3)
+        .mount(&server)
+        .await;
+    server
+}
+
+fn linked(gh: &MockServer, count: u64, seed: Seed) -> Spec {
+    Spec {
+        api: Some(api_factory(gh)),
+        prs: (1..=count).map(|n| (n, seed)).collect(),
+        ..Spec::available()
+    }
+}
+
+/// Every PR number GitHub has been asked about, in order, repeats included.
+async fn all_asked(server: &MockServer) -> Vec<u64> {
+    asked(server).await.into_iter().flatten().collect()
+}
+
+fn known_on_main(rig: &Rig) -> usize {
+    rig.cached_prs()
+        .as_object()
+        .map_or(0, |m| m.values().filter(|s| s["landed"] == "yes").count())
+}
+
+fn distinct(numbers: &[u64]) -> usize {
+    numbers
+        .iter()
+        .collect::<std::collections::BTreeSet<_>>()
+        .len()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_normal_run_fetches_at_most_fifty_prs() {
+    let gh = github(0).await;
+    let rig = Rig::new(linked(&gh, 70, Seed::OpenStale));
+    rig.start().await;
+
+    rig.advance(Duration::from_secs(30)).await;
+    eventually("the first refresh", || async {
+        all_asked(&gh).await.len() >= 50
+    })
+    .await;
+    settle().await;
+
+    assert_eq!(all_asked(&gh).await.len(), 50);
+}
+
+#[tokio::test(start_paused = true)]
+async fn unchecked_merged_prs_are_all_checked_once_up_to_five_hundred_a_run() {
+    let gh = github_failing_after(u64::MAX, ResponseTemplate::new(502), 1).await;
+    let rig = Rig::new(linked(&gh, 520, Seed::MergedUnchecked));
+    rig.start().await;
+
+    rig.advance(Duration::from_secs(30)).await;
+    eventually("five hundred checked in the first run", || async {
+        known_on_main(&rig) >= 500
+    })
+    .await;
+    settle().await;
+    assert_eq!(all_asked(&gh).await.len(), 500, "and no more in one run");
+
+    rig.advance(Duration::from_secs(10 * 60)).await;
+    eventually("the rest on the next run", || async {
+        known_on_main(&rig) == 520
+    })
+    .await;
+    rig.advance(Duration::from_secs(2 * 60 * 60)).await;
+    settle().await;
+
+    let asked = all_asked(&gh).await;
+    assert_eq!(
+        (asked.len(), distinct(&asked)),
+        (520, 520),
+        "each PR once; one known to be on main is never asked about again"
+    );
+}
+
+/// 130 unchecked PRs and a GitHub whose fourth request gets `bad`: the run
+/// goes past fifty, stops there keeping what it has, and the next one finishes.
+async fn a_catch_up_stops_at_the_first_failure_and_carries_on_next_run(bad: ResponseTemplate) {
+    let gh = github_failing_after(3, bad, 1).await;
+    let rig = Rig::new(linked(&gh, 130, Seed::MergedUnchecked));
+    rig.start().await;
+
+    rig.advance(Duration::from_secs(30)).await;
+    eventually("the request that fails", || async {
+        asked(&gh).await.len() >= 4
+    })
+    .await;
+    settle().await;
+    let requests = asked(&gh).await;
+    assert_eq!(requests.len(), 4, "nothing is asked after the failure");
+    let answered: usize = requests[..3].iter().map(Vec::len).sum();
+    assert_eq!(known_on_main(&rig), answered, "what was answered is kept");
+
+    rig.advance(Duration::from_secs(10 * 60)).await;
+    eventually("the next run finishes the job", || async {
+        known_on_main(&rig) == 130
+    })
+    .await;
+    settle().await;
+
+    let asked = all_asked(&gh).await;
+    assert_eq!(distinct(&asked), 130);
+    assert_eq!(
+        asked.len(),
+        130 + requests[3].len(),
+        "only the PRs of the failed request are asked about twice"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_catch_up_stops_at_the_first_github_error_and_carries_on_next_run() {
+    a_catch_up_stops_at_the_first_failure_and_carries_on_next_run(ResponseTemplate::new(502)).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_catch_up_stops_at_the_first_rate_limit_and_carries_on_next_run() {
+    a_catch_up_stops_at_the_first_failure_and_carries_on_next_run(
+        ResponseTemplate::new(200).set_body_json(json!({
+            "errors": [{"type": "RATE_LIMITED", "message": "API rate limit exceeded"}],
+            "data": null,
+        })),
+    )
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_a_catch_up_has_fetched_is_on_disk_while_the_run_is_still_going() {
+    // The fourth request hangs for as long as the test looks.
+    let gh = github_failing_after(
+        3,
+        ResponseTemplate::new(502).set_delay(Duration::from_secs(30)),
+        u64::MAX,
+    )
+    .await;
+    let rig = Rig::new(linked(&gh, 130, Seed::MergedUnchecked));
+    rig.start().await;
+
+    rig.advance(Duration::from_secs(30)).await;
+    eventually("the request that hangs", || async {
+        asked(&gh).await.len() >= 4
+    })
+    .await;
+
+    assert!(
+        known_on_main(&rig) >= 50,
+        "the first fifty are saved: {}",
+        known_on_main(&rig)
+    );
+}
+
+/// `demo.task-b` says `done` in its file, and a succeeded job ties that to
+/// the first of its linked pull requests.
+fn a_done_task(spec: Spec) -> (Rig, String) {
+    let rig = Rig::new(spec);
+    let task = rig.task_file("demo.task-b");
+    let text = fs::read_to_string(&task).unwrap();
+    fs::write(&task, text.replacen("status: ready", "status: done", 1)).unwrap();
+    rig.add_job("job-done", "succeeded", "demo.task-b");
+    let record = rig.mother.path().join("jobs/job-done.json");
+    let mut job: Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+    job["pr_url"] = json!(pr_url(1));
+    fs::write(&record, job.to_string()).unwrap();
+    let before = fs::read_to_string(&task).unwrap();
+    (rig, before)
+}
+
+/// The first check of the merged PRs fails, the next finds the work on main;
+/// the done task's file must not move at any point.
+async fn a_done_task_survives_the_check_of_its_old_prs(remembers_done: bool) {
+    let gh = github_failing_after(0, ResponseTemplate::new(502), 1).await;
+    let (rig, before) = a_done_task(Spec {
+        remembers_done,
+        ..linked(&gh, 3, Seed::MergedUnchecked)
+    });
+    let task = rig.task_file("demo.task-b");
+    rig.start().await;
+
+    rig.advance(Duration::from_secs(30)).await;
+    eventually("the failing check", || async {
+        !asked(&gh).await.is_empty()
+    })
+    .await;
+    settle().await;
+    rig.advance(Duration::from_secs(60)).await;
+    settle().await;
+    assert_eq!(
+        fs::read_to_string(&task).unwrap(),
+        before,
+        "not yet checked"
+    );
+
+    rig.advance(Duration::from_secs(9 * 60)).await;
+    eventually("the check that answers", || async {
+        known_on_main(&rig) == 3
+    })
+    .await;
+    rig.advance(Duration::from_secs(60)).await;
+    settle().await;
+
+    assert_eq!(
+        fs::read_to_string(&task).unwrap(),
+        before,
+        "checked and on main"
+    );
+}
+
+/// An upgraded daemon: both the file and its memory of the task say `done`.
+#[tokio::test(start_paused = true)]
+async fn a_task_that_says_done_is_not_rewritten_while_its_old_prs_are_being_checked() {
+    a_done_task_survives_the_check_of_its_old_prs(true).await;
+}
+
+/// The file alone says `done`: the daemon last computed `ready`.
+#[tokio::test(start_paused = true)]
+async fn a_task_marked_done_since_the_last_read_is_not_rewritten_while_its_prs_are_checked() {
+    a_done_task_survives_the_check_of_its_old_prs(false).await;
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// a pr-states.json that cannot be read
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// A cache file cut off part-way through.
+const CUT_OFF: &[u8] = br#"{"https://github.com/acme/widgets/pull/1": {"url": "https://git"#;
+
+/// `count` linked PRs and a cache file that cannot be parsed.
+fn damaged(gh: &MockServer, count: u64) -> Spec {
+    Spec {
+        cache_bytes: Some(CUT_OFF),
+        remembers_done: true,
+        ..linked(gh, count, Seed::Unseen)
+    }
+}
+
+fn assert_rebuilding(rig: &Rig) {
+    let answer = rig
+        .host
+        .check()
+        .expect_err("tools refuse until the PR states are rebuilt");
+    assert_eq!(answer["error"], "pr_states_not_available", "{answer}");
+    assert_eq!(answer["detail"], "PR states not available yet", "{answer}");
+}
+
+/// Files in the PR-state directory, other than the cache itself, holding the
+/// damaged bytes.
+fn kept_aside(rig: &Rig) -> usize {
+    fs::read_dir(rig.prs_dir.path())
+        .unwrap()
+        .map(|e| e.unwrap())
+        .filter(|e| e.file_type().unwrap().is_file())
+        .filter(|e| e.file_name() != "pr-states.json")
+        .filter(|e| fs::read(e.path()).unwrap() == CUT_OFF)
+        .count()
+}
+
+fn remembered(rig: &Rig, id: &str) -> Value {
+    let bytes = fs::read(rig.tree.path().join("state/derived-status.json")).unwrap();
+    serde_json::from_slice::<Value>(&bytes).unwrap()[id].clone()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_damaged_pr_cache_writes_no_status_while_github_cannot_be_reached() {
+    let gh = github(u64::MAX).await;
+    let (rig, before) = a_done_task(damaged(&gh, 3));
+    let task = rig.task_file("demo.task-b");
+
+    rig.start().await;
+    assert_eq!(
+        fs::read_to_string(&task).unwrap(),
+        before,
+        "the warm-up wrote nothing"
+    );
+    assert_rebuilding(&rig);
+    // Work that an ordinary sync tick would write down.
+    rig.add_job("job-new", "queued", "demo.task-a");
+
+    rig.advance(Duration::from_secs(30)).await;
+    eventually("the refresh that fails", || async {
+        !asked(&gh).await.is_empty()
+    })
+    .await;
+    settle().await;
+    for _ in 0..11 {
+        rig.advance(Duration::from_secs(60)).await;
+        settle().await;
+    }
+
+    assert_eq!(fs::read_to_string(&task).unwrap(), before);
+    assert_eq!(file_status(&rig.task_file("demo.task-a")), "ready");
+    assert_eq!(remembered(&rig, "demo.task-b"), "done");
+    assert_rebuilding(&rig);
+    assert!(kept_aside(&rig) >= 1, "the damaged file is kept, intact");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_damaged_pr_cache_is_rebuilt_from_github_and_then_status_sync_resumes() {
+    let gh = github_failing_after(0, ResponseTemplate::new(502), 1).await;
+    let (mut rig, before) = a_done_task(Spec {
+        notes: vec!["see the follow-up".to_owned()],
+        ..damaged(&gh, 3)
+    });
+    let task = rig.task_file("demo.task-b");
+    rig.start().await;
+    assert_rebuilding(&rig);
+
+    rig.advance(Duration::from_secs(30)).await;
+    eventually("the refresh that fails", || async {
+        !asked(&gh).await.is_empty()
+    })
+    .await;
+    settle().await;
+    assert_rebuilding(&rig);
+
+    rig.advance(Duration::from_secs(10 * 60)).await;
+    eventually("the host serves the tree again", || async {
+        rig.host.check().is_ok()
+    })
+    .await;
+    assert_eq!(known_on_main(&rig), 3);
+
+    rig.add_job("job-new", "queued", "demo.task-a");
+    rig.advance(Duration::from_secs(60)).await;
+    eventually("status sync has resumed", || async {
+        file_status(&rig.task_file("demo.task-a")) == "in-progress"
+    })
+    .await;
+    assert_eq!(
+        fs::read_to_string(&task).unwrap(),
+        before,
+        "done stayed done"
+    );
+    assert!(kept_aside(&rig) >= 1, "the damaged file is never deleted");
+
+    rig.restart(None);
+    assert_eq!(rig.host.check(), Ok(()), "the rebuild is not forgotten");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restart_before_the_rebuild_is_still_not_available_and_writes_nothing() {
+    let gh = github(u64::MAX).await;
+    let (mut rig, before) = a_done_task(damaged(&gh, 3));
+    assert_rebuilding(&rig);
+
+    rig.restart(Some(api_factory(&gh)));
+    assert_rebuilding(&rig);
+
+    rig.start().await;
+    rig.advance(Duration::from_secs(60)).await;
+    settle().await;
+    assert_eq!(
+        fs::read_to_string(rig.task_file("demo.task-b")).unwrap(),
+        before
+    );
+    assert_rebuilding(&rig);
+    assert!(kept_aside(&rig) >= 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_rebuild_fetches_more_than_fifty_linked_prs_in_one_run() {
+    let gh = github_failing_after(u64::MAX, ResponseTemplate::new(502), 1).await;
+    let (rig, before) = a_done_task(damaged(&gh, 120));
+    rig.start().await;
+    assert_rebuilding(&rig);
+
+    rig.advance(Duration::from_secs(30)).await;
+    eventually("all 120 fetched in the first run", || async {
+        known_on_main(&rig) == 120 && rig.host.check().is_ok()
+    })
+    .await;
+    rig.advance(Duration::from_secs(60)).await;
+    settle().await;
+
+    assert_eq!(
+        fs::read_to_string(rig.task_file("demo.task-b")).unwrap(),
+        before
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_rebuild_is_not_over_until_every_linked_pr_has_been_fetched() {
+    let gh = github_failing_after(3, ResponseTemplate::new(502), 1).await;
+    let (rig, before) = a_done_task(damaged(&gh, 130));
+    rig.start().await;
+    assert_rebuilding(&rig);
+
+    rig.advance(Duration::from_secs(30)).await;
+    eventually("the request that fails", || async {
+        asked(&gh).await.len() >= 4
+    })
+    .await;
+    settle().await;
+    rig.advance(Duration::from_secs(60)).await;
+    settle().await;
+    assert_rebuilding(&rig);
+    assert_eq!(
+        fs::read_to_string(rig.task_file("demo.task-b")).unwrap(),
+        before
+    );
+
+    rig.advance(Duration::from_secs(9 * 60)).await;
+    eventually("the next run finishes the rebuild", || async {
+        rig.host.check().is_ok()
+    })
+    .await;
+    assert_eq!(known_on_main(&rig), 130);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_damaged_pr_cache_with_nothing_linked_does_not_leave_the_host_unavailable() {
+    let gh = github(0).await;
+    let rig = Rig::new(damaged(&gh, 0));
+    rig.start().await;
+
+    rig.advance(Duration::from_secs(30)).await;
+    eventually("the host serves the tree", || async {
+        rig.host.check().is_ok()
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_host_with_no_pr_cache_yet_serves_the_tree_at_once() {
+    let gh = github(0).await;
+    let rig = Rig::new(linked(&gh, 3, Seed::Unseen));
+
+    assert_eq!(rig.host.check(), Ok(()));
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// what gets the refresher's limited slots
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// Sixty PRs whose URLs sort first, all due, plus `others`.
+fn sixty_due_and(gh: &MockServer, due: Seed, others: &[(u64, Seed)]) -> Spec {
+    let mut spec = linked(gh, 60, due);
+    spec.prs.extend_from_slice(others);
+    spec
+}
+
+async fn first_refresh_requests(rig: &Rig, gh: &MockServer) -> Vec<Vec<u64>> {
+    rig.start().await;
+    rig.advance(Duration::from_secs(30)).await;
+    eventually("the first refresh", || async {
+        all_asked(gh).await.len() >= 50
+    })
+    .await;
+    settle().await;
+    asked(gh).await
+}
+
+#[tokio::test(start_paused = true)]
+async fn never_fetched_and_longest_waiting_open_prs_go_first_whatever_their_urls() {
+    let gh = github(0).await;
+    let rig = Rig::new(sixty_due_and(
+        &gh,
+        Seed::Stored("unknown", "2021-01-01T00:00:00Z"),
+        &[
+            (998, Seed::Stored("open", "2019-01-01T00:00:00Z")),
+            (999, Seed::Unseen),
+        ],
+    ));
+
+    let requests = first_refresh_requests(&rig, &gh).await;
+
+    let first = &requests[0];
+    assert!(first.contains(&999), "never fetched: {requests:?}");
+    assert!(first.contains(&998), "fetched longest ago: {requests:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_longest_waiting_merged_elsewhere_pr_is_rechecked_first_whatever_its_url() {
+    let gh = github(0).await;
+    let rig = Rig::new(sixty_due_and(
+        &gh,
+        Seed::NotLanded("2021-01-01T00:00:00Z"),
+        &[(999, Seed::NotLanded("2019-01-01T00:00:00Z"))],
+    ));
+
+    let requests = first_refresh_requests(&rig, &gh).await;
+
+    assert!(requests[0].contains(&999), "{requests:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn text_in_prs_that_is_not_a_pull_request_takes_no_fetch_slot() {
+    let gh = github(0).await;
+    let rig = Rig::new(Spec {
+        // Each sorts ahead of any URL.
+        notes: (0..60).map(|n| format!("a follow-up {n:02}")).collect(),
+        ..linked(&gh, 3, Seed::Unseen)
+    });
+    rig.start().await;
+
+    rig.advance(Duration::from_secs(30)).await;
+    settle().await;
+    settle().await;
+
+    assert_eq!(
+        asked(&gh).await,
+        vec![vec![1, 2, 3]],
+        "the real PRs, in the first run"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn logs_of_compares_that_fail_name_no_url_title_or_branch() {
+    let (logs, _guard) = capture_logs();
+    let gh = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .respond_with(EveryPrMerged {
+            base: "secret-side-branch",
+            default: "secret-trunk",
+        })
+        .mount(&gh)
+        .await;
+    // One compare fails, and the next is rate limited.
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(500))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&gh)
+        .await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "60"))
+        .with_priority(2)
+        .mount(&gh)
+        .await;
+    let rig = Rig::new(linked(&gh, 3, Seed::MergedUnchecked));
+    rig.start().await;
+
+    rig.advance(Duration::from_secs(30)).await;
+    eventually("the compares", || async {
+        gh.received_requests()
+            .await
+            .expect("request recording is on")
+            .iter()
+            .filter(|r| r.method.as_str() == "GET")
+            .count()
+            >= 2
+    })
+    .await;
+    settle().await;
+
+    let logs = logs.text();
+    assert!(logs.contains("WARN"), "the limit is logged:\n{logs}");
+    for secret in [
+        "github.com",
+        "acme/widgets",
+        "/pull/",
+        "/compare/",
+        "secret-side-branch",
+        "secret-trunk",
+        PR_TITLE_PREFIX,
+        "Cached title",
+        NODE_TITLE,
     ] {
         assert!(
             !logs.contains(secret),

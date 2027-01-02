@@ -37,16 +37,23 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use lambert_core::clock::FixedClock;
+use lambert_core::engine::{Engine, EngineConfig};
+use nostromo::approvals::guard::ProcessTable;
+use nostromo::config::{Config, LambertConfig};
 use nostromo::data::authored_prs::github::{pr_state_query, Api, Target};
-use nostromo::data::pr_states::{PrRef, PrState, PrStateCache};
+use nostromo::data::pr_states::{Landed, PrRef, PrState, PrStateCache};
 use nostromo::ipc::pane_registry::PaneRegistry;
 use nostromo::ipc::protocol::ServerMsg;
 use nostromo::ipc::SessionManager;
+use nostromo::lambert_host::{Availability, LambertHost};
+use nostromo::mcp::tools::{dispatch, ToolResult};
 use nostromo::mcp::{DaemonMcpBackend, DaemonSources, McpServer, McpSharedState, PerriDaemonState};
 use nostromo::mother::history::{HistoricJob, JobHistory};
 use nostromo::mother::plan_fingerprint::FingerprintCache;
 use nostromo::mother::plan_sources::PlanSourceLedger;
 use nostromo::mother::JobsFeed;
+use nostromo::terminal::offers::OfferCaller;
 use serde_json::{json, Value};
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -996,6 +1003,19 @@ fn the_pr_state_query_is_the_lambert_operation_asking_for_state_fields_only() {
 }
 
 #[test]
+fn the_pr_state_query_also_asks_where_a_pr_was_merged_to() {
+    let q = pr_state_query(&targets(1));
+    let squeezed: String = q.split_whitespace().collect();
+
+    assert!(words(&q).contains("baseRefName"), "{q}");
+    assert!(squeezed.contains("mergeCommit{oid}"), "{q}");
+    assert!(
+        squeezed.contains("repository{defaultBranchRef{name}}"),
+        "{q}"
+    );
+}
+
+#[test]
 fn the_pr_state_query_names_at_most_twenty_prs() {
     let twenty = pr_state_query(&targets(20));
     assert!(twenty.contains("p19"), "{twenty}");
@@ -1075,6 +1095,9 @@ fn answer_from_truth(req: &Request) -> ResponseTemplate {
                 "mergedAt": if state == "MERGED" { json!("2026-12-01T00:00:00Z") } else { Value::Null },
                 "updatedAt": "2026-12-02T00:00:00Z",
                 "url": format!("https://github.com/{owner}/{name}/pull/{n}"),
+                "baseRefName": "main",
+                "mergeCommit": if state == "MERGED" { json!({"oid": oid_of(n)}) } else { Value::Null },
+                "repository": {"defaultBranchRef": {"name": "main"}},
             }),
         };
         data.insert(alias, json!({ "pullRequest": pr }));
@@ -1367,4 +1390,693 @@ async fn a_rate_limit_on_the_first_request_fetches_nothing_and_says_so() {
     assert_eq!(report.fetched, 0);
     assert_eq!(have_state(&cache, &all), 0);
     assert_eq!(graphql_requests(&server).await.len(), 1);
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Did merged work reach the default branch?
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// A branch a stacked pull request is merged into.
+const OTHER_BASE: &str = "stack/part-1";
+
+/// The merge commit GitHub reports for PR `n`.
+fn oid_of(n: u64) -> String {
+    format!("{n:040x}")
+}
+
+/// PR `n` as GraphQL answers it once merged into `base`, in a repository whose
+/// default branch is `main`.
+fn merged_into(n: u64, base: &str) -> Value {
+    json!({
+        "number": n,
+        "title": format!("title {n}"),
+        "state": "MERGED",
+        "merged": true,
+        "mergedAt": "2026-12-01T00:00:00Z",
+        "updatedAt": "2026-12-02T00:00:00Z",
+        "url": url_of(n),
+        "baseRefName": base,
+        "mergeCommit": {"oid": oid_of(n)},
+        "repository": {"defaultBranchRef": {"name": "main"}},
+    })
+}
+
+/// REST `compare`'s answer, reduced to what matters.
+fn compare_says(status: &str) -> ResponseTemplate {
+    ResponseTemplate::new(200).set_body_json(json!({
+        "status": status, "ahead_by": 0, "behind_by": 0, "total_commits": 0, "commits": [],
+    }))
+}
+
+/// GitHub: GraphQL answers each PR asked about from `prs` (by number; `null`
+/// when not there), and a compare is answered by the merge commit it names.
+async fn github_with_prs(prs: Vec<Value>, compares: Vec<(u64, ResponseTemplate)>) -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .respond_with(move |req: &Request| {
+            let mut data = serde_json::Map::new();
+            for (alias, _, _, n) in aliases_in(&query_of(req)) {
+                let pr = prs
+                    .iter()
+                    .find(|p| p["number"] == n)
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                data.insert(alias, json!({ "pullRequest": pr }));
+            }
+            ResponseTemplate::new(200).set_body_json(json!({ "data": data }))
+        })
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .respond_with(move |req: &Request| {
+            compares
+                .iter()
+                .find(|(n, _)| req.url.path().ends_with(&format!("...{}", oid_of(*n))))
+                .map_or_else(|| ResponseTemplate::new(404), |(_, answer)| answer.clone())
+        })
+        .mount(&server)
+        .await;
+    server
+}
+
+/// The paths of the compare requests GitHub saw, sorted.
+async fn compares_seen(server: &MockServer) -> Vec<String> {
+    let mut paths: Vec<String> = graphql_requests(server)
+        .await
+        .iter()
+        .filter(|r| r.method.as_str() == "GET")
+        .map(|r| r.url.path().to_owned())
+        .collect();
+    paths.sort();
+    paths
+}
+
+fn landed_of(cache: &PrStateCache, n: u64) -> Option<Landed> {
+    cache.get(&url_of(n)).and_then(|s| s.landed)
+}
+
+fn merged_elsewhere() -> Option<Landed> {
+    Some(Landed::No {
+        branch: Some(OTHER_BASE.to_owned()),
+    })
+}
+
+#[tokio::test]
+async fn a_pr_merged_into_the_default_branch_is_on_it_without_any_compare() {
+    let server = github_with_prs(vec![merged_into(1, "main")], vec![]).await;
+    let dir = TempDir::new().unwrap();
+    let cache = PrStateCache::open(dir.path());
+
+    cache.refresh(&api(&server), &urls(1..=1), 10).await;
+
+    assert_eq!(landed_of(&cache, 1), Some(Landed::Yes));
+    assert!(compares_seen(&server).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_pr_merged_elsewhere_is_on_the_default_branch_only_if_its_merge_commit_got_there() {
+    let server = github_with_prs(
+        (1..=4).map(|n| merged_into(n, OTHER_BASE)).collect(),
+        vec![
+            (1, compare_says("identical")),
+            (2, compare_says("behind")),
+            (3, compare_says("ahead")),
+            (4, compare_says("diverged")),
+        ],
+    )
+    .await;
+    let dir = TempDir::new().unwrap();
+    let cache = PrStateCache::open(dir.path());
+
+    cache.refresh(&api(&server), &urls(1..=4), 10).await;
+
+    assert_eq!(landed_of(&cache, 1), Some(Landed::Yes), "identical");
+    assert_eq!(landed_of(&cache, 2), Some(Landed::Yes), "behind");
+    assert_eq!(landed_of(&cache, 3), merged_elsewhere(), "ahead");
+    assert_eq!(landed_of(&cache, 4), merged_elsewhere(), "diverged");
+    let want: Vec<String> = (1..=4)
+        .map(|n| format!("/repos/o/r/compare/main...{}", oid_of(n)))
+        .collect();
+    assert_eq!(compares_seen(&server).await, want);
+
+    // What was learned is there for the next daemon.
+    let reopened = PrStateCache::open(dir.path());
+    assert_eq!(landed_of(&reopened, 3), merged_elsewhere());
+}
+
+#[tokio::test]
+async fn when_github_cannot_tell_the_pr_is_unknown_and_the_rest_of_the_batch_keeps_its_answers() {
+    let mut prs: Vec<Value> = (1..=10).map(|n| merged_into(n, OTHER_BASE)).collect();
+    prs[0] = merged_into(1, "main");
+    prs[1]["mergeCommit"] = Value::Null;
+    prs[2]["repository"]["defaultBranchRef"] = Value::Null;
+    prs[3]["mergeCommit"] = json!({"oid": "abc1234"});
+    prs[4]["mergeCommit"] = json!({"oid": "z".repeat(40)});
+    prs[8] = json!({
+        "number": 9, "title": "title 9", "state": "OPEN", "merged": false,
+        "mergedAt": null, "updatedAt": "2026-12-02T00:00:00Z", "url": url_of(9),
+        "baseRefName": "main", "mergeCommit": null,
+        "repository": {"defaultBranchRef": {"name": "main"}},
+    });
+    // A SHA-256 repository's commit names are 64 characters long.
+    let long_oid = "a".repeat(64);
+    prs[9]["mergeCommit"] = json!({ "oid": long_oid });
+    let server = github_with_prs(
+        prs,
+        vec![
+            (6, compare_says("sideways")),
+            (
+                7,
+                ResponseTemplate::new(404).set_body_json(json!({"message": "Not Found"})),
+            ),
+            (8, ResponseTemplate::new(500)),
+        ],
+    )
+    .await;
+    // PR 10's commit is not one `oid_of` names: answer it on its own.
+    Mock::given(method("GET"))
+        .and(path(format!("/repos/o/r/compare/main...{long_oid}")))
+        .respond_with(compare_says("behind"))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    let dir = TempDir::new().unwrap();
+    let cache = PrStateCache::open(dir.path());
+
+    let report = cache.refresh(&api(&server), &urls(1..=10), 100).await;
+
+    assert_eq!(report.fetched, 10);
+    assert!(!report.rate_limited);
+    for (n, what) in [
+        (2, "no merge commit"),
+        (3, "no default branch"),
+        (4, "a short commit name"),
+        (5, "a commit name that is not hex"),
+        (6, "a compare answer nobody knows"),
+        (7, "compare 404"),
+        (8, "compare 500"),
+    ] {
+        match landed_of(&cache, n) {
+            Some(Landed::Unknown { why }) => {
+                assert!(!why.is_empty() && why.len() <= 80, "{what}: {why:?}");
+                for private in ["github.com", "/repos/", OTHER_BASE, "title", "Not Found"] {
+                    assert!(!why.contains(private), "{what}: {why:?} quotes {private:?}");
+                }
+            }
+            other => panic!("{what}: expected unknown, got {other:?}"),
+        }
+        let state = cache.get(&url_of(n)).unwrap();
+        assert_eq!(status_word(&state), json!("merged"), "{what}");
+    }
+    assert_eq!(landed_of(&cache, 1), Some(Landed::Yes));
+    assert_eq!(status_word(&cache.get(&url_of(9)).unwrap()), json!("open"));
+    assert_eq!(landed_of(&cache, 10), Some(Landed::Yes));
+    let mut want: Vec<String> = [oid_of(6), oid_of(7), oid_of(8), long_oid]
+        .iter()
+        .map(|oid| format!("/repos/o/r/compare/main...{oid}"))
+        .collect();
+    want.sort();
+    assert_eq!(
+        compares_seen(&server).await,
+        want,
+        "nothing is compared that cannot be"
+    );
+}
+
+#[tokio::test]
+async fn a_rate_limited_compare_ends_the_run_keeping_what_was_already_fetched() {
+    // PR 22, in the second batch of twenty, is the one that has to be compared.
+    let mut prs: Vec<Value> = (1..=45).map(|n| merged_into(n, "main")).collect();
+    prs[21] = merged_into(22, OTHER_BASE);
+    let server = github_with_prs(
+        prs,
+        vec![(
+            22,
+            ResponseTemplate::new(429).insert_header("retry-after", "60"),
+        )],
+    )
+    .await;
+    let dir = TempDir::new().unwrap();
+    let cache = PrStateCache::open(dir.path());
+
+    let report = cache.refresh(&api(&server), &urls(1..=45), 1000).await;
+
+    assert!(report.rate_limited);
+    let posts = graphql_requests(&server)
+        .await
+        .iter()
+        .filter(|r| r.method.as_str() == "POST")
+        .count();
+    assert_eq!(posts, 2, "no batch is asked for after the limit");
+    let reopened = PrStateCache::open(dir.path());
+    for n in 1..=20 {
+        assert_eq!(landed_of(&reopened, n), Some(Landed::Yes), "PR {n}");
+    }
+    let later = Utc::now() + chrono::Duration::minutes(11);
+    assert_eq!(
+        reopened.stale(&[url_of(22)], later),
+        vec![url_of(22)],
+        "the PR that was not answered is asked about again"
+    );
+    assert!(
+        !matches!(
+            landed_of(&reopened, 22),
+            Some(Landed::Yes | Landed::No { .. })
+        ),
+        "a limit is no answer"
+    );
+}
+
+#[tokio::test]
+async fn the_default_branchs_name_is_percent_encoded_in_the_compare_path() {
+    let mut pr = merged_into(1, OTHER_BASE);
+    pr["repository"]["defaultBranchRef"]["name"] = json!("trunk/#1%");
+    let server = github_with_prs(vec![pr], vec![(1, compare_says("behind"))]).await;
+    let dir = TempDir::new().unwrap();
+    let cache = PrStateCache::open(dir.path());
+
+    cache.refresh(&api(&server), &urls(1..=1), 10).await;
+
+    let seen = compares_seen(&server).await;
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert_eq!(
+        seen[0].to_uppercase(),
+        format!("/repos/o/r/compare/trunk%2F%231%25...{}", oid_of(1)).to_uppercase()
+    );
+    assert_eq!(landed_of(&cache, 1), Some(Landed::Yes));
+}
+
+// ── how long an answer keeps ──────────────────────────────────────────────
+
+/// One `pr-states.json` entry as a daemon wrote it at `fetched`; `landed` is
+/// left out entirely when `None`, as an older daemon wrote it.
+fn stored(n: u64, status: &str, landed: Option<Value>, fetched: &str) -> (String, Value) {
+    let mut entry = json!({
+        "url": url_of(n), "number": n, "repo": "o/r", "title": format!("title {n}"),
+        "status": status, "merged_at": null, "updated_at": null, "fetched_at": fetched,
+    });
+    if let Some(landed) = landed {
+        entry["landed"] = landed;
+    }
+    (url_of(n), entry)
+}
+
+fn cache_holding(dir: &Path, entries: Vec<(String, Value)>) -> PrStateCache {
+    let map: serde_json::Map<String, Value> = entries.into_iter().collect();
+    std::fs::write(dir.join("pr-states.json"), Value::Object(map).to_string()).unwrap();
+    PrStateCache::open(dir)
+}
+
+#[test]
+fn a_merged_pr_is_asked_about_again_until_it_is_known_to_be_on_the_default_branch() {
+    let at = "2026-12-03T00:00:00Z";
+    let dir = TempDir::new().unwrap();
+    let cache = cache_holding(
+        dir.path(),
+        vec![
+            stored(1, "closed", None, at),
+            stored(2, "merged", Some(json!("yes")), at),
+            stored(3, "merged", Some(json!({"no": {"branch": OTHER_BASE}})), at),
+            stored(
+                4,
+                "merged",
+                Some(json!({"unknown": {"why": "no answer"}})),
+                at,
+            ),
+            stored(5, "merged", None, at),
+        ],
+    );
+    let all = urls(1..=5);
+    let fetched: DateTime<Utc> = at.parse().unwrap();
+    let stale_after = |m: i64| sorted(cache.stale(&all, fetched + chrono::Duration::minutes(m)));
+
+    assert_eq!(
+        cache.get(&url_of(5)).expect("an old file loads").landed,
+        None
+    );
+    assert_eq!(stale_after(0), vec![url_of(5)], "never checked: at once");
+    assert_eq!(stale_after(9), vec![url_of(5)]);
+    assert_eq!(
+        stale_after(11),
+        vec![url_of(4), url_of(5)],
+        "unknown: 10 min"
+    );
+    assert_eq!(stale_after(59), vec![url_of(4), url_of(5)]);
+    assert_eq!(
+        stale_after(61),
+        vec![url_of(3), url_of(4), url_of(5)],
+        "merged elsewhere: an hour"
+    );
+    assert_eq!(
+        stale_after(60 * 24 * 400),
+        vec![url_of(3), url_of(4), url_of(5)],
+        "closed, and merged onto the default branch: never"
+    );
+}
+
+#[tokio::test]
+async fn a_merged_pr_github_no_longer_answers_for_stays_merged() {
+    let server = github_with_prs(vec![], vec![]).await;
+    let dir = TempDir::new().unwrap();
+    let cache = cache_holding(
+        dir.path(),
+        vec![stored(1, "merged", None, "2020-01-01T00:00:00Z")],
+    );
+
+    cache.refresh(&api(&server), &urls(1..=1), 10).await;
+
+    let state = cache.get(&url_of(1)).unwrap();
+    assert_eq!(status_word(&state), json!("merged"));
+    assert!(
+        matches!(state.landed, Some(Landed::Unknown { .. })),
+        "{state:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_yes_is_not_overwritten_by_a_slower_refresh_that_got_no_answer() {
+    // Two refreshes overlap: the first to start is answered last, with nothing.
+    let slow = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_millis(600))
+                .set_body_json(json!({"data": {"p0": {"pullRequest": null}}})),
+        )
+        .mount(&slow)
+        .await;
+    let fast = github_with_prs(vec![merged_into(1, "main")], vec![]).await;
+    let dir = TempDir::new().unwrap();
+    let cache = PrStateCache::open(dir.path());
+    let all = urls(1..=1);
+    let (slow_api, fast_api) = (api(&slow), api(&fast));
+
+    tokio::join!(cache.refresh(&slow_api, &all, 10), async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        cache.refresh(&fast_api, &all, 10).await
+    });
+
+    assert_eq!(graphql_requests(&slow).await.len(), 1, "both were asked");
+    for cache in [&cache, &PrStateCache::open(dir.path())] {
+        assert_eq!(landed_of(cache, 1), Some(Landed::Yes));
+        assert_eq!(
+            status_word(&cache.get(&url_of(1)).unwrap()),
+            json!("merged")
+        );
+    }
+}
+
+/// PR `n` as GraphQL answers it when not merged: `state` is OPEN or CLOSED.
+fn not_merged(n: u64, state: &str) -> Value {
+    let mut pr = merged_into(n, "main");
+    pr["state"] = json!(state);
+    pr["merged"] = json!(false);
+    pr["mergedAt"] = Value::Null;
+    pr["mergeCommit"] = Value::Null;
+    pr
+}
+
+#[tokio::test]
+async fn a_stored_merged_pr_stays_merged_when_github_says_open_or_closed() {
+    let old = "2020-01-01T00:00:00Z";
+    // Every kind of merged entry that is still asked about.
+    let answers_still_open = [
+        None,
+        Some(json!({"no": {"branch": OTHER_BASE}})),
+        Some(json!({"unknown": {"why": "no answer"}})),
+    ];
+    for state in ["OPEN", "CLOSED"] {
+        let server = github_with_prs((1..=3).map(|n| not_merged(n, state)).collect(), vec![]).await;
+        let dir = TempDir::new().unwrap();
+        let cache = cache_holding(
+            dir.path(),
+            (1..)
+                .zip(&answers_still_open)
+                .map(|(n, landed)| stored(n, "merged", landed.clone(), old))
+                .collect(),
+        );
+
+        cache.refresh(&api(&server), &urls(1..=3), 10).await;
+
+        assert_eq!(graphql_requests(&server).await.len(), 1, "they were asked");
+        for cache in [&cache, &PrStateCache::open(dir.path())] {
+            for n in 1..=3 {
+                assert_eq!(
+                    status_word(&cache.get(&url_of(n)).unwrap()),
+                    json!("merged"),
+                    "PR {n} after GitHub said {state}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_yes_is_not_overwritten_by_a_slower_refresh_that_saw_the_pr_open_or_closed() {
+    for state in ["OPEN", "CLOSED"] {
+        let slow = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_millis(600))
+                    .set_body_json(json!({"data": {"p0": {"pullRequest": not_merged(1, state)}}})),
+            )
+            .mount(&slow)
+            .await;
+        let fast = github_with_prs(vec![merged_into(1, "main")], vec![]).await;
+        let dir = TempDir::new().unwrap();
+        let cache = PrStateCache::open(dir.path());
+        let all = urls(1..=1);
+        let (slow_api, fast_api) = (api(&slow), api(&fast));
+
+        tokio::join!(cache.refresh(&slow_api, &all, 10), async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            cache.refresh(&fast_api, &all, 10).await
+        });
+
+        assert_eq!(graphql_requests(&slow).await.len(), 1, "both were asked");
+        for cache in [&cache, &PrStateCache::open(dir.path())] {
+            assert_eq!(landed_of(cache, 1), Some(Landed::Yes), "{state}");
+            assert_eq!(
+                status_word(&cache.get(&url_of(1)).unwrap()),
+                json!("merged"),
+                "{state}"
+            );
+        }
+    }
+}
+
+// ── a file that cannot be read ────────────────────────────────────────────
+
+#[test]
+fn every_damaged_pr_cache_is_kept_aside_and_none_replaces_an_earlier_one() {
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("pr-states.json");
+    let damaged: [&[u8]; 2] = [b"{\"first\": ", b"not json, the second time"];
+
+    for bytes in damaged {
+        std::fs::write(&file, bytes).unwrap();
+        PrStateCache::open(dir.path());
+    }
+
+    let kept: Vec<Vec<u8>> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap())
+        .filter(|e| e.file_name() != "pr-states.json" && e.file_type().unwrap().is_file())
+        .map(|e| std::fs::read(e.path()).unwrap())
+        .collect();
+    for bytes in damaged {
+        assert!(
+            kept.iter().any(|k| k == bytes),
+            "{:?} is gone",
+            String::from_utf8_lossy(bytes)
+        );
+    }
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// A job plan Mother accepts, and the job it queues linked back to its task
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// Mother's rules for a plan's `suggested_config` (`mother add` refuses a plan
+/// that breaks them).
+fn assert_mother_accepts(plan: &str) {
+    let block = plan
+        .split("```yaml\n")
+        .skip(1)
+        .filter_map(|rest| rest.split_once("```").map(|(block, _)| block))
+        .find(|block| block.contains("suggested_config"))
+        .unwrap_or_else(|| panic!("no suggested_config block:\n{plan}"));
+    let parsed: serde_yaml::Value = serde_yaml::from_str(block).expect("the block is YAML");
+    for agent in ["cody", "redd", "marty", "perri"] {
+        let entry = &parsed["suggested_config"][agent];
+        let rationale = entry["rationale"].as_str().unwrap_or_default();
+        assert!(
+            !rationale.trim().is_empty() && rationale.chars().count() <= 200,
+            "{agent} needs a rationale of at most 200 characters:\n{block}"
+        );
+        if entry["skip"].as_bool() == Some(true) {
+            continue;
+        }
+        let model = entry["model"].as_str().unwrap_or_default();
+        let effort = entry["effort"].as_str().unwrap_or_default();
+        assert!(
+            ["haiku", "sonnet", "opus"].contains(&model),
+            "{agent}: model {model:?}\n{block}"
+        );
+        assert!(
+            ["low", "medium", "high", "xhigh", "max"].contains(&effort),
+            "{agent}: effort {effort:?}\n{block}"
+        );
+        if model == "haiku" || (model == "sonnet" && effort == "low") {
+            assert!(
+                rationale.starts_with("downgrade:"),
+                "{agent}: a downgrade says so\n{block}"
+            );
+        }
+    }
+}
+
+/// The host fixture's plan tree, with `dot-claude` given its real name.
+fn copy_plan_tree(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name();
+        let name = if name == "dot-claude" {
+            ".claude".into()
+        } else {
+            name
+        };
+        if entry.file_type().unwrap().is_dir() {
+            copy_plan_tree(&entry.path(), &to.join(name));
+        } else {
+            std::fs::copy(entry.path(), to.join(name)).unwrap();
+        }
+    }
+}
+
+async fn lambert_call(state: &McpSharedState, name: &str, args: Value) -> Value {
+    match dispatch(name, Some(&args), state, Some("cody-lambert")).await {
+        ToolResult::Ok(content) => {
+            serde_json::from_str(content[0]["text"].as_str().expect("text")).expect("JSON")
+        }
+        ToolResult::UnknownTool(n) => panic!("{name}: UnknownTool({n})"),
+        _ => panic!("{name}: refused"),
+    }
+}
+
+#[tokio::test]
+async fn the_job_plan_written_for_a_ready_task_is_one_mother_takes_and_the_job_links_back() {
+    let ledger_dir = TempDir::new().unwrap();
+    let ledger = Arc::new(PlanSourceLedger::open(ledger_dir.path()));
+    let rig = Rig::new(Some(Arc::clone(&ledger))).await;
+
+    let tree = TempDir::new().unwrap();
+    copy_plan_tree(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/lambert/host"),
+        tree.path(),
+    );
+    let root = tree.path().join("root");
+    let mother_home = tree.path().join("mother");
+    std::fs::create_dir_all(mother_home.join("jobs")).unwrap();
+    std::fs::create_dir_all(mother_home.join("events")).unwrap();
+    // The settings a daemon with nothing configured but the root would use.
+    let config = Config {
+        lambert: LambertConfig {
+            root: Some(root.clone()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let engine = Engine::open(EngineConfig {
+        root: root.clone(),
+        state_dir: tree.path().join("state"),
+        clock: Arc::new(FixedClock("2026-12-23T03:00:00Z".parse().unwrap())),
+        settings: config.lambert_settings(),
+    })
+    .expect("the engine opens");
+    let processes: ProcessTable = [
+        (1, 0, "/sbin/launchd"),
+        (100, 1, "-zsh"),
+        (200, 100, "claude --agent cody"),
+        (300, 200, "bash"),
+    ]
+    .into_iter()
+    .map(|(pid, ppid, args): (u32, u32, &str)| (pid, ppid, args.to_owned()))
+    .collect();
+    let mut state = rig.state.clone();
+    state.lambert = Some(Arc::new(LambertHost::new(
+        engine,
+        Availability::Available,
+        JobHistory::new(mother_home.clone()),
+        FingerprintCache::default(),
+        Some(Arc::clone(&ledger)),
+        PrStateCache::open(tree.path().join("prs")),
+        None,
+        Arc::new(move || Some(processes.clone())),
+    )));
+    state.caller = OfferCaller {
+        conn: 7,
+        pid: Some(300),
+    };
+
+    let created = lambert_call(
+        &state,
+        "lambert.node_create",
+        json!({
+            "parent_id": "demo",
+            "node_id": "demo.task-c",
+            "title": "Task C",
+            "grain": "task",
+            "body": "Do the C work.",
+            "approach": {
+                "summary": "Do the C work in one pass.",
+                "commits_to": ["one pass"],
+                "touches": ["src/c.rs"],
+            },
+            "done_when": "The C work is done.",
+        }),
+    )
+    .await;
+    assert!(created.get("error").is_none(), "{created}");
+
+    let written = lambert_call(
+        &state,
+        "lambert.job_plan",
+        json!({"node_id": "demo.task-c"}),
+    )
+    .await;
+    assert!(written.get("error").is_none(), "{written}");
+    let plan_path = root.join(written["path"].as_str().expect("a path"));
+    let plan = std::fs::read_to_string(&plan_path).expect("the plan is on disk");
+    assert_mother_accepts(&plan);
+    let print = FingerprintCache::default().of(&plan_path).unwrap();
+    assert_eq!(print.node_ids, vec!["demo.task-c"], "{plan}");
+
+    let queued = rig.enqueue(&plan_path).await;
+    assert_eq!(queued["id"], "job1", "{queued}");
+    // What Mother keeps of a job it took: its record and a copy of the plan.
+    std::fs::write(
+        mother_home.join("jobs/job1.json"),
+        json!({
+            "id": "job1", "title": "Task C", "repo": "demo", "state": "queued",
+            "created_at": "2026-12-23T02:00:00Z", "plan_path": plan_path,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(mother_home.join("events/job1-plan.md"), &plan).unwrap();
+
+    let got = lambert_call(&state, "lambert.get", json!({"node_id": "demo.task-c"})).await;
+    assert!(
+        got["mother_jobs"]
+            .as_array()
+            .is_some_and(|jobs| jobs.iter().any(|j| j["id"] == "job1")),
+        "the job is linked to its task: {got}"
+    );
+    assert_eq!(got["status"], "in-progress", "{got}");
 }

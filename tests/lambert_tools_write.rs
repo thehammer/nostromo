@@ -835,6 +835,7 @@ async fn a_mother_worker_is_refused_every_write_form_and_nothing_changes() {
         ),
         ("lambert.backfill", json!({"apply": true})),
         ("lambert.backfill", json!({"undo": "x"})),
+        ("lambert.job_plan", json!({"node_id": "demo.task-b"})),
     ];
     for (name, args) in calls {
         let answer = w.call(name, args.clone()).await;

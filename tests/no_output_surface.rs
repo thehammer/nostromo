@@ -102,6 +102,7 @@ const OUTPUT_CLASSIFICATION: &[(&str, OutputReach, &str)] = &[
     ("lambert.lineage", Never, "a node's session lineage from stored event logs, never a terminal; plan-tree data, no terminal output"),
     ("lambert.session_log", Never, "events of one stored session log, never a terminal; plan-tree data, no terminal output"),
     ("lambert.summarize_lineage", Never, "summarizes a lineage (not yet supported); plan-tree data, no terminal output"),
+    ("lambert.job_plan", Never, "writes a ready task's job plan file and links it; plan-tree data, no terminal output"),
     (
         "nostromo.set_pane_content",
         Never,

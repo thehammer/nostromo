@@ -10,6 +10,9 @@ use std::time::Duration;
 
 use lambert_core::clock::SystemClock;
 use lambert_core::engine::{Engine, EngineConfig, EngineError};
+use lambert_core::links::link_all;
+use lambert_core::scan::Repository;
+use lambert_core::tree::Tree;
 use tokio::sync::watch;
 use tokio::time::{interval_at, Instant, MissedTickBehavior};
 use tracing::{info, warn};
@@ -17,7 +20,7 @@ use tracing::{info, warn};
 use super::{ApiFactory, Availability, LambertHost};
 use crate::config::Config;
 use crate::data::github_client::{GithubClient, GITHUB_API_BASE};
-use crate::data::pr_states::PrStateCache;
+use crate::data::pr_states::{PrRef, PrStateCache, PrStatus};
 use crate::mother::history::JobHistory;
 use crate::mother::plan_fingerprint::FingerprintCache;
 use crate::mother::plan_sources::PlanSourceLedger;
@@ -31,8 +34,12 @@ pub const PR_FIRST_RUN: Duration = Duration::from_secs(30);
 pub const PR_EVERY: Duration = Duration::from_secs(10 * 60);
 /// Longest one refresh may take.
 pub const PR_TIMEOUT: Duration = Duration::from_secs(60);
-/// Most pull requests fetched per refresh.
+/// Most pull requests fetched per refresh, and per batch of a catch-up.
 const PR_BUDGET: usize = 50;
+/// Most one refresh fetches while merged pull requests nobody has checked
+/// remain (they were cached before the check existed), or while the cache is
+/// rebuilding.
+const PR_CATCH_UP_BUDGET: usize = 500;
 
 /// Builds the host for this daemon from its config. `ledger` is the enqueue
 /// ledger (`state.plan_sources`). Fails only when the engine cannot open.
@@ -75,7 +82,8 @@ pub fn build_host(
 /// Starts the background work when this host serves the tree; otherwise does
 /// nothing. Runs left `running` by a previous process are failed first.
 pub fn start(host: Arc<LambertHost>, live: watch::Receiver<Vec<MotherJob>>) {
-    if host.check().is_err() {
+    // Not `check()`: a host rebuilding its PR states still needs the refresher.
+    if host.availability != Availability::Available {
         return;
     }
     let now = host.engine.clock().now();
@@ -105,6 +113,10 @@ pub fn spawn_background(host: Arc<LambertHost>, live: watch::Receiver<Vec<Mother
             tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
             loop {
                 tick.tick().await;
+                if host.prs.is_rebuilding() {
+                    info!("plan tree status sync held: PR states not available yet");
+                    continue;
+                }
                 match read_open_prs(&host, &live).await {
                     Ok(urls) => info!(open_prs = urls.len(), "plan tree status sync"),
                     Err(e) => warn!(error = %e, "plan tree status sync failed"),
@@ -122,7 +134,8 @@ pub fn spawn_background(host: Arc<LambertHost>, live: watch::Receiver<Vec<Mother
     });
 }
 
-/// One read of the tree on a blocking thread; the open PR urls it found.
+/// One read of the tree on a blocking thread; the open PR urls it found. While
+/// the PR-state cache is rebuilding: every linked PR url, writing nothing.
 async fn read_open_prs(
     host: &Arc<LambertHost>,
     live: &watch::Receiver<Vec<MotherJob>>,
@@ -130,6 +143,9 @@ async fn read_open_prs(
     let jobs = live.borrow().clone();
     let host = Arc::clone(host);
     tokio::task::spawn_blocking(move || {
+        if host.prs.is_rebuilding() {
+            return Ok(linked_pr_urls(&host, &jobs));
+        }
         host.engine
             .read_view(&host.sources(&jobs))
             .map(|v| v.open_pr_urls())
@@ -137,6 +153,23 @@ async fn read_open_prs(
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+/// Every pull request linked anywhere in the tree, found without the engine's
+/// read, which writes statuses back.
+fn linked_pr_urls(host: &LambertHost, jobs: &[MotherJob]) -> Vec<String> {
+    let root = host.engine.root();
+    let tree = Tree::build(&Repository::new(root.to_path_buf()).scan());
+    let links = link_all(&tree, &host.sources(jobs), root);
+    let mut urls: Vec<String> = tree
+        .nodes()
+        .iter()
+        .filter_map(|f| links.node(&f.node.node_id))
+        .flat_map(|l| l.prs.iter().map(|p| p.url.clone()))
+        .collect();
+    urls.sort();
+    urls.dedup();
+    urls
 }
 
 async fn refresh_prs(host: &Arc<LambertHost>, live: &watch::Receiver<Vec<MotherJob>>) {
@@ -154,23 +187,56 @@ async fn refresh_prs(host: &Arc<LambertHost>, live: &watch::Receiver<Vec<MotherJ
             return;
         }
     };
-    let stale = host.prs.stale(&urls, host.engine.clock().now());
+    host.prs.finish_rebuild(&urls);
+    let mut stale = host.prs.stale(&urls, host.engine.clock().now());
+    // `prs:` may hold other text, which must not use up the budget.
+    stale.retain(|url| PrRef::parse(url).is_some());
     if stale.is_empty() {
         return;
     }
-    match tokio::time::timeout(PR_TIMEOUT, host.prs.refresh(&api, &stale, PR_BUDGET)).await {
-        Ok(report) if report.rate_limited => {
-            warn!(
-                fetched = report.fetched,
-                "pull-request refresh rate limited"
-            )
+    // Open and new ones first, then the unchecked, then merged ones due a recheck.
+    let rank = |url: &String| match host.prs.get(url) {
+        Some(s) if s.is_unchecked() => 1,
+        Some(s) if s.status == PrStatus::Merged => 2,
+        _ => 0,
+    };
+    // Longest waiting first within a rank (never fetched before all), so PRs
+    // that stay stale cannot hold the same slots every run.
+    stale.sort_by_cached_key(|url| (rank(url), host.prs.get(url).map(|s| s.fetched_at)));
+    let through_unchecked = stale
+        .iter()
+        .rposition(|u| rank(u) == 1)
+        .map_or(0, |i| i + 1);
+    stale.truncate(if host.prs.is_rebuilding() {
+        PR_CATCH_UP_BUDGET
+    } else {
+        through_unchecked.clamp(PR_BUDGET, PR_CATCH_UP_BUDGET)
+    });
+
+    let mut fetched = 0;
+    for batch in stale.chunks(PR_BUDGET) {
+        let refresh = host.prs.refresh(&api, batch, PR_BUDGET);
+        let Ok(report) = tokio::time::timeout(PR_TIMEOUT, refresh).await else {
+            warn!(fetched, "pull-request refresh timed out");
+            return;
+        };
+        fetched += report.fetched;
+        if report.rate_limited {
+            warn!(fetched, "pull-request refresh rate limited");
+            return;
         }
-        Ok(report) if report.fetched < stale.len() => warn!(
-            fetched = report.fetched,
+        if report.failed {
+            break;
+        }
+    }
+    host.prs.finish_rebuild(&urls);
+    if fetched < stale.len() {
+        warn!(
+            fetched,
             wanted = stale.len(),
             "pull-request refresh incomplete; retrying next interval"
-        ),
-        Ok(report) => info!(fetched = report.fetched, "pull-request states refreshed"),
-        Err(_) => warn!("pull-request refresh timed out"),
+        );
+    } else {
+        info!(fetched, "pull-request states refreshed");
     }
 }

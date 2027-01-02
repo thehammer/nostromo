@@ -197,10 +197,16 @@ impl LambertHost {
         self
     }
 
-    /// `Ok` when this host serves the tree; otherwise the
-    /// `{ "error": "not_on_this_host", "detail" }` answer every tool gives.
+    /// `Ok` when this host serves the tree and can do so now; otherwise the
+    /// `{ "error", "detail" }` answer every tool gives: `not_on_this_host`, or
+    /// `pr_states_not_available` while the PR-state cache is rebuilding (any
+    /// read of the tree writes statuses back).
     pub fn check(&self) -> Result<(), Value> {
         match &self.availability {
+            Availability::Available if self.prs.is_rebuilding() => Err(json!({
+                "error": "pr_states_not_available",
+                "detail": "PR states not available yet",
+            })),
             Availability::Available => Ok(()),
             Availability::NotOnThisHost { detail } => {
                 Err(json!({ "error": "not_on_this_host", "detail": detail }))
@@ -227,7 +233,11 @@ impl LambertHost {
 
     /// One full read of the tree, so the first tool call does not fingerprint
     /// every plan copy. A failure is logged: the next real call will meet it.
+    /// Skipped while the PR-state cache is rebuilding.
     pub fn warm(&self, live: &[MotherJob]) {
+        if self.prs.is_rebuilding() {
+            return;
+        }
         if let Err(e) = self.engine.read_view(&self.sources(live)) {
             tracing::warn!(error = %e, "could not warm the plan tree");
         }

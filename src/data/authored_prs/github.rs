@@ -20,6 +20,7 @@ use super::budget::{parse_retry_after, RateObs, Resource};
 use super::classify::{RawMergeQueue, RawPr};
 use super::exclude::ExcludedOrgs;
 use super::snapshot::{safe_segment, valid_repo};
+use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 
 pub const USER_AGENT: &str = "nostromd authored-prs";
 
@@ -46,6 +47,12 @@ pub const MAX_ALIASES: usize = 20;
 /// wait at least a minute.
 pub const SECONDARY_WAIT: Duration = Duration::from_secs(60);
 const MAX_BODY: usize = 16 * 1024 * 1024;
+/// Everything but the unreserved characters is encoded in a path segment.
+const PATH_SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~');
 /// How much of a 403's body is read to tell a secondary limit from a permission
 /// refusal. The body is only matched against fixed phrases; it is never kept or logged.
 const MAX_403_BODY: usize = 4 * 1024;
@@ -577,6 +584,39 @@ impl Api {
             .collect())
     }
 
+    /// How `head` (a commit oid) stands to the branch `base`: GitHub's compare
+    /// `status` (`identical`, `behind`, `ahead` or `diverged`), `None` when it
+    /// gave none. `base` may hold any character; `owner` and `repo` must be
+    /// safe segments.
+    pub async fn compare_status(
+        &self,
+        owner: &str,
+        repo: &str,
+        base: &str,
+        head: &str,
+    ) -> Result<Option<String>, Failure> {
+        let _in_flight = self.begin();
+        #[derive(Deserialize)]
+        struct C {
+            status: Option<String>,
+        }
+        if !safe_segment(owner) || !safe_segment(repo) {
+            return Err(Failure {
+                error: ApiError::Malformed,
+                meta: Meta::default(),
+            });
+        }
+        let base = utf8_percent_encode(base, PATH_SEGMENT);
+        // Only the status is read, so the shortest page of commits will do.
+        let path = format!("/repos/{owner}/{repo}/compare/{base}...{head}?per_page=1");
+        let reply = self.get(&path, None).await?;
+        let c: C = serde_json::from_slice(&reply.body).map_err(|_| Failure {
+            error: ApiError::Malformed,
+            meta: reply.meta.clone(),
+        })?;
+        Ok(c.status)
+    }
+
     async fn run_detail(&self, query: String, count: usize) -> Result<DetailBatch, Failure> {
         let _in_flight = self.begin();
         let (v, meta) = self.graphql(query).await?;
@@ -1041,7 +1081,7 @@ pub fn pr_state_query(targets: &[Target]) -> String {
     }
     q.push_str("}\n");
     q.push_str(
-        "fragment LambertPr on PullRequest { number title state merged mergedAt updatedAt url }\n",
+        "fragment LambertPr on PullRequest { number title state merged mergedAt updatedAt url baseRefName mergeCommit { oid } repository { defaultBranchRef { name } } }\n",
     );
     q
 }
@@ -1060,6 +1100,25 @@ pub struct RawPrState {
     pub updated_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub url: String,
+    pub base_ref_name: Option<String>,
+    pub merge_commit: Option<RawCommit>,
+    pub repository: Option<RawRepository>,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct RawCommit {
+    pub oid: String,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RawRepository {
+    pub default_branch_ref: Option<RawRef>,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct RawRef {
+    pub name: String,
 }
 
 const FRAGMENT: &str = "fragment AuthoredPr on PullRequest {

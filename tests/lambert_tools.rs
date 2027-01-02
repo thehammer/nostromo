@@ -1,4 +1,4 @@
-//! Lambert slice NS3: the 14 `lambert.*` MCP tools, from the outside.
+//! Lambert slice NS3: the 15 `lambert.*` MCP tools, from the outside.
 //!
 //! The tools are thin wrappers over `lambert_core::ops`. Every call goes
 //! through `nostromo::mcp::tools::dispatch` (and the tool list through
@@ -8,7 +8,7 @@
 //!
 //! What is pinned here (PRD "The tools", criteria 1-7, 53-58, 62, 63):
 //!
-//! * NS3-2  all 14 tools are listed, in the crate's order, with the crate's
+//! * NS3-2  all 15 tools are listed, in the crate's order, with the crate's
 //!   input schemas, and each is dispatched.
 //! * NS3-3  `lambert.list` / `lambert.get` answer from the fixture tree: open
 //!   roots without `children`, the front-matter-less PRD under
@@ -196,6 +196,8 @@ struct Build {
     /// Seed the PR-state cache with `PR_URL` as an `open` entry fetched long ago
     /// (so it is stale and carries a recognisable cached title).
     cached_open: bool,
+    /// The PR-state cache's file, written before the host opens it.
+    pr_states: Option<Value>,
     live: Vec<MotherJob>,
     with_host: bool,
 }
@@ -210,6 +212,7 @@ impl Build {
             api: None,
             link_pr: false,
             cached_open: false,
+            pr_states: None,
             live: vec![],
             with_host: true,
         }
@@ -287,6 +290,9 @@ impl Build {
             fs::write(&task_b, linked).unwrap();
         }
         let prs_dir = TempDir::new().unwrap();
+        if let Some(states) = &self.pr_states {
+            fs::write(prs_dir.path().join("pr-states.json"), states.to_string()).unwrap();
+        }
         if self.cached_open {
             let seeded = json!({
                 PR_URL: {
@@ -449,6 +455,7 @@ fn write_calls() -> Vec<(&'static str, Value)> {
         ("lambert.backfill", json!({"apply": true})),
         ("lambert.backfill", json!({"undo": "batch-1"})),
         ("lambert.frame", json!({"node_id": "demo"})),
+        ("lambert.job_plan", json!({"node_id": "demo.task-b"})),
     ]
 }
 
@@ -471,11 +478,11 @@ fn read_calls() -> Vec<(&'static str, Value)> {
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
-// NS3-2  the 14 tools are listed and dispatched
+// NS3-2  the 15 tools are listed and dispatched
 // ═════════════════════════════════════════════════════════════════════════════
 
 #[test]
-fn all_fourteen_lambert_tools_are_listed_in_the_crates_order_with_the_crates_schemas() {
+fn all_fifteen_lambert_tools_are_listed_in_the_crates_order_with_the_crates_schemas() {
     let listed: Vec<Value> = tool_descriptors()
         .into_iter()
         .filter(|d| {
@@ -486,8 +493,8 @@ fn all_fourteen_lambert_tools_are_listed_in_the_crates_order_with_the_crates_sch
         .collect();
     let want = ops::descriptors();
 
-    assert_eq!(listed.len(), 14, "{listed:?}");
-    assert_eq!(want.len(), 14);
+    assert_eq!(listed.len(), 15, "{listed:?}");
+    assert_eq!(want.len(), 15);
     for (got, want) in listed.iter().zip(&want) {
         assert_eq!(got["name"], want.name);
         assert_eq!(
@@ -1165,7 +1172,7 @@ fn mark_network_driven(w: &World, tag: &str) {
 }
 
 #[tokio::test]
-async fn an_ordinary_session_is_offered_all_fourteen_lambert_tools() {
+async fn an_ordinary_session_is_offered_all_fifteen_lambert_tools() {
     let w = Build::new().build();
 
     let offered = tool_descriptors_for(&w.state, Some("cody-ordinary")).await;
@@ -1183,7 +1190,7 @@ async fn a_network_driven_session_is_offered_no_lambert_tool_while_others_keep_t
     let other = tool_descriptors_for(&w.state, Some("cody-other")).await;
 
     assert_eq!(lambert_names(&driven), Vec::<String>::new());
-    assert_eq!(lambert_names(&other).len(), 14);
+    assert_eq!(lambert_names(&other).len(), 15);
     // It still has the tools that are not the plan tree's.
     assert!(driven.iter().any(|d| d["name"] == "nostromo.get_self"));
 }
@@ -1269,4 +1276,162 @@ async fn frame_and_summarize_lineage_are_not_on_this_host_on_a_satellite() {
 
     assert_error(&frame, "not_on_this_host");
     assert_error(&summary, "not_on_this_host");
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Done means the merged work is on the default branch
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// The later pull request, linked by hand, that carries the work to `main`.
+const CARRIER_URL: &str = "https://github.com/acme/widgets/pull/8";
+
+/// GitHub where PR 7 was merged into `stack/part-1`, which has not reached
+/// `main`, and PR 8 was merged into `main` a day later.
+async fn github_with_a_stacked_pr() -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .respond_with(|request: &wiremock::Request| {
+            let body: Value = request.body_json().expect("a JSON body");
+            let mut data = serde_json::Map::new();
+            for line in body["query"].as_str().expect("a query").lines() {
+                let Some((alias, rest)) = line.split_once(": repository(") else {
+                    continue;
+                };
+                let number: u64 = rest
+                    .split("pullRequest(number: ")
+                    .nth(1)
+                    .and_then(|r| r.split(')').next())
+                    .and_then(|n| n.parse().ok())
+                    .expect("a PR number");
+                let (base, merged_at) = match number {
+                    7 => ("stack/part-1", "2026-12-20T10:00:00Z"),
+                    _ => ("main", "2026-12-21T10:00:00Z"),
+                };
+                data.insert(
+                    alias.trim().to_owned(),
+                    json!({"pullRequest": {
+                        "number": number, "title": "Widget cache", "state": "MERGED",
+                        "merged": true, "mergedAt": merged_at, "updatedAt": merged_at,
+                        "url": format!("https://github.com/acme/widgets/pull/{number}"),
+                        "baseRefName": base,
+                        "mergeCommit": {"oid": format!("{number:040x}")},
+                        "repository": {"defaultBranchRef": {"name": "main"}},
+                    }}),
+                );
+            }
+            ResponseTemplate::new(200).set_body_json(json!({ "data": data }))
+        })
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"status": "diverged"})))
+        .mount(&server)
+        .await;
+    server
+}
+
+/// A job that finished its work with PR 7.
+fn finished_job() -> MotherJob {
+    serde_json::from_value(json!({
+        "id": "job-stacked", "state": "succeeded", "title": "Do the B work",
+        "repo": "demo", "created_at": "2026-12-20T09:00:00Z", "pr_url": PR_URL,
+    }))
+    .expect("a MotherJob")
+}
+
+/// `demo.task-b` is done by `job-stacked`; `demo.task-a` is abandoned, so the
+/// goal `demo` is done exactly when task B is.
+async fn link_the_finished_job(w: &World) {
+    let task_a = w.root().join(".claude/lambert/nodes/demo/demo.task-a.md");
+    let text = fs::read_to_string(&task_a).unwrap();
+    fs::write(
+        &task_a,
+        text.replacen("status: ready", "status: abandoned", 1),
+    )
+    .unwrap();
+    let linked = w
+        .call(
+            "lambert.node_link",
+            json!({"node_id": "demo.task-b", "mother_job": "job-stacked"}),
+        )
+        .await;
+    assert!(error_code(&linked).is_none(), "{linked}");
+}
+
+#[tokio::test]
+async fn work_merged_into_another_branch_is_not_done_until_a_later_pr_carries_it_to_main() {
+    let github = github_with_a_stacked_pr().await;
+    let w = Build::new()
+        .live_jobs(vec![finished_job()])
+        .github(api_factory(&github))
+        .build();
+    link_the_finished_job(&w).await;
+
+    let task = w
+        .call("lambert.get", json!({"node_id": "demo.task-b"}))
+        .await;
+    let goal = w.call("lambert.get", json!({"node_id": "demo"})).await;
+
+    for answer in [&task, &goal] {
+        assert_ne!(answer["status"], "done", "{answer}");
+        assert!(
+            answer["not_done_because"].as_str().is_some_and(|why| why
+                .starts_with("merged, not on main")
+                && why.contains("stack/part-1")),
+            "{answer}"
+        );
+    }
+
+    let linked = w
+        .call(
+            "lambert.node_link",
+            json!({"node_id": "demo.task-b", "pr": CARRIER_URL}),
+        )
+        .await;
+    assert!(error_code(&linked).is_none(), "{linked}");
+    let task = w
+        .call("lambert.get", json!({"node_id": "demo.task-b"}))
+        .await;
+    let goal = w.call("lambert.get", json!({"node_id": "demo"})).await;
+
+    for answer in [&task, &goal] {
+        assert_eq!(answer["status"], "done", "{answer}");
+        assert!(answer.get("not_done_because").is_none(), "{answer}");
+    }
+}
+
+#[tokio::test]
+async fn listing_asks_github_nothing_about_merged_prs_that_were_never_checked() {
+    let github = github_with_a_stacked_pr().await;
+    // As a daemon that never asked where a PR merged left it.
+    let old = json!({ PR_URL: {
+        "url": PR_URL, "number": 7, "repo": "acme/widgets", "title": "Widget cache",
+        "status": "merged", "merged_at": "2026-12-20T10:00:00Z", "updated_at": null,
+        "fetched_at": "2020-01-01T00:00:00Z",
+    }});
+    let mut build = Build::new()
+        .live_jobs(vec![finished_job()])
+        .github(api_factory(&github));
+    build.pr_states = Some(old);
+    let w = build.build();
+    link_the_finished_job(&w).await;
+
+    let list = w.call("lambert.list", json!({"flat": true})).await;
+
+    assert!(error_code(&list).is_none(), "{list}");
+    assert_eq!(
+        requests_seen(&github).await,
+        0,
+        "list must not reach GitHub"
+    );
+    let task = list["nodes"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|r| r["node_id"] == "demo.task-b"))
+        .unwrap_or_else(|| panic!("no task B row: {list}"));
+    assert_ne!(task["status"], "done", "{task}");
+    assert_eq!(
+        task["not_done_because"], "merged; not known to be on main: not checked yet",
+        "{task}"
+    );
 }

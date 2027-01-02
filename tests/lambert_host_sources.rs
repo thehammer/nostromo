@@ -10,7 +10,8 @@
 
 use std::path::{Path, PathBuf};
 
-use lambert_core::sources::{JobFacts, JobState, LinkSources, PrStatus};
+use lambert_core::sources::{JobFacts, JobState, Landed, LinkSources, PrStatus};
+use nostromo::data::pr_states::Landed as CachedLanded;
 use nostromo::data::pr_states::PrStatus as CachedPrStatus;
 use nostromo::data::pr_states::{PrState, PrStateCache};
 use nostromo::lambert_host::sources::NostromoSources;
@@ -347,6 +348,7 @@ fn cached(n: u64, status: CachedPrStatus) -> PrState {
         merged_at: (status == CachedPrStatus::Merged).then(|| t("2026-12-01T00:00:00Z")),
         updated_at: Some(t("2026-12-02T00:00:00Z")),
         fetched_at: t("2026-12-03T00:00:00Z"),
+        landed: None,
     }
 }
 
@@ -380,6 +382,61 @@ fn pr_maps_a_cached_state_and_is_none_for_a_pr_not_in_the_cache() {
     }
 
     assert_eq!(sources.pr("https://github.com/o/r/pull/999"), None);
+}
+
+#[test]
+fn pr_says_whether_merged_work_reached_the_default_branch_and_not_checked_yet_when_unasked() {
+    let merged = |n: u64, landed: Option<CachedLanded>| PrState {
+        landed,
+        ..cached(n, CachedPrStatus::Merged)
+    };
+    let states = [
+        merged(1, Some(CachedLanded::Yes)),
+        merged(
+            2,
+            Some(CachedLanded::No {
+                branch: Some("stack/part-1".to_owned()),
+            }),
+        ),
+        merged(
+            3,
+            Some(CachedLanded::Unknown {
+                why: "GitHub did not answer".to_owned(),
+            }),
+        ),
+        // Written by a daemon that did not ask.
+        merged(4, None),
+    ];
+    let dir = TempDir::new().unwrap();
+    let cache = seeded_pr_cache(dir.path(), &states);
+    let fingerprints = FingerprintCache::default();
+    let sources = NostromoSources::build(&snapshot(), &[], None, &fingerprints, &cache);
+    let landed = |n: u64| {
+        sources
+            .pr(&format!("https://github.com/o/r/pull/{n}"))
+            .expect("cached")
+            .landed
+    };
+
+    assert_eq!(landed(1), Landed::Yes);
+    assert_eq!(
+        landed(2),
+        Landed::No {
+            branch: Some("stack/part-1".to_owned())
+        }
+    );
+    assert_eq!(
+        landed(3),
+        Landed::Unknown {
+            why: "GitHub did not answer".to_owned()
+        }
+    );
+    assert_eq!(
+        landed(4),
+        Landed::Unknown {
+            why: "not checked yet".to_owned()
+        }
+    );
 }
 
 #[test]

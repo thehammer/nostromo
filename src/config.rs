@@ -894,6 +894,26 @@ pub struct Config {
     pub perri_auto: Option<toml::Value>,
 }
 
+/// The `suggested_config` a job plan carries unless `[lambert]` sets one.
+const DEFAULT_JOB_PLAN_CONFIG: &str = r#"suggested_config:
+  cody:
+    model: sonnet
+    effort: medium
+    rationale: "Implements one gated task; sonnet at medium effort is the default for an unattended job."
+  redd:
+    model: sonnet
+    effort: medium
+    rationale: "Writes the tests for that one task; sonnet at medium effort is enough."
+  marty:
+    model: sonnet
+    effort: medium
+    rationale: "Light refactor pass over the same change; sonnet at medium effort is enough."
+  perri:
+    model: sonnet
+    effort: medium
+    rationale: "Reviews the diff against the task; sonnet at medium effort is enough."
+"#;
+
 /// `[lambert]` in `config.toml`. Every key is optional; an unset framer key
 /// keeps `lambert-core`'s default.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -912,6 +932,19 @@ pub struct LambertConfig {
     pub framer_parallel_steps: Option<usize>,
     /// Context size, in tokens, past which the framer starts a fresh session.
     pub framer_context_threshold_tokens: Option<u64>,
+    /// `lambert.job_plan`: the repo named in a plan (default: the folder name
+    /// of the lambert root).
+    pub job_plan_repo: Option<String>,
+    /// The base branch a plan names (default `main`).
+    pub job_plan_base_branch: Option<String>,
+    /// Put before a plan's suggested branch name (default: the crate's).
+    pub job_plan_branch_prefix: Option<String>,
+    /// Where plans are written, relative to the root (default: the crate's).
+    pub job_plan_plans_dir: Option<String>,
+    /// Standing rules copied into every plan, one bullet each (default none).
+    pub job_plan_rules: Option<Vec<String>>,
+    /// The `suggested_config:` YAML copied into every plan.
+    pub job_plan_suggested_config: Option<String>,
 }
 
 /// `[session_autostart]` in `config.toml`: `max` (1-100, default 30) and
@@ -1371,8 +1404,8 @@ impl Config {
         }
     }
 
-    /// The framer settings: each `[lambert]` value that is set, over
-    /// `lambert-core`'s defaults.
+    /// The Lambert settings: each `[lambert]` value that is set, over
+    /// `lambert-core`'s defaults (and, for job plans, Nostromo's).
     pub fn lambert_settings(&self) -> lambert_core::config::LambertSettings {
         let l = &self.lambert;
         let d = lambert_core::config::LambertSettings::default();
@@ -1384,6 +1417,35 @@ impl Config {
             framer_context_threshold_tokens: l
                 .framer_context_threshold_tokens
                 .unwrap_or(d.framer_context_threshold_tokens),
+            job_plan: self.lambert_job_plan_settings(d.job_plan),
+        }
+    }
+
+    /// What `lambert.job_plan` writes that the tree does not say.
+    fn lambert_job_plan_settings(
+        &self,
+        d: lambert_core::config::JobPlanSettings,
+    ) -> lambert_core::config::JobPlanSettings {
+        let l = &self.lambert;
+        let root_name = || {
+            self.lambert_root()
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        };
+        lambert_core::config::JobPlanSettings {
+            repo: l.job_plan_repo.clone().unwrap_or_else(root_name),
+            base_branch: l
+                .job_plan_base_branch
+                .clone()
+                .unwrap_or_else(|| "main".to_owned()),
+            branch_prefix: l.job_plan_branch_prefix.clone().unwrap_or(d.branch_prefix),
+            plans_dir: l.job_plan_plans_dir.clone().unwrap_or(d.plans_dir),
+            rules: l.job_plan_rules.clone().unwrap_or(d.rules),
+            suggested_config: l
+                .job_plan_suggested_config
+                .clone()
+                .unwrap_or_else(|| DEFAULT_JOB_PLAN_CONFIG.to_owned()),
         }
     }
 
@@ -2995,16 +3057,70 @@ mod lambert_config_tests {
     fn an_empty_lambert_table_parses_and_changes_nothing() {
         let cfg = parse("[lambert]\n");
         assert_eq!(cfg.lambert_root(), parse("").lambert_root());
-        assert_eq!(cfg.lambert_settings(), LambertSettings::default());
+        assert_eq!(cfg.lambert_settings(), parse("").lambert_settings());
+    }
+
+    /// `settings` with the job-plan part set aside.
+    fn framer_only(settings: LambertSettings) -> LambertSettings {
+        LambertSettings {
+            job_plan: LambertSettings::default().job_plan,
+            ..settings
+        }
     }
 
     #[test]
-    fn without_a_lambert_table_the_settings_are_the_lambert_core_defaults() {
-        assert_eq!(parse("").lambert_settings(), LambertSettings::default());
+    fn without_a_lambert_table_the_framer_settings_are_the_lambert_core_defaults() {
         assert_eq!(
-            Config::default().lambert_settings(),
+            framer_only(parse("").lambert_settings()),
             LambertSettings::default()
         );
+        assert_eq!(
+            framer_only(Config::default().lambert_settings()),
+            LambertSettings::default()
+        );
+    }
+
+    #[test]
+    fn job_plans_default_to_the_roots_folder_name_on_main_with_a_built_in_model_config() {
+        let plan = parse("[lambert]\nroot = \"/abs/widgets\"\n")
+            .lambert_settings()
+            .job_plan;
+        let crates = LambertSettings::default().job_plan;
+
+        assert_eq!(plan.repo, "widgets");
+        assert_eq!(plan.base_branch, "main");
+        assert_eq!(plan.branch_prefix, crates.branch_prefix);
+        assert_eq!(plan.plans_dir, crates.plans_dir);
+        assert!(plan.rules.is_empty(), "{:?}", plan.rules);
+        assert!(
+            plan.suggested_config.contains("suggested_config"),
+            "{:?}",
+            plan.suggested_config
+        );
+        assert_eq!(parse("").lambert_settings().job_plan.repo, "nostromo");
+    }
+
+    #[test]
+    fn every_job_plan_key_that_is_set_overrides_its_default() {
+        let plan = parse(
+            "[lambert]\n\
+             root = \"/abs/widgets\"\n\
+             job_plan_repo = \"gadgets\"\n\
+             job_plan_base_branch = \"trunk\"\n\
+             job_plan_branch_prefix = \"work/\"\n\
+             job_plan_plans_dir = \"docs/plans\"\n\
+             job_plan_rules = [\"Keep it small.\", \"Test it.\"]\n\
+             job_plan_suggested_config = \"suggested_config: {}\"\n",
+        )
+        .lambert_settings()
+        .job_plan;
+
+        assert_eq!(plan.repo, "gadgets");
+        assert_eq!(plan.base_branch, "trunk");
+        assert_eq!(plan.branch_prefix, "work/");
+        assert_eq!(plan.plans_dir, "docs/plans");
+        assert_eq!(plan.rules, ["Keep it small.", "Test it."]);
+        assert_eq!(plan.suggested_config, "suggested_config: {}");
     }
 
     #[test]
@@ -3026,6 +3142,7 @@ mod lambert_config_tests {
                 framer_run_budget_usd: 33.5,
                 framer_parallel_steps: 9,
                 framer_context_threshold_tokens: 123456,
+                ..cfg.lambert_settings()
             }
         );
     }
@@ -3035,7 +3152,7 @@ mod lambert_config_tests {
         let cfg = parse("[lambert]\nframer_model = \"sonnet-test\"\n");
 
         assert_eq!(
-            cfg.lambert_settings(),
+            framer_only(cfg.lambert_settings()),
             LambertSettings {
                 framer_model: "sonnet-test".to_owned(),
                 ..LambertSettings::default()
