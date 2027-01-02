@@ -29,7 +29,7 @@ lambert-core = { git = "https://github.com/thehammer/lambert", rev = "<full 40-c
 
 A tool whose operation has not landed in the pinned crate answers `not_implemented`; when the crate gains it, a rev bump
 is all the daemon needs. The write tools (`node_create`, `node_update`, `node_link`, `node_unlink`, `resolve`,
-`backfill`, `job_plan`) are live.
+`backfill`, `job_plan`, `join_settle`) are live.
 
 ## Nodes and where the files live
 
@@ -115,6 +115,103 @@ A child with an unresolved conflict is never `ready`. `lambert.resolve` resolves
 `merge` (one new node; the originals become `abandoned`), `resolution_node` (a new sibling settles shared ground) or
 `accept` (file conflicts only, with a `reason`).
 
+## Joins
+
+A **join** is a place where one task relies on another: two tasks make the same thing, or a node says another one
+supplies or connects something and no task of that node does. `lambert.joins { node_id: "<goal>" }` reads the whole
+plan under a goal and lists the joins nobody has settled, the files many unfinished tasks touch, the warnings about
+pull requests (below) and what finished jobs left for another task. Only the unstarted tasks on an open join are held.
+
+Answer one with `lambert.join_settle { node_id, join: "<key>", answer, ... }`; each listed join comes with the call to
+make.
+
+| The item | `answer` |
+|---|---|
+| a join | `owner` (needs `owner`), `first` (needs `first`), `separate` (needs `reason`) |
+| names in two languages that are one thing | `same_thing` (needs `names` and `tasks`) |
+| a busy file | `order`, or `side_by_side` (needs `reason`) |
+| a pull request warning | `separate`, or for a name that never appeared `dropped` (both need `reason`) |
+| something left for another task (a `left:` key) | `assign` (needs `task`), or `closed` (needs `reason`) |
+
+Which joins there are, what holds a task and what reopens an answer are `lambert-core`'s rules; its README describes
+them.
+
+## Warnings about pull requests
+
+Tasks also add things they never declared, so the names each linked pull request **adds** are compared with the plan
+and with the other pull requests of the same plan. A warning never changes a status, holds a task or delays a merge.
+Each linked pull request is in one of three states:
+
+- **clean**: its changed files were read in full at its current commit, compared, and nothing is open.
+- **warnings**: something is open about it, either a warning or an open join on its task.
+- **not checked**: no answer can be given, with why. There is no GitHub token; a request failed, timed out or hit the
+  rate limit; the repository or pull request was not found; it has more than 1,000 changed files, or not all of them
+  were listed; a patch did not show enough to read it in full; a new commit has not been read yet; or there is no
+  readable plan to compare it with. **Not checked is never shown as clean.**
+
+"Clean" compares with the other pull requests **read so far**. One opened in the last few minutes, or one whose read
+keeps failing, can still add the same name; the warning appears once it has been read.
+
+## Left for another task
+
+A job can finish with something missing that another task must do. A job plan written by `lambert.job_plan` asks the
+pull request body to say so in one fenced block:
+
+````markdown
+```left-for-another-task
+[
+  {
+    "missing": "The Retry button has no action yet",
+    "name": "Panel.onRetry",
+    "task": "widgets.panel.retry-action",
+    "until_then": "The button shows but does nothing"
+  }
+]
+```
+````
+
+`missing` and `until_then` are required, `name` and `task` are not, and `[]` means nothing was left. At most 20 entries
+and 16 KB are read. A job was asked for the block when its plan has the line
+`<!-- lambert:left-for-another-task v1 -->`. An open entry keeps the goal above it from `done`, and so does a missing or
+unreadable block from a job that was asked; `lambert.joins` lists them and `lambert.join_settle` answers them. The body
+of a public pull request says this in public.
+
+## What is read from pull requests
+
+30 s after start, and then every 10 minutes, after the PR states, the daemon reads the pull requests the plan wants
+checked: the pull request itself (its head commit and body) and, when the head is one it has not read, its list of
+changed files. An open one is read again on every run; a merged one once more after the merge, then never. One run reads
+at most 30, open ones first and the longest waiting before the rest, for at most 60 s, and stops at the rate limit or the
+second failure in a row. `lambert.list`, `lambert.get` and `lambert.joins` answer from memory and never make these
+requests.
+
+`pr-contents.json` keeps, for each pull request, the head commit, the **names** it adds, the **entries** of its
+left-for-another-task block (or that it has none or it is unreadable), why a read failed, and which sessions were told of
+which warning. **No patch, source line or body is stored or logged.** If the file is missing, or cannot be read, the
+daemon starts with an empty one: every pull request is not checked until it is read again, and open warnings may be said
+once more.
+
+### Telling the session
+
+A new warning about an **open** pull request is said to the session that queued its job (the origin the daemon vouches
+for, never one the job claims), once for each warning and session, in one message for all that are new:
+
+```text
+<nostromo-lambert-joins count="1"/>
+PR #12: <what lambert-core says of the warning> Read it with lambert.joins { node_id: "<goal>" }
+Each is a warning about where pieces of the plan meet; it does not block.
+```
+
+A delivery that fails is tried again on later runs for 24 hours. A job queued with notices off gets none, and a warning
+first seen when all its pull requests are merged is never said.
+
+### In the ready notice
+
+The "ready to merge" notice of a pull request that is linked to a plan ends with `; joins: not checked`,
+`; joins: clean`, or `; joins: 1 warning` / `; joins: 3 warnings` (warnings and open joins together), for the commit the
+notice names. It says nothing for a pull request outside any plan, or where the tree is not served. The notice does not
+wait for a read, so one sent soon after a push often says "not checked".
+
 ## Derived links
 
 A Mother job is linked to a node without anyone writing it down, by (strongest first): `front_matter` (explicit
@@ -140,12 +237,13 @@ every tool, and the CLI, answers `not_on_this_host` (`requires nostromd` outside
 
 A Mother job's own session may read the tree and never write it. The daemon decides by process ancestry (a
 `mother-run-job` process above the caller) and fails closed: an unknown pid or an unreadable process table refuses too
-(`not_permitted`). This covers `node_create`, `node_update`, `node_link`, `node_unlink`, `resolve`, `frame`, `job_plan`, and
-`backfill` with `apply` or `undo`.
+(`not_permitted`). This covers `node_create`, `node_update`, `node_link`, `node_unlink`, `resolve`, `frame`, `job_plan`,
+`join_settle`, and `backfill` with `apply` or `undo`.
 
 ## State under `~/.nostromo/lambert/`
 
-`history.jsonl` (tool writes), `pr-states.json` (cached PR states), `job-plan-sources.jsonl`, `derived-status.json`,
+`history.jsonl` (tool writes), `pr-states.json` (cached PR states), `pr-contents.json` (names and left-over lists read from
+pull requests), `job-plan-sources.jsonl`, `derived-status.json`,
 `runs/<run_id>.json`, `events/`, `summaries/` and `backfills/<id>/`. None of these is a record for anything a node file says; deleting them loses
 caches and history, never plan content.
 
@@ -188,6 +286,7 @@ When the host is available, the daemon:
   stopping at the first rate limit or failed request. Within each kind (open or new, unchecked, due a recheck) the one
   fetched longest ago goes first, never fetched before all. `lambert.get` also refreshes its own subtree within 5 s.
   `lambert.list` never waits on the network;
+- then reads what linked pull requests hold (see "What is read from pull requests");
 - marks run records left `running` by a previous daemon process `failed` (`daemon_restarted`).
 
 ### A damaged PR-state cache

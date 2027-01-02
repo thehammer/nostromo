@@ -2012,8 +2012,8 @@ Every call runs in this order: **availability, write guard, the operation**.
 - **Write guard.** A Mother job's own session may read the tree but never write it. The daemon decides by process
   ancestry: a caller with a `mother-run-job` process above it is a worker. The guard fails closed: an unknown pid, an
   unreadable process table or an ancestry that cannot be walked refuses too, with `{ "error": "not_permitted", "detail" }`.
-  It applies to `lambert.node_create`, `node_update`, `node_link`, `node_unlink`, `resolve`, `frame`, `job_plan`, and to
-  `backfill` only when the call carries `apply` or `undo` (`backfill {}` proposes and is a read). It runs before the
+  It applies to `lambert.node_create`, `node_update`, `node_link`, `node_unlink`, `resolve`, `frame`, `job_plan`, `join_settle`,
+  and to `backfill` only when the call carries `apply` or `undo` (`backfill {}` proposes and is a read). It runs before the
   operation checks its arguments.
 - **A network-steered session** is neither offered nor allowed any `lambert.*` tool (withheld like `fred.`, `teri.`,
   `mother.` and `huey.`).
@@ -2040,6 +2040,8 @@ near match), `duplicate_node_id` (with `paths`), `write_conflict` (a file change
 | `lambert.session_log` | no | `{ session_id, event_types?, from_index? }` | Events of one session's log: `{ session_id, event_count, events }`. `session_not_found`, `store_unavailable`. |
 | `lambert.summarize_lineage` | no | `{ node_id, through_event? }` | Summarizes a node's lineage up to an event. Asynchronous. |
 | `lambert.job_plan` | yes | `{ node_id, repo?, base?, overwrite? }` | Writes the job plan file for a ready task and links it to the node; does not start a job. Answers `{ node_id, path, file, link_added }`. Errors: `not_a_task`, `not_ready`, `not_configured`, `invalid_config`, `plan_exists`. |
+| `lambert.joins` | no | `{ node_id, include_answered? }` | For a goal: the joins nobody has settled (each with the `lambert.join_settle` or `lambert.resolve` call that answers it), busy files, `pr_warnings` and what finished jobs left for another task. Reads the cache of pull request contents; never touches the network. |
+| `lambert.join_settle` | yes | `{ node_id, join?, answer, owner?, first?, task?, reason?, names?, tasks?, contract?, proof? }` | Stores the answer to one item of `lambert.joins`. `answer` is `owner`, `first`, `separate`, `same_thing` (no `join` for a new one), `order`, `side_by_side`, `dropped`, `assign` or `closed`; see [lambert.md](../lambert.md#joins). |
 
 **Framer tools.** `lambert.frame` and `lambert.summarize_lineage` need the host's framer, which runs the `claude` CLI
 (see [lambert.md](../lambert.md#the-framer)). With no CLI on the host they answer `not_supported` (`frame` after its

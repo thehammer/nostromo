@@ -481,14 +481,19 @@ the read is too old, nothing is sent; the next one decides.
 - A notice dropped because notices are off for the focus, or because it closed, writes no record and is not retried
   for that head until a restart; then it is.
 
-**The text** is fixed words and the 8-digit head; no title, check name or check output:
+**The text** is fixed words, the 8-digit head and a count; no title, check name or check output:
 
 | Case | Text |
 |---|---|
 | Required checks passed | `required checks passed (head 1a2b3c4d)` |
 | None required | `no required checks, and none pending or failing (head 1a2b3c4d)` |
 | A review rule still blocks | the above, then `; GitHub still requires a review` |
+| The PR is linked to a Lambert plan | the above, then `; joins: not checked`, `; joins: clean`, `; joins: 1 warning` or `; joins: N warnings` |
 | The job failed or was cancelled | the above, then `; the job failed` or `; the job was cancelled` |
+
+The joins phrase is for the head in the notice and comes from memory: the notice goes out at the same moment with or
+without it. A PR outside any plan, or a host that does not serve the tree, has none. See
+[lambert.md](lambert.md#in-the-ready-notice).
 
 ```text
 <nostromo-mother-job id="…" state="pr_ready" title="…" pr="…" cost_usd="…" since="succeeded" reason="required checks passed (head 1a2b3c4d)" />
