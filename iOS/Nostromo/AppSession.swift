@@ -195,7 +195,8 @@ final class AppSession: ObservableObject, PairingSideEffects {
         // from the App Group (never a token), and runs only for a device that says it has it.
         let shared = SharedPushState.app
         shared.address = SharedPushState.Address(host: address, port: port)
-        let push = PushModel(transport: client, capabilities: PushCapabilitiesWire(nse: true, approvals: true), shared: shared)
+        let push = PushModel(transport: client, capabilities: PushCapabilitiesWire(nse: true, approvals: true), shared: shared,
+                             saved: store.savedWaiting)
         self.push = push
         PushCoordinator.shared.model = push
         approvalWatch = push.$approvalTapped.compactMap { $0 }.sink { [weak self, weak push] payload in

@@ -283,4 +283,170 @@ final class ContentCacheTests: XCTestCase {
         XCTAssertEqual(rewritten.first { $0.key == "other" }?.json, perri("other"))
         XCTAssertEqual(rewritten.first { $0.type == "mother_jobs" && $0.host == nil }?.json, motherJobs)
     }
+
+    // MARK: - What waits on the operator (`push_waiting`)
+
+    /// Every field the daemon can send, with marker values in the ones that must not be saved.
+    private let waitingFrame: String = #"{"type":"push_waiting","badge":9,"items":["#
+        + #"{"item_ref":"dec-1","kind":"decision","host":"mac-a","since":"2027-01-15T07:00:00Z","request_id":"REQID-MARKER","tag":"TAG-MARKER","may_answer":true,"agent_class":"CLASS-MARKER","deadline":"2031-03-03T03:03:03Z"},"#
+        + #"{"item_ref":"APPROVAL-REF-MARKER","kind":"approval","host":"APPROVAL-HOST-MARKER","tag":"APPROVAL-TAG-MARKER","may_answer":true},"#
+        + #"{"item_ref":"job-1","kind":"mother","host":"mac-b","ref":"Job 0000aaaa"},"#
+        + #"{"item_ref":"new-1","kind":"somethingnew","host":"mac-a"}]}"#
+
+    private func savedWaitingObject() throws -> [String: Any] {
+        let frames = try XCTUnwrap(makeCache().load()).frames.filter { $0.type == "push_waiting" }
+        XCTAssertEqual(frames.count, 1)
+        let frame = try XCTUnwrap(frames.first)
+        XCTAssertNil(frame.host)
+        return try XCTUnwrap(try JSONSerialization.jsonObject(with: data(frame.json)) as? [String: Any])
+    }
+
+    func testWhatWaitsIsCachedOnlyAsAPrimaryFrame() {
+        XCTAssertEqual(ContentCache.primaryOnlyTypes, ["push_waiting"])
+        XCTAssertFalse(ContentCache.cachedTypes.contains("push_waiting"))
+    }
+
+    func testTheSavedFileNeverHoldsWhatCouldAnswerAnItemNorAnyApproval() throws {
+        let cache = makeCache()
+        cache.record(host: nil, raw: data(waitingFrame))
+        cache.flush()
+
+        let text = try fileText()
+        for marker in ["request_id", "REQID-MARKER", "TAG-MARKER", "may_answer", "agent_class", "CLASS-MARKER",
+                       "deadline", "2031-03-03", "approval", "APPROVAL-REF-MARKER", "APPROVAL-HOST-MARKER",
+                       "APPROVAL-TAG-MARKER"] {
+            XCTAssertFalse(text.contains(marker), "\(marker) reached disk")
+        }
+    }
+
+    func testTheSavedRowsKeepWhatIsShownAndTheBadgeCountsTheRowsKept() throws {
+        let cache = makeCache()
+        cache.record(host: nil, raw: data(waitingFrame))
+        cache.flush()
+
+        let saved = try savedWaitingObject()
+        let items = try XCTUnwrap(saved["items"] as? [[String: Any]])
+        XCTAssertEqual(items.compactMap { $0["item_ref"] as? String }, ["dec-1", "job-1", "new-1"])
+        XCTAssertEqual(items.compactMap { $0["kind"] as? String }, ["decision", "mother", "somethingnew"],
+                       "a kind this build does not know is kept")
+        XCTAssertEqual(items.compactMap { $0["host"] as? String }, ["mac-a", "mac-b", "mac-a"])
+        XCTAssertEqual(items.first?["since"] as? String, "2027-01-15T07:00:00Z")
+        XCTAssertEqual(items.dropFirst().first?["ref"] as? String, "Job 0000aaaa")
+        for item in items {
+            XCTAssertTrue(Set(item.keys).isSubset(of: ["item_ref", "kind", "host", "ref", "since"]), "\(item.keys)")
+        }
+        XCTAssertEqual(saved["badge"] as? Int, 3, "not the primary's count, which included what was dropped")
+    }
+
+    func testALaterAnswerWithNothingWaitingReplacesTheSavedRows() throws {
+        let cache = makeCache()
+        cache.record(host: nil, raw: data(waitingFrame))
+        cache.record(host: nil, raw: data(#"{"type":"push_waiting","badge":0,"items":[]}"#))
+        cache.flush()
+
+        let saved = try savedWaitingObject()
+        XCTAssertEqual((saved["items"] as? [Any])?.count, 0)
+        XCTAssertEqual(saved["badge"] as? Int, 0)
+    }
+
+    func testWhatWaitsNamingAHostIsNotWritten() {
+        let cache = makeCache()
+        cache.record(host: "mac-b", raw: data(waitingFrame))
+        cache.flush()
+        XCTAssertFalse(fileExists)
+    }
+
+    func testWipeDeletesTheSavedRowsAndOneRecordedBeforeItDoesNotComeBack() {
+        let cache = makeCache()
+        cache.record(host: nil, raw: data(waitingFrame))
+        cache.flush()
+        XCTAssertTrue(fileExists)
+        cache.record(host: nil, raw: data(waitingFrame))   // still pending
+
+        cache.wipe()
+        cache.flush()
+
+        XCTAssertFalse(fileExists)
+    }
+
+    // MARK: - When the saved content stopped being live
+
+    private final class CacheClock {
+        var now: Date
+        init(_ now: Date) { self.now = now }
+    }
+
+    private func makeCache(clock: CacheClock, debounce: TimeInterval = 60) -> ContentCache {
+        ContentCache(url: url, debounce: debounce, now: { clock.now })
+    }
+
+    private func savedTime() throws -> Date { try XCTUnwrap(makeCache().load()).savedAt }
+
+    func testAFlushWhileConnectedSavesTheCurrentTime() throws {
+        let clock = CacheClock(savedAt)
+        let cache = makeCache(clock: clock)
+        cache.record(host: nil, raw: data(motherJobs))
+        clock.now = savedAt.addingTimeInterval(500)
+        cache.flush()
+        XCTAssertEqual(try savedTime(), savedAt.addingTimeInterval(500))
+    }
+
+    func testAFlushWhileDisconnectedKeepsTheTimeTheLinkDropped() throws {
+        let clock = CacheClock(savedAt)
+        let cache = makeCache(clock: clock)
+        cache.record(host: nil, raw: data(motherJobs))
+        cache.linkDropped(at: savedAt.addingTimeInterval(10))
+        clock.now = savedAt.addingTimeInterval(7_200)
+        cache.flush()
+        XCTAssertEqual(try savedTime(), savedAt.addingTimeInterval(10))
+        cache.flush()
+        XCTAssertEqual(try savedTime(), savedAt.addingTimeInterval(10), "a second background does not freshen it")
+    }
+
+    func testADebouncedWriteWhileDisconnectedKeepsTheTimeTheLinkDropped() async throws {
+        let clock = CacheClock(savedAt.addingTimeInterval(7_200))
+        let cache = makeCache(clock: clock, debounce: 0.05)
+        cache.linkDropped(at: savedAt)
+        cache.record(host: nil, raw: data(motherJobs))
+        let deadline = Date().addingTimeInterval(2)
+        while !fileExists && Date() < deadline { try await Task.sleep(nanoseconds: 10_000_000) }
+        XCTAssertEqual(try savedTime(), savedAt)
+    }
+
+    func testARestoredLinkSavesTheCurrentTimeAgain() throws {
+        let clock = CacheClock(savedAt)
+        let cache = makeCache(clock: clock)
+        cache.record(host: nil, raw: data(motherJobs))
+        cache.linkDropped(at: savedAt)
+        cache.linkRestored()
+        clock.now = savedAt.addingTimeInterval(900)
+        cache.flush()
+        XCTAssertEqual(try savedTime(), savedAt.addingTimeInterval(900))
+    }
+
+    func testARelaunchThatNeverConnectsKeepsTheOldSavedTime() throws {
+        let earlier = makeCache()
+        earlier.record(host: nil, raw: data(motherJobs))
+        earlier.flush()
+
+        let clock = CacheClock(savedAt.addingTimeInterval(86_400))
+        let relaunched = makeCache(clock: clock)
+        XCTAssertNotNil(relaunched.load())
+        relaunched.flush()
+        XCTAssertEqual(try savedTime(), savedAt)
+
+        relaunched.linkRestored()
+        relaunched.flush()
+        XCTAssertEqual(try savedTime(), savedAt.addingTimeInterval(86_400))
+    }
+
+    func testAfterAWipeTheDropTimeIsForgotten() throws {
+        let clock = CacheClock(savedAt.addingTimeInterval(300))
+        let cache = makeCache(clock: clock)
+        cache.linkDropped(at: savedAt)
+        cache.wipe()
+        cache.record(host: nil, raw: data(motherJobs))
+        cache.flush()
+        XCTAssertEqual(try savedTime(), savedAt.addingTimeInterval(300))
+    }
 }

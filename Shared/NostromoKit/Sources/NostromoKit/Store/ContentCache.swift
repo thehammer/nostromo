@@ -2,7 +2,8 @@
 //
 // The phone's last-known content, kept on disk so "can't reach Nostromo" still shows something
 // across a relaunch (PRD-AC22). It holds the raw JSON of an ALLOW-LISTED handful of frames: the
-// Mother queue, the Perri queue and current PRs, the focus registry and the session list. It never
+// Mother queue, the Perri queue and current PRs, the focus registry, the session list and a cut-down
+// `push_waiting` (`reducedWaiting`). It never
 // holds mail, calendar or todos: Fred and Teri frames are not on the list, so they cannot reach disk
 // (Q2, W11-8) however the caller is written.
 //
@@ -22,6 +23,9 @@ public final class ContentCache: @unchecked Sendable {
     /// Wire `type`s the cache accepts ONLY when they name a satellite host: its approval counts. The
     /// primary's own are never kept.
     public static let hostedOnlyTypes: Set<String> = ["approval_pending"]
+
+    /// Wire `type`s the cache accepts ONLY from the primary (no host), and only cut down.
+    public static let primaryOnlyTypes: Set<String> = ["push_waiting"]
 
     /// Wire `type`s that are NEVER written to disk, whichever host sent them: a decision's prompt, detail
     /// and choice labels are held in memory only (a work host's text must not be persisted). Judged by the
@@ -46,10 +50,12 @@ public final class ContentCache: @unchecked Sendable {
     private let debounce: TimeInterval
     private let queue = DispatchQueue(label: "com.hammer.nostromo.contentcache")
 
-    // All three below are touched only on `queue`.
+    // All four below are touched only on `queue`.
     private var frames: [String: Frame] = [:]
     private var pendingWrite: DispatchWorkItem?
     private var generation = 0
+    /// When the content stopped being live; `nil` while it is current.
+    private var droppedAt: Date?
 
     public init(url: URL, debounce: TimeInterval = 5, now: @escaping () -> Date = Date.init) {
         self.url = url
@@ -79,6 +85,8 @@ public final class ContentCache: @unchecked Sendable {
         queue.sync {
             guard let data = try? Data(contentsOf: url),
                   var snapshot = try? Self.decoder.decode(Snapshot.self, from: data) else { return nil }
+            // Until a link says otherwise, what was loaded is as old as the file says.
+            droppedAt = snapshot.savedAt
             // A decision frame an older build wrote: gone from what is returned and from disk.
             let kept = snapshot.frames.filter { !Self.neverCachedTypes.contains($0.type) }
             if kept.count != snapshot.frames.count {
@@ -97,20 +105,39 @@ public final class ContentCache: @unchecked Sendable {
     // MARK: - Write
 
     /// Remembers `raw` (one frame about `host`) if its type is on the allow-list, and schedules a
-    /// write. Anything else is ignored.
-    public func record(host: String?, raw: Data) {
+    /// write. Anything else is ignored. Returns whether the frame was one the cache keeps.
+    @discardableResult
+    public func record(host: String?, raw: Data) -> Bool {
         guard let json = try? JSONSerialization.jsonObject(with: raw) as? [String: Any],
               let type = json["type"] as? String,
-              let text = String(data: raw, encoding: .utf8) else { return }
-        if Self.neverCachedTypes.contains(type) { return }
-        guard Self.cachedTypes.contains(type) || (host != nil && Self.hostedOnlyTypes.contains(type)) else { return }
+              let text = String(data: raw, encoding: .utf8) else { return false }
+        if Self.neverCachedTypes.contains(type) { return false }
+        guard Self.cachedTypes.contains(type)
+                || (host != nil && Self.hostedOnlyTypes.contains(type))
+                || (host == nil && Self.primaryOnlyTypes.contains(type)) else { return false }
+        var stored = text
+        if Self.primaryOnlyTypes.contains(type) {
+            guard let reduced = Self.reducedWaiting(json) else { return false }
+            stored = reduced
+        }
         // A registry update replaces the list, so they share a slot.
         let canonical = type == "focus_registry_updated" ? "focus_list_resp" : type
-        let frame = Frame(type: canonical, host: host, key: Self.key(type: type, json: json), json: text)
+        let frame = Frame(type: canonical, host: host, key: Self.key(type: type, json: json), json: stored)
         queue.async { [self] in
             frames[Self.slot(frame)] = frame
             scheduleWrite()
         }
+        return true
+    }
+
+    /// The content was last known live at `date`: from now on a write says it is that old.
+    public func linkDropped(at date: Date) {
+        queue.async { [self] in droppedAt = date }
+    }
+
+    /// A live frame arrived: what is held is current again.
+    public func linkRestored() {
+        queue.async { [self] in droppedAt = nil }
     }
 
     /// Writes now (waits for it). The app calls this when it goes to the background.
@@ -130,6 +157,7 @@ public final class ContentCache: @unchecked Sendable {
             pendingWrite = nil
             generation += 1
             frames = [:]
+            droppedAt = nil
             try? FileManager.default.removeItem(at: url)
         }
     }
@@ -147,6 +175,19 @@ public final class ContentCache: @unchecked Sendable {
         } else {
             write()
         }
+    }
+
+    /// What of a `push_waiting` may reach disk: which items wait, and nothing that could answer one.
+    /// Approvals are left out (they live for minutes, and a cached one is never shown as live), and the
+    /// badge counts the rows kept.
+    private static func reducedWaiting(_ json: [String: Any]) -> String? {
+        let keys: Set<String> = ["item_ref", "kind", "host", "ref", "since"]
+        let items = (json["items"] as? [[String: Any]] ?? [])
+            .filter { $0["kind"] as? String != "approval" }
+            .map { item in item.filter { keys.contains($0.key) } }
+        let reduced: [String: Any] = ["type": "push_waiting", "items": items, "badge": items.count]
+        guard let data = try? JSONSerialization.data(withJSONObject: reduced, options: [.sortedKeys]) else { return nil }
+        return String(data: data, encoding: .utf8)
     }
 
     private static func key(type: String, json: [String: Any]) -> String? {
@@ -170,7 +211,7 @@ public final class ContentCache: @unchecked Sendable {
     /// Must run on `queue`.
     private func write() {
         guard !frames.isEmpty else { return }
-        let snapshot = Snapshot(savedAt: now(), frames: frames.values.sorted { Self.slot($0) < Self.slot($1) })
+        let snapshot = Snapshot(savedAt: droppedAt ?? now(), frames: frames.values.sorted { Self.slot($0) < Self.slot($1) })
         guard let data = try? Self.encoder.encode(snapshot) else { return }
         do {
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
