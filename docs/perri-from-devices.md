@@ -46,6 +46,9 @@ Every new enum is `snake_case` with `#[serde(other)] Unknown`. Goldens are in `t
 
 ### `perri_device_state`: satellite → uplink → primary (retained per host) → paired devices
 
+Devices get it by topic `perri`: a connection with the empty "everything" list (what the shipped app sends) or one
+naming `perri`. The notification extension, which names only `terminal`, is not sent it.
+
 ```json
 {"type":"perri_device_state","host":"mac-b",
  "gate":"open" | "switched_off" | "perri_off",

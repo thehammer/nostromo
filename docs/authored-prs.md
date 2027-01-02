@@ -842,8 +842,14 @@ The phone's tab is the next job; no shipped app shows the list yet.
 
 - Sent to paired iPhones and iPads only: never to a Watch, an Apple TV, a TCP peer, a satellite or a local client
   (the Mac app keeps `authored_prs`, unchanged).
+- **Topic: the app must subscribe to `authored_prs`**, either by name or with the empty "everything" list (what the
+  shipped app sends). A connection that names other topics only, such as the notification extension (`terminal`),
+  is sent no frame: it reads at most 16 KiB a message and 128 KiB in all before its `push_detail` reply. Naming
+  `authored_prs` from a paired device never brings the Mac's own `authored_prs` frame.
 - Published on change, at most once a second, and again every 5 minutes. With no device looking, a new
-  `checked_at` alone is not a change. It stays under 256 KiB by dropping rows from the end (`truncated`).
+  `checked_at` alone is not a change. It stays at least 1 KiB under the
+  256 KiB the primary accepts (room for the host name a satellite adds) by dropping rows from the end
+  (`truncated`).
 - Retained per host on the primary. An away Mac's last frame is replayed with its original times; a revoked or
   removed Mac's is dropped.
 - **A work Mac** sends `host` and `gate: stays_on_host` and nothing else, checked where it is built, again on its
@@ -967,7 +973,8 @@ the answer are never logged.
   nothing, as it cannot send the verbs; agents do not read this list.
 - `ServerMsg::AuthoredPrs { snapshot }`: `ServerClass::LocalOnly`; a TCP peer gets nothing.
 - `ClientMsg::AuthoredPrsDemand`, `ClientMsg::AuthoredPrsRefresh`: refused for network peers.
-- `ServerMsg::ChangesDeviceState` and `ClientMsg::ChangesWatch`: see [On a phone or iPad](#on-a-phone-or-ipad).
+- `ServerMsg::ChangesDeviceState` (filtered by `authored_prs`, which the empty list includes for this frame) and
+  `ClientMsg::ChangesWatch`: see [On a phone or iPad](#on-a-phone-or-ipad).
 - Published on change only, debounced 250 ms.
 - Feature `authored_prs_notify_v1`: the four hand-off verbs and their answers (`authored_pr_preview`,
   `authored_pr_notify_result`, `authored_pr_start_session_result`, `authored_pr_link_result`; each

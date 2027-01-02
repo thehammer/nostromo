@@ -32,12 +32,15 @@ use super::device_read::{device_read_decision, ReadHost};
 use super::peer::SensitiveTags;
 use super::protocol::{FocusMeta, ServerMsg};
 use super::uplink::{publish_frame_len, PhiScope};
+use super::uplink_jobs_cap::PRIMARY_PUBLISH_CAP;
 
 /// A device's look is a lease: repeated every 60 s, lapsed after this.
 pub const LEASE_TTL: Duration = Duration::from_secs(90);
 
-/// The largest frame published, as it travels on the uplink.
-const MAX_FRAME_BYTES: usize = 256 * 1024;
+/// The largest frame published, as it travels on the uplink. A satellite
+/// measures before its host name is stamped on, so this leaves room under the
+/// primary's limit.
+const MAX_FRAME_BYTES: usize = PRIMARY_PUBLISH_CAP - 1024;
 /// Frames are published at most this often.
 const PUBLISH_EVERY: Duration = Duration::from_secs(1);
 /// And sent again, changed or not, this often.

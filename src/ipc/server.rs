@@ -6902,9 +6902,12 @@ fn wants_model(topics: &[Topic]) -> bool {
 /// not be sent a frame it does not know.
 /// The topics a connection is actually subscribed to: the author's PR list
 /// (repos, titles, who owns what) is delivered to the verified Nostromo app
-/// only, as its verbs are. Another local client that names it gets nothing.
+/// only, as its verbs are. Another local client that names it gets nothing. A
+/// paired device keeps the name, which is how it asks for
+/// `changes_device_state`; the Mac's own `authored_prs` frame is `LocalOnly`
+/// and never reaches it.
 fn deliverable_topics(mut topics: Vec<Topic>, trust: PeerTrust) -> Vec<Topic> {
-    if trust != PeerTrust::OperatorApp {
+    if !matches!(trust, PeerTrust::OperatorApp | PeerTrust::Paired) {
         topics.retain(|t| *t != Topic::AuthoredPrs);
     }
     // The device list is administration: never for a network peer, except a
@@ -9327,7 +9330,13 @@ pub(super) fn message_matches_topics(msg: &ServerMsg, topics: &[Topic]) -> bool 
         | ServerMsg::StandupDay { .. }
         | ServerMsg::TeriPicks { .. } => subscribed(topics, Topic::Work),
         ServerMsg::FocusRegistryUpdated { .. } => subscribed(topics, Topic::Focuses),
-        ServerMsg::PerriState { .. } => subscribed(topics, Topic::Perri),
+        ServerMsg::PerriState { .. } | ServerMsg::PerriDeviceState { .. } => {
+            subscribed(topics, Topic::Perri)
+        }
+        // The shipped iPhone app subscribes to everything. The notification
+        // extension names only `terminal` and reads little before its
+        // `push_detail` reply, so a long PR list must not reach it.
+        ServerMsg::ChangesDeviceState { .. } => subscribed(topics, Topic::AuthoredPrs),
         ServerMsg::FredState { .. } | ServerMsg::SlackState { .. } => {
             subscribed(topics, Topic::Fred)
         }

@@ -720,7 +720,14 @@ impl Forwarder {
     fn shape(&self, msg: ServerMsg) -> Option<ServerMsg> {
         server_msg_host(&msg)?;
         let msg = Self::without_built_ins(msg)?;
-        if let Some(topics) = &self.publish_topics {
+        // The frames made for paired devices are not narrowed here: a Mac that
+        // leaves the PR list out still says it is `off` (the publisher sends
+        // no rows), and Perri's card has never followed `publish_topics`.
+        let for_devices = matches!(
+            msg,
+            ServerMsg::PerriDeviceState { .. } | ServerMsg::ChangesDeviceState { .. }
+        );
+        if let Some(topics) = self.publish_topics.as_ref().filter(|_| !for_devices) {
             if !message_matches_topics(&msg, topics) {
                 return None;
             }
