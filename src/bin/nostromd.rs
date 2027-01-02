@@ -2807,14 +2807,15 @@ fn start_authored_prs(
     changes_source
 }
 
-/// The wall clock the authored-PR daemon runs on: the real one, which keeps up
-/// when the Mac sleeps. (`TokioClock` is for tests: it stops while asleep.)
+/// What a ready notice says of a PR's joins, answered from `host`'s memory.
 fn joins_lookup(
     host: Arc<nostromo::lambert_host::LambertHost>,
 ) -> nostromo::data::authored_prs::auto_tell::JoinsLookup {
     Arc::new(move |url: &str, head: &str| host.joins_of(url, head))
 }
 
+/// The wall clock the authored-PR daemon runs on: the real one, which keeps up
+/// when the Mac sleeps. (`TokioClock` is for tests: it stops while asleep.)
 fn authored_prs_clock() -> Arc<dyn nostromo::data::authored_prs::Clock> {
     Arc::new(nostromo::data::authored_prs::SystemClock)
 }

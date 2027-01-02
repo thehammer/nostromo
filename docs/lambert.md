@@ -187,11 +187,22 @@ that is one pull request's own (not found, no access, a reply that makes no sens
 is kept whenever the pull request itself was read, even if its changed files could not be. `lambert.list`, `lambert.get` and `lambert.joins` answer from memory and never make these
 requests.
 
-`pr-contents.json` keeps, for each pull request, the head commit, the **names** it adds, the **entries** of its
-left-for-another-task block (or that it has none or it is unreadable), why a read failed, and which sessions were told of
-which warning. **No patch, source line or body is stored or logged.** If the file is missing, or cannot be read, the
-daemon starts with an empty one: every pull request is not checked until it is read again, and open warnings may be said
-once more.
+`pr-contents.json` keeps, for each pull request:
+
+- the head commit, when it was read and whether it was merged then;
+- the **names** it adds: types, functions, setting keys, paths of new files, and Swift UI strings (three words or more)
+  **in full**;
+- **every identifier-like word on every added line** of the files read, comments, strings and prose included (test, lock
+  and generated files are skipped; at most 20,000 different ones). A secret or a person's name typed on an added line can be among
+  them;
+- the **entries** of its left-for-another-task block, with their text as written (or that there is no block, or that it
+  cannot be read);
+- why a read failed or was only partial, which can name a file;
+
+and which sessions were told of which warning. **No patch, whole body or whole source line is stored** (a UI string or a
+block entry can be all the words of its line), and none of this is logged. The file is readable by its owner only (mode
+0600). If it is missing, or cannot be read, the daemon starts with an empty one: every pull request is not checked until
+it is read again, and open warnings may be said once more.
 
 ### Telling the session
 
@@ -244,7 +255,7 @@ A Mother job's own session may read the tree and never write it. The daemon deci
 
 ## State under `~/.nostromo/lambert/`
 
-`history.jsonl` (tool writes), `pr-states.json` (cached PR states), `pr-contents.json` (names and left-over lists read from
+`history.jsonl` (tool writes), `pr-states.json` (cached PR states), `pr-contents.json` (names, added words and left-over lists read from
 pull requests), `job-plan-sources.jsonl`, `derived-status.json`,
 `runs/<run_id>.json`, `events/`, `summaries/` and `backfills/<id>/`. None of these is a record for anything a node file says; deleting them loses
 caches and history, never plan content.

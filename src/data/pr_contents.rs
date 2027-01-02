@@ -12,9 +12,14 @@
 //!
 //! A missing or unreadable file is an empty cache: everything reads as "not
 //! checked" until it is fetched again.
+//!
+//! What is kept holds words from the added lines and UI strings in full, so the
+//! file is its owner's only (mode 0600).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::PathBuf;
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
 use chrono::{DateTime, Utc};
@@ -308,31 +313,26 @@ impl PrContents {
     /// replaces the list held.
     pub fn fail(&self, url: &str, new: NewFailure, now: DateTime<Utc>) {
         let mut stored = self.lock();
-        let entry = stored.prs.entry(url.to_owned()).or_insert(Entry {
-            read: None,
-            left: None,
-            failed: None,
-            tried_at: now,
-        });
-        if let Some(left) = new.left {
-            entry.left = Some(left.into());
+        note_failure(&mut stored, url, new, now);
+        self.persist(&stored);
+    }
+
+    /// The same failure, which learnt nothing of any head, for each of `urls`:
+    /// the file is written once for all of them.
+    pub fn fail_all<'a>(
+        &self,
+        urls: impl IntoIterator<Item = &'a str>,
+        why: &str,
+        now: DateTime<Utc>,
+    ) {
+        let mut stored = self.lock();
+        for url in urls {
+            let failure = NewFailure {
+                why: why.to_owned(),
+                ..NewFailure::default()
+            };
+            note_failure(&mut stored, url, failure, now);
         }
-        let held = entry.read.as_ref().map(|r| r.head.as_str());
-        let failed = match new.head {
-            Some(head) => Failed {
-                why: new.why,
-                moved_to: (held != Some(head.as_str())).then_some(head),
-                too_many: new.too_many,
-                merged: new.merged,
-            },
-            // Nothing was learnt about the head: what was known stands.
-            None => Failed {
-                why: new.why,
-                ..entry.failed.take().unwrap_or_default()
-            },
-        };
-        entry.failed = Some(failed);
-        entry.tried_at = now;
         self.persist(&stored);
     }
 
@@ -385,15 +385,55 @@ impl PrContents {
             if let Some(dir) = path.parent() {
                 std::fs::create_dir_all(dir)?;
             }
+            let bytes = serde_json::to_vec(stored).map_err(std::io::Error::other)?;
             let tmp = path.with_extension("json.tmp");
-            std::fs::write(
-                &tmp,
-                serde_json::to_vec(stored).map_err(std::io::Error::other)?,
-            )?;
+            write_private(&tmp, &bytes)?;
             std::fs::rename(&tmp, path)
         };
         if let Err(e) = write() {
             tracing::warn!(error = %e, "could not persist the PR-contents cache");
         }
     }
+}
+
+/// [`PrContents::fail`] on what is held, without saving it.
+fn note_failure(stored: &mut Stored, url: &str, new: NewFailure, now: DateTime<Utc>) {
+    let entry = stored.prs.entry(url.to_owned()).or_insert(Entry {
+        read: None,
+        left: None,
+        failed: None,
+        tried_at: now,
+    });
+    if let Some(left) = new.left {
+        entry.left = Some(left.into());
+    }
+    let held = entry.read.as_ref().map(|r| r.head.as_str());
+    let failed = match new.head {
+        Some(head) => Failed {
+            why: new.why,
+            moved_to: (held != Some(head.as_str())).then_some(head),
+            too_many: new.too_many,
+            merged: new.merged,
+        },
+        // Nothing was learnt about the head: what was known stands.
+        None => Failed {
+            why: new.why,
+            ..entry.failed.take().unwrap_or_default()
+        },
+    };
+    entry.failed = Some(failed);
+    entry.tried_at = now;
+}
+
+/// Writes `bytes` to `path`, which only its owner can then read.
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    // A file left over from before keeps its own mode through `mode` above.
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    file.write_all(bytes)
 }

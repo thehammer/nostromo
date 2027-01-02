@@ -6,6 +6,8 @@
 //! `lambert-core`'s. A pull request's names are taken from all of its changed
 //! files or not at all; the list in its body is kept whenever the body was read.
 //!
+//! Reading patches and rewriting the cache file happen on blocking threads.
+//!
 //! Logs carry counts and our own words only.
 
 use std::sync::Arc;
@@ -13,13 +15,13 @@ use std::time::Duration;
 
 use lambert_core::engine::View;
 use lambert_core::loose_ends;
-use lambert_core::pr_names::{self, ChangedFile, FileStatus, PrNames};
+use lambert_core::pr_names::{self, ChangedFile, FileStatus};
 use tokio::time::{timeout_at, Instant};
 use tracing::{info, warn};
 
 use super::LambertHost;
 use crate::data::authored_prs::github::{Api, ApiError, PullFile, FILES_PER_PAGE};
-use crate::data::pr_contents::{NewFailure, NewRead};
+use crate::data::pr_contents::{NewFailure, NewRead, PrContents};
 use crate::data::pr_states::{PrRef, PrStatus};
 use crate::mother::MotherJob;
 
@@ -103,17 +105,20 @@ enum Outcome {
     Stop,
 }
 
-async fn read_wanted(host: &LambertHost, wanted: Vec<(String, PrRef)>) {
+async fn read_wanted(host: &Arc<LambertHost>, wanted: Vec<(String, PrRef)>) {
     if wanted.is_empty() {
         return;
     }
     let Some(api) = host.api.as_ref().and_then(|factory| factory()) else {
-        for (url, _) in &wanted {
-            let failure = head_unknown("no GitHub token");
-            host.contents.fail(url, failure, host.engine.clock().now());
-        }
+        let count = wanted.len();
+        let now = host.engine.clock().now();
+        save(host, move |contents| {
+            let urls = wanted.iter().map(|(url, _)| url.as_str());
+            contents.fail_all(urls, "no GitHub token", now);
+        })
+        .await;
         warn!(
-            wanted = wanted.len(),
+            wanted = count,
             "pull request contents not read: no GitHub token"
         );
         return;
@@ -156,9 +161,26 @@ async fn read_wanted(host: &LambertHost, wanted: Vec<(String, PrRef)>) {
     }
 }
 
+/// Changes the cache on a blocking thread: `write` rewrites the whole file, and
+/// may first have patches to read.
+async fn save(host: &Arc<LambertHost>, write: impl FnOnce(&PrContents) + Send + 'static) {
+    let host = Arc::clone(host);
+    let saved = tokio::task::spawn_blocking(move || write(&host.contents)).await;
+    if saved.is_err() {
+        // A panic's own text could quote what was being read.
+        warn!("pull request contents: saving failed");
+    }
+}
+
+/// [`PrContents::fail`], on a blocking thread.
+async fn save_failure(host: &Arc<LambertHost>, url: &str, failure: NewFailure) {
+    let (url, now) = (url.to_owned(), host.engine.clock().now());
+    save(host, move |contents| contents.fail(&url, failure, now)).await;
+}
+
 /// Reads one pull request into the cache.
 async fn read_one(
-    host: &LambertHost,
+    host: &Arc<LambertHost>,
     api: &Api,
     url: &str,
     pr: &PrRef,
@@ -169,45 +191,53 @@ async fn read_one(
     let pull = match timeout_at(deadline, api.pull(&pr.owner, &pr.repo, pr.number)).await {
         Ok(Ok(pull)) => pull,
         Ok(Err(f)) => {
-            contents.fail(url, head_unknown(why(f.error)), now());
+            save_failure(host, url, head_unknown(why(f.error))).await;
             return outcome_of(f.error);
         }
         Err(_) => {
-            contents.fail(url, head_unknown(TIMED_OUT), now());
+            save_failure(host, url, head_unknown(TIMED_OUT)).await;
             return Outcome::Stop;
         }
     };
     let left = loose_ends::read(&pull.body);
     if contents.holds_head(url, &pull.head) {
-        contents.update_body(url, left, pull.merged, now());
+        let (url, merged, now) = (url.to_owned(), pull.merged, now());
+        save(host, move |contents| {
+            contents.update_body(&url, left, merged, now)
+        })
+        .await;
         return Outcome::Read;
     }
 
     // A head already known to have too many files is not listed again.
-    let names = if contents.has_too_many(url, &pull.head) {
-        Ok(Err(NamesError::TooMany))
+    let files = if contents.has_too_many(url, &pull.head) {
+        Ok(Err(FilesError::TooMany))
     } else {
-        timeout_at(deadline, names_of(api, pr, pull.changed_files)).await
+        timeout_at(deadline, files_of(api, pr, pull.changed_files)).await
     };
-    let (why, too_many, outcome) = match names {
-        Ok(Ok(names)) => {
-            let new = NewRead {
-                head: pull.head,
-                names,
-                left,
-                merged: pull.merged,
-            };
-            contents.store(url, new, now());
+    let (why, too_many, outcome) = match files {
+        Ok(Ok(files)) => {
+            let (url, now) = (url.to_owned(), now());
+            save(host, move |contents| {
+                let new = NewRead {
+                    head: pull.head,
+                    names: pr_names::read(&files),
+                    left,
+                    merged: pull.merged,
+                };
+                contents.store(&url, new, now);
+            })
+            .await;
             return Outcome::Read;
         }
         // A fact about the pull request, not a failure to reach GitHub.
-        Ok(Err(NamesError::TooMany)) => ("too many changed files".to_owned(), true, Outcome::Read),
-        Ok(Err(NamesError::Incomplete)) => (
+        Ok(Err(FilesError::TooMany)) => ("too many changed files".to_owned(), true, Outcome::Read),
+        Ok(Err(FilesError::Incomplete)) => (
             "not all changed files were listed".to_owned(),
             false,
             Outcome::Refused,
         ),
-        Ok(Err(NamesError::Api(error))) => (why(error), false, outcome_of(error)),
+        Ok(Err(FilesError::Api(error))) => (why(error), false, outcome_of(error)),
         Err(_) => (TIMED_OUT.to_owned(), false, Outcome::Stop),
     };
     let failure = NewFailure {
@@ -217,7 +247,7 @@ async fn read_one(
         too_many,
         merged: pull.merged,
     };
-    contents.fail(url, failure, now());
+    save_failure(host, url, failure).await;
     outcome
 }
 
@@ -242,39 +272,43 @@ fn why(error: ApiError) -> String {
     format!("the request to GitHub failed ({})", error.class())
 }
 
-enum NamesError {
+enum FilesError {
     TooMany,
     Incomplete,
     Api(ApiError),
 }
 
-/// The names `pr` adds, from every page of its changed files. The patches go no
-/// further than this.
-async fn names_of(api: &Api, pr: &PrRef, changed: Option<u64>) -> Result<PrNames, NamesError> {
+/// Every page of the changed files of `pr`, or why they are not all of them.
+/// The patches go no further than the read of their names.
+async fn files_of(
+    api: &Api,
+    pr: &PrRef,
+    changed: Option<u64>,
+) -> Result<Vec<ChangedFile>, FilesError> {
     let limit = (MAX_PAGES * FILES_PER_PAGE) as u64;
     if changed.is_some_and(|n| n > limit) {
-        return Err(NamesError::TooMany);
+        return Err(FilesError::TooMany);
     }
     let mut files = Vec::new();
     for page in 1..=MAX_PAGES {
         let batch = api
             .pull_files(&pr.owner, &pr.repo, pr.number, page)
             .await
-            .map_err(|f| NamesError::Api(f.error))?;
+            .map_err(|f| FilesError::Api(f.error))?;
         let is_last = batch.len() < FILES_PER_PAGE;
         files.extend(batch.into_iter().map(changed_file));
         if is_last {
             if changed.is_some_and(|n| (files.len() as u64) < n) {
-                return Err(NamesError::Incomplete);
+                return Err(FilesError::Incomplete);
             }
-            return Ok(pr_names::read(&files));
+            return Ok(files);
         }
     }
     // Ten full pages: all of it only if GitHub said there is no more.
     if changed == Some(files.len() as u64) {
-        Ok(pr_names::read(&files))
+        Ok(files)
     } else {
-        Err(NamesError::TooMany)
+        Err(FilesError::TooMany)
     }
 }
 

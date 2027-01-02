@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::future::Future;
 use std::io;
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -25,10 +26,11 @@ use lambert_core::config::LambertSettings;
 use lambert_core::engine::{Engine, EngineConfig};
 use lambert_core::loose_ends::{LooseEnd, Report, ASKED_MARKER};
 use lambert_core::ops::{self, OpContext};
+use lambert_core::pr_names::PrNames;
 use lambert_core::sources::{LinkSources, LooseEndsFact, PrNamesFact};
 use nostromo::data::authored_prs::github::Api;
 use nostromo::data::authored_prs::notice::Joins;
-use nostromo::data::pr_contents::PrContents;
+use nostromo::data::pr_contents::{NewRead, PrContents};
 use nostromo::data::pr_states::PrStateCache;
 use nostromo::ipc::session_manager::{NoticeDelivery, LAMBERT_JOINS_KEY_PREFIX};
 use nostromo::lambert_host::notifier::NoticePort;
@@ -48,6 +50,8 @@ use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 const BODY_MARKER: &str = "zzbodymarker";
 const CONTEXT_MARKER: &str = "zzcontextmarker";
 const REMOVED_MARKER: &str = "zzremovedmarker";
+/// The two words of a comment on an added line.
+const ADDED_MARKERS: [&str; 2] = ["zzaddedfirst", "zzaddedsecond"];
 
 // ═════════════════════════════════════════════════════════════════════════════
 // The plan
@@ -575,6 +579,15 @@ impl Rig {
             .collect()
     }
 
+    /// How many pages of changed files were asked for.
+    async fn file_pages_asked(&self) -> usize {
+        self.requests()
+            .await
+            .iter()
+            .filter(|p| p.ends_with("/files"))
+            .count()
+    }
+
     /// The PR numbers whose pull request (not file list) was asked for.
     async fn pulls_asked(&self) -> Vec<u64> {
         self.requests()
@@ -1009,18 +1022,26 @@ async fn a_pr_with_more_files_than_ten_pages_is_not_checked() {
             .map(|i| adds(&format!("docs/{i}.md"), "prose"))
             .collect(),
     );
+    // A stale count, under the limit: only reading the list finds there is more.
+    rig.pr(1, |p| p.changed_files = Some(900));
 
     rig.run().await;
 
     let why = assert_not_checked(&rig, 1);
     assert!(why.contains("too many changed files"), "{why}");
-    let pages = rig
-        .requests()
-        .await
-        .iter()
-        .filter(|p| p.ends_with("/files"))
-        .count();
-    assert!(pages <= 10, "{pages} pages of files were asked for");
+    assert_eq!(rig.file_pages_asked().await, 10);
+}
+
+#[tokio::test]
+async fn a_pr_that_says_it_changed_over_a_thousand_files_is_not_checked_without_listing_them() {
+    let rig = alone().await;
+    rig.pr(1, |p| p.changed_files = Some(1001));
+
+    rig.run().await;
+
+    let why = assert_not_checked(&rig, 1);
+    assert!(why.contains("too many changed files"), "{why}");
+    assert_eq!(rig.file_pages_asked().await, 0);
 }
 
 #[tokio::test]
@@ -1214,10 +1235,26 @@ async fn the_sync_tick_fills_the_answers_from_the_cache_without_github() {
     tokio::time::pause();
     let (_tx, rx) = watch::channel(rig.live.clone());
     start(Arc::clone(&rig.host), rx);
+    // The start-up warm-up answers first, once; only a tick can answer later.
+    eventually("the warm-up answers", || async {
+        rig.joins_of(1) == Some(Joins::Clean)
+    })
+    .await;
     settle().await;
+
+    rig.push(1);
+    let read = NewRead {
+        head: sha(1, 1),
+        names: PrNames::default(),
+        left: Report::NoReport,
+        merged: false,
+    };
+    rig.host.contents.store(&url(1), read, rig.clock.now());
+    assert_eq!(rig.joins_of(1), Some(Joins::NotChecked), "no tick yet");
+
     tokio::time::advance(Duration::from_secs(61)).await;
 
-    eventually("the answer is filled", || async {
+    eventually("the tick answers for the new head", || async {
         rig.joins_of(1) == Some(Joins::Clean)
     })
     .await;
@@ -1713,13 +1750,15 @@ where
 // ═════════════════════════════════════════════════════════════════════════════
 
 /// A patch with a marker on an unchanged line and on a removed one (neither is
-/// an added line, so neither is any part of a name).
+/// an added line, so neither is any part of a name), and two in a comment on an
+/// added line (each word of an added line is kept on its own).
 fn marked_patch() -> Value {
+    let [first, second] = ADDED_MARKERS;
     json!({
-        "filename": "src/ledger.rs", "status": "modified", "changes": 2,
+        "filename": "src/ledger.rs", "status": "modified", "changes": 3,
         "patch": format!(
-            "@@ -1,2 +1,2 @@\n // {CONTEXT_MARKER}\n-let {REMOVED_MARKER} = 1;\n\
-             +pub struct Ledger {{}}"
+            "@@ -1,2 +1,3 @@\n // {CONTEXT_MARKER}\n-let {REMOVED_MARKER} = 1;\n\
+             +// {first} {second}\n+pub struct Ledger {{}}"
         ),
     })
 }
@@ -1735,6 +1774,12 @@ async fn the_cache_file_holds_no_patch_and_no_body() {
     let kept = fs::read_to_string(rig.contents_dir().join("pr-contents.json"))
         .expect("the cache is saved");
     assert!(kept.contains("Ledger"), "the name is kept:\n{kept}");
+    // The words of added lines are kept, one by one, comments included.
+    for word in ADDED_MARKERS {
+        assert!(kept.contains(&format!("\"{word}\"")), "{word}:\n{kept}");
+    }
+    let [first, second] = ADDED_MARKERS;
+    let added_comment = format!("{first} {second}");
     for entry in fs::read_dir(rig.contents_dir()).unwrap() {
         let text = fs::read_to_string(entry.unwrap().path()).unwrap();
         for secret in [
@@ -1742,11 +1787,46 @@ async fn the_cache_file_holds_no_patch_and_no_body() {
             CONTEXT_MARKER,
             REMOVED_MARKER,
             "@@",
+            added_comment.as_str(),
             "pub struct Ledger",
         ] {
             assert!(!text.contains(secret), "{secret:?} was kept:\n{text}");
         }
     }
+}
+
+/// The permission bits of the saved cache, which must hold what was just read.
+#[track_caller]
+fn cache_file_mode(rig: &Rig) -> u32 {
+    let path = rig.contents_dir().join("pr-contents.json");
+    let kept = fs::read_to_string(&path).expect("the cache is saved");
+    assert!(kept.contains("Ledger"), "the run's read is saved:\n{kept}");
+    fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+#[tokio::test]
+async fn the_cache_file_is_readable_and_writable_by_its_owner_only() {
+    let rig = alone().await;
+
+    rig.run().await;
+
+    let mode = cache_file_mode(&rig);
+    assert_eq!(mode, 0o600, "mode is {mode:o}");
+}
+
+#[tokio::test]
+async fn a_leftover_temp_file_that_others_can_read_does_not_open_up_the_cache_file() {
+    let rig = alone().await;
+    let tmp = rig.contents_dir().join("pr-contents.json.tmp");
+    fs::write(&tmp, "left over").unwrap();
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644)).unwrap();
+
+    // One PR and no job: the run saves once, so no later save can hide what the
+    // leftover did to the first.
+    rig.run().await;
+
+    let mode = cache_file_mode(&rig);
+    assert_eq!(mode, 0o600, "mode is {mode:o}");
 }
 
 #[derive(Clone, Default)]
@@ -1814,6 +1894,8 @@ async fn logs_of_runs_with_failures_name_no_url_title_name_or_body() {
         BODY_MARKER,
         CONTEXT_MARKER,
         REMOVED_MARKER,
+        ADDED_MARKERS[0],
+        ADDED_MARKERS[1],
     ] {
         assert!(!logs.contains(secret), "{secret:?} in the logs:\n{logs}");
     }
