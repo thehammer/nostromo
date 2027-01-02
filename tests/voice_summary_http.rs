@@ -15,6 +15,8 @@ use nostromo::ipc::devices::{DeviceKind, Egress, RevokedBy};
 use nostromo::ipc::protocol::ServerMsg;
 use nostromo::ipc::ws::WsLimits;
 use serde_json::json;
+use tokio::io::AsyncWriteExt;
+use tokio::net::TcpStream;
 
 #[path = "support/ws_rig.rs"]
 mod rig;
@@ -426,72 +428,68 @@ async fn a_voice_summary_over_tls_never_accepts_an_origin_either() {
 
 // ── a summary that cannot be built in time ────────────────────────────────────
 
-/// Hold the session manager's lock for `hold` from another thread: the device's
-/// replay waits on it, so the view takes at least that long, from outside.
-fn hold_session_manager(rig: &Rig, hold: Duration) -> std::thread::JoinHandle<()> {
+/// The longest the lock is held if no release is ever signalled, so that a
+/// daemon which waits for it fails the test and does not hang it.
+const HOLD_FALLBACK: Duration = Duration::from_secs(30);
+
+/// Hold the session manager's lock from another thread until the returned
+/// sender is signalled: the device's session waits on it, so the view cannot be
+/// built meanwhile, as seen from outside. The thread returns whether it was the
+/// signal that released the lock, and not [`HOLD_FALLBACK`] running out.
+fn hold_session_manager(rig: &Rig) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<bool>) {
     let mgr = Arc::clone(&rig.session_mgr);
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
     let handle = std::thread::spawn(move || {
         let guard = mgr.lock().unwrap_or_else(|e| e.into_inner());
         ready_tx.send(()).unwrap();
-        std::thread::sleep(hold);
+        let signalled = release_rx.recv_timeout(HOLD_FALLBACK).is_ok();
         drop(guard);
+        signalled
     });
     ready_rx.recv().unwrap();
-    handle
+    (release_tx, handle)
 }
 
 /// Mutation: the voice limit unused (the summary waits as long as the session
 /// does), or the timeout answered as anything but 503 `summary_unavailable`.
-/// Built as the watch's `snapshot_unavailable` test is: a pipe far smaller than
-/// the view, so the session is blocked writing while it is held up.
+/// The view stays blocked until the answer has arrived: the 503 is given while
+/// it is still blocked, however slow the machine.
+///
+/// No satellite is connected: its connection polls the session manager on a
+/// runtime worker, and a worker stuck on the held lock can stall every timer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_summary_its_view_cannot_finish_in_time_is_503_summary_unavailable_and_never_hangs() {
-    const N: usize = 60;
     let rig = Rig::with_limits(WsLimits {
-        voice_summary_limit: Duration::from_millis(500),
-        watch_snapshot_buffer: 1024,
+        // Far more than an unhindered summary takes on a loaded machine: the
+        // control requests are under this limit too.
+        voice_summary_limit: Duration::from_secs(5),
         ..Default::default()
     })
     .await;
-    let mut sat = RawSat::connect(&rig, "kobe", Egress::Personal).await;
-    for n in 0..N {
-        sat.publish(ServerMsg::ApprovalPending {
-            tag: format!("cody-{n}"),
-            count: 1,
-            host: Some("kobe".into()),
-            devices_may_answer: false,
-            agent_class: None,
-            repo: None,
-            repo_owner: None,
-        })
-        .await;
-    }
     let phone = rig.mint_device("iPhone");
-    let start = std::time::Instant::now();
-    loop {
-        let held = phone_connect_replay(&rig, &phone.token)
-            .await
-            .iter()
-            .filter(|f| f["type"] == "approval_pending")
-            .count();
-        if held == N {
-            break;
-        }
-        assert!(
-            start.elapsed() < READ_TIMEOUT,
-            "the primary held {held} of {N}"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    // Control: unhindered, it is served (the view is only read, not too big).
+    // Control: unhindered, it is served.
     assert_eq!(voice(rig.ws_port, &phone.token).await.status, 200);
 
-    let held = hold_session_manager(&rig, Duration::from_millis(1500));
-    let resp = tokio::time::timeout(Duration::from_secs(10), voice(rig.ws_port, &phone.token))
+    let (release, held) = hold_session_manager(&rig);
+    // Not `voice`: its read bound is no longer than the limit being waited out.
+    // This one ends before the holder's fallback does.
+    let mut stream = TcpStream::connect(("127.0.0.1", rig.ws_port))
         .await
-        .expect("the summary hung instead of being answered");
-    held.join().unwrap();
+        .expect("connect");
+    stream
+        .write_all(&post(VOICE, Some(&phone.token), "{}"))
+        .await
+        .expect("send the request");
+    let (raw, closed) = read_until_close(&mut stream, Duration::from_secs(20)).await;
+    // Only now, with the answer in hand (or given up on), is the view unblocked.
+    let _ = release.send(());
+    assert!(
+        held.join().unwrap(),
+        "the lock was released by the fallback, not after the answer"
+    );
+    assert!(closed, "the summary hung instead of being answered");
+    let resp = parse_response(raw);
     assert_eq!(resp.status, 503, "{}", resp.text());
     assert_eq!(resp.json(), json!({"error": "summary_unavailable"}));
     assert!(
