@@ -135,6 +135,11 @@ public final class WatchRelayTransport: ObservableObject, DaemonTransport {
     /// background task must not end before its answer.
     public func refreshToCompletion() async {
         await refresh()
+        await settled()
+    }
+
+    /// Returns when no request is left in flight; starts none.
+    public func settled() async {
         while inFlight, !Task.isCancelled {
             try? await Task.sleep(for: .milliseconds(50))
         }

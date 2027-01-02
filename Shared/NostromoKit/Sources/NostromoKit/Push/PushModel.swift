@@ -29,6 +29,11 @@ public struct SavedWaiting: Equatable, Sendable {
         self.items = items
         self.badge = badge
     }
+
+    /// The same badge and the same items, whatever their order.
+    func holdsSame(as other: SavedWaiting) -> Bool {
+        badge == other.badge && items.sorted(by: { $0.id < $1.id }) == other.items.sorted(by: { $0.id < $1.id })
+    }
 }
 
 @MainActor
@@ -123,6 +128,10 @@ public final class PushModel: ObservableObject {
     /// How long a tap's highlight stays on its row.
     public let highlightDuration: TimeInterval
 
+    /// Sends when a live `push_waiting` differs (items, in any order, or badge) from the live one before
+    /// it, or for the first from the saved list. Never for saved data.
+    public let waitingChanged = PassthroughSubject<Void, Never>()
+
     // MARK: - Wiring
 
     private let transport: DaemonTransport
@@ -138,6 +147,8 @@ public final class PushModel: ObservableObject {
     private var firstScreenReleased = false
     /// `waiting` is still the saved list: the primary has not answered since this model was made.
     private var showsSaved = false
+    /// The last list the primary sent, or the saved one until it has: what the next answer is compared with.
+    private var lastKnown: SavedWaiting?
     private var gateArmed = false
     /// Taps the primary has not answered yet, by `item_ref`.
     private var pendingTaps: [String: PendingTap] = [:]
@@ -171,6 +182,7 @@ public final class PushModel: ObservableObject {
             waiting = saved.items
             badge = saved.badge
             showsSaved = true
+            lastKnown = saved
         }
         transport.framePublisher
             .receive(on: DispatchQueue.main)
@@ -339,6 +351,10 @@ public final class PushModel: ObservableObject {
             reconcileDeadline?.cancel()
             releaseFirstScreen()
             settlePendingTaps()
+            let live = SavedWaiting(items: items, badge: badge)
+            let changed = lastKnown.map { !$0.holdsSame(as: live) } ?? true
+            lastKnown = live
+            if changed { waitingChanged.send() }
         case .pushDetail(let detail):
             answer(detail)
         case .pushSentLog(let entries):

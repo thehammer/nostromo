@@ -114,7 +114,8 @@ leaving it out means the phone rewriting the body, which it does not do yet.
 marked "as of <time>" once it is over a minute old. With the phone away the watch queues a snapshot request
 (`transferUserInfo`, at most one a minute) so the answer is waiting at the next open. Whether a locked phone in a
 pocket answers live has not been measured. With the app open and the phone reachable, the screen shows "as of" but
-does not refresh on its own: a refresh happens when the app comes to the front or the phone's reachability changes.
+does not refresh on its own: a refresh happens when the app comes to the front, the phone's reachability changes or
+the phone [wakes it](#the-iphones-wake).
 
 **The list.** What needs you, grouped by host, red first, then amber, oldest first
 (`NeedsYou/WatchNeedsYou.swift`). The number is `push_waiting.badge` and the rows come only from `push_waiting`; the
@@ -157,6 +158,57 @@ briefly when that wake is late.
 
 **A locked watch.** The credential can't be read while the watch is locked. A wake then changes nothing: the pairing,
 `summary.json`, `roster.json` and the face stay as they were, and the next wake or activation reads again.
+
+## The iPhone's wake
+
+The iPhone can ask the watch app to refresh when something changed, without waiting for the 15-minute refresh.
+**This is unmeasured: it has not been tried on a real watch** (the Simulator does not support complication transfers).
+Apple does not say whether the fast transfer works with a WidgetKit complication. Until [the check](#checking-it-on-a-watch)
+passes, treat it as not working and do not build on it.
+
+**The message** is `{"refresh": true}` and nothing else: no count, name, time or id. The watch then runs the same
+snapshot fetch as a background refresh, over the same relay, and schedules nothing. Wakes that arrive while one is
+running join it. A locked or unpaired watch does nothing.
+
+**How it is sent.** Only if a watch is paired and has the app. With the complication on the active face and transfers
+left, `transferCurrentComplicationUserInfo`, which Apple budgets at 50 a day; otherwise `transferUserInfo`, which the
+system delivers when it chooses. An undelivered wake is withdrawn before the next is sent, so at most one waits.
+`sendMessage` is not used: it does not wake the watch.
+
+**When** (`NeedsYou/WatchNudge.swift`, `WatchNudger`):
+
+* A live `push_waiting` differs from the live one before it in its items or badge. The first answer after a launch is
+  compared with the saved list, and the saved list itself never sends.
+* So the iPhone app has to be running and connected to learn of a change. This adds nothing while it is not.
+* At most one wake every 5 minutes. A change inside the gap is sent once at its end if the app is still running.
+* A wake still waiting for the gap is dropped if the watch has fetched a snapshot since the change.
+
+**Finishing on the watch.** Deliveries (the phone's snapshot in the application context, and the wake) launch the
+watch app for a **watch connectivity** background task. The app waits until the session is active and
+`hasContentPending` is false (at most 5 seconds), then for any fetch, so `summary.json` is written and the
+complication reloaded before the task ends. This also completes the 15-minute refresh when the phone was not reachable
+then: the request is queued, and the answer arrives later as the application context.
+
+**The record.** The iPhone keeps the last 20 wakes in `UserDefaults`: when each was sent, which way, the transfers
+left after it and how many seconds later the watch asked for a snapshot ("no request" after 15 minutes). Times and
+counts only. The watch reports nothing: the phone sees the request it relays. It is cleared when the phone unpairs or
+is revoked.
+
+**Settings ▸ Performance ▸ Watch refresh** shows whether the complication is on the active face, the transfers left
+today and the recent wakes. "Test in 20 seconds" sends one wake after that delay, whatever the 5-minute gap, asking
+for background time so the phone can be locked first.
+
+### Checking it on a watch
+
+1. Install on iPhone and watch. Put the Needs you complication on the active face. Do not open the watch app again.
+2. Settings, Performance, Watch refresh: note "on the active face" and the transfers left.
+3. Ten times over a day: tap "Test in 20 seconds", lock the phone, lower the wrist. Do at least three with the phone
+   in a pocket.
+4. Read the list. **Pass:** at least 8 of 10 show a request within 2 minutes, and transfers left goes down.
+5. If the count stays at 0, or most say "no request", it failed. Say so before the next job is queued.
+
+A "request" is evidence, not proof: the watch's own 15-minute refresh, opening the watch app, or a request it had
+queued earlier can also be the one that arrives after a wake.
 
 ## The HTTP surface
 

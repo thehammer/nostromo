@@ -11,7 +11,9 @@
 //   * the latest snapshot body (or "too large") goes into the application context, so the watch may get
 //     it without asking; it is cleared when the watch is revoked or this phone unpairs;
 //   * the watch's server-key probe (typed-code fallback): the primary's key fingerprint, read here, and
-//     answered only when it is the key this phone has pinned (the one the code will be sent to).
+//     answered only when it is the key this phone has pinned (the one the code will be sent to);
+//   * the wake (`WatchNudger` decides when; `{"refresh": true}` and nothing else), by a complication
+//     transfer or an ordinary one, and word to the nudger that the watch asked for a snapshot.
 //
 // It never signs for the watch, never lends this phone's credential, and keeps nothing else: the watch's
 // token passes through and is forgotten. Nothing here logs.
@@ -36,6 +38,8 @@ final class WatchLink: NSObject, ObservableObject, WatchCompanionLink, WCSession
     private var pendingTransfer: WCSessionUserInfoTransfer?
     /// Bumped by `clearSnapshot()`, so a relay already in flight can't write the old snapshot back.
     @MainActor private var snapshotGeneration = 0
+    /// Told when the watch asks for a snapshot and when it got one.
+    @MainActor weak var nudger: WatchNudger?
 
     init(primary: @escaping @MainActor () -> Primary?) {
         self.primary = primary
@@ -47,11 +51,14 @@ final class WatchLink: NSObject, ObservableObject, WatchCompanionLink, WCSession
 
     // MARK: - WatchCompanionLink
 
-    var isWatchPaired: Bool { session.map { $0.activationState == .activated && $0.isPaired } ?? false }
-    var isWatchAppInstalled: Bool { session.map { $0.activationState == .activated && $0.isWatchAppInstalled } ?? false }
+    /// The session once it has activated: before that it can neither send nor say anything about the watch.
+    private var activeSession: WCSession? { session?.activationState == .activated ? session : nil }
+
+    var isWatchPaired: Bool { activeSession?.isPaired ?? false }
+    var isWatchAppInstalled: Bool { activeSession?.isWatchAppInstalled ?? false }
 
     func sendPairing(code: String, expiresAtMs: UInt64) -> Bool {
-        guard let session, session.activationState == .activated else { return false }
+        guard let session = activeSession else { return false }
         let message = WatchLinkMessage.pair(code: code, expiresAtMs: expiresAtMs)
         pendingTransfer?.cancel()
         pendingTransfer = nil
@@ -78,6 +85,32 @@ final class WatchLink: NSObject, ObservableObject, WatchCompanionLink, WCSession
         }
     }
 
+    // MARK: - Wake
+
+    /// "Test in 20 seconds": asks for background time, so the phone can be locked first.
+    @MainActor
+    func testWake() {
+        guard let nudger else { return }
+        withBackgroundTime { await nudger.test() }
+    }
+
+    /// Runs `work` with the system asked to keep the app running until it is done.
+    @MainActor
+    private func withBackgroundTime(_ work: @escaping @MainActor () async -> Void) {
+        var background = UIBackgroundTaskIdentifier.invalid
+        let end = {
+            guard background != .invalid else { return }
+            UIApplication.shared.endBackgroundTask(background)
+            background = .invalid
+        }
+        // Out of time: end the task, or the system ends the app.
+        background = UIApplication.shared.beginBackgroundTask { end() }
+        Task { @MainActor in
+            await work()
+            end()
+        }
+    }
+
     /// Forgets the snapshot WatchConnectivity is holding for the watch.
     @MainActor
     func clearSnapshot() {
@@ -90,11 +123,12 @@ final class WatchLink: NSObject, ObservableObject, WatchCompanionLink, WCSession
     func session(_ session: WCSession, didReceiveMessage message: [String: Any],
                  replyHandler: @escaping ([String: Any]) -> Void) {
         Task { @MainActor [primary] in
+            let askedAt = self.noteRequest(message)
             let target = primary()
             if WatchLinkMessage.isProbeRequest(message) {
                 replyHandler(await self.probeReply(for: target))
             } else if let target {
-                replyHandler(await self.relay(message, to: target))
+                replyHandler(await self.relay(message, to: target, askedAt: askedAt))
             } else {
                 replyHandler(WatchRelay.reply(failure: .notPaired))
             }
@@ -115,28 +149,30 @@ final class WatchLink: NSObject, ObservableObject, WatchCompanionLink, WCSession
     /// as the application context. Only snapshots: a queued pairing would spend a code with nobody told.
     func session(_ session: WCSession, didReceiveUserInfo userInfo: [String: Any] = [:]) {
         Task { @MainActor [primary] in
+            let askedAt = self.noteRequest(userInfo)
             guard WatchRelay.isSnapshot(userInfo), let target = primary() else { return }
             // Woken only to deliver this: ask for time to finish the request.
-            var background = UIBackgroundTaskIdentifier.invalid
-            let end = {
-                guard background != .invalid else { return }
-                UIApplication.shared.endBackgroundTask(background)
-                background = .invalid
-            }
-            // Out of time: end the task, or the system ends the app.
-            background = UIApplication.shared.beginBackgroundTask { end() }
-            _ = await self.relay(userInfo, to: target)
-            end()
+            self.withBackgroundTime { _ = await self.relay(userInfo, to: target, askedAt: askedAt) }
         }
     }
 
+    /// The time of a snapshot request, noted whether or not it can be forwarded; nil for any other message.
     @MainActor
-    private func relay(_ message: [String: Any], to target: Primary) async -> [String: Any] {
+    private func noteRequest(_ message: [String: Any]) -> Date? {
+        guard WatchRelay.isSnapshot(message) else { return nil }
+        return nudger?.snapshotRequested()
+    }
+
+    @MainActor
+    private func relay(_ message: [String: Any], to target: Primary, askedAt: Date?) async -> [String: Any] {
         let generation = snapshotGeneration
         let answer = await WatchRelay.forward(
             message: message, server: target.server, pin: target.pin,
             transport: TvURLSessionTransport(timeout: WatchRelay.forwardTimeout(message: message)))
         let reply = WatchRelay.fittingLink(answer)
+        if let askedAt, WatchRelay.contextUpdate(message: message, reply: reply)?[WatchRelay.snapshotContextKey] != nil {
+            nudger?.snapshotDelivered(askedAt: askedAt)
+        }
         if generation == snapshotGeneration,
            let context = WatchRelay.contextUpdate(message: message, reply: reply) {
             do {
@@ -159,7 +195,10 @@ final class WatchLink: NSObject, ObservableObject, WatchCompanionLink, WCSession
                  error: Error?) {
         Task { @MainActor [primary] in
             // A snapshot left from a pairing this phone no longer has (nothing could be cleared before now).
-            if activationState == .activated, primary() == nil { self.clearSnapshot() }
+            if activationState == .activated {
+                if primary() == nil { self.clearSnapshot() }
+                self.nudger?.linkActivated()
+            }
             self.objectWillChange.send()
         }
     }
@@ -173,5 +212,29 @@ final class WatchLink: NSObject, ObservableObject, WatchCompanionLink, WCSession
     func sessionDidDeactivate(_ session: WCSession) {
         // The user switched watches: activate again for the new one.
         session.activate()
+    }
+}
+
+// MARK: - WatchWakeLink
+
+// In an extension: the protocol is main-actor, and the class's WCSessionDelegate methods must not be.
+extension WatchLink: WatchWakeLink {
+
+    var isComplicationEnabled: Bool { activeSession?.isComplicationEnabled ?? false }
+
+    var remainingComplicationTransfers: Int { activeSession?.remainingComplicationUserInfoTransfers ?? 0 }
+
+    func cancelUndeliveredWakes() {
+        for transfer in session?.outstandingUserInfoTransfers ?? [] where WatchNudge.isWake(transfer.userInfo) {
+            transfer.cancel()
+        }
+    }
+
+    func sendWake(_ message: [String: Any], by method: WatchWakeMethod) {
+        guard let session = activeSession else { return }
+        switch method {
+        case .complication: _ = session.transferCurrentComplicationUserInfo(message)
+        case .userInfo: _ = session.transferUserInfo(message)
+        }
     }
 }

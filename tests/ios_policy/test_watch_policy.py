@@ -1,6 +1,6 @@
 """The Apple Watch app pairs through the iPhone and stays a thin, network-free, decision-free client.
 
-Source scan only (the watchOS compile is CI's; the behaviour is `Shared/NostromoKit/Tests`). Twelve properties:
+Source scan only (the watchOS compile is CI's; the behaviour is `Shared/NostromoKit/Tests`). Thirteen properties:
 
   (a) Nothing under `iOS/NostromoWatch/` or `iOS/NostromoWatchWidgets/` opens a connection or speaks an Act verb: no `URLSession` (and so
       no `URLSessionWebSocketTask`), no `NWConnection`, no `http://` or `https://` string literal, no
@@ -44,6 +44,11 @@ Source scan only (the watchOS compile is CI's; the behaviour is `Shared/Nostromo
   (l) The project has a `NostromoWatchWidgets` watchOS app-extension target (bundle id under the watch
       app's), embedded in PlugIns by the NostromoWatch target, which depends on it; its entitlements hold
       the watch's app group and its Info.plist is a WidgetKit extension's.
+  (m) The iPhone's wake is wired on both sides, which no Kit test can see: the watch app handles the
+      connectivity background task and passes it and the wake to the Kit session; the watch's relay says
+      whether content is pending and recognises the wake; the phone sends it by both transfers, withdraws
+      its undelivered ones, reports changes and the watch's requests, and clears the record on both ways
+      of unpairing.
 
 Each check is a function over text (or a parsed plist) returning violations (empty == pass), with a
 "bites" test on synthetic input. Each real-tree test first asserts the tree it scans is not empty, so a
@@ -277,6 +282,48 @@ def relay_storage_violations(rel, source):
 def watch_link_snapshot_violations(source):
     bare = blank_strings(strip_comments(source))
     return ["WatchLink.swift " + why for pattern, why in SNAPSHOT_CALLS if not pattern.search(bare)]
+
+
+# --------------------------------------------------------------------------
+# (m) The wake is wired on both sides
+# --------------------------------------------------------------------------
+
+WAKE_IN_FILE = (
+    ("NostromoWatchApp.swift", r"\.backgroundTask\(\s*\.watchConnectivity\s*\)",
+     "never handles .backgroundTask(.watchConnectivity)"),
+    ("PhoneRelay.swift", r"\bvar\s+hasContentPending\b", "does not implement hasContentPending"),
+    ("PhoneRelay.swift", r"\bWatchNudge\.isWake\(", "does not recognise the wake"),
+    ("WatchLink.swift", r"\btransferCurrentComplicationUserInfo\(", "never sends a complication transfer"),
+    ("WatchLink.swift", r"\btransferUserInfo\(", "never sends a user info transfer"),
+    ("WatchLink.swift", r"\boutstandingUserInfoTransfers\b", "never looks at its undelivered transfers"),
+    ("WatchLink.swift", r"\bWatchNudge\.(?:isWake|key)\b", "never picks out its own undelivered wakes"),
+)
+# (which side, what some file there calls, what is wrong without it)
+WAKE_ON_SIDE = (
+    ("watch", r"\.connectivityWake\(", "nothing passes the background task to the session"),
+    ("watch", r"\.woken\(", "nothing passes the wake to the session"),
+    ("phone", r"\.waitingChanged\b", "nothing listens for a changed waiting list"),
+    ("phone", r"\.snapshotRequested\(", "the watch's request is never noted"),
+    ("phone", r"\.snapshotDelivered\(", "a delivered snapshot never drops a pending wake"),
+)
+UNPAIR_PATHS = ("unpair", "handleNotPaired")
+
+
+def watch_wake_violations(watch, phone):
+    """`watch` and `phone`: {file name: Swift source} of each app's directory."""
+    sides = {"watch": {n: blank_strings(strip_comments(s)) for n, s in watch.items()},
+             "phone": {n: blank_strings(strip_comments(s)) for n, s in phone.items()}}
+    files = dict(sides["watch"], **sides["phone"])
+    out = ["%s %s" % (name, why) for name, pattern, why in WAKE_IN_FILE
+           if not re.search(pattern, files.get(name, ""))]
+    out += [why for side, pattern, why in WAKE_ON_SIDE
+            if not any(re.search(pattern, code) for code in sides[side].values())]
+    session = files.get("AppSession.swift", "")
+    for func in UNPAIR_PATHS:
+        m = re.search(r"\bfunc\s+%s\s*\(" % func, session)
+        if m is None or not re.search(r"\bwatchNudger\??\.reset\(\)", _block(session, m.start())):
+            out.append("AppSession.swift: %s() does not call watchNudger?.reset()" % func)
+    return out
 
 
 # --------------------------------------------------------------------------
@@ -672,6 +719,13 @@ class WatchPolicyTests(unittest.TestCase):
         with open(WIDGET_PLIST, "rb") as fh:
             self.assertEqual(widget_plist_violations(plistlib.load(fh)), [])
 
+    def test_m_the_iphones_wake_is_wired_on_both_sides(self):
+        watch = {os.path.basename(f): _read(f) for f in _swift_files(WATCH_DIR)}
+        phone = {os.path.basename(f): _read(f) for f in _swift_files(os.path.join(IOS, "Nostromo"))}
+        self.assertIn("PhoneRelay.swift", watch, "the scan would pass blind")
+        self.assertIn("WatchLink.swift", phone, "the scan would pass blind")
+        self.assertEqual(watch_wake_violations(watch, phone), [])
+
 
 # --------------------------------------------------------------------------
 # Bites: each check fails on synthetic input that breaks its rule
@@ -968,6 +1022,48 @@ class BitesTests(unittest.TestCase):
         self.assertEqual(widget_plist_violations(point), [])
         self.assertTrue(widget_plist_violations({}))
         self.assertTrue(widget_plist_violations({"NSExtension": {"NSExtensionPointIdentifier": "com.apple.usernotifications.service"}}))
+
+    def test_m_accepts_a_wired_wake_and_bites_on_each_missing_piece(self):
+        watch = {
+            "NostromoWatchApp.swift": "scene.backgroundTask(.watchConnectivity) { await m.connectivityWake() }",
+            "WatchAppModel.swift": "func connectivityWake() async { await session.connectivityWake() }\n"
+                                   "func woken() { session.woken() }",
+            "PhoneRelay.swift": "var hasContentPending: Bool { false }\nif WatchNudge.isWake(m) {}",
+        }
+        phone = {
+            "WatchLink.swift": "for t in s.outstandingUserInfoTransfers where WatchNudge.isWake(t.userInfo) {}\n"
+                               "s.transferCurrentComplicationUserInfo(m)\ns.transferUserInfo(m)\n"
+                               "let at = n.snapshotRequested()\nn.snapshotDelivered(askedAt: at)",
+            "AppSession.swift": "push.waitingChanged.sink {}\n"
+                                "func unpair() async { watchNudger?.reset() }\n"
+                                "private func handleNotPaired() { watchNudger?.reset() }",
+        }
+        self.assertEqual(watch_wake_violations(watch, phone), [])
+
+        def broken(side, name, old, new):
+            sides = {"watch": dict(watch), "phone": dict(phone)}
+            self.assertIn(old, sides[side][name])
+            sides[side][name] = sides[side][name].replace(old, new, 1)
+            return watch_wake_violations(sides["watch"], sides["phone"])
+
+        for side, name, old in (
+                ("watch", "NostromoWatchApp.swift", ".backgroundTask(.watchConnectivity)"),
+                ("watch", "PhoneRelay.swift", "var hasContentPending"),
+                ("watch", "PhoneRelay.swift", "WatchNudge.isWake("),
+                ("watch", "WatchAppModel.swift", "session.woken("),
+                ("phone", "WatchLink.swift", "outstandingUserInfoTransfers"),
+                ("phone", "WatchLink.swift", "WatchNudge.isWake"),
+                ("phone", "WatchLink.swift", "transferCurrentComplicationUserInfo("),
+                ("phone", "WatchLink.swift", "s.transferUserInfo("),
+                ("phone", "WatchLink.swift", ".snapshotRequested("),
+                ("phone", "WatchLink.swift", ".snapshotDelivered("),
+                ("phone", "AppSession.swift", ".waitingChanged")):
+            self.assertEqual(len(broken(side, name, old, "nothing")), 1, old)
+            self.assertEqual(len(broken(side, name, old, "// " + old + "\n")), 1, "only a comment: " + old)
+
+        for func in ("func unpair() async { ", "private func handleNotPaired() { "):
+            bad = broken("phone", "AppSession.swift", func + "watchNudger?.reset()", func)
+            self.assertEqual(len(bad), 1, func)
 
     def test_the_comment_stripper_keeps_strings_whole(self):
         code = strip_comments('let u = "https://x" // note\n/* gone */ let v = 1\n')

@@ -6,7 +6,10 @@
 //   * "cannot read now" deletes, writes, reloads, sends and cancels nothing, and a background refresh
 //     still ends;
 //   * the next wake or activation reads again, and the pairing comes back with no second pairing;
-//   * only "definitely not paired" (or removed) clears the list's files and redraws the complication.
+//   * only "definitely not paired" (or removed) clears the list's files and redraws the complication;
+//   * a wake message from the iPhone causes one fetch, however many arrive together;
+//   * the connectivity background task is not over before what it delivered is applied and written down,
+//     or its time limit passes.
 //
 // The iPhone and the credential store are fakes; the clock and the directory are injected.
 
@@ -21,6 +24,36 @@ private final class SessionRelay: WatchRelaying, @unchecked Sendable {
     private var _queued: [WatchRelayRequest] = []
     private var _cancels = 0
     private var _probes = 0
+    private var _gate: TvGate?
+    private var _contentPending = false
+    private var _onContentSettled: (@MainActor () -> Void)?
+
+    /// While set, every request waits here for its answer.
+    var gate: TvGate? {
+        get { lock.withLock { _gate } }
+        set { lock.withLock { _gate = newValue } }
+    }
+
+    /// The first time it reads false after this is set, the delivery is put on the main queue, as the app's
+    /// delegate does at about the moment WatchConnectivity stops having content pending: whoever saw
+    /// "nothing pending" must still let the main queue run.
+    var onContentSettled: (@MainActor () -> Void)? {
+        get { lock.withLock { _onContentSettled } }
+        set { lock.withLock { _onContentSettled = newValue } }
+    }
+
+    var hasContentPending: Bool {
+        get {
+            let (pending, deliver) = lock.withLock { () -> (Bool, (@MainActor () -> Void)?) in
+                let deliver = _contentPending ? nil : _onContentSettled
+                if deliver != nil { _onContentSettled = nil }
+                return (_contentPending, deliver)
+            }
+            if let deliver { DispatchQueue.main.async { MainActor.assumeIsolated { deliver() } } }
+            return pending
+        }
+        set { lock.withLock { _contentPending = newValue } }
+    }
 
     var response: WatchRelayResponse {
         get { lock.withLock { _response } }
@@ -36,10 +69,12 @@ private final class SessionRelay: WatchRelaying, @unchecked Sendable {
     var probes: Int { lock.withLock { _probes } }
 
     func send(_ request: WatchRelayRequest) async -> Result<WatchRelayResponse, WatchRelayFailure> {
-        lock.withLock { () -> Result<WatchRelayResponse, WatchRelayFailure> in
+        let gate = lock.withLock { () -> TvGate? in
             _sent.append(request)
-            return .success(_response)
+            return _gate
         }
+        await gate?.wait()
+        return .success(response)
     }
 
     func probeServerKey() async -> Result<String, WatchRelayFailure> {
@@ -95,9 +130,10 @@ final class WatchSessionTests: XCTestCase {
         }
 
         /// A new launch of the app over this rig's store and directory.
-        func launch() -> WatchSession {
+        func launch(contentWait: Duration = .seconds(5)) -> WatchSession {
             WatchSession(relay: relay, store: store, directory: directory, complication: reloader(),
-                         relayActivated: { MainActor.assumeIsolated { self.activated } })
+                         relayActivated: { MainActor.assumeIsolated { self.activated } },
+                         contentWait: contentWait)
         }
     }
 
@@ -354,5 +390,260 @@ final class WatchSessionTests: XCTestCase {
         XCTAssertNil(session.list)
         XCTAssertNil(rig.store.credential)
         assertClearedAndRedrawnOnce(rig)
+    }
+
+    // MARK: - A wake from the iPhone
+
+    /// A later snapshot than the golden one, with `badge` waiting.
+    private func laterSnapshot(badge: Int) throws -> Data {
+        var object = try tvBodyObject(goldenWatchSnapshot())
+        var frames = try XCTUnwrap(object["frames"] as? [[String: Any]])
+        let index = try XCTUnwrap(frames.firstIndex { $0["type"] as? String == "push_waiting" })
+        frames[index]["badge"] = badge
+        object["frames"] = frames
+        object["as_of_ms"] = asOfMs + 60_000
+        return try JSONSerialization.data(withJSONObject: object)
+    }
+
+    private func summaryCount(_ rig: Rig) -> Int? { WidgetSummary.read(from: rig.directory)?.count }
+
+    /// A paired, running watch app whose first snapshot (2 waiting) is shown.
+    private func shownSession(_ rig: Rig, contentWait: Duration = .seconds(5)) async -> WatchSession {
+        let session = rig.launch(contentWait: contentWait)
+        await assertFetched(rig, session, "first snapshot")
+        XCTAssertEqual(rig.relay.sent.count, 1)
+        return session
+    }
+
+    func testAWakeFetchesOnceAndWritesWhatItGot() async throws {
+        let rig = try makeRig(paired: true)
+        let session = await shownSession(rig)
+        rig.relay.response = WatchRelayResponse(status: 200, body: try laterSnapshot(badge: 5))
+
+        await session.woken().value
+
+        XCTAssertEqual(rig.relay.sent.count, 2)
+        XCTAssertEqual(rig.relay.sent.last, WatchRelayTransport.snapshotRequest(token: "watch-token"))
+        XCTAssertEqual(summaryCount(rig), 5, "the wake is over only with the answer written down")
+    }
+
+    func testThreeWakesAtOnceMakeOneFetchAndALaterOneFetchesAgain() async throws {
+        let rig = try makeRig(paired: true)
+        let session = await shownSession(rig)
+        let gate = TvGate()
+        rig.relay.gate = gate
+
+        let first = session.woken()
+        let second = session.woken()
+        await assertEventually("the wake's request is sent") { rig.relay.sent.count == 2 }
+        let third = session.woken()
+        await observationWindow(0.2)
+
+        XCTAssertEqual(rig.relay.sent.count, 2)
+        XCTAssertEqual(first, second, "the one that is running")
+        XCTAssertEqual(first, third)
+
+        await gate.open()
+        await first.value
+        XCTAssertEqual(rig.relay.sent.count, 2)
+
+        await session.woken().value
+        XCTAssertEqual(rig.relay.sent.count, 3, "the last one is over, so this is a new wake")
+    }
+
+    func testAWakeThatLaunchesTheAppMakesNoSecondFetch() async throws {
+        let rig = try makeRig(paired: true)
+        let gate = TvGate()
+        rig.relay.gate = gate
+        let session = rig.launch()
+
+        let wake = session.woken()
+        await observationWindow(0.2)
+        await gate.open()
+        await wake.value
+        await observationWindow(0.2)
+
+        XCTAssertEqual(rig.relay.sent.count, 1)
+        XCTAssertEqual(summaryCount(rig), 2)
+    }
+
+    func testAWakeOnALockedWatchFetchesNothingAndChangesNoFile() async throws {
+        let rig = try makeRig(paired: true)
+        try seed(rig)
+        rig.store.locked = true
+        rig.activated = false
+        let before = try files(rig)
+        let session = rig.launch()
+
+        let flag = Flag()
+        let wake = session.woken()
+        Task { @MainActor in
+            await wake.value
+            flag.done = true
+        }
+        await assertEventually("the wake ends at once", timeout: 1.5) { flag.done }
+
+        XCTAssertEqual(try files(rig), before)
+        XCTAssertEqual(rig.reloads, 0)
+        XCTAssertTrue(rig.relay.sent.isEmpty)
+        XCTAssertTrue(rig.relay.queued.isEmpty)
+        XCTAssertEqual(rig.relay.cancels, 0)
+        XCTAssertEqual(rig.store.saves, 0)
+        XCTAssertEqual(rig.store.clears, 0)
+    }
+
+    func testAWakeOnAnUnpairedWatchFetchesNothingAndChangesNoFile() async throws {
+        let rig = try makeRig(paired: false)
+        let session = rig.launch()
+        let before = try files(rig)
+        let reloads = rig.reloads
+
+        await session.woken().value
+        await observationWindow(0.2)
+
+        XCTAssertEqual(try files(rig), before)
+        XCTAssertEqual(rig.reloads, reloads)
+        XCTAssertTrue(rig.relay.sent.isEmpty)
+        XCTAssertTrue(rig.relay.queued.isEmpty)
+        XCTAssertEqual(rig.store.saves, 0)
+    }
+
+    // MARK: - The connectivity background task
+
+    @MainActor
+    private final class Ending {
+        var done = false
+        /// The complication's count at the moment the task ended.
+        var count: Int?
+    }
+
+    private func connectivityWake(_ session: WatchSession, _ rig: Rig) -> Ending {
+        let ending = Ending()
+        let directory = rig.directory
+        Task { @MainActor in
+            await session.connectivityWake()
+            ending.count = WidgetSummary.read(from: directory)?.count
+            ending.done = true
+        }
+        return ending
+    }
+
+    /// What the app does with the phone's application context.
+    private func deliversContext(_ body: Data, to session: WatchSession) -> @MainActor () -> Void {
+        return { session.transport?.receivedApplicationContext([WatchRelay.snapshotContextKey: body]) }
+    }
+
+    func testTheConnectivityTaskIsNotOverUntilTheDeliveredSnapshotIsWrittenDown() async throws {
+        let rig = try makeRig(paired: true)
+        let session = await shownSession(rig, contentWait: .seconds(30))
+        let later = try laterSnapshot(badge: 5)
+        rig.relay.hasContentPending = true
+
+        let ending = connectivityWake(session, rig)
+        await observationWindow(0.2)
+        XCTAssertFalse(ending.done, "content is still pending")
+
+        rig.relay.onContentSettled = deliversContext(later, to: session)
+        rig.relay.hasContentPending = false
+        await assertEventually("the task ends", timeout: 5) { ending.done }
+
+        XCTAssertEqual(ending.count, 5, "written before the task ended, not after")
+        XCTAssertEqual(rig.relay.sent.count, 1, "the task starts no fetch of its own")
+    }
+
+    func testABackgroundLaunchWaitsForActivationAndThenForWhatItDelivers() async throws {
+        let rig = try makeRig(paired: true)
+        rig.activated = false
+        let later = try laterSnapshot(badge: 5)
+        let session = rig.launch(contentWait: .seconds(30))
+
+        let ending = connectivityWake(session, rig)
+        await observationWindow(0.2)
+        XCTAssertFalse(ending.done, "before activation, nothing pending means nothing yet")
+
+        rig.relay.hasContentPending = true
+        rig.activated = true
+        await observationWindow(0.2)
+        XCTAssertFalse(ending.done)
+
+        rig.relay.onContentSettled = deliversContext(later, to: session)
+        rig.relay.hasContentPending = false
+        await assertEventually("the task ends", timeout: 5) { ending.done }
+
+        XCTAssertEqual(ending.count, 5)
+        XCTAssertTrue(rig.relay.sent.isEmpty, "the task starts no fetch of its own")
+    }
+
+    func testTheConnectivityTaskGivesUpAtItsTimeLimit() async throws {
+        let rig = try makeRig(paired: true)
+        let session = await shownSession(rig, contentWait: .seconds(1))
+        rig.relay.hasContentPending = true   // and it stays so
+
+        let ending = connectivityWake(session, rig)
+        await observationWindow(0.2)
+        XCTAssertFalse(ending.done)
+
+        await assertEventually("the task ends at its limit", timeout: 5) { ending.done }
+        XCTAssertEqual(rig.relay.sent.count, 1)
+    }
+
+    func testTheConnectivityTaskWaitsForTheFetchOfAWakeItDelivers() async throws {
+        let rig = try makeRig(paired: true)
+        let session = await shownSession(rig, contentWait: .seconds(30))
+        rig.relay.response = WatchRelayResponse(status: 200, body: try laterSnapshot(badge: 5))
+        let gate = TvGate()
+        rig.relay.gate = gate
+        rig.relay.hasContentPending = true
+
+        let ending = connectivityWake(session, rig)
+        rig.relay.onContentSettled = { _ = session.woken() }
+        rig.relay.hasContentPending = false
+        await assertEventually("the wake's request is sent") { rig.relay.sent.count == 2 }
+        await observationWindow(0.2)
+        XCTAssertFalse(ending.done, "its answer is not in yet")
+
+        await gate.open()
+        await assertEventually("the task ends") { ending.done }
+
+        XCTAssertEqual(ending.count, 5)
+        XCTAssertEqual(rig.relay.sent.count, 2)
+    }
+
+    func testTheConnectivityTaskWaitsForARequestAlreadyInFlight() async throws {
+        let rig = try makeRig(paired: true)
+        let gate = TvGate()
+        rig.relay.gate = gate
+        let session = rig.launch()
+        await assertEventually("the launch's request is sent") { rig.relay.sent.count == 1 }
+
+        let ending = connectivityWake(session, rig)
+        await observationWindow(0.2)
+        XCTAssertFalse(ending.done)
+
+        await gate.open()
+        await assertEventually("the task ends") { ending.done }
+
+        XCTAssertEqual(ending.count, 2)
+        XCTAssertEqual(rig.relay.sent.count, 1)
+    }
+
+    func testTheConnectivityTaskOnALockedWatchEndsAtOnceAndTouchesNothing() async throws {
+        let rig = try makeRig(paired: true)
+        try seed(rig)
+        rig.store.locked = true
+        rig.activated = false
+        rig.relay.hasContentPending = true
+        let before = try files(rig)
+        let session = rig.launch(contentWait: .seconds(30))
+
+        let ending = connectivityWake(session, rig)
+        await assertEventually("the task ends at once", timeout: 1.5) { ending.done }
+
+        XCTAssertEqual(try files(rig), before)
+        XCTAssertEqual(rig.reloads, 0)
+        XCTAssertTrue(rig.relay.sent.isEmpty)
+        XCTAssertTrue(rig.relay.queued.isEmpty)
+        XCTAssertEqual(rig.relay.cancels, 0)
+        XCTAssertEqual(rig.store.clears, 0)
     }
 }
