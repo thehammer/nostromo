@@ -2,7 +2,8 @@
 //
 // What the app leaves in the App Group for the Notification Service Extension (W16): where the
 // primary is, which hosts the operator classified `personal`, and which of those the operator
-// switched details off for. Nothing else. In particular **no token**: the device token is read from
+// switched details off for; and, for the Siri question about reviews, whether review notifications
+// are off. Nothing else. In particular **no token**: the device token is read from
 // the Keychain (shared by access group) and never written to the App Group container.
 //
 // All of it is fixed-vocabulary or the operator's own configuration (a host name, an address, a
@@ -34,6 +35,7 @@ public struct SharedPushState: @unchecked Sendable {
         static let port = "nostromo.push.primary.port"
         static let classes = "nostromo.push.host-classes"
         static let prefs = "nostromo.push.enrichment-prefs"
+        static let reviewsOff = "nostromo.push.reviews-off"
     }
 
     // MARK: - Where the primary is
@@ -93,8 +95,23 @@ public struct SharedPushState: @unchecked Sendable {
         }
     }
 
+    // MARK: - Review notifications
+
+    /// The primary's last word on whether this phone's review notifications are off. When they are,
+    /// or when it never said (`nil`), a spoken count of zero reviews cannot be trusted.
+    public var reviewNotificationsOff: Bool? {
+        get { defaults.object(forKey: Key.reviewsOff) as? Bool }
+        nonmutating set {
+            if let newValue {
+                defaults.set(newValue, forKey: Key.reviewsOff)
+            } else {
+                defaults.removeObject(forKey: Key.reviewsOff)
+            }
+        }
+    }
+
     /// Forget everything: this phone is no longer paired.
     public func clear() {
-        for key in [Key.host, Key.port, Key.classes, Key.prefs] { defaults.removeObject(forKey: key) }
+        for key in [Key.host, Key.port, Key.classes, Key.prefs, Key.reviewsOff] { defaults.removeObject(forKey: key) }
     }
 }

@@ -11,7 +11,10 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use chrono::Utc;
+use nostromo::data::perri_queue::PrQueueSnapshot;
 use nostromo::ipc::devices::{DeviceKind, Egress, RevokedBy};
+use nostromo::ipc::perri_state::build_perri_state;
 use nostromo::ipc::protocol::ServerMsg;
 use nostromo::ipc::ws::WsLimits;
 use serde_json::json;
@@ -26,6 +29,8 @@ mod watch;
 use watch::*;
 #[path = "support/tls_rig.rs"]
 mod tls_rig;
+#[path = "support/watch_waiting.rs"]
+mod waiting;
 use tls_rig::*;
 
 const VOICE: &str = "/v1/voice/summary";
@@ -91,6 +96,9 @@ async fn a_phone_token_gets_a_voice_summary_with_the_voice_profile() {
     assert!(body["mother"]["held"]["items"].is_array(), "{body}");
     assert!(body["activity"]["sessions_working"].is_number(), "{body}");
     assert!(body["stale_hosts"].is_array(), "{body}");
+    // Nothing has been listed or fetched, and the answer says so.
+    assert_eq!(body["jobs_current"], false, "{body}");
+    assert_eq!(body["reviews_current"], false, "{body}");
 }
 
 #[tokio::test]
@@ -501,6 +509,123 @@ async fn a_summary_its_view_cannot_finish_in_time_is_503_summary_unavailable_and
 
     // The daemon is as it was.
     assert_eq!(voice(rig.ws_port, &phone.token).await.status, 200);
+}
+
+// ── what the answer knows: a zero may only be spoken from current facts ───────
+
+/// `(jobs_current, reviews_current)` as the route answers `token`.
+async fn currency(rig: &Rig, token: &str) -> (bool, bool) {
+    let resp = voice(rig.ws_port, token).await;
+    assert_eq!(resp.status, 200, "{}", resp.text());
+    let body = resp.json();
+    let flag = |k: &str| {
+        body[k]
+            .as_bool()
+            .unwrap_or_else(|| panic!("{k} is a bool, always sent: {body}"))
+    };
+    (flag("jobs_current"), flag("reviews_current"))
+}
+
+async fn jobs_current(rig: &Rig, token: &str) -> bool {
+    currency(rig, token).await.0
+}
+
+#[tokio::test]
+async fn jobs_are_current_only_while_the_latest_mother_list_succeeded_in_full() {
+    let rig = Rig::new().await;
+    let phone = rig.mint_device("iPhone");
+    let primary = PrimaryState::wire(&rig);
+
+    assert!(!jobs_current(&rig, &phone.token).await, "never listed");
+    primary.feed.publish_failure("mother: command not found");
+    assert!(
+        !jobs_current(&rig, &phone.token).await,
+        "failed before any success"
+    );
+    primary.feed.publish_jobs(vec![]);
+    assert!(jobs_current(&rig, &phone.token).await, "listed, and empty");
+    primary.feed.publish_failure("mother list timed out");
+    assert!(
+        !jobs_current(&rig, &phone.token).await,
+        "listed, then the latest failed"
+    );
+    primary.feed.publish_jobs(vec![]);
+    assert!(jobs_current(&rig, &phone.token).await, "listed again");
+    let ticket = primary.feed.begin();
+    assert!(primary.feed.publish_jobs_counted_at(ticket, vec![], 1));
+    assert!(
+        !jobs_current(&rig, &phone.token).await,
+        "a job that could not be read"
+    );
+    let ticket = primary.feed.begin();
+    assert!(primary.feed.publish_jobs_counted_at(ticket, vec![], 0));
+    assert!(jobs_current(&rig, &phone.token).await, "all read again");
+}
+
+#[tokio::test]
+async fn without_a_push_engine_reviews_are_never_current() {
+    let rig = Rig::new().await;
+    let phone = rig.mint_device("iPhone");
+    assert_eq!(currency(&rig, &phone.token).await, (false, false));
+}
+
+/// A review-queue frame as the daemon's builder makes it over a fetched queue,
+/// `failing` when the latest fetch did not succeed.
+fn queue_frame(host: Option<&str>, failing: bool) -> ServerMsg {
+    let snapshot = PrQueueSnapshot {
+        generated_at: Some(Utc::now()),
+        stale: failing,
+        error: failing.then(|| "GitHub search failed".into()),
+        ..Default::default()
+    };
+    let mut frame = build_perri_state("f-00000000", Some(&snapshot), None, None);
+    if let ServerMsg::PerriState { host: h, .. } = &mut frame {
+        *h = host.map(str::to_string);
+    }
+    frame
+}
+
+#[tokio::test]
+async fn reviews_are_current_over_the_route_only_while_the_queue_is() {
+    let rig = Rig::new().await;
+    let engine = waiting::start_engine(&rig);
+    let phone = rig.mint_device("iPhone");
+    assert!(!currency(&rig, &phone.token).await.1, "never fetched");
+    engine.ingest(queue_frame(None, false), Utc::now());
+    assert!(currency(&rig, &phone.token).await.1, "fetched");
+    engine.ingest(queue_frame(None, true), Utc::now());
+    assert!(
+        !currency(&rig, &phone.token).await.1,
+        "the latest fetch failed"
+    );
+}
+
+/// A satellite's staleness survives its uplink and the primary's ingest, for a
+/// personal host and for a work one (whose frames are metadata only).
+#[tokio::test]
+async fn a_satellites_stale_queue_makes_the_primarys_reviews_not_current() {
+    for (name, egress) in [
+        (waiting::SAT, Egress::Personal),
+        (waiting::WORK_SAT, Egress::Work),
+    ] {
+        let rig = Rig::new().await;
+        let engine = waiting::start_engine(&rig);
+        let phone = rig.mint_device("iPhone");
+        engine.ingest(queue_frame(None, false), Utc::now());
+        let mut sat = RawSat::connect(&rig, name, egress).await;
+        for failing in [false, true, false] {
+            sat.publish(queue_frame(Some(name), failing)).await;
+            let (engine, id) = (engine.clone(), phone.device_id.clone());
+            Rig::wait_until("the satellite's queue frame to be taken in", move || {
+                engine.voice_waiting(&id, Utc::now()).reviews_current != failing
+            })
+            .await;
+        }
+        assert!(
+            currency(&rig, &phone.token).await.1,
+            "{name}: healthy again"
+        );
+    }
 }
 
 // ── nothing secret is logged ──────────────────────────────────────────────────

@@ -3384,6 +3384,7 @@ fn perri_state(tag: &str) -> ServerMsg {
         jira_site: None,
         host: None,
         queue_unfetched: false,
+        queue_stale: false,
         queue_hidden: vec![],
         curation: None,
     }

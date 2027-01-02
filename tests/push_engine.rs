@@ -413,6 +413,7 @@ fn queue_frame(host: Option<&str>, queue: Vec<PrQueueItem>) -> ServerMsg {
         jira_site: None,
         host: host.map(str::to_string),
         queue_unfetched: false,
+        queue_stale: false,
         queue_hidden: vec![],
         curation: None,
     }
@@ -2457,6 +2458,7 @@ fn unfetched_queue_frame(host: Option<&str>) -> ServerMsg {
         jira_site: None,
         host: host.map(str::to_string),
         queue_unfetched: true,
+        queue_stale: false,
         queue_hidden: vec![],
         curation: None,
     }
@@ -3334,6 +3336,7 @@ fn unfetched_frame(host: Option<&str>) -> ServerMsg {
             current,
             jira_site,
             queue_unfetched,
+            queue_stale,
             queue_hidden,
             curation,
             ..
@@ -3344,6 +3347,7 @@ fn unfetched_frame(host: Option<&str>) -> ServerMsg {
             jira_site,
             host: host.map(str::to_string),
             queue_unfetched,
+            queue_stale,
             queue_hidden,
             curation,
         },
@@ -3378,6 +3382,7 @@ fn frame_of(
             current,
             jira_site,
             queue_unfetched,
+            queue_stale,
             queue_hidden,
             curation,
             ..
@@ -3388,6 +3393,7 @@ fn frame_of(
             jira_site,
             host: host.map(str::to_string),
             queue_unfetched,
+            queue_stale,
             queue_hidden,
             curation,
         },
@@ -4739,4 +4745,98 @@ async fn moving_a_review_between_needs_you_and_approved_replies_pushes_nothing_a
         .ingest(grouped_frame(vec![other], vec![replied]), t0 + secs(3700));
     let (items, badge) = rig.waiting("dev-1");
     assert_eq!((items.len(), badge), (2, 2));
+}
+
+// ── whether the review queues behind a spoken count are current ──────────────
+
+/// A queue that was fetched once and whose latest fetch failed, as the daemon's
+/// builder frames it.
+fn stale_frame(host: Option<&str>, items: Vec<PrQueueItem>) -> ServerMsg {
+    let snapshot = nostromo::data::perri_queue::PrQueueSnapshot {
+        generated_at: Some(base()),
+        items,
+        stale: true,
+        error: Some("GitHub search failed: timed out".into()),
+        review_rules: Default::default(),
+        hidden: vec![],
+        curation: None,
+        unlisted: vec![],
+    };
+    frame_of(&snapshot, host)
+}
+
+fn reviews_current(rig: &Rig, at: DateTime<Utc>) -> bool {
+    rig.engine.voice_waiting("dev-1", at).reviews_current
+}
+
+#[tokio::test]
+async fn reviews_are_current_only_once_a_queue_has_been_fetched() {
+    let rig = Rig::new().await;
+    let t0 = base();
+    assert!(!reviews_current(&rig, t0), "a fresh engine");
+    rig.engine.ingest(unfetched_frame(None), t0);
+    assert!(!reviews_current(&rig, t0), "nothing fetched yet");
+    rig.engine.ingest(fetched_frame(None, vec![]), t0);
+    assert!(reviews_current(&rig, t0), "an empty queue that was fetched");
+}
+
+#[tokio::test]
+async fn a_failed_or_restarted_fetch_makes_reviews_not_current_until_a_healthy_one() {
+    let mut rig = Rig::new().await;
+    let t0 = base();
+    rig.register("dev-1", &token_a());
+    rig.engine
+        .ingest(fetched_frame(None, vec![requested(4821)]), t0);
+    assert!(reviews_current(&rig, t0), "control");
+
+    for (what, bad) in [
+        ("stale", stale_frame(None, vec![requested(4821)])),
+        ("restarted", unfetched_frame(None)),
+    ] {
+        rig.engine.ingest(bad, t0);
+        assert!(!reviews_current(&rig, t0), "{what}");
+        // The last known review is still listed; only its currency is lost.
+        assert_eq!(
+            rig.engine.voice_waiting("dev-1", t0).items.len(),
+            1,
+            "{what}"
+        );
+        rig.engine
+            .ingest(fetched_frame(None, vec![requested(4821)]), t0);
+        assert!(reviews_current(&rig, t0), "healthy again after {what}");
+    }
+}
+
+#[tokio::test]
+async fn every_satellite_heard_from_must_have_a_current_queue_until_it_is_forgotten() {
+    let rig = Rig::new().await;
+    let t0 = base();
+    rig.engine.ingest(fetched_frame(None, vec![]), t0);
+    rig.engine.ingest(jobs_frame(Some("kobe"), vec![]), t0);
+    assert!(!reviews_current(&rig, t0), "kobe's queue was never fetched");
+    rig.engine.ingest(fetched_frame(Some("kobe"), vec![]), t0);
+    assert!(reviews_current(&rig, t0), "both fetched");
+    rig.engine.ingest(stale_frame(Some("kobe"), vec![]), t0);
+    assert!(!reviews_current(&rig, t0), "kobe's latest fetch failed");
+    // A healthy local frame does not speak for kobe.
+    rig.engine.ingest(fetched_frame(None, vec![]), t0);
+    assert!(!reviews_current(&rig, t0), "still kobe");
+
+    // Gone and silent for more than ten minutes: it no longer counts.
+    rig.engine.ingest(hosts_frame(&[], t0), t0);
+    rig.engine.housekeeping(None, t0 + secs(601));
+    assert!(reviews_current(&rig, t0 + secs(601)), "kobe was forgotten");
+}
+
+#[tokio::test]
+async fn a_stale_retained_frame_filled_in_for_an_unheard_host_is_not_current() {
+    let rig = Rig::new().await;
+    // The reconcile runs on the engine's own (real) start, so real instants.
+    let t0 = Utc::now();
+    rig.engine.ingest(fetched_frame(None, vec![]), t0);
+    let retained: nostromo::push::RetainedSource =
+        Arc::new(|| vec![stale_frame(Some("osaka"), vec![])]);
+    let later = t0 + secs(31);
+    rig.engine.housekeeping(Some(&retained), later);
+    assert!(!reviews_current(&rig, later));
 }

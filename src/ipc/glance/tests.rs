@@ -846,6 +846,7 @@ fn no_waiting() -> Option<VoiceWaiting> {
         badge: 0,
         items: Vec::new(),
         withheld_sensitive_approvals: 0,
+        reviews_current: true,
     })
 }
 

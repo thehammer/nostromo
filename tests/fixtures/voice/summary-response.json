@@ -57,6 +57,8 @@
   },
   "badge": 4,
   "complete": true,
+  "jobs_current": true,
+  "reviews_current": true,
   "not_in_badge": {
     "problems": 0,
     "private": 1

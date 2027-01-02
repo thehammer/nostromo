@@ -117,6 +117,32 @@ final class SharedPushStateTests: XCTestCase {
         XCTAssertEqual(state.enrichment.disabledHosts, ["sendai"])
     }
 
+    // MARK: - Review notifications off (the voice answer for reviews)
+
+    func testWhetherReviewNotificationsAreOffIsUnknownUntilSomethingSaysSo() {
+        XCTAssertNil(state.reviewNotificationsOff)
+    }
+
+    func testTheReviewNotificationsSwitchRoundTrips() {
+        state.reviewNotificationsOff = true
+        XCTAssertEqual(state.reviewNotificationsOff, true)
+        XCTAssertEqual(SharedPushState(defaults: defaults).reviewNotificationsOff, true, "another reader sees it")
+
+        state.reviewNotificationsOff = false
+        XCTAssertEqual(SharedPushState(defaults: defaults).reviewNotificationsOff, false,
+                       "on is a known answer, not unknown")
+    }
+
+    func testClearForgetsTheReviewNotificationsSwitch() {
+        state.reviewNotificationsOff = true
+        XCTAssertFalse(storedKeys.isEmpty, "the test has something to clear")
+
+        state.clear()
+
+        XCTAssertNil(state.reviewNotificationsOff)
+        XCTAssertEqual(storedKeys, [], "the key itself is removed")
+    }
+
     // MARK: - Forgetting, and never a token
 
     func testClearRemovesEverything() {

@@ -43,6 +43,8 @@ pub fn build_perri_state(
         // a failure before the first fetch (client init, auth check, first
         // search) has none, and its empty queue is "unknown", not "nothing".
         queue_unfetched: queue_snap.is_none_or(|s| s.generated_at.is_none()),
+        queue_stale: queue_snap
+            .is_some_and(|s| s.generated_at.is_some() && (s.stale || s.error.is_some())),
         queue_hidden: queue_snap.map(|s| s.hidden.clone()).unwrap_or_default(),
         curation: queue_snap.and_then(|s| s.curation),
     }
@@ -474,5 +476,51 @@ mod tests {
         snap.stale = true;
         snap.error = Some("GitHub auth check failed: timed out".into());
         assert!(!unfetched_flag(&snap), "the old queue is real data");
+    }
+
+    fn stale_flag(snap: Option<&PrQueueSnapshot>) -> bool {
+        match build_perri_state("perri", snap, None, None) {
+            ServerMsg::PerriState { queue_stale, .. } => queue_stale,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_fetched_queue_whose_latest_fetch_failed_is_stale() {
+        assert!(!stale_flag(Some(&queue())), "a healthy queue");
+        let mut marked = queue();
+        marked.stale = true;
+        assert!(stale_flag(Some(&marked)));
+        let mut errored = queue();
+        errored.error = Some("GitHub search failed: timed out".into());
+        assert!(stale_flag(Some(&errored)));
+    }
+
+    #[test]
+    fn a_queue_that_was_never_fetched_is_unfetched_and_not_stale() {
+        assert!(!stale_flag(None));
+        let failed_first = PrQueueSnapshot {
+            stale: true,
+            error: Some("GitHub client init failed: no token".into()),
+            ..Default::default()
+        };
+        assert!(!stale_flag(Some(&failed_first)));
+    }
+
+    #[test]
+    fn queue_stale_is_on_the_wire_only_when_true() {
+        let healthy = build_perri_state("perri", Some(&queue()), None, None);
+        let wire = serde_json::to_value(&healthy).unwrap();
+        assert!(wire.get("queue_stale").is_none(), "{wire}");
+        // A frame from an older daemon has no such field: not stale.
+        match serde_json::from_value::<ServerMsg>(wire).unwrap() {
+            ServerMsg::PerriState { queue_stale, .. } => assert!(!queue_stale),
+            other => panic!("{other:?}"),
+        }
+        let mut snap = queue();
+        snap.stale = true;
+        let wire =
+            serde_json::to_value(build_perri_state("perri", Some(&snap), None, None)).unwrap();
+        assert_eq!(wire["queue_stale"], true, "{wire}");
     }
 }

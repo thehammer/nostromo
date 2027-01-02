@@ -30,7 +30,7 @@ know the phone's time zone); missing or negative means "now minus 24 hours"; a v
 
 ## V4 Response
 
-`200`, `profile: "voice"`, `badge`, `complete`, `not_in_badge`, `mother`, `activity`, `stale_hosts` and three groups, spoken in this
+`200`, `profile: "voice"`, `badge`, `complete`, `jobs_current`, `reviews_current`, `not_in_badge`, `mother`, `activity`, `stale_hosts` and three groups, spoken in this
 order and coloured as the Mac colours them:
 
 | Group | Colour | Holds |
@@ -57,6 +57,22 @@ running. `stale_hosts` lists satellites in the device registry that are not conn
 `complete` is `false` exactly when `badge` is `null` and `true` otherwise. When it is `false` the needs-me groups
 (`now`, `waiting`, `decisions`) are **partial**: with no push engine the primary's own decisions and a satellite's are not
 in the view. An app must not say "nothing needs you" then; it says the Mac can't tell right now.
+
+## V4a Unknown is not zero
+
+Two flags say whether the counts behind an answer are known. Both are additive: a primary that predates them sends
+neither, and an app reads an absent flag as `false`.
+
+- `jobs_current` is `true` only when the primary's latest `mother list` succeeded and every job in it was read. It is
+  `false` before the first success (the counts are then `0` because nothing is known), after a failure (the counts are
+  from an earlier list) and when jobs could not be read.
+- `reviews_current` is `true` only when every contributing host (the primary, and each satellite the push engine still
+  remembers, connected or not) has fetched its review queue and its latest fetch worked. It is `false` with no push
+  engine. A satellite reports a failed fetch as `queue_stale` on its `perri_state` frame.
+
+`jobs_current` covers the primary's own list only. A satellite sends a list when its `mother list` succeeds and nothing
+when it fails, so a connected satellite's job counts may be missing or old while `jobs_current` is `true`. A satellite
+on an older Nostromo does not send `queue_stale`, so its queue counts as current once fetched.
 
 ## The badge identity
 
@@ -94,36 +110,84 @@ repo or number; a Mother job's question, adherence notes or plan path; any sessi
 from Teri or Fred; any focus label from a work host; a token, device id, request id, item reference, session tag or
 address. The response has no free-text field other than `name` and `host`.
 
-## The iPhone's Siri command
+## The iPhone's Siri commands
 
-The app has one App Intent, "What needs me", with the phrases "Does anything need me in Nostromo", "What needs me in
-Nostromo" and "Nostromo status". It runs without opening the app and is allowed on a locked phone. It sends one
-request, pinned to the primary's key, with the pairing's current token and the saved address; it opens no session
-socket and changes nothing. A launch of the app on a locked phone, for this or anything else, starts no store and no
-session socket until the phone is unlocked or the app is opened.
+The app has three App Intents:
 
-It speaks counts only: how many things need the operator (the sum of the three groups' `count`) and how many Mother
-jobs are running, for example "Two things need you. Mother is running three jobs."
+| Intent | Phrases |
+| --- | --- |
+| What needs me | "Does anything need me in Nostromo", "What needs me in Nostromo", "Nostromo status" |
+| How are my jobs | "How are my jobs in Nostromo", "What jobs are running in Nostromo", "Nostromo jobs" |
+| Reviews waiting on me | "Any PRs waiting on me in Nostromo", "Any reviews waiting on me in Nostromo", "Nostromo reviews" |
 
-When `stale_hosts` is not empty, every count is qualified, because a disconnected satellite may hold something the counts
-miss (the push engine forgets its items after a while). The phone reads only how many entries there are, never a host
-name:
+Each runs without opening the app and is allowed on a locked phone. It sends one request, pinned to the primary's key,
+with the pairing's current token and the saved address; it opens no session socket and changes nothing. A launch of the
+app on a locked phone, for this or anything else, starts no store and no session socket until the phone is unlocked or
+the app is opened.
+
+Each speaks counts only. Numbers are words up to ten, digits above. When `stale_hosts` is not empty, every count is
+qualified, because a disconnected satellite may hold something the counts miss (the push engine forgets its items after
+a while). The phone reads only how many entries there are, never a host name.
+
+### What needs me
+
+How many things need the operator (the sum of the three groups' `count`) and how many Mother jobs are running, for
+example "Two things need you. Mother is running three jobs." With a Mac away:
 
 - "Nothing needs you on the Macs that are connected. Mother isn't running any jobs on them. One Mac isn't connected."
 - "Two things need you on the Macs that are connected. Mother is running three jobs on them. Two Macs aren't connected."
 
-When it has no count it says why:
+### Jobs
+
+From `mother`: `running`, `queued`, `held.count` and `failed_today.count`. The request carries `day_start_ms`, the
+phone's local midnight. `complete` and `badge` cover the needs-me groups, so this answer ignores them. Unless
+`jobs_current` is `true` it says the Mac can't tell.
 
 | Case | Spoken |
 | --- | --- |
-| `complete: false`, `badge: null`, a missing or malformed `stale_hosts`, or an answer it cannot use | Your Mac can't tell what needs you right now. |
+| Running and queued | Three jobs are running and two are queued. / One job is running and one is queued. |
+| Nothing queued | Three jobs are running. |
+| Nothing running | No jobs are running and two are queued. |
+| Neither | No jobs are running or queued. |
+| Held, added after | One needs you. / Two need you. |
+| Failed today, added last | One failed today. / Two failed today. |
+| A Mac is not connected | On the Macs that are connected, three jobs are running and two are queued. One Mac isn't connected. |
+
+### Reviews
+
+The `review` entries in `waiting.items`; of an item only `kind` is read. At most 12 items are sent across the three
+groups, so the list is complete only when `waiting.items.count == waiting.count`. Unless `reviews_current` is `true`
+it says the Mac can't tell, whatever was sent.
+
+| Case | Spoken |
+| --- | --- |
+| List complete | No reviews are waiting on you. / One review is waiting on you. / Three reviews are waiting on you. |
+| List cut, some reviews seen | At least three reviews are waiting on you. |
+| List cut, none seen | I can't tell how many reviews are waiting. Open Nostromo to see. |
+| Review notifications off, none seen | Review notifications are off on this iPhone, so I can't count reviews. Open Nostromo to see them. |
+| The phone never heard the switch, list complete, none seen | Your Mac can't tell how many reviews are waiting right now. |
+| A Mac is not connected | No reviews are waiting on you on the Macs that are connected. One Mac isn't connected. |
+
+The primary leaves reviews out when this phone's Reviews notifications are off. The app stores that one switch, as the
+primary last reported it in `push_status`, and forgets it when the phone is unpaired. Until it has one it does not
+know the switch, so it speaks no zero.
+
+### Failures
+
+| Case | Spoken |
+| --- | --- |
+| What needs me: `complete: false`, `badge: null`, `jobs_current` or `reviews_current` not `true`, a missing or malformed field it needs | Your Mac can't tell what needs you right now. |
+| Jobs: `jobs_current` not `true`, a missing or malformed field it needs | Your Mac can't tell you about your jobs right now. |
+| Reviews: `complete: false`, `badge: null`, `reviews_current` not `true`, more items than `count`, a missing or malformed field it needs | Your Mac can't tell how many reviews are waiting right now. |
 | No answer within 4 seconds | Nostromo can't reach your Macs. Check your VPN. |
 | Not paired, no address, or `401` | This iPhone isn't paired with Nostromo. |
 | A pairing with no server pin (nothing is sent) | Open Nostromo and secure this iPhone first. |
 | `404` (an older primary) | Your Mac's Nostromo needs an update to answer by voice. |
 
-Limits of the counts:
+### Limits of the counts
 
 - What a disconnected satellite holds may not be counted; the answer only says how many Macs aren't connected.
-- The counts come from this phone's notification list, so kinds switched off in settings are not counted, and neither are
-  approvals on a phone with no push registration.
+- The needs-me and review counts come from this phone's notification list, so kinds switched off in settings are not
+  counted, and neither are approvals on a phone with no push registration.
+- A review count is not a total from the primary: with items left out of `waiting.items` it is a lower bound or unknown.
+- The stored Reviews switch is only as fresh as the last `push_status` the app received.
