@@ -51,7 +51,9 @@ ctl '{"op":"replay","file":"gates_fix_pass.ndjson","speed":1}'
 app wait "lint: passed" --timeout 10
 app wait "unit: failed" --timeout 10
 app wait "exit code 1" --timeout 5                   # a failed gate shows its exit code
-app wait "5 of 5 gates passed" --timeout 25          # progress: gates 5/5 after the fix (attempt 2)
+# The fix pass is the replay's last news: about 20 s in at the broker's 0.5 s an event, and later where
+# sleeps are stretched (a Mac running this in the background).
+app wait "5 of 5 gates passed" --timeout 60          # progress: gates 5/5 after the fix (attempt 2)
 app wait "unit: passed" --timeout 10
 app wait "static: passed" --timeout 10
 app expect "About 100 percent"
