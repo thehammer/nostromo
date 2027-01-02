@@ -1095,3 +1095,183 @@ async fn a_satellite_that_becomes_a_work_mac_keeps_no_rows_on_the_primary() {
         }
     }
 }
+
+// ── what a narrow subscription is sent ───────────────────────────────────────
+
+/// A changes frame with `rows` rows: far more than a notification extension
+/// will read.
+fn long_frame(host: &str, rows: u64, withheld: u32) -> ServerMsg {
+    let mut frame = wire(&open_frame(host));
+    let one = frame["rows"][0].clone();
+    frame["rows"] = (1..=rows)
+        .map(|n| {
+            let mut row = one.clone();
+            row["number"] = json!(n);
+            row["url"] = json!(format!("https://github.com/example-org/app/pull/{n}"));
+            row
+        })
+        .collect();
+    frame["withheld_count"] = json!(withheld);
+    serde_json::from_value(frame).expect("a long changes frame")
+}
+
+fn perri_frame(host: &str, queue_count: u32) -> ServerMsg {
+    serde_json::from_value(json!({
+        "type": PERRI,
+        "host": host,
+        "gate": "open",
+        "queue_count": queue_count,
+        "run": null,
+        "decisions": [],
+        "updated_at_ms": 1_800_000_000_000_i64,
+    }))
+    .expect("a perri device frame")
+}
+
+const PERRI: &str = "perri_device_state";
+
+/// Every frame of `kind` the connection has read.
+fn read_of(conn: &Conn, kind: &str) -> Vec<Value> {
+    conn.raw
+        .iter()
+        .map(|t| serde_json::from_str::<Value>(t).unwrap())
+        .filter(|v| v["type"] == kind)
+        .collect()
+}
+
+async fn paired_with(primary: &Rig, name: &str, topics: Vec<Topic>) -> Conn {
+    let token = primary.mint_device(name).token;
+    primary.device(&token, &[], topics).await
+}
+
+/// Wait until `conn` has both kinds of frame marked `n`.
+async fn both_marked(conn: &mut Conn, n: u32) {
+    changes(conn, "the changes frame", |v| {
+        from_host(v, HOST) && v["withheld_count"] == n
+    })
+    .await;
+    conn.next_matching("the perri device frame", |m| {
+        let v = wire(m);
+        v["type"] == PERRI && v["queue_count"] == n
+    })
+    .await;
+}
+
+/// `push_detail` is answered only by a primary that runs the push engine.
+fn start_push(primary: &Rig) {
+    let mut cfg = nostromo::config::PushConfig {
+        state_dir: Some(primary.tmp.path().join("push")),
+        ..Default::default()
+    };
+    cfg.hosts
+        .insert(HOST.into(), nostromo::push::wire::HostClass::Personal);
+    let source: nostromo::push::ConfigSource = Arc::new(move || cfg.clone());
+    assert!(primary.server.start_push_with_sender(
+        source,
+        "tokyo".into(),
+        Arc::new(nostromo::push::transport::RecordingTransport::new())
+    ));
+}
+
+/// The notification extension reads at most this much of one message, and of
+/// all of them, before it gives up.
+const EXTENSION_MESSAGE_BYTES: usize = 16 * 1024;
+const EXTENSION_TOTAL_BYTES: usize = 128 * 1024;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_terminal_only_phone_gets_its_push_detail_without_any_changes_or_perri_frame() {
+    let primary = Rig::with_sessions().await;
+    start_push(&primary);
+    let mut sat = raw_sat(&primary, HOST, Egress::Personal).await;
+    publish(&mut sat, long_frame(HOST, 150, 1)).await;
+    publish(&mut sat, perri_frame(HOST, 1)).await;
+
+    let mut app = paired_with(&primary, PHONE, vec![]).await;
+    both_marked(&mut app, 1).await;
+    assert!(
+        app.raw
+            .iter()
+            .any(|t| t.len() > 2 * EXTENSION_MESSAGE_BYTES),
+        "the changes frame is not long enough to matter"
+    );
+
+    let mut extension = paired_with(&primary, "Chen iPhone", vec![Topic::Terminal]).await;
+    extension
+        .send(&ClientMsg::PushDetail {
+            item_ref: "no-such-item".into(),
+        })
+        .await;
+    extension
+        .next_matching("the push_detail reply", |m| {
+            matches!(m, ServerMsg::PushDetail { .. })
+        })
+        .await;
+
+    publish(&mut sat, long_frame(HOST, 150, 2)).await;
+    publish(&mut sat, perri_frame(HOST, 2)).await;
+    both_marked(&mut app, 2).await;
+    extension.sync().await;
+
+    for kind in [CHANGES, PERRI] {
+        let got = read_of(&extension, kind).len();
+        assert_eq!(got, 0, "a terminal-only phone was sent {got} {kind} frames");
+    }
+    let longest = extension.raw.iter().map(String::len).max().unwrap();
+    assert!(
+        longest <= EXTENSION_MESSAGE_BYTES,
+        "a {longest} byte message"
+    );
+    let total: usize = extension.raw.iter().map(String::len).sum();
+    assert!(total < EXTENSION_TOTAL_BYTES, "{total} bytes in all");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_phone_naming_authored_prs_is_sent_changes_frames_and_never_the_macs_own_list() {
+    let primary = Rig::with_sessions().await;
+    let mac_list: ServerMsg = serde_json::from_str(include_str!(
+        "fixtures/authored_prs/frame-authored-prs.json"
+    ))
+    .expect("the Mac's authored_prs frame");
+    let mut sat = raw_sat(&primary, HOST, Egress::Personal).await;
+    publish(&mut sat, open_frame(HOST)).await;
+    primary.server.broadcast(mac_list.clone());
+
+    let mut phone = paired_with(&primary, PHONE, vec![Topic::Terminal, Topic::AuthoredPrs]).await;
+    changes(&mut phone, "the replayed frame", |v| {
+        from_host(v, HOST) && v["withheld_count"] == 1
+    })
+    .await;
+
+    primary.server.broadcast(mac_list);
+    publish(&mut sat, long_frame(HOST, 2, 2)).await;
+    changes(&mut phone, "the live frame", |v| {
+        from_host(v, HOST) && v["withheld_count"] == 2
+    })
+    .await;
+    phone.sync().await;
+    assert_eq!(read_of(&phone, "authored_prs"), Vec::<Value>::new());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_phone_naming_only_perri_is_sent_perri_frames_and_no_changes_frame() {
+    let primary = Rig::with_sessions().await;
+    let mut sat = raw_sat(&primary, HOST, Egress::Personal).await;
+    publish(&mut sat, open_frame(HOST)).await;
+    publish(&mut sat, perri_frame(HOST, 1)).await;
+    let mut app = paired_with(&primary, PHONE, vec![]).await;
+    both_marked(&mut app, 1).await;
+
+    let mut perri = paired_with(&primary, "Chen iPhone", vec![Topic::Perri]).await;
+    perri
+        .next_matching("the replayed perri frame", |m| wire(m)["type"] == PERRI)
+        .await;
+
+    publish(&mut sat, long_frame(HOST, 2, 2)).await;
+    publish(&mut sat, perri_frame(HOST, 2)).await;
+    both_marked(&mut app, 2).await;
+    perri
+        .next_matching("the live perri frame", |m| wire(m)["queue_count"] == 2)
+        .await;
+    perri.sync().await;
+    assert_eq!(read_of(&perri, CHANGES), Vec::<Value>::new());
+}

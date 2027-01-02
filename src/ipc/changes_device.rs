@@ -1047,4 +1047,76 @@ mod tests {
         }
         handle.task.abort();
     }
+
+    /// A satellite weighs its frame before the uplink stamps the host name on,
+    /// so the trim has to leave room for one.
+    #[test]
+    fn a_frame_too_big_to_publish_is_trimmed_from_the_end_with_room_for_a_host_name() {
+        use crate::ipc::uplink_jobs_cap::PRIMARY_PUBLISH_CAP;
+
+        let limit = PRIMARY_PUBLISH_CAP - 1024;
+        let ServerMsg::AuthoredPrs { mut snapshot } = serde_json::from_str(include_str!(
+            "../../tests/fixtures/authored_prs/frame-authored-prs.json"
+        ))
+        .expect("the authored_prs fixture") else {
+            panic!("not an authored_prs frame");
+        };
+        let one = snapshot.prs[0].clone();
+        snapshot.prs = (1..=2000)
+            .map(|number| AuthoredPr {
+                repo: "example-org/app".into(),
+                number,
+                ..one.clone()
+            })
+            .collect();
+        snapshot.total_open = 2000;
+        snapshot.shown = 2000;
+
+        let excluded = ExcludedOrgs::default();
+        let rules = ProjectionRules {
+            protected: &|_| Some(false),
+            excluded: &excluded,
+            may_read: &|_| true,
+            acked_by: &|_, _| None,
+        };
+        let all = project(&snapshot.prs, &rules).rows;
+        let mut frame = open_frame(
+            None,
+            false,
+            Some(&snapshot),
+            &DeviceStatus::default(),
+            &rules,
+            DateTime::from_timestamp(1_800_000_000, 0).unwrap(),
+        );
+
+        let size = publish_frame_len(&frame);
+        assert!(size <= limit, "{size} bytes, over {limit}");
+        let ServerMsg::ChangesDeviceState {
+            rows,
+            truncated,
+            host,
+            ..
+        } = &mut frame
+        else {
+            panic!("not a changes frame");
+        };
+        assert!(
+            *truncated,
+            "rows were dropped and the frame does not say so"
+        );
+        assert!(!rows.is_empty() && rows.len() < all.len());
+        assert_eq!(rows[..], all[..rows.len()], "rows are dropped from the end");
+        let next = serde_json::to_vec(&all[rows.len()]).unwrap().len() + 1;
+        assert!(
+            size + next > limit,
+            "{size} bytes: another {next} byte row would have fitted"
+        );
+
+        *host = Some("h".repeat(255));
+        let stamped = publish_frame_len(&frame);
+        assert!(
+            stamped < PRIMARY_PUBLISH_CAP,
+            "{stamped} bytes once stamped"
+        );
+    }
 }

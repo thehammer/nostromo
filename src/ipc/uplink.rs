@@ -6694,6 +6694,42 @@ mod tests {
     }
 
     #[test]
+    fn publish_topics_do_not_narrow_the_frames_made_for_paired_devices() {
+        use crate::data::perri_decisions::device::PerriDeviceGate;
+        use crate::ipc::changes_device::{gate_only, ChangesGate};
+
+        for (egress, gate) in [
+            (Egress::Personal, ChangesGate::Off),
+            (Egress::Work, ChangesGate::StaysOnHost),
+        ] {
+            let mut f = Forwarder::new(
+                "kobe".into(),
+                egress,
+                key(),
+                SensitiveTags::default(),
+                vec![],
+                Some(vec![Topic::MotherJobs]),
+            );
+            assert!(
+                f.publish(gate_only(None, false, gate)).is_some(),
+                "{egress:?}: the changes gate"
+            );
+            let perri = ServerMsg::PerriDeviceState {
+                host: None,
+                gate: PerriDeviceGate::PerriOff,
+                queue_count: 0,
+                run: None,
+                decisions: vec![],
+                updated_at_ms: 1_800_000_000_000,
+            };
+            // A work Mac publishes no Perri projection, narrowed or not.
+            if egress == Egress::Personal {
+                assert!(f.publish(perri).is_some(), "perri");
+            }
+        }
+    }
+
+    #[test]
     fn only_a_personal_satellite_answers_and_a_reply_is_stamped_and_phi_free() {
         let work = forwarder(Egress::Work);
         let list = ServerMsg::SessionListResp {
