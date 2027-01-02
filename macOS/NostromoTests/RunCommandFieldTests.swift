@@ -22,6 +22,8 @@ import AppKit
 // whose daemon is a list of captured frames. The seams that decide "synthetic" and "QA" are set explicitly so
 // the machine's environment never matters.
 
+// Marked deprecated only so that calling the field's deprecated Accessibility methods does not warn.
+@available(macOS, deprecated: 10.10)
 final class RunCommandFieldTests: RunCommandTestCase {
 
     private let noReplacement = NSRange(location: NSNotFound, length: 0)
