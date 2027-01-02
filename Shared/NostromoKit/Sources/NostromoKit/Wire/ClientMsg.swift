@@ -114,6 +114,23 @@ struct ClientPing: Encodable {
     enum CodingKeys: String, CodingKey { case type_ = "type" }
 }
 
+// MARK: - Changes
+
+/// "I am looking at Changes" from a paired iPhone or iPad: a lease the daemon lapses after 90 s.
+/// `refresh` asks for a check now. Mirrors `ClientMsg::ChangesWatch` in `src/ipc/protocol.rs`.
+public struct ClientChangesWatch: Encodable, Equatable {
+    let type_ = "changes_watch"
+    public let visible: Bool
+    public let refresh: Bool
+
+    public init(visible: Bool, refresh: Bool) {
+        self.visible = visible
+        self.refresh = refresh
+    }
+
+    enum CodingKeys: String, CodingKey { case type_ = "type", visible, refresh }
+}
+
 // MARK: - SessionList
 
 /// Request a snapshot of all daemon-hosted sessions.

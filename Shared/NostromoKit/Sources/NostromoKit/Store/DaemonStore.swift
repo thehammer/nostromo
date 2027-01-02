@@ -173,6 +173,11 @@ public final class DaemonStore: ObservableObject {
     /// each frame. In memory only: like a decision's prompt, Perri's reasoning is not written to disk.
     @Published public private(set) var hostedPerriDevice: [String: PerriDeviceState] = [:]
 
+    /// Each Mac's open PRs (`changes_device_state`), replaced by each frame: `""` is the paired Mac,
+    /// else a satellite's name. Held in memory only: titles are never written to disk.
+    @Published public private(set) var changesStates: [String: ChangesDeviceState] = [:]
+    /// The look the Changes tab last asked for, while it may still be in flight.
+    @Published public private(set) var changesLook: ChangesLook?
     /// The satellites connected to the primary, from `Hosts`.
     @Published public private(set) var hostInfos: [HostInfoWire] = []
 
@@ -580,6 +585,17 @@ public final class DaemonStore: ObservableObject {
         })
     #endif
 
+    #if !os(watchOS)
+    /// When this phone says it is looking at Changes.
+    private lazy var changesDemand = ChangesDemand(
+        schedule: changesSchedule,
+        send: { [weak self] visible, refresh in
+            self?.client.send(ClientChangesWatch(visible: visible, refresh: refresh))
+        },
+        onLook: { [weak self] in self?.noteChangesLook() })
+    #endif
+    private let changesSchedule: SessionListRefresher.Schedule
+
     /// The legacy TCP client, when that is the transport (Settings → Advanced → Local network).
     public var legacyClient: NetworkClient? { client as? NetworkClient }
 
@@ -647,6 +663,7 @@ public final class DaemonStore: ObservableObject {
                 autoRefreshSchedule: @escaping SessionListRefresher.Schedule = DaemonStore.timerSchedule) {
         self.now = now
         self.autoRefreshSchedule = autoRefreshSchedule
+        self.changesSchedule = refreshSchedule
         self.client = client
         self.cache = cache
         self.chatCache = chatCache
@@ -913,6 +930,12 @@ public final class DaemonStore: ObservableObject {
             .sink { [weak self] _ in self?.noteNewSessionHosts() }
             .store(in: &cancellables)
 
+        // A reconnect says "looking" again: the lease went with the old connection.
+        client.connectedPublisher
+            .receive(on: RunLoop.main)
+            .sink { [weak self] isConnected in self?.noteChangesLink(connected: isConnected) }
+            .store(in: &cancellables)
+
         // Route incoming server messages.
         client.framePublisher
             .receive(on: RunLoop.main)
@@ -952,6 +975,45 @@ public final class DaemonStore: ObservableObject {
         needsYouCount[host] = aggregator.snapshot.total
     }
 
+    // MARK: - Changes
+
+    /// The paired Mac lists its open PRs to this device.
+    var changesSupported: Bool { client.features.contains("changes_device_v1") }
+
+    /// The Changes tab came on screen, or left it.
+    public func changesTabShown(_ shown: Bool) {
+        #if !os(watchOS)
+        changesDemand.setTabShown(shown)
+        #endif
+    }
+
+    /// Pull to refresh on the Changes tab: the Macs' own refresh.
+    public func refreshChanges() {
+        #if !os(watchOS)
+        changesDemand.refresh()
+        #endif
+    }
+
+    private func noteChangesLink(connected: Bool) {
+        #if !os(watchOS)
+        changesDemand.setLink(connected: connected, supported: changesSupported)
+        #endif
+    }
+
+    private func noteChangesLook() {
+        var baseline: [String: Date] = [:]
+        for (key, state) in changesStates {
+            baseline[key.isEmpty ? ChangesSource.pairedName : key] = state.checkedAt
+        }
+        changesLook = ChangesLook(startedAt: now(), baseline: baseline)
+    }
+
+    private func noteChanges(_ state: ChangesDeviceState, host: String?) {
+        // The paired Mac stamps its own name on its frame.
+        let isPaired = host == nil || host == client.primaryHostName
+        changesStates[isPaired ? "" : host ?? ""] = state
+    }
+
     // MARK: - Last-known content
 
     /// The collections the cache holds and the stale view shows.
@@ -970,6 +1032,8 @@ public final class DaemonStore: ObservableObject {
         hostedPerriDevice = [:]
         hostedDecisions = [:]
         resolvedHostedDecisions = []
+        changesStates  = [:]
+        changesLook    = nil
         hostRoster     = HostRoster()
         hostInfos      = []
         hostEgress     = [:]
@@ -1183,6 +1247,7 @@ public final class DaemonStore: ObservableObject {
         perriStartStore.wipe()
         #if !os(watchOS)
         newSessionStore.wipe()
+        changesDemand.reset()
         #endif
         perriAnswerStore.wipe()
         perriAutoStore.wipe()
@@ -1275,6 +1340,8 @@ public final class DaemonStore: ObservableObject {
             state.curation = curation
             if let current { state.currents[tag] = current } else { state.currents.removeValue(forKey: tag) }
             hostedPerri[host] = state
+        case .changesDeviceState(let state):
+            noteChanges(state, host: host)
         case .perriDeviceState(let state):
             hostedPerriDevice[host] = state
             perriStartStore.noteProjection(host: host, state: state)
@@ -1314,6 +1381,9 @@ public final class DaemonStore: ObservableObject {
 
         case .clientDiagnosticsResult(let seq, let outcome):
             onClientDiagnosticsResult?(seq, outcome)
+
+        case .changesDeviceState(let state):
+            noteChanges(state, host: nil)
 
         case .sessionListResp(let list):
             // Replace the full sessions dict with the fresh snapshot.
@@ -2085,6 +2155,9 @@ extension DaemonStore {
             perriAutoStore.didBecomeActive()
         }
         sceneActive = (phase == .active)
+        #if !os(watchOS)
+        changesDemand.setAppActive(sceneActive)
+        #endif
         if sceneActive, autoRefresh.phase == .pending { scheduleAutoRefresh(after: MissedUpdatesAutoRefresh.delay) }
         updateSessionBackstop()
         if sceneActive, listShown { sessionListRefresher.requestNow() }

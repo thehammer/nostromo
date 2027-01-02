@@ -235,6 +235,8 @@ public enum ServerMsg {
     case sessionApprovalCard(tag: String, card: ApprovalCardWire)
     /// A personal satellite's Perri as its paired devices see it: the gate, the run and the decision cards.
     case perriDeviceState(PerriDeviceState)
+    /// One Mac's open PRs, read only. The host is the frame's own.
+    case changesDeviceState(ChangesDeviceState)
     /// The drafted review of one of Perri's decisions, sent only to the device that asked for it.
     case perriReviewText(PerriDeviceReviewTextFrame)
     /// One Mac's auto mode, work Macs too. The host is the frame's own.
@@ -1534,6 +1536,11 @@ extension ServerMsg {
         case "session_commands":
             if let m = try? dec.decode(SessionCommandsWire.self, from: data) {
                 return .sessionCommands(m)
+            }
+
+        case "changes_device_state":
+            if let state = try? dec.decode(ChangesDeviceState.self, from: data) {
+                return .changesDeviceState(state)
             }
 
         case "authored_prs":
