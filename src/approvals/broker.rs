@@ -736,6 +736,8 @@ struct Inner {
     rule_slots: rules::HelperCount,
     /// How long the worker waits for the quick pass (and the quick pass's own budget).
     preview_quick_wait: Mutex<std::time::Duration>,
+    /// [`RULE_MATCH_TIMEOUT`], a field so tests can lift it.
+    rule_timeout: Mutex<std::time::Duration>,
     /// Counts the Perri run policy's denials (the runner reads it).
     perri_run_denials: Mutex<Option<Arc<crate::perri_run::DenyCounter>>>,
     weak: Weak<Inner>,
@@ -1172,6 +1174,7 @@ impl ApprovalBroker {
             preview_slots: rules::HelperCount::default(),
             rule_slots: rules::HelperCount::default(),
             preview_quick_wait: Mutex::new(PREVIEW_QUICK_WAIT),
+            rule_timeout: Mutex::new(RULE_MATCH_TIMEOUT),
             perri_run_denials: Mutex::new(None),
             weak: weak.clone(),
         });
@@ -2382,6 +2385,14 @@ impl ApprovalBroker {
         *lock(&self.inner.preview_quick_wait) = wait;
     }
 
+    /// Wait this long (instead of 500 ms) for session-rule matching and candidate derivation.
+    /// For tests that expect a candidate or a match: a slow machine must not look like a hung
+    /// mount.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_rule_timeout_for_test(&self, timeout: std::time::Duration) {
+        *lock(&self.inner.rule_timeout) = timeout;
+    }
+
     /// Put a hand-built rule on `tag`'s process `generation`, as if the human had created it.
     /// For tests of the matcher's guard ordering and scope; nothing in production calls it.
     #[cfg(any(test, feature = "test-support"))]
@@ -2931,7 +2942,7 @@ impl Inner {
         // stall this worker, so all rules together get one bounded helper; a timeout is no match.
         rules::first_match_within(
             &self.rule_slots,
-            RULE_MATCH_TIMEOUT,
+            *lock(&self.rule_timeout),
             &candidates,
             req,
             reason.kind,
@@ -3049,7 +3060,7 @@ impl Inner {
         let home = lock(&self.home).clone();
         store.first_match(
             &self.rule_slots,
-            RULE_MATCH_TIMEOUT,
+            *lock(&self.rule_timeout),
             req,
             reason.kind,
             &home,
@@ -3378,7 +3389,7 @@ impl Inner {
             // Bounded like the match: the paths in the command are the agent's choice.
             let candidates = rules::candidates_within(
                 &self.rule_slots,
-                RULE_MATCH_TIMEOUT,
+                *lock(&self.rule_timeout),
                 &req,
                 &reason,
                 &home,

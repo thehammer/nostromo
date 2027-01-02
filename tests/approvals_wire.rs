@@ -225,6 +225,8 @@ impl Rig {
                 ..BrokerParts::system()
             },
         );
+        // A loaded test machine must not look like a hung mount (the production budget is 500 ms).
+        broker.set_rule_timeout_for_test(Duration::from_secs(60));
         let mut mgr = SessionManager::with_store_path(tmp.path().join("daemon-sessions.json"));
         mgr.configure_approvals(broker.clone());
         if !opts.guard_hook {
