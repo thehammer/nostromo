@@ -5,7 +5,8 @@
 // envelope (the allow-list is checked here before sending and again on the phone), and the phone answers
 // with the primary's exact status and body. While the phone is away a request can be queued for it
 // (`transferUserInfo`, no reply). It also receives the phone's `{code, expires_at_ms}` after "Add Apple
-// Watch", live (`sendMessage`) or queued, and the phone's latest snapshot (the application context).
+// Watch", live (`sendMessage`) or queued, the phone's latest snapshot (the application context), and its
+// wake (`WatchNudge`, which carries no data).
 
 import Foundation
 import WatchConnectivity
@@ -19,6 +20,8 @@ final class PhoneRelay: NSObject, WatchRelaying, WCSessionDelegate {
     var onPairing: ((String, UInt64) -> Void)?
     /// The phone's application context: what it holds at activation, then every change (main queue).
     var onContext: (([String: Any]) -> Void)?
+    /// The phone says something changed (main queue).
+    var onWake: (() -> Void)?
 
     private let session = WCSession.default
 
@@ -32,6 +35,8 @@ final class PhoneRelay: NSObject, WatchRelaying, WCSessionDelegate {
     // MARK: - WatchRelaying
 
     var isReachable: Bool { session.activationState == .activated && session.isReachable }
+
+    var hasContentPending: Bool { session.hasContentPending }
 
     func send(_ request: WatchRelayRequest) async -> Result<WatchRelayResponse, WatchRelayFailure> {
         guard let message = try? WatchRelay.message(for: request) else { return .failure(.refused) }
@@ -110,6 +115,10 @@ final class PhoneRelay: NSObject, WatchRelaying, WCSessionDelegate {
     }
 
     private func received(_ message: [String: Any]) {
+        if WatchNudge.isWake(message) {
+            DispatchQueue.main.async { self.onWake?() }
+            return
+        }
         guard let payload = WatchLinkMessage.pairPayload(from: message) else { return }
         DispatchQueue.main.async { self.onPairing?(payload.code, payload.expiresAtMs) }
     }

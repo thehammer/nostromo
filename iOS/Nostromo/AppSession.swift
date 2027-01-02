@@ -87,6 +87,9 @@ final class AppSession: ObservableObject, PairingSideEffects {
     /// WatchConnectivity with this phone's Apple Watch app ("Add Apple Watch", and the watch's one relayed
     /// request). Made last in `init`: it reads this session.
     private(set) var watchLink: WatchLink?
+    /// When the watch is woken to refresh, and the record of those wakes. Made with `watchLink`.
+    private(set) var watchNudger: WatchNudger?
+    private var waitingWatch: AnyCancellable?
 
     let credentials: DeviceCredentialStore
     private let cache: ContentCache
@@ -133,7 +136,11 @@ final class AppSession: ObservableObject, PairingSideEffects {
             .publisher(for: UIApplication.didReceiveMemoryWarningNotification)
             .sink { [weak self] _ in self?.store?.memoryPressure() }
         launch()
-        watchLink = WatchLink(primary: { [weak self] in self?.watchPrimary })
+        let link = WatchLink(primary: { [weak self] in self?.watchPrimary })
+        let nudger = WatchNudger(link: link, record: WatchWakeRecord())
+        link.nudger = nudger
+        watchLink = link
+        watchNudger = nudger
     }
 
     /// Where the watch's relayed request goes: this phone's own server and pin. Nil when not paired.
@@ -199,6 +206,8 @@ final class AppSession: ObservableObject, PairingSideEffects {
                              saved: store.savedWaiting)
         self.push = push
         PushCoordinator.shared.model = push
+        // Only a changed LIVE list: the saved one never sends.
+        waitingWatch = push.waitingChanged.sink { [weak self] _ in self?.watchNudger?.changed() }
         approvalWatch = push.$approvalTapped.compactMap { $0 }.sink { [weak self, weak push] payload in
             push?.approvalTapped = nil
             Task { await self?.routeApproval(payload) }
@@ -246,6 +255,7 @@ final class AppSession: ObservableObject, PairingSideEffects {
         chatCache.wipe()                   //    and the transcripts, with or without a store
         actDrafts.wipe()                   //    and the unsent messages
         watchLink?.clearSnapshot()         //    and the snapshot held for the watch
+        watchNudger?.reset()               //    and the record of wakes
         store = nil
         push = nil
         PushCoordinator.shared.reset()
@@ -315,6 +325,7 @@ final class AppSession: ObservableObject, PairingSideEffects {
         chatCache.wipe()
         actDrafts.wipe()
         watchLink?.clearSnapshot()
+        watchNudger?.reset()
         store = nil
         push = nil
         PushCoordinator.shared.reset()

@@ -4,6 +4,7 @@
 // (the snapshot's JSON on the pasteboard, for pasting into a Claude session on the Mac), "Show what is
 // copied" (the same bytes) and Reset. A second section shares the numbers with the paired Mac: the switch,
 // Send snapshot now, a status line and "Show what is sent" (the frame's bytes). Counts and timings only; see docs/client-diagnostics.md.
+// "Watch refresh" shows what this phone knows about waking its Apple Watch and sends a test wake; see docs/device-watch.md.
 
 import SwiftUI
 import NostromoKit
@@ -89,6 +90,9 @@ struct PerformanceSettingsView: View {
                      + "to the Mac it is paired with. Numbers only: never your messages, or names of hosts, projects, "
                      + "sessions or people. The Mac keeps them in memory for about an hour.")
             }
+            if let link = session.watchLink, let nudger = session.watchNudger {
+                WatchRefreshSection(link: link, nudger: nudger)
+            }
             if diag.isOn {
                 Section("Right now") {
                     TimelineView(.periodic(from: .now, by: 1)) { _ in
@@ -125,5 +129,57 @@ struct PerformanceSettingsView: View {
         }
         LabeledContent("Thermal state", value: s.thermal.rawValue)
         LabeledContent("Low Power Mode", value: s.lowPower ? "On" : "Off")
+    }
+}
+
+/// "Watch refresh": whether a wake can be a fast one, the recent wakes with what followed, and a test.
+private struct WatchRefreshSection: View {
+    @ObservedObject var link: WatchLink
+    @ObservedObject var nudger: WatchNudger
+
+    private var hasWatchApp: Bool { link.isWatchPaired && link.isWatchAppInstalled }
+
+    var body: some View {
+        Section {
+            if hasWatchApp {
+                // The system announces neither number, so read them again every few seconds.
+                TimelineView(.periodic(from: .now, by: 5)) { _ in
+                    LabeledContent("Complication",
+                                   value: link.isComplicationEnabled ? "on the active face" : "not on the active face")
+                }
+                TimelineView(.periodic(from: .now, by: 5)) { _ in
+                    LabeledContent("Transfers left today", value: "\(link.remainingComplicationTransfers)")
+                }
+            } else {
+                Text("No Apple Watch with Nostromo")
+                    .foregroundStyle(.secondary)
+            }
+            Button("Test in 20 seconds") { link.testWake() }
+                .disabled(!hasWatchApp || nudger.testPending)
+            ForEach(Array(nudger.entries.reversed().enumerated()), id: \.offset) { _, wake in
+                TimelineView(.periodic(from: .now, by: 30)) { timeline in
+                    row(wake, now: timeline.date)
+                }
+            }
+        } header: {
+            Text("Watch refresh")
+        } footer: {
+            Text("When what is waiting on you changes, this iPhone asks the watch to refresh, at most once every "
+                 + "5 minutes. The request carries no data. To test, tap the button, then lock the iPhone.")
+        }
+    }
+
+    private func row(_ wake: WatchWakeEntry, now: Date) -> some View {
+        LabeledContent {
+            switch wake.outcome(now: now) {
+            case .requested(let seconds): Text("request after \(seconds) s")
+            case .waiting: Text("waiting")
+            case .noRequest: Text("no request")
+            }
+        } label: {
+            Text(wake.sentAt.formatted(date: .abbreviated, time: .standard))
+            Text((wake.method == .complication ? "complication transfer" : "ordinary transfer")
+                 + ", \(wake.transfersLeft) left")
+        }
     }
 }

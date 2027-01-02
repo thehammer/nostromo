@@ -19,6 +19,10 @@ struct NostromoWatchApp: App {
         .backgroundTask(.appRefresh(WatchAppModel.refreshIdentifier)) {
             await WatchAppModel.shared.backgroundRefresh()
         }
+        // The phone's deliveries (its snapshot, or its wake): not over until they are applied.
+        .backgroundTask(.watchConnectivity) {
+            await WatchAppModel.shared.connectivityWake()
+        }
     }
 }
 

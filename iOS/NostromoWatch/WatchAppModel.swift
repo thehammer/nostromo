@@ -6,7 +6,8 @@
 // notification named.
 //
 // The complication: reloaded only when what it shows would change, and refreshed in the background about
-// every 15 minutes through the phone. With no reply nothing is written and nothing reloaded.
+// every 15 minutes through the phone, and when the phone wakes the app because something changed. With no
+// reply nothing is written and nothing reloaded.
 //
 // Mirrored actions: once this app is installed, "Answer…" or "Deny" tapped on a phone notification shown
 // on the watch can be delivered HERE. The watch answers nothing: it shows "Open on iPhone" with the host
@@ -74,6 +75,7 @@ final class WatchAppModel: NSObject, ObservableObject {
             guard let self else { return }
             Task { await self.pairing.receivedPhonePairing(code: code, expiresAtMs: expiresAtMs) }
         }
+        relay.onWake = { [weak self] in _ = self?.session.woken() }
         relay.activate()
         UNUserNotificationCenter.current().delegate = self
     }
@@ -94,6 +96,11 @@ final class WatchAppModel: NSObject, ObservableObject {
     func backgroundRefresh() async {
         scheduleBackgroundRefresh()
         await session.backgroundRefresh()
+    }
+
+    /// The connectivity background task. It schedules nothing: the 15-minute refresh is its own chain.
+    func connectivityWake() async {
+        await session.connectivityWake()
     }
 }
 
