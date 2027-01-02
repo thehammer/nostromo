@@ -1923,13 +1923,19 @@ async fn voice_summary(
         .and_then(Value::as_i64)
         .filter(|ms| *ms >= 0);
     // Read before the view: a list that lands after it must not vouch for it.
-    let jobs_current = shared.session_mgr.lock().unwrap().own_jobs_current();
-    // The view's own limit is the 5 s bound: building from it is instant.
+    // The manager's lock may be held, so this is off the runtime's thread and
+    // inside the same bound as the view.
+    let mgr = Arc::clone(&shared.session_mgr);
+    let read = tokio::task::spawn_blocking(move || mgr.lock().unwrap().own_jobs_current());
+    let Ok(Ok(jobs_current)) = tokio::time::timeout(watch.voice_limit, read).await else {
+        return Reply::error(503, "summary_unavailable");
+    };
+    // The 5 s bound is the read above and the view: building from them is instant.
     let view = match collect_device_view(
         hub,
         shared,
         device_id,
-        watch.voice_limit,
+        watch.voice_limit.saturating_sub(started.elapsed()),
         watch.snapshot_buffer,
         "summary_unavailable",
     )

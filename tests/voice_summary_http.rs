@@ -25,10 +25,10 @@ use rig::*;
 #[path = "support/watch_rig.rs"]
 mod watch;
 use watch::*;
-#[path = "support/watch_waiting.rs"]
-mod waiting;
 #[path = "support/tls_rig.rs"]
 mod tls_rig;
+#[path = "support/watch_waiting.rs"]
+mod waiting;
 use tls_rig::*;
 
 const VOICE: &str = "/v1/voice/summary";
@@ -540,16 +540,25 @@ async fn jobs_are_current_only_while_the_latest_mother_list_succeeded_in_full() 
 
     assert!(!jobs_current(&rig, &phone.token).await, "never listed");
     primary.feed.publish_failure("mother: command not found");
-    assert!(!jobs_current(&rig, &phone.token).await, "failed before any success");
+    assert!(
+        !jobs_current(&rig, &phone.token).await,
+        "failed before any success"
+    );
     primary.feed.publish_jobs(vec![]);
     assert!(jobs_current(&rig, &phone.token).await, "listed, and empty");
     primary.feed.publish_failure("mother list timed out");
-    assert!(!jobs_current(&rig, &phone.token).await, "listed, then the latest failed");
+    assert!(
+        !jobs_current(&rig, &phone.token).await,
+        "listed, then the latest failed"
+    );
     primary.feed.publish_jobs(vec![]);
     assert!(jobs_current(&rig, &phone.token).await, "listed again");
     let ticket = primary.feed.begin();
     assert!(primary.feed.publish_jobs_counted_at(ticket, vec![], 1));
-    assert!(!jobs_current(&rig, &phone.token).await, "a job that could not be read");
+    assert!(
+        !jobs_current(&rig, &phone.token).await,
+        "a job that could not be read"
+    );
     let ticket = primary.feed.begin();
     assert!(primary.feed.publish_jobs_counted_at(ticket, vec![], 0));
     assert!(jobs_current(&rig, &phone.token).await, "all read again");
@@ -587,7 +596,10 @@ async fn reviews_are_current_over_the_route_only_while_the_queue_is() {
     engine.ingest(queue_frame(None, false), Utc::now());
     assert!(currency(&rig, &phone.token).await.1, "fetched");
     engine.ingest(queue_frame(None, true), Utc::now());
-    assert!(!currency(&rig, &phone.token).await.1, "the latest fetch failed");
+    assert!(
+        !currency(&rig, &phone.token).await.1,
+        "the latest fetch failed"
+    );
 }
 
 /// A satellite's staleness survives its uplink and the primary's ingest, for a
@@ -611,7 +623,10 @@ async fn a_satellites_stale_queue_makes_the_primarys_reviews_not_current() {
             })
             .await;
         }
-        assert!(currency(&rig, &phone.token).await.1, "{name}: healthy again");
+        assert!(
+            currency(&rig, &phone.token).await.1,
+            "{name}: healthy again"
+        );
     }
 }
 

@@ -519,7 +519,8 @@ mod tests {
         }
         let mut snap = queue();
         snap.stale = true;
-        let wire = serde_json::to_value(build_perri_state("perri", Some(&snap), None, None)).unwrap();
+        let wire =
+            serde_json::to_value(build_perri_state("perri", Some(&snap), None, None)).unwrap();
         assert_eq!(wire["queue_stale"], true, "{wire}");
     }
 }

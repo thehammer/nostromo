@@ -4796,7 +4796,11 @@ async fn a_failed_or_restarted_fetch_makes_reviews_not_current_until_a_healthy_o
         rig.engine.ingest(bad, t0);
         assert!(!reviews_current(&rig, t0), "{what}");
         // The last known review is still listed; only its currency is lost.
-        assert_eq!(rig.engine.voice_waiting("dev-1", t0).items.len(), 1, "{what}");
+        assert_eq!(
+            rig.engine.voice_waiting("dev-1", t0).items.len(),
+            1,
+            "{what}"
+        );
         rig.engine
             .ingest(fetched_frame(None, vec![requested(4821)]), t0);
         assert!(reviews_current(&rig, t0), "healthy again after {what}");
