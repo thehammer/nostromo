@@ -31,6 +31,12 @@ public protocol WatchRelaying: AnyObject {
     func queue(_ request: WatchRelayRequest)
     /// Withdraws every queued request not yet delivered.
     func cancelQueued()
+    /// WatchConnectivity still holds something it has not delivered to the app.
+    var hasContentPending: Bool { get }
+}
+
+public extension WatchRelaying {
+    var hasContentPending: Bool { false }
 }
 
 /// What the watch keeps of its pairing.
