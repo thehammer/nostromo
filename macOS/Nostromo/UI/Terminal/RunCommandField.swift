@@ -254,8 +254,13 @@ final class RunCommandTextView: NSTextView {
 
     // MARK: - Accessibility
 
+    // `accessibilitySetValue(_:forAttribute:)` and `accessibilityIsAttributeSettable(_:)` are deprecated, but
+    // Accessibility clients still reach `NSTextView` through them, so both overrides must stay: they are part of
+    // the guard. Each is marked deprecated only so that its `super` call does not warn.
+
     /// A write from another process (an Accessibility client setting the value) is not typing: refused unless
     /// this is a QA build.
+    @available(macOS, deprecated: 10.10)
     override func accessibilitySetValue(_ value: Any?, forAttribute attribute: NSAccessibility.Attribute) {
         guard allowsSynthetic() else { onRefusal(); return }
         isAllowedAccessibilityWrite = true
@@ -277,6 +282,7 @@ final class RunCommandTextView: NSTextView {
         super.setAccessibilitySelectedText(accessibilitySelectedText)
     }
 
+    @available(macOS, deprecated: 10.10)
     override func accessibilityIsAttributeSettable(_ attribute: NSAccessibility.Attribute) -> Bool {
         guard allowsSynthetic() else { return false }
         return super.accessibilityIsAttributeSettable(attribute)
