@@ -23,7 +23,7 @@ use chrono::{DateTime, Utc};
 use lambert_core::clock::Clock;
 use lambert_core::config::LambertSettings;
 use lambert_core::engine::{Engine, EngineConfig};
-use lambert_core::loose_ends::{Report, ASKED_MARKER};
+use lambert_core::loose_ends::{LooseEnd, Report, ASKED_MARKER};
 use lambert_core::ops::{self, OpContext};
 use lambert_core::sources::{LinkSources, LooseEndsFact, PrNamesFact};
 use nostromo::data::authored_prs::github::Api;
@@ -94,6 +94,14 @@ enum Refusal {
     ServerError,
     TooManyRequests,
     AllowanceSpent,
+    Unauthorized,
+    /// A 403 with allowance left: the token lacks access.
+    Forbidden,
+    NotFound,
+    /// A 4xx with no meaning of its own here.
+    Unprocessable,
+    /// A 200 whose body is not a pull request.
+    Garbled,
 }
 
 impl Refusal {
@@ -108,6 +116,16 @@ impl Refusal {
                 .insert_header("x-ratelimit-remaining", "0")
                 .insert_header("x-ratelimit-limit", "5000")
                 .insert_header("x-ratelimit-reset", "1900000000"),
+            Refusal::Unauthorized => ResponseTemplate::new(401),
+            Refusal::Forbidden => ResponseTemplate::new(403)
+                .insert_header("x-ratelimit-resource", "core")
+                .insert_header("x-ratelimit-remaining", "4999")
+                .insert_header("x-ratelimit-limit", "5000")
+                .insert_header("x-ratelimit-reset", "1900000000")
+                .set_body_json(json!({ "message": "Resource not accessible" })),
+            Refusal::NotFound => ResponseTemplate::new(404),
+            Refusal::Unprocessable => ResponseTemplate::new(422),
+            Refusal::Garbled => ResponseTemplate::new(200).set_body_string("<html></html>"),
         }
     }
 }
@@ -122,6 +140,8 @@ struct FakePr {
     refuse: Option<Refusal>,
     /// The page of the file list that fails.
     failing_page: Option<usize>,
+    /// What the pull request says `changed_files` is, if not `files.len()`.
+    changed_files: Option<usize>,
 }
 
 #[derive(Default)]
@@ -176,7 +196,7 @@ impl Respond for Responder {
                 "merged": pr.merged_at.is_some(),
                 "merged_at": pr.merged_at,
                 "body": pr.body,
-                "changed_files": pr.files.len(),
+                "changed_files": pr.changed_files.unwrap_or(pr.files.len()),
             }));
         }
         let page: usize = request
@@ -213,6 +233,14 @@ fn adds_type(file: &str, name: &str) -> Value {
 /// A change that adds no name.
 fn adds_nothing() -> Value {
     adds("docs/readme.md", "A line of prose.")
+}
+
+/// A file renamed with `changes` changed lines and no patch given for them.
+fn renames_without_patch(from: &str, to: &str, changes: u64) -> Value {
+    json!({
+        "filename": to, "previous_filename": from, "status": "renamed",
+        "changes": changes,
+    })
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -376,6 +404,7 @@ impl Rig {
                         files: vec![adds_nothing()],
                         refuse: None,
                         failing_page: None,
+                        changed_files: None,
                     },
                 );
             }
@@ -995,6 +1024,48 @@ async fn a_pr_with_more_files_than_ten_pages_is_not_checked() {
 }
 
 #[tokio::test]
+async fn a_pr_whose_file_list_is_shorter_than_it_says_it_changed_is_not_checked() {
+    let rig = alone().await;
+    rig.pr(1, |p| {
+        p.files = vec![adds_type("ledger", "Ledger"), adds_nothing()];
+        p.changed_files = Some(3);
+    });
+
+    rig.run().await;
+
+    assert_not_checked(&rig, 1);
+    assert_counted_unchecked(&rig);
+}
+
+#[tokio::test]
+async fn a_renamed_file_that_also_changed_but_has_no_patch_is_not_read_as_clean() {
+    let rig = alone().await;
+    rig.files(
+        1,
+        vec![renames_without_patch("src/ledger.rs", "src/book.rs", 4000)],
+    );
+
+    rig.run().await;
+
+    assert_eq!(rig.joins_of(1), Some(Joins::NotChecked));
+    assert_counted_unchecked(&rig);
+}
+
+#[tokio::test]
+async fn a_pure_rename_is_clean() {
+    let rig = alone().await;
+    rig.files(
+        1,
+        vec![renames_without_patch("src/ledger.rs", "src/book.rs", 0)],
+    );
+
+    rig.run().await;
+
+    assert_eq!(rig.joins_of(1), Some(Joins::Clean));
+    assert_eq!(rig.lambert_joins()["counts"]["prs_not_checked"], 0);
+}
+
+#[tokio::test]
 async fn with_no_github_token_every_pr_is_not_checked() {
     let no_token: [Option<ApiFactory>; 2] = [None, Some(Arc::new(|| None))];
     for api in no_token {
@@ -1222,6 +1293,137 @@ async fn an_edited_body_is_picked_up_at_the_same_head_without_reading_the_files(
     assert_eq!(rig.requests().await.len(), before + 1);
 }
 
+/// A body that lists one thing left: `missing`.
+fn leaves(missing: &str) -> String {
+    block(&format!(
+        r#"[{{"missing": "{missing}", "until_then": "The button does nothing"}}]"#
+    ))
+}
+
+/// The answer for a body that [`leaves`] `missing`.
+fn left(missing: &str) -> LooseEndsFact {
+    LooseEndsFact::Fetched(Report::Listed(vec![LooseEnd {
+        missing: missing.to_owned(),
+        name: None,
+        task: None,
+        until_then: "The button does nothing".to_owned(),
+    }]))
+}
+
+#[track_caller]
+fn assert_names_not_checked(rig: &Rig, n: u64) {
+    assert!(
+        matches!(rig.names(n), PrNamesFact::NotChecked { .. }),
+        "{:?}",
+        rig.names(n)
+    );
+}
+
+#[tokio::test]
+async fn the_list_in_a_body_is_kept_when_the_file_list_fails_on_the_first_read() {
+    let mut rig = alone().await;
+    rig.body(1, &leaves("No retry yet"));
+    rig.pr(1, |p| p.failing_page = Some(1));
+
+    rig.run().await;
+
+    assert_eq!(rig.loose_ends(1), left("No retry yet"));
+    assert_names_not_checked(&rig, 1);
+    rig.restart();
+    assert_eq!(rig.loose_ends(1), left("No retry yet"), "after a restart");
+    assert_names_not_checked(&rig, 1);
+    rig.pr(1, |p| p.refuse = Some(Refusal::ServerError));
+    rig.run().await;
+    assert_eq!(
+        rig.loose_ends(1),
+        left("No retry yet"),
+        "after a failed run"
+    );
+}
+
+#[tokio::test]
+async fn the_list_of_a_merged_pr_with_too_many_files_is_kept_though_it_is_never_read_again() {
+    let mut rig = alone().await;
+    rig.cache_states(&[(1, "merged")]);
+    rig.body(1, &leaves("No retry yet"));
+    rig.pr(1, |p| {
+        p.merged_at = Some("2026-12-24T10:00:00Z".to_owned());
+        p.files = (0..1200)
+            .map(|i| adds(&format!("docs/{i}.md"), "prose"))
+            .collect();
+    });
+    rig.restart();
+    *rig.clock.0.lock().unwrap() += chrono::Duration::hours(2);
+
+    rig.run().await;
+    let first = rig.requests().await.len();
+
+    assert_eq!(rig.loose_ends(1), left("No retry yet"));
+    assert_names_not_checked(&rig, 1);
+    rig.restart();
+    rig.run().await;
+    assert_eq!(rig.requests().await.len(), first, "never read again");
+    assert_eq!(rig.loose_ends(1), left("No retry yet"), "after reopening");
+    assert_names_not_checked(&rig, 1);
+}
+
+#[tokio::test]
+async fn an_edited_body_is_picked_up_on_an_open_pr_with_too_many_files() {
+    let rig = alone().await;
+    rig.body(1, &leaves("No retry yet"));
+    rig.files(
+        1,
+        (0..1200)
+            .map(|i| adds(&format!("docs/{i}.md"), "prose"))
+            .collect(),
+    );
+    rig.run().await;
+
+    rig.body(1, &leaves("No undo yet"));
+    rig.run().await;
+
+    assert_eq!(rig.loose_ends(1), left("No undo yet"));
+    assert_names_not_checked(&rig, 1);
+}
+
+#[tokio::test]
+async fn a_new_head_whose_files_fail_answers_the_list_its_body_has_now() {
+    let mut rig = alone().await;
+    rig.body(1, &leaves("No retry yet"));
+    rig.run().await;
+
+    rig.push(1);
+    rig.body(1, &leaves("No undo yet"));
+    rig.pr(1, |p| p.failing_page = Some(1));
+    rig.run().await;
+
+    assert_eq!(rig.loose_ends(1), left("No undo yet"));
+    assert_names_not_checked(&rig, 1);
+    rig.restart();
+    assert_eq!(rig.loose_ends(1), left("No undo yet"), "after a restart");
+    rig.pr(1, |p| p.refuse = Some(Refusal::ServerError));
+    rig.run().await;
+    assert_eq!(rig.loose_ends(1), left("No undo yet"), "after a failed run");
+}
+
+#[tokio::test]
+async fn a_new_head_whose_files_fail_does_not_keep_a_list_its_body_has_emptied() {
+    let rig = alone().await;
+    rig.body(1, &leaves("No retry yet"));
+    rig.run().await;
+
+    rig.push(1);
+    rig.body(1, &block("[]"));
+    rig.pr(1, |p| p.failing_page = Some(1));
+    rig.run().await;
+
+    assert_eq!(
+        rig.loose_ends(1),
+        LooseEndsFact::Fetched(Report::Listed(vec![]))
+    );
+    assert_names_not_checked(&rig, 1);
+}
+
 // ═════════════════════════════════════════════════════════════════════════════
 // N2-7  what is asked of GitHub, and when
 // ═════════════════════════════════════════════════════════════════════════════
@@ -1362,6 +1564,76 @@ async fn one_failure_alone_does_not_stop_a_run() {
     rig.run().await;
 
     assert_eq!(rig.pulls_asked().await.len(), 5);
+}
+
+#[tokio::test]
+async fn a_run_stops_at_the_second_unauthorized_reply_in_a_row() {
+    let rig = Rig::new(&[task("ledger", &numbers(1..=5))]).await;
+    for n in 1..=5 {
+        rig.pr(n, |p| p.refuse = Some(Refusal::Unauthorized));
+    }
+
+    rig.run().await;
+
+    assert_eq!(rig.requests().await.len(), 2);
+}
+
+#[tokio::test]
+async fn a_run_stops_at_the_second_file_list_in_a_row_that_gets_a_server_error() {
+    let rig = Rig::new(&[task("ledger", &numbers(1..=5))]).await;
+    for n in 1..=5 {
+        rig.pr(n, |p| p.failing_page = Some(1));
+    }
+
+    rig.run().await;
+
+    assert_eq!(rig.pulls_asked().await.len(), 2);
+}
+
+/// Open PRs 1 and 2 are each `broken` in a way that is theirs alone, and PR 3
+/// is merged. Open ones are read first, so a run that stopped at those two
+/// would never reach PR 3, this time or any other.
+async fn assert_merged_pr_is_read_past_two_open_ones(broken: impl Fn(&mut FakePr)) {
+    let mut rig = Rig::new(&[task("ledger", &numbers(1..=3))]).await;
+    rig.cache_states(&[(1, "open"), (2, "open"), (3, "merged")]);
+    rig.pr(1, &broken);
+    rig.pr(2, &broken);
+    rig.pr(3, |p| p.merged_at = Some("2026-12-24T10:00:00Z".to_owned()));
+    rig.restart();
+    *rig.clock.0.lock().unwrap() += chrono::Duration::hours(2);
+
+    rig.run().await;
+
+    let asked = rig.pulls_asked().await;
+    assert!(asked.contains(&3), "PR 3 was never asked for: {asked:?}");
+    assert_eq!(checked_head(&rig.names(3)), sha(3, 0));
+    assert_names_not_checked(&rig, 1);
+    assert_names_not_checked(&rig, 2);
+}
+
+#[tokio::test]
+async fn two_prs_that_are_not_found_do_not_stop_a_run() {
+    assert_merged_pr_is_read_past_two_open_ones(|p| p.refuse = Some(Refusal::NotFound)).await;
+}
+
+#[tokio::test]
+async fn two_prs_the_token_has_no_access_to_do_not_stop_a_run() {
+    assert_merged_pr_is_read_past_two_open_ones(|p| p.refuse = Some(Refusal::Forbidden)).await;
+}
+
+#[tokio::test]
+async fn two_prs_refused_with_another_client_error_do_not_stop_a_run() {
+    assert_merged_pr_is_read_past_two_open_ones(|p| p.refuse = Some(Refusal::Unprocessable)).await;
+}
+
+#[tokio::test]
+async fn two_prs_with_malformed_replies_do_not_stop_a_run() {
+    assert_merged_pr_is_read_past_two_open_ones(|p| p.refuse = Some(Refusal::Garbled)).await;
+}
+
+#[tokio::test]
+async fn two_prs_whose_changed_files_are_not_all_listed_do_not_stop_a_run() {
+    assert_merged_pr_is_read_past_two_open_ones(|p| p.changed_files = Some(3)).await;
 }
 
 #[tokio::test]

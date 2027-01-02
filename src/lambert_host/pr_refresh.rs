@@ -3,7 +3,8 @@
 //! new join warnings. The daemon runs it after each PR-state refresh.
 //!
 //! Which pull requests are wanted, and what is read out of one, is
-//! `lambert-core`'s. A pull request is either read in full or not at all.
+//! `lambert-core`'s. A pull request's names are taken from all of its changed
+//! files or not at all; the list in its body is kept whenever the body was read.
 //!
 //! Logs carry counts and our own words only.
 
@@ -94,9 +95,12 @@ fn wanted(host: &LambertHost, view: &View) -> Vec<(String, PrRef)> {
 /// How reading one pull request went, as far as the run cares.
 enum Outcome {
     Read,
-    Failed,
-    RateLimited,
-    TimedOut,
+    /// GitHub answered, and the failure is this pull request's own.
+    Refused,
+    /// GitHub could not be reached, or would not take the token.
+    Unreachable,
+    /// Nothing more is to be asked in this run.
+    Stop,
 }
 
 async fn read_wanted(host: &LambertHost, wanted: Vec<(String, PrRef)>) {
@@ -122,12 +126,21 @@ async fn read_wanted(host: &LambertHost, wanted: Vec<(String, PrRef)>) {
             Outcome::Read => {
                 read += 1;
                 in_a_row = 0;
-                continue;
             }
-            Outcome::Failed => in_a_row += 1,
-            Outcome::RateLimited | Outcome::TimedOut => in_a_row = 2,
+            // One that fails for good must not keep the rest from being read.
+            Outcome::Refused => {
+                failed += 1;
+                in_a_row = 0;
+            }
+            Outcome::Unreachable => {
+                failed += 1;
+                in_a_row += 1;
+            }
+            Outcome::Stop => {
+                failed += 1;
+                break;
+            }
         }
-        failed += 1;
         if in_a_row >= 2 {
             break;
         }
@@ -161,7 +174,7 @@ async fn read_one(
         }
         Err(_) => {
             contents.fail(url, head_unknown(TIMED_OUT), now());
-            return Outcome::TimedOut;
+            return Outcome::Stop;
         }
     };
     let left = loose_ends::read(&pull.body);
@@ -192,14 +205,15 @@ async fn read_one(
         Ok(Err(NamesError::Incomplete)) => (
             "not all changed files were listed".to_owned(),
             false,
-            Outcome::Failed,
+            Outcome::Refused,
         ),
         Ok(Err(NamesError::Api(error))) => (why(error), false, outcome_of(error)),
-        Err(_) => (TIMED_OUT.to_owned(), false, Outcome::TimedOut),
+        Err(_) => (TIMED_OUT.to_owned(), false, Outcome::Stop),
     };
     let failure = NewFailure {
         why,
         head: Some(pull.head),
+        left: Some(left),
         too_many,
         merged: pull.merged,
     };
@@ -217,8 +231,10 @@ fn head_unknown(why: impl Into<String>) -> NewFailure {
 
 fn outcome_of(error: ApiError) -> Outcome {
     match error {
-        ApiError::RateLimited { .. } => Outcome::RateLimited,
-        _ => Outcome::Failed,
+        ApiError::RateLimited { .. } => Outcome::Stop,
+        ApiError::Unauthorized | ApiError::Transport => Outcome::Unreachable,
+        ApiError::Status(status) if status >= 500 => Outcome::Unreachable,
+        ApiError::Forbidden | ApiError::Status(_) | ApiError::Malformed => Outcome::Refused,
     }
 }
 

@@ -181,8 +181,10 @@ of a public pull request says this in public.
 30 s after start, and then every 10 minutes, after the PR states, the daemon reads the pull requests the plan wants
 checked: the pull request itself (its head commit and body) and, when the head is one it has not read, its list of
 changed files. An open one is read again on every run; a merged one once more after the merge, then never. One run reads
-at most 30, open ones first and the longest waiting before the rest, for at most 60 s, and stops at the rate limit or the
-second failure in a row. `lambert.list`, `lambert.get` and `lambert.joins` answer from memory and never make these
+at most 30, open ones first and the longest waiting before the rest, for at most 60 s. It stops at the rate limit, on a
+timeout, or at the second failure in a row to reach GitHub (no connection, a server error, a refused token); a failure
+that is one pull request's own (not found, no access, a reply that makes no sense) does not stop it. The list in a body
+is kept whenever the pull request itself was read, even if its changed files could not be. `lambert.list`, `lambert.get` and `lambert.joins` answer from memory and never make these
 requests.
 
 `pr-contents.json` keeps, for each pull request, the head commit, the **names** it adds, the **entries** of its
@@ -203,7 +205,7 @@ Each is a warning about where pieces of the plan meet; it does not block.
 ```
 
 A delivery that fails is tried again on later runs for 24 hours. A job queued with notices off gets none, and a warning
-first seen when all its pull requests are merged is never said.
+whose pull requests are all merged is not said.
 
 ### In the ready notice
 

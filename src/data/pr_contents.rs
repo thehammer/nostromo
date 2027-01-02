@@ -83,19 +83,11 @@ impl From<StoredReport> for Report {
     }
 }
 
-impl StoredReport {
-    /// Whether it lists at least one thing left.
-    fn lists_something(&self) -> bool {
-        matches!(self, Self::Listed(ends) if !ends.is_empty())
-    }
-}
-
-/// A pull request read in full.
+/// A pull request whose changed files were read.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Read {
     head: String,
     names: PrNames,
-    left: StoredReport,
     fetched_at: DateTime<Utc>,
     /// It was merged when read, so it is not read again.
     merged: bool,
@@ -120,6 +112,10 @@ struct Failed {
 struct Entry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     read: Option<Read>,
+    /// What the body said was left when it was last read, whether or not the
+    /// changed files could be.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    left: Option<StoredReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     failed: Option<Failed>,
     /// When a read was last tried.
@@ -171,6 +167,8 @@ pub struct NewFailure {
     pub why: String,
     /// The head the pull request has now, when that was learnt.
     pub head: Option<String>,
+    /// What its body says was left, when the body was read.
+    pub left: Option<Report>,
     pub too_many: bool,
     pub merged: bool,
 }
@@ -232,13 +230,8 @@ impl PrContents {
         let Some(entry) = stored.prs.get(url) else {
             return not_fetched(NOT_YET);
         };
-        match (&entry.read, &entry.failed) {
-            // A list that has since moved on may not be given as empty, but
-            // what it did list still counts.
-            (Some(read), Some(f)) if f.moved_to.is_some() && !read.left.lists_something() => {
-                not_fetched(&f.why)
-            }
-            (Some(read), _) => LooseEndsFact::Fetched(read.left.clone().into()),
+        match (&entry.left, &entry.failed) {
+            (Some(left), _) => LooseEndsFact::Fetched(left.clone().into()),
             (None, Some(f)) => not_fetched(&f.why),
             (None, None) => not_fetched(NOT_YET),
         }
@@ -282,9 +275,9 @@ impl PrContents {
         let Some(read) = entry.read.as_mut() else {
             return;
         };
-        read.left = left.into();
         read.merged = merged;
         read.fetched_at = now;
+        entry.left = Some(left.into());
         entry.failed = None;
         entry.tried_at = now;
         self.persist(&stored);
@@ -295,7 +288,6 @@ impl PrContents {
         let read = Read {
             head: new.head,
             names: new.names,
-            left: new.left.into(),
             fetched_at: now,
             merged: new.merged,
         };
@@ -303,6 +295,7 @@ impl PrContents {
             url.to_owned(),
             Entry {
                 read: Some(read),
+                left: Some(new.left.into()),
                 failed: None,
                 tried_at: now,
             },
@@ -310,15 +303,20 @@ impl PrContents {
         self.persist(&stored);
     }
 
-    /// Notes that `url` could not be read. What was held stays, under its old
-    /// head.
+    /// Notes that the changed files of `url`, or all of it, could not be read.
+    /// Names already held stay, under their old head; a body that was read
+    /// replaces the list held.
     pub fn fail(&self, url: &str, new: NewFailure, now: DateTime<Utc>) {
         let mut stored = self.lock();
         let entry = stored.prs.entry(url.to_owned()).or_insert(Entry {
             read: None,
+            left: None,
             failed: None,
             tried_at: now,
         });
+        if let Some(left) = new.left {
+            entry.left = Some(left.into());
+        }
         let held = entry.read.as_ref().map(|r| r.head.as_str());
         let failed = match new.head {
             Some(head) => Failed {
