@@ -75,6 +75,7 @@ use crate::data::fred_write_consent::{fred_write_consent_service, FredArchiveCon
 use crate::data::work::{
     fred_detail_service, work_service, SendOutcome, SendRequest, SourceState, WorkError, WorkResult,
 };
+use crate::ipc::changes_device::ChangesGate;
 use crate::ipc::device_read::{conversation_read_tag, device_read_decision, ReadHost, ReadRefusal};
 use crate::ipc::device_sharing::{MarkCode, MarkReason};
 use crate::ipc::fred_archive_verbs::{self, FredArchiveOp, FredArchiveRequest};
@@ -186,6 +187,13 @@ pub struct Server {
     /// What a satellite's uplink needs to answer a Show (agent visuals; see
     /// [`Server::set_uplink_visuals`]).
     uplink_visuals: std::sync::OnceLock<super::uplink::UplinkVisuals>,
+    /// This daemon's part of Changes (`ipc::changes_device`).
+    changes: Arc<super::changes_device::ChangesCell>,
+    /// The WebSocket listener's session manager: the focuses a primary's
+    /// frame judges owners by.
+    ws_sessions: std::sync::OnceLock<Arc<Mutex<SessionManager>>>,
+    /// The primary's frame publisher is running.
+    changes_publisher: std::sync::OnceLock<()>,
 }
 
 impl Server {
@@ -325,6 +333,9 @@ impl Server {
             uplink_config_path: std::sync::OnceLock::new(),
             primary_decisions_scope: std::sync::OnceLock::new(),
             uplink_visuals: std::sync::OnceLock::new(),
+            changes: Arc::default(),
+            ws_sessions: std::sync::OnceLock::new(),
+            changes_publisher: std::sync::OnceLock::new(),
         })
     }
 
@@ -421,6 +432,9 @@ impl Server {
         hub.set_broadcast(self.tx.clone());
         self.install_primary_decisions(&hub, &session_mgr, &decisions);
         let _ = self.hub.set(Arc::clone(&hub));
+        self.changes.set_hub(&hub);
+        hub.set_changes(Arc::clone(&self.changes));
+        let _ = self.ws_sessions.set(Arc::clone(&session_mgr));
         let shared = super::ws::WsShared {
             tx: self.tx.clone(),
             seq: Arc::clone(&self.seq),
@@ -441,6 +455,57 @@ impl Server {
 }
 
 impl Server {
+    /// The PR engine has started (`source`), or the list is turned off
+    /// (`None`). Call after [`Server::bind_ws`] on a primary or
+    /// [`Server::bind_uplink`] on a satellite; until then no
+    /// `changes_device_state` is published. `primary_is_work` is this Mac's
+    /// own egress on a primary; a satellite's comes from its uplink setup.
+    pub fn configure_changes(
+        &self,
+        source: Option<super::changes_device::ChangesSource>,
+        primary_is_work: bool,
+    ) {
+        self.changes.configure(source, primary_is_work);
+        // A satellite publishes from its uplink, under its own rules.
+        let Some(session_mgr) = self.ws_sessions.get().cloned() else {
+            return;
+        };
+        if self.hub.relay().is_some() || self.changes_publisher.set(()).is_err() {
+            return;
+        }
+        let (host, phi_repos) = self.primary_scope();
+        tokio::spawn(
+            super::changes_device::Publisher {
+                source: self.changes.subscribe_source(),
+                live: self.changes.leases().subscribe(),
+                tags: self.sensitive.clone(),
+                phi_repos,
+                share_transcripts: None,
+                narrowed: false,
+                focuses: Box::new(move || session_mgr.lock().unwrap().focus_registry()),
+                work: primary_is_work,
+                host: Some(host),
+                local: true,
+                tx: self.tx.clone(),
+                republish: Some(self.subscribe_republish()),
+            }
+            .run(),
+        );
+    }
+
+    /// The primary's name for itself and its protected repositories.
+    fn primary_scope(&self) -> (String, Vec<String>) {
+        self.primary_decisions_scope
+            .get()
+            .cloned()
+            .unwrap_or_else(|| {
+                (
+                    super::chat_safe::local_host().to_string(),
+                    crate::config::PushConfig::default().resolved_phi_repos(),
+                )
+            })
+    }
+
     /// The name this primary answers to in a device's signed decision of its own
     /// session (what `Welcome.host` says) and the PHI repositories its decisions
     /// are held back for (`[push] phi_repos` after `phi_repos_exempt`). Call
@@ -461,16 +526,7 @@ impl Server {
         decisions: &Arc<Mutex<DecisionRegistry>>,
     ) {
         use super::act::decide::DecisionsGate;
-        let (host, phi_repos) = self
-            .primary_decisions_scope
-            .get()
-            .cloned()
-            .unwrap_or_else(|| {
-                (
-                    super::chat_safe::local_host().to_string(),
-                    crate::config::PushConfig::default().resolved_phi_repos(),
-                )
-            });
+        let (host, phi_repos) = self.primary_scope();
         let switch = Arc::clone(self.hub.decisions());
         let sensitive = self.sensitive.clone();
         // The gate runs under the decision registry's lock, and the session
@@ -719,6 +775,7 @@ impl Server {
         relay.use_decisions_switch(Arc::clone(self.hub.decisions()));
         relay.use_perri_switch(Arc::clone(self.hub.perri()));
         relay.use_sessions_switch(Arc::clone(self.hub.sessions()));
+        relay.use_changes(Arc::clone(&self.changes));
         relay.use_perri_tags(session_mgr.lock().unwrap().sensitive_tags());
         if let Some(runner) = session_mgr.lock().unwrap().perri_run() {
             relay.use_perri_runner(runner);
@@ -1608,6 +1665,7 @@ where
                 *host = Some(name.to_string());
                 // It relays each Mac's auto-mode card and the off.
                 features.push(super::protocol::FEATURE_PERRI_AUTO_STATUS.to_string());
+                features.push(super::protocol::FEATURE_CHANGES_DEVICE.to_string());
             }
         }
         // TLS is served on the device listener (a hint: never a pin).
@@ -5838,6 +5896,9 @@ fn handle_client_msg(
             }
         }
 
+        // A paired device's is taken by `DeviceHub::dispatch_on`; from anyone
+        // else it means nothing.
+        ClientMsg::ChangesWatch { .. } => {}
         ClientMsg::AuthoredPrsRefresh {} => {
             let board = session_mgr.lock().unwrap().authored_prs();
             if let Some(board) = board {
@@ -6841,9 +6902,12 @@ fn wants_model(topics: &[Topic]) -> bool {
 /// not be sent a frame it does not know.
 /// The topics a connection is actually subscribed to: the author's PR list
 /// (repos, titles, who owns what) is delivered to the verified Nostromo app
-/// only, as its verbs are. Another local client that names it gets nothing.
+/// only, as its verbs are. Another local client that names it gets nothing. A
+/// paired device keeps the name, which is how it asks for
+/// `changes_device_state`; the Mac's own `authored_prs` frame is `LocalOnly`
+/// and never reaches it.
 fn deliverable_topics(mut topics: Vec<Topic>, trust: PeerTrust) -> Vec<Topic> {
-    if trust != PeerTrust::OperatorApp {
+    if !matches!(trust, PeerTrust::OperatorApp | PeerTrust::Paired) {
         topics.retain(|t| *t != Topic::AuthoredPrs);
     }
     // The device list is administration: never for a network peer, except a
@@ -7485,6 +7549,12 @@ fn for_device_kind(msg: ServerMsg, trust: PeerTrust, viewer: Viewer<'_>) -> Opti
     // The auto-mode card is for the kinds that can turn it off.
     if matches!(msg, ServerMsg::PerriAutoStatus { .. })
         && !kind.is_some_and(|k| k.rules().may_stop_standing_permission)
+    {
+        return None;
+    }
+    // Open PRs are for the kinds with a screen to read them on.
+    if matches!(msg, ServerMsg::ChangesDeviceState { .. })
+        && !kind.is_some_and(|k| k.rules().may_see_changes)
     {
         return None;
     }
@@ -8689,6 +8759,13 @@ fn retain_key(msg: &ServerMsg) -> Option<String> {
         ServerMsg::PerriDeviceState { host, .. } => {
             return tagged(PERRI_DEVICE_RETAIN_KIND, host, None)
         }
+        // The primary's own is kept apart: no satellite's rules purge it.
+        ServerMsg::ChangesDeviceState { local: true, .. } => {
+            return Some(format!("{CHANGES_RETAIN_KIND}:own"))
+        }
+        ServerMsg::ChangesDeviceState { host, .. } => {
+            return tagged(CHANGES_RETAIN_KIND, host, None)
+        }
         // Dropped with the host's link (`purge_host_retained`): a card of a Mac
         // that is away would say auto mode is on when nobody can tell.
         ServerMsg::PerriAutoStatus { host, .. } => return tagged("perri_auto", host, None),
@@ -8773,14 +8850,33 @@ fn apply_retention(cache: &mut BTreeMap<String, ServerMsg>, msg: ServerMsg) -> R
                 .map(|d| d.name.as_str())
                 .collect();
             let suffix = format!(":{PERRI_DEVICE_RETAIN_KIND}:");
-            cache.retain(|key, _| {
-                let Some(host) = key
-                    .strip_prefix("host:")
-                    .and_then(|rest| rest.strip_suffix(&suffix))
-                else {
+            let changes_suffix = format!(":{CHANGES_RETAIN_KIND}:");
+            let active: std::collections::HashSet<&str> = devices
+                .iter()
+                .chain(hosts)
+                .filter(|d| d.kind.is_satellite() && d.revoked_at.is_none())
+                .map(|d| d.name.as_str())
+                .collect();
+            cache.retain(|key, kept| {
+                let Some(rest) = key.strip_prefix("host:") else {
                     return true;
                 };
+                if let Some(host) = rest.strip_suffix(&suffix) {
+                    return personal.contains(host);
+                }
+                let Some(host) = rest.strip_suffix(&changes_suffix) else {
+                    return true;
+                };
+                // A work Mac keeps the one frame that says its PRs stay there.
                 personal.contains(host)
+                    || (active.contains(host)
+                        && matches!(
+                            kept,
+                            ServerMsg::ChangesDeviceState {
+                                gate: ChangesGate::StaysOnHost,
+                                ..
+                            }
+                        ))
             });
         }
         // A satellite's focus list is also its retraction: a focus it no longer
@@ -8914,19 +9010,23 @@ fn approval_zero(host: &str, tag: String) -> ServerMsg {
 /// The retained kind of a host's `perri_device_state`.
 const PERRI_DEVICE_RETAIN_KIND: &str = "perri_device";
 
+/// The retained kind of a host's `changes_device_state`.
+const CHANGES_RETAIN_KIND: &str = "changes_device";
+
 /// Forget what `host` published, when its link goes away. Its last
-/// `perri_device_state` is kept while `host` is still an active personal
-/// satellite ([`keeps_perri_device`]): a device still shows its last cards,
+/// `perri_device_state` and `changes_device_state` are kept while `host` is
+/// still an active personal satellite ([`keeps_perri_device`]): a device still shows its last cards,
 /// marked not current by the `hosts` frame (the host is away), and a review
 /// that was running when the Mac went to sleep reads as such. A revoked or
 /// removed host (or one that is no longer personal) keeps nothing.
 pub(super) fn purge_host_retained(retained: &RetainedCache, host: &str, keep_perri_device: bool) {
     let prefix = format!("host:{host}:");
-    let keep = format!("host:{host}:{PERRI_DEVICE_RETAIN_KIND}:");
+    let keep =
+        [PERRI_DEVICE_RETAIN_KIND, CHANGES_RETAIN_KIND].map(|kind| format!("host:{host}:{kind}:"));
     retained
         .lock()
         .unwrap()
-        .retain(|key, _| !key.starts_with(&prefix) || (keep_perri_device && key == &keep));
+        .retain(|key, _| !key.starts_with(&prefix) || (keep_perri_device && keep.contains(key)));
 }
 
 /// Is `host` still an active `personal` satellite in `registry` (so its last
@@ -9230,7 +9330,13 @@ pub(super) fn message_matches_topics(msg: &ServerMsg, topics: &[Topic]) -> bool 
         | ServerMsg::StandupDay { .. }
         | ServerMsg::TeriPicks { .. } => subscribed(topics, Topic::Work),
         ServerMsg::FocusRegistryUpdated { .. } => subscribed(topics, Topic::Focuses),
-        ServerMsg::PerriState { .. } => subscribed(topics, Topic::Perri),
+        ServerMsg::PerriState { .. } | ServerMsg::PerriDeviceState { .. } => {
+            subscribed(topics, Topic::Perri)
+        }
+        // The shipped iPhone app subscribes to everything. The notification
+        // extension names only `terminal` and reads little before its
+        // `push_detail` reply, so a long PR list must not reach it.
+        ServerMsg::ChangesDeviceState { .. } => subscribed(topics, Topic::AuthoredPrs),
         ServerMsg::FredState { .. } | ServerMsg::SlackState { .. } => {
             subscribed(topics, Topic::Fred)
         }

@@ -27,6 +27,8 @@ word a newer daemon adds (read as `unknown` and written back unchanged).
 * `may_answer_decisions`: may answer an open decision. iphone, ipad.
 * `may_start_sessions`: may ask what a new session can be started with and, with Act, start one on a
   personal Mac that accepted it (`docs/new-session-from-devices.md`). iphone, ipad.
+* `may_see_changes`: is sent each Mac's open PRs (`changes_device_state`) and may say it is looking
+  (`changes_watch`), at either tier (`docs/authored-prs.md`, "On a phone or iPad"). iphone, ipad.
 * `may_report_diagnostics`: may send a numbers-only performance snapshot (`client_diagnostics_report`,
   `docs/client-diagnostics.md`). iphone, ipad.
 * `label`: the word the CLI uses: "iPhone", "iPad", "Apple Watch", "Mac", "Apple TV", "Device".

@@ -13,7 +13,8 @@ use tracing::{debug, info, warn};
 use super::auto_tell::FRESH_MS;
 use super::budget::{
     check_cap, error_backoff, Bucket, Demand, Posture, RateState, CHECK_COALESCE, LINGER,
-    MAX_RETRY_AFTER, MERGE_SETTLE, MIN_SEARCH_GAP, RELAY_COALESCE, TOKEN_EARLY_RETRY, TOKEN_RETRY,
+    LOOKS_PER_HOUR, LOOK_SEARCH_GAP, MAX_RETRY_AFTER, MERGE_SETTLE, MIN_SEARCH_GAP, RELAY_COALESCE,
+    TOKEN_EARLY_RETRY, TOKEN_RETRY,
 };
 use super::classify::{
     classify, comments_hidden_by, group_of, new_comments_since, threads_acknowledged, Classified,
@@ -32,7 +33,8 @@ use super::usage::{Record, UsageLog};
 use super::verdicts::{is_full_sha, short_sha, Verdict, VerdictStore};
 use super::working_copy::{SessionRef, WorkingCopies};
 use super::{
-    ApiSlot, Clock, DemandInputs, Deps, FocusInfo, FocusProvider, MergedInto, TokenResolver,
+    ApiSlot, Clock, DemandInputs, Deps, DeviceStatus, FocusInfo, FocusProvider, MergedInto,
+    TokenResolver,
 };
 use crate::data::github_client::GithubClient;
 use crate::data::relay_client::{QueueSignal, RelayEvent, RelayStatus};
@@ -172,6 +174,7 @@ pub(super) struct Shared {
     pub verdicts: Arc<VerdictStore>,
     pub api: ApiSlot,
     pub heads: super::HeadBook,
+    pub status: watch::Sender<DeviceStatus>,
 }
 
 pub(super) struct Engine {
@@ -196,6 +199,15 @@ pub(super) struct Engine {
     told_rx: mpsc::UnboundedReceiver<PrKey>,
     acked_rx: mpsc::UnboundedReceiver<PrKey>,
     merged_rx: mpsc::UnboundedReceiver<MergedInto>,
+    look_rx: mpsc::UnboundedReceiver<()>,
+    status_tx: watch::Sender<DeviceStatus>,
+    /// The next search was asked for by a device's look: it may go after
+    /// [`LOOK_SEARCH_GAP`] instead of [`MIN_SEARCH_GAP`].
+    look_armed: bool,
+    /// Looks that armed a search, in the last hour.
+    look_bucket: Bucket,
+    /// A look was refused by that bound, until then.
+    looks_full_until: Option<Instant>,
     out: watch::Sender<Option<AuthoredPrsSnapshot>>,
     store: Arc<AuthoredPrStore>,
     memory: Arc<FocusMemory>,
@@ -295,6 +307,7 @@ impl Engine {
             verdicts,
             api: api_slot,
             heads,
+            status,
         } = shared;
         let (api, token) = match &deps.github {
             Some(c) => (
@@ -329,6 +342,11 @@ impl Engine {
             told_rx: inputs.told_rx,
             acked_rx: inputs.acked_rx,
             merged_rx: inputs.merged_rx,
+            look_rx: inputs.look_rx,
+            status_tx: status,
+            look_armed: false,
+            look_bucket: Bucket::default(),
+            looks_full_until: None,
             out,
             store,
             memory,
@@ -398,6 +416,7 @@ impl Engine {
                     self.on_demand_changed();
                 }
                 Some(()) = self.refresh_rx.recv() => self.on_refresh(),
+                Some(()) = self.look_rx.recv() => self.on_look(),
                 Some(key) = self.told_rx.recv() => self.on_told(key),
                 Some(key) = self.acked_rx.recv() => self.on_acked(key),
                 Some(m) = self.merged_rx.recv() => {
@@ -457,6 +476,74 @@ impl Engine {
             }
         }
         self.mark_publish(now);
+    }
+
+    /// A device started looking: one full check, at the shorter gap, if the
+    /// list is old enough and neither GitHub nor a bound says no.
+    fn on_look(&mut self) {
+        // Several devices at once are one look.
+        while self.look_rx.try_recv().is_ok() {}
+        let now = Instant::now();
+        let wall = self.clock.now();
+        // The device's demand may not have been applied yet.
+        self.update_posture(now, wall);
+        self.mark_publish(now);
+        let fresh = self.checked_at.is_some_and(|t| {
+            (wall - t)
+                .to_std()
+                .map_or(true, |age| age <= LOOK_SEARCH_GAP)
+        });
+        let running = self.look_armed || self.stage == Stage::Draining;
+        if !self.posture.active() || fresh || running || self.rate.limited_until(wall).is_some() {
+            return;
+        }
+        if !self.look_bucket.has_room(now, LOOKS_PER_HOUR) {
+            self.looks_full_until = self.look_bucket.next_slot(now, LOOKS_PER_HOUR);
+            return;
+        }
+        self.look_bucket.charge(now);
+        self.look_armed = true;
+        self.stage = Stage::NeedSearch;
+        self.last_full = Some(now);
+    }
+
+    fn search_gap(&self) -> Duration {
+        if self.look_armed {
+            LOOK_SEARCH_GAP
+        } else {
+            MIN_SEARCH_GAP
+        }
+    }
+
+    /// Tell the devices' frame publisher about limits and failures.
+    fn publish_status(&mut self, now: Instant, wall: DateTime<Utc>) {
+        if self.looks_full_until.is_some_and(|t| now >= t) {
+            self.looks_full_until = None;
+        }
+        let at = |t: Instant| {
+            chrono::Duration::from_std(t.saturating_duration_since(now))
+                .ok()
+                .map(|d| wall + d)
+        };
+        let cap = Posture::Visible.cadence().map_or(0, |c| c.poll_cap);
+        let capped = (!self.poll_bucket.has_room(now, cap))
+            .then(|| self.poll_bucket.next_slot(now, cap))
+            .flatten();
+        let bound = self.looks_full_until.max(capped).and_then(at);
+        let status = DeviceStatus {
+            // Whole seconds, so the same limit does not look new every tick.
+            limited_until: self
+                .rate
+                .limited_until(wall)
+                .max(bound)
+                .and_then(|t| DateTime::from_timestamp(t.timestamp(), 0)),
+            failing: self.last_error || self.token == TokenState::Rejected,
+        };
+        self.status_tx.send_if_modified(|cur| {
+            let changed = *cur != status;
+            *cur = status;
+            changed
+        });
     }
 
     /// A new job list: owners may change, and the PR of a job that just ended is
@@ -670,6 +757,7 @@ impl Engine {
             self.last_pending = Some(now);
         }
         if !posture.active() {
+            self.look_armed = false;
             // Nothing is read from now on, so nothing vouches for what is held.
             let held: Vec<PrKey> = self.prs.keys().cloned().collect();
             self.forget_readiness(&held, now);
@@ -685,6 +773,11 @@ impl Engine {
     }
 
     async fn tick(&mut self) {
+        // Before anything is searched: a look and the demand it came with wake
+        // the loop in either order, and the look must count the same way.
+        if self.look_rx.try_recv().is_ok() {
+            self.on_look();
+        }
         let now = Instant::now();
         let wall = self.clock.now();
         self.update_posture(now, wall);
@@ -750,6 +843,7 @@ impl Engine {
             let (infos, copies) = self.owner_inputs(now).await;
             self.publish(now, wall, &infos, &copies);
         }
+        self.publish_status(now, self.clock.now());
     }
 
     /// With no token, look for one again (at most once per [`TOKEN_EARLY_RETRY`],
@@ -1034,7 +1128,7 @@ impl Engine {
             if matches!(self.stage, Stage::NeedSearch) || self.want_search {
                 let gap_ok = self
                     .last_search
-                    .is_none_or(|t| now.saturating_duration_since(t) >= MIN_SEARCH_GAP);
+                    .is_none_or(|t| now.saturating_duration_since(t) >= self.search_gap());
                 if gap_ok && self.poll_bucket.has_room(now, cad.poll_cap) {
                     if !self.ensure_me(Source::Poll).await {
                         break;
@@ -1310,6 +1404,7 @@ impl Engine {
         };
         let started = Instant::now();
         self.last_search = Some(started);
+        self.look_armed = false;
         let full = self.stage == Stage::NeedSearch;
         let wall = self.clock.now();
         match api.search(self.search_etag.as_deref()).await {
@@ -1792,6 +1887,9 @@ impl Engine {
             }
         }
         consider(self.next_usage_log);
+        if let Some(t) = self.looks_full_until {
+            consider(t);
+        }
         if self.api.is_none()
             && self.token == TokenState::Missing
             && self.resolver.is_some()
@@ -1841,7 +1939,7 @@ impl Engine {
                 }
                 if self.stage == Stage::NeedSearch || self.want_search {
                     if let Some(slot) = poll_slot {
-                        let gap = self.last_search.map_or(now, |t| t + MIN_SEARCH_GAP);
+                        let gap = self.last_search.map_or(now, |t| t + self.search_gap());
                         consider(slot.max(gap));
                     }
                 } else if !self.dirty.is_empty() {

@@ -103,6 +103,9 @@ pub struct KindRules {
     pub may_stop_standing_permission: bool,
     /// May report numbers-only performance snapshots (`ipc::client_diag`).
     pub may_report_diagnostics: bool,
+    /// Is sent each Mac's open PRs and may say it is looking at them
+    /// (`ipc::changes_device`), at either tier.
+    pub may_see_changes: bool,
     /// The word the CLI and the Mac use for the kind.
     pub label: &'static str,
 }
@@ -125,6 +128,7 @@ impl DeviceKind {
             may_start_sessions: false,
             may_stop_standing_permission: false,
             may_report_diagnostics: false,
+            may_see_changes: false,
             label: "Device",
         };
         match self {
@@ -140,6 +144,7 @@ impl DeviceKind {
                 may_start_sessions: true,
                 may_stop_standing_permission: true,
                 may_report_diagnostics: true,
+                may_see_changes: true,
                 label: "iPhone",
                 ..BASE
             },
@@ -155,6 +160,7 @@ impl DeviceKind {
                 may_start_sessions: true,
                 may_stop_standing_permission: true,
                 may_report_diagnostics: true,
+                may_see_changes: true,
                 label: "iPad",
                 ..BASE
             },
@@ -1572,6 +1578,16 @@ impl DeviceRegistry {
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.save(&state)?;
         Ok(true)
+    }
+
+    /// [`Self::kind_of`] for a record that has not been revoked.
+    pub fn active_kind_of(&self, device_id: &str) -> Option<DeviceKind> {
+        let state = self.state.lock().unwrap();
+        state
+            .devices
+            .iter()
+            .find(|d| d.id == device_id && d.active())
+            .map(|d| d.kind)
     }
 
     /// The kind of any record (active or not), for the admin arm that must
@@ -3071,6 +3087,7 @@ mod tests {
             may_start_sessions: false,
             may_stop_standing_permission: false,
             may_report_diagnostics: false,
+            may_see_changes: false,
             label: "Device",
         };
         match kind {
@@ -3088,6 +3105,7 @@ mod tests {
                 may_start_sessions: true,
                 may_stop_standing_permission: true,
                 may_report_diagnostics: true,
+                may_see_changes: true,
                 label: "iPhone",
             },
             DeviceKind::Ipad => KindRules {
@@ -3104,6 +3122,7 @@ mod tests {
                 may_start_sessions: true,
                 may_stop_standing_permission: true,
                 may_report_diagnostics: true,
+                may_see_changes: true,
                 label: "iPad",
             },
             DeviceKind::Watch => KindRules {
@@ -3120,6 +3139,7 @@ mod tests {
                 may_start_sessions: false,
                 may_stop_standing_permission: false,
                 may_report_diagnostics: false,
+                may_see_changes: false,
                 label: "Apple Watch",
             },
             DeviceKind::Satellite => KindRules {

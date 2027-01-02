@@ -24,6 +24,7 @@
 pub mod act;
 pub mod auth_failure;
 pub mod authored_pr_verbs;
+pub mod changes_device;
 pub mod chat_safe;
 pub mod claude_login;
 pub mod client;

@@ -1041,6 +1041,11 @@ pub enum ServerClass<'a> {
     /// to an unauthenticated `Tcp` peer nor a `Satellite`. Built on the
     /// satellite by `device_card`, the only place a card is made.
     PerriDevice,
+    /// A Mac's open PRs, redacted (`changes_device_state`): delivered to
+    /// paired iPhones and iPads (View and Act) and to nobody else, local peers
+    /// and the Mac app included (they have `authored_prs`). Built only by
+    /// `ipc::changes_device`.
+    ChangesDevice,
     /// A drafted review's full text (`perri_review_text`): never delivered
     /// to any peer by broadcast, subscription, replay, snapshot or uplink
     /// `Publish`, whatever its trust (see [`may_receive`]). It moves only on
@@ -1194,6 +1199,8 @@ pub fn classify_server_msg(msg: &ServerMsg) -> ServerClass<'_> {
         // Perri's capped projection for devices: closed facts, capped and
         // redacted titles and reasoning, never a draft (`device_card`).
         ServerMsg::PerriDeviceState { .. } => ServerClass::PerriDevice,
+        // Repository names and PR titles: paired devices alone.
+        ServerMsg::ChangesDeviceState { .. } => ServerClass::ChangesDevice,
         // Perri's auto mode in full (the GitHub account) and its audit
         // (repositories, PRs): this Mac's own peers.
         ServerMsg::PerriAutoState { .. } | ServerMsg::PerriAutoLogRows { .. } => {
@@ -1493,6 +1500,7 @@ pub fn is_sensitive_server_msg(msg: &ServerMsg) -> SensitiveClass {
         | ServerClass::SatelliteControl
         | ServerClass::ActCard(_)
         | ServerClass::PerriDevice
+        | ServerClass::ChangesDevice
         | ServerClass::ActText => SensitiveClass::NotSensitive,
     }
 }
@@ -1608,6 +1616,10 @@ pub fn may_receive(trust: PeerTrust, msg: &ServerMsg, tags: &SensitiveTags) -> b
     {
         return false;
     }
+    // Ahead of the local peers' pass: the Mac app's messages are unchanged.
+    if matches!(classify_server_msg(msg), ServerClass::ChangesDevice) {
+        return trust == PeerTrust::Paired;
+    }
     if !trust.is_network() || is_refusal(msg) {
         return true;
     }
@@ -1649,7 +1661,7 @@ pub fn may_receive(trust: PeerTrust, msg: &ServerMsg, tags: &SensitiveTags) -> b
         // A paired iPhone or iPad only: never an unauthenticated TCP peer.
         // The satellite that built it judged its own Perri focus
         // (`uplink::device_perri_gate`); this Mac's registry says nothing of it.
-        ServerClass::PerriDevice => trust == PeerTrust::Paired,
+        ServerClass::PerriDevice | ServerClass::ChangesDevice => trust == PeerTrust::Paired,
         ServerClass::ActText => false,
     }
 }
@@ -2140,6 +2152,10 @@ pub fn network_policy(msg: &ClientMsg) -> NetworkPolicy {
         | ClientMsg::DeviceActPerriStart { .. }
         | ClientMsg::DeviceActPerriDecide { .. }
         | ClientMsg::PerriReviewRead { .. }
+        // A paired iPhone or iPad looking at open PRs: only changes how often
+        // GitHub is asked. Taken by `DeviceHub::dispatch_on` for
+        // `(Paired, Some(device_id))` only.
+        | ClientMsg::ChangesWatch { .. }
         // Auto mode from a device, by the same hook: a signed arm or keep-on
         // (an accepted Act iPhone or iPad, a personal Mac), and the unsigned
         // off (any paired iPhone or iPad, any Mac), the one unsigned device verb
@@ -2291,6 +2307,7 @@ pub fn targets_sensitive_session(msg: &ClientMsg, tags: &SensitiveTags) -> bool 
         | ClientMsg::DeviceActPerriStart { .. }
         | ClientMsg::DeviceActPerriDecide { .. }
         | ClientMsg::PerriReviewRead { .. }
+        | ClientMsg::ChangesWatch { .. }
         | ClientMsg::DeviceActPerriAuto { .. }
         | ClientMsg::DevicePerriAutoOff { .. }
         | ClientMsg::NewSessionOptionsGet { .. }
@@ -4831,6 +4848,10 @@ mod tests {
                 host: "h".into(),
                 request_id: "r".into(),
             },
+            ClientMsg::ChangesWatch {
+                visible: true,
+                refresh: false,
+            },
             ClientMsg::DeviceActSessionCreate {
                 host: "h".into(),
                 agent: "cody".into(),
@@ -5208,7 +5229,7 @@ mod tests {
     /// number, bump this, and add a fixture to `every_client_msg()`; the test below fails
     /// otherwise, so a verb can't be added to the Allowed arm of `network_policy` without the
     /// fixture list (and so the exactness test) covering it.
-    const CLIENT_MSG_VARIANTS: usize = 188;
+    const CLIENT_MSG_VARIANTS: usize = 189;
 
     /// Wildcard-free: a new `ClientMsg` variant does not compile until it gets an ordinal.
     fn ordinal(msg: &ClientMsg) -> usize {
@@ -5404,6 +5425,7 @@ mod tests {
             ClientMsg::DeviceSessionsGet { .. } => 185,
             ClientMsg::NewSessionOptionsGet { .. } => 186,
             ClientMsg::DeviceActSessionCreate { .. } => 187,
+            ClientMsg::ChangesWatch { .. } => 188,
         }
     }
 
@@ -5486,8 +5508,9 @@ mod tests {
         // 184 with `DeviceRename` (local admin clients of the primary only).
         // 188 with new sessions from devices: the switch's two verbs, the
         // options read and the signed create.
-        assert_eq!(CLIENT_MSG_VARIANTS, 188);
-        assert_eq!(every_client_msg().len(), 188);
+        // 189 with `ChangesWatch` (a paired iPhone or iPad looking at open PRs).
+        assert_eq!(CLIENT_MSG_VARIANTS, 189);
+        assert_eq!(every_client_msg().len(), 189);
     }
 
     #[test]
