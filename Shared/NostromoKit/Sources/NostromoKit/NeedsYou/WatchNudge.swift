@@ -157,6 +157,11 @@ public final class WatchNudger: ObservableObject {
         sendWhenDue()
     }
 
+    /// WatchConnectivity activated: a change seen before it could send is still waiting.
+    public func linkActivated() {
+        sendWhenDue()
+    }
+
     /// The watch's snapshot request arrived. Returns the time, for `snapshotDelivered`.
     @discardableResult
     public func snapshotRequested() -> Date {
@@ -204,8 +209,7 @@ public final class WatchNudger: ObservableObject {
         // Never longer than one gap, whatever the clock has done since the last wake.
         let wait = lastSent.map { min(Self.minimumGap - now().timeIntervalSince($0), Self.minimumGap) } ?? 0
         guard wait > 0 else {
-            pendingChange = nil
-            send()
+            if send() { pendingChange = nil }
             return
         }
         timer = Task { [weak self, sleep] in
@@ -216,8 +220,10 @@ public final class WatchNudger: ObservableObject {
         }
     }
 
-    private func send() {
-        guard link.isWatchPaired, link.isWatchAppInstalled else { return }
+    /// False when there is no watch to send to (or WatchConnectivity has not activated yet).
+    @discardableResult
+    private func send() -> Bool {
+        guard link.isWatchPaired, link.isWatchAppInstalled else { return false }
         let method: WatchWakeMethod =
             link.isComplicationEnabled && link.remainingComplicationTransfers > 0 ? .complication : .userInfo
         link.cancelUndeliveredWakes()
@@ -227,5 +233,6 @@ public final class WatchNudger: ObservableObject {
         record.add(WatchWakeEntry(sentAt: sentAt, method: method,
                                   transfersLeft: link.remainingComplicationTransfers))
         entries = record.entries
+        return true
     }
 }

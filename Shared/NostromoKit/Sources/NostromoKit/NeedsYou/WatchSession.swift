@@ -93,7 +93,8 @@ public final class WatchSession: ObservableObject {
         guard pairing.state != .unknown else { return }
         let clock = ContinuousClock()
         let deadline = clock.now.advanced(by: contentWait)
-        while !relayActivated() || relay.hasContentPending, clock.now < deadline {
+        // A cancelled sleep returns at once, so cancellation has to end the loop.
+        while !Task.isCancelled, !relayActivated() || relay.hasContentPending, clock.now < deadline {
             try? await Task.sleep(for: .milliseconds(50))
         }
         // The delegate hands deliveries to the main queue: let that run before looking at what it started.

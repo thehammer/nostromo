@@ -254,6 +254,17 @@ final class WatchNudgerTests: XCTestCase {
         }
     }
 
+    func testAChangeSeenBeforeTheLinkActivatedIsSentWhenItDoes() async {
+        let rig = makeRig { $0.isWatchPaired = false }   // as an inactive session reads
+        await change(rig)
+
+        rig.link.isWatchPaired = true
+        rig.nudger.linkActivated()
+        rig.nudger.linkActivated()
+
+        XCTAssertEqual(rig.link.sends, 1)
+    }
+
     func testNoMoreThanOneWakeIsEverUndelivered() async {
         let rig = makeRig()
 

@@ -51,11 +51,14 @@ final class WatchLink: NSObject, ObservableObject, WatchCompanionLink, WCSession
 
     // MARK: - WatchCompanionLink
 
-    var isWatchPaired: Bool { session.map { $0.activationState == .activated && $0.isPaired } ?? false }
-    var isWatchAppInstalled: Bool { session.map { $0.activationState == .activated && $0.isWatchAppInstalled } ?? false }
+    /// The session once it has activated: before that it can neither send nor say anything about the watch.
+    private var activeSession: WCSession? { session?.activationState == .activated ? session : nil }
+
+    var isWatchPaired: Bool { activeSession?.isPaired ?? false }
+    var isWatchAppInstalled: Bool { activeSession?.isWatchAppInstalled ?? false }
 
     func sendPairing(code: String, expiresAtMs: UInt64) -> Bool {
-        guard let session, session.activationState == .activated else { return false }
+        guard let session = activeSession else { return false }
         let message = WatchLinkMessage.pair(code: code, expiresAtMs: expiresAtMs)
         pendingTransfer?.cancel()
         pendingTransfer = nil
@@ -192,7 +195,10 @@ final class WatchLink: NSObject, ObservableObject, WatchCompanionLink, WCSession
                  error: Error?) {
         Task { @MainActor [primary] in
             // A snapshot left from a pairing this phone no longer has (nothing could be cleared before now).
-            if activationState == .activated, primary() == nil { self.clearSnapshot() }
+            if activationState == .activated {
+                if primary() == nil { self.clearSnapshot() }
+                self.nudger?.linkActivated()
+            }
             self.objectWillChange.send()
         }
     }
@@ -214,13 +220,9 @@ final class WatchLink: NSObject, ObservableObject, WatchCompanionLink, WCSession
 // In an extension: the protocol is main-actor, and the class's WCSessionDelegate methods must not be.
 extension WatchLink: WatchWakeLink {
 
-    var isComplicationEnabled: Bool {
-        session.map { $0.activationState == .activated && $0.isComplicationEnabled } ?? false
-    }
+    var isComplicationEnabled: Bool { activeSession?.isComplicationEnabled ?? false }
 
-    var remainingComplicationTransfers: Int {
-        session.map { $0.activationState == .activated ? $0.remainingComplicationUserInfoTransfers : 0 } ?? 0
-    }
+    var remainingComplicationTransfers: Int { activeSession?.remainingComplicationUserInfoTransfers ?? 0 }
 
     func cancelUndeliveredWakes() {
         for transfer in session?.outstandingUserInfoTransfers ?? [] where WatchNudge.isWake(transfer.userInfo) {
@@ -229,7 +231,7 @@ extension WatchLink: WatchWakeLink {
     }
 
     func sendWake(_ message: [String: Any], by method: WatchWakeMethod) {
-        guard let session, session.activationState == .activated else { return }
+        guard let session = activeSession else { return }
         switch method {
         case .complication: _ = session.transferCurrentComplicationUserInfo(message)
         case .userInfo: _ = session.transferUserInfo(message)
