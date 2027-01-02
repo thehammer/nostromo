@@ -927,7 +927,7 @@ pub fn tool_descriptors() -> Vec<Value> {
         // ── agent tracker ─────────────────────────────────────────────────
         tracker::descriptor(),
     ];
-    // ── Lambert, the plan tree: all 15 tools, from lambert-core ───────────
+    // ── Lambert, the plan tree: all 17 tools, from lambert-core ───────────
     descriptors.extend(lambert_tools::descriptors());
     descriptors
 }
@@ -1642,6 +1642,10 @@ async fn dispatch_inner(
         }
         "lambert.job_plan" => {
             lambert_tools::dispatch("lambert.job_plan", arguments, state, pty_id).await
+        }
+        "lambert.joins" => lambert_tools::dispatch("lambert.joins", arguments, state, pty_id).await,
+        "lambert.join_settle" => {
+            lambert_tools::dispatch("lambert.join_settle", arguments, state, pty_id).await
         }
         "lambert.frame" => lambert_frame::dispatch("lambert.frame", arguments, state, pty_id).await,
         "lambert.summarize_lineage" => {

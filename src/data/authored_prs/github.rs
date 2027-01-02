@@ -47,6 +47,8 @@ pub const MAX_ALIASES: usize = 20;
 /// wait at least a minute.
 pub const SECONDARY_WAIT: Duration = Duration::from_secs(60);
 const MAX_BODY: usize = 16 * 1024 * 1024;
+/// Changed files asked for in one page of [`Api::pull_files`].
+pub const FILES_PER_PAGE: usize = 100;
 /// Everything but the unreserved characters is encoded in a path segment.
 const PATH_SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')
@@ -114,6 +116,29 @@ pub struct Reply {
 pub struct Failure {
     pub error: ApiError,
     pub meta: Meta,
+}
+
+/// One pull request as [`Api::pull`] reads it. The body is handed back to be
+/// read and is not to be kept.
+pub struct Pull {
+    /// The head commit: 40 or 64 hex digits.
+    pub head: String,
+    pub merged: bool,
+    pub body: String,
+    pub changed_files: Option<u64>,
+}
+
+/// One changed file of a pull request, as GitHub lists it.
+#[derive(Deserialize)]
+pub struct PullFile {
+    pub filename: String,
+    pub status: String,
+    #[serde(default)]
+    pub previous_filename: Option<String>,
+    #[serde(default)]
+    pub patch: Option<String>,
+    #[serde(default)]
+    pub changes: u64,
 }
 
 #[derive(Clone)]
@@ -582,6 +607,78 @@ impl Api {
                     .and_then(|p| serde_json::from_value::<RawPrState>(p.clone()).ok())
             })
             .collect())
+    }
+
+    /// `GET /repos/{owner}/{repo}/pulls/{number}`: the head, whether it is
+    /// merged, and the body.
+    pub async fn pull(&self, owner: &str, repo: &str, number: u64) -> Result<Pull, Failure> {
+        #[derive(Deserialize)]
+        struct P {
+            head: Head,
+            #[serde(default)]
+            merged: bool,
+            #[serde(default)]
+            body: Option<String>,
+            #[serde(default)]
+            changed_files: Option<u64>,
+        }
+        #[derive(Deserialize)]
+        struct Head {
+            sha: String,
+        }
+        let (p, meta): (P, Meta) = self.read_pull(owner, repo, number, "").await?;
+        let sha = p.head.sha;
+        if !matches!(sha.len(), 40 | 64) || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(Failure {
+                error: ApiError::Malformed,
+                meta,
+            });
+        }
+        Ok(Pull {
+            head: sha,
+            merged: p.merged,
+            body: p.body.unwrap_or_default(),
+            changed_files: p.changed_files,
+        })
+    }
+
+    /// Page `page` (from 1) of the files a pull request changes,
+    /// [`FILES_PER_PAGE`] to a page.
+    pub async fn pull_files(
+        &self,
+        owner: &str,
+        repo: &str,
+        number: u64,
+        page: usize,
+    ) -> Result<Vec<PullFile>, Failure> {
+        let tail = format!("/files?per_page={FILES_PER_PAGE}&page={page}");
+        let (files, _meta) = self.read_pull(owner, repo, number, &tail).await?;
+        Ok(files)
+    }
+
+    async fn read_pull<T: serde::de::DeserializeOwned>(
+        &self,
+        owner: &str,
+        repo: &str,
+        number: u64,
+        tail: &str,
+    ) -> Result<(T, Meta), Failure> {
+        let _in_flight = self.begin();
+        if !safe_segment(owner) || !safe_segment(repo) {
+            return Err(Failure {
+                error: ApiError::Malformed,
+                meta: Meta::default(),
+            });
+        }
+        let path = format!("/repos/{owner}/{repo}/pulls/{number}{tail}");
+        let reply = self.get(&path, None).await?;
+        match serde_json::from_slice(&reply.body) {
+            Ok(value) => Ok((value, reply.meta)),
+            Err(_) => Err(Failure {
+                error: ApiError::Malformed,
+                meta: reply.meta,
+            }),
+        }
     }
 
     /// How `head` (a commit oid) stands to the branch `base`: GitHub's compare

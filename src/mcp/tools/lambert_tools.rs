@@ -4,7 +4,7 @@
 //! availability check, the write guard when `ops::is_write`, then `ops::call`.
 //! **No Lambert rule lives here**: statuses, links, gates and conflicts are the
 //! crate's, and a later slice that adds or changes an operation reaches this
-//! file as a `rev` bump only. This file handles the 13 synchronous tools;
+//! file as a `rev` bump only. This file handles the 15 synchronous tools;
 //! `lambert.frame` and `lambert.summarize_lineage` need the host's framer and
 //! are in [`super::lambert_frame`].
 //!
@@ -36,7 +36,7 @@ const PR_REFRESH_BUDGET: usize = 50;
 /// How long `lambert.backfill` waits on GitHub before proposing from the cache.
 const BACKFILL_REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// The 15 tool descriptors, in the crate's order.
+/// The 17 tool descriptors, in the crate's order.
 pub fn descriptors() -> Vec<Value> {
     ops::descriptors()
         .into_iter()

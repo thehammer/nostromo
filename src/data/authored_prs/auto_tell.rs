@@ -46,7 +46,7 @@ use std::time::Duration;
 use tokio::sync::watch;
 
 use super::actions::AuthoredPrActions;
-use super::notice::{attention_reason, ready_reason, JobEnd, PrFacts, ReadyFacts};
+use super::notice::{attention_reason, ready_reason, JobEnd, Joins, PrFacts, ReadyFacts};
 use super::snapshot::{
     AuthoredPr, AuthoredPrsSnapshot, Lifecycle, OwnerKind, ReadyRow, ReviewState, MAX_LOGINS,
 };
@@ -309,9 +309,15 @@ pub fn facts_of(row: &AuthoredPr) -> PrFacts {
     }
 }
 
+/// What a ready notice for a PR row's url, at a head, says of its joins. Asked
+/// as the notice is composed, so it must answer from memory.
+pub type JoinsLookup = Arc<dyn Fn(&str, &str) -> Option<Joins> + Send + Sync>;
+
 /// Which PRs were handed to the engine, and for which state of each.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct AutoTell {
+    /// `None` when this daemon has no plan tree: notices say nothing of joins.
+    joins: Option<JoinsLookup>,
     /// PR -> the attention key last handed over. One hand-over per state of a
     /// PR, however often the list is published and whatever became of it.
     handed: HashMap<String, String>,
@@ -388,6 +394,12 @@ impl AutoTell {
 
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Has ready notices say what `joins` answers.
+    pub fn with_joins(mut self, joins: JoinsLookup) -> Self {
+        self.joins = Some(joins);
+        self
     }
 
     /// A new list (`prs`: its rows). Hands the engine each PR that raises a
@@ -543,6 +555,10 @@ impl AutoTell {
                 none_required: r.ready.none_required,
                 review_blocks: r.ready.review_blocks,
                 job_ended: r.job_ended,
+                joins: self
+                    .joins
+                    .as_ref()
+                    .and_then(|ask| ask(&row.url, &r.ready.head)),
             });
             // Once per head, whatever becomes of it (until a restart), unless
             // it is taken back.
@@ -701,9 +717,11 @@ pub fn spawn(
     engine: Arc<NoticeEngine>,
     actions: Arc<AuthoredPrActions>,
     mut snapshot: watch::Receiver<Option<AuthoredPrsSnapshot>>,
+    joins: Option<JoinsLookup>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut auto = AutoTell::new();
+        auto.joins = joins;
         let mut changes = engine.changes();
         let mut every = tokio::time::interval(SETTLE_EVERY);
         every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1773,5 +1791,96 @@ mod tests {
         assert!(auto.settle_ready(&fake, 5_000).is_empty());
         auto.on_ready(&dropped, &fake, 6_000);
         assert_eq!(fake.ready_prs.borrow().len(), 2);
+    }
+
+    // ── the joins phrase ─────────────────────────────────────────────────────
+
+    use crate::data::authored_prs::notice::Joins;
+    use std::sync::Mutex;
+
+    /// A joins lookup that answers what `answer` holds now, and records who
+    /// was asked about.
+    #[allow(clippy::type_complexity)]
+    fn joins_lookup(
+        answer: Option<Joins>,
+    ) -> (
+        JoinsLookup,
+        Arc<Mutex<Option<Joins>>>,
+        Arc<Mutex<Vec<(String, String)>>>,
+    ) {
+        let answer = Arc::new(Mutex::new(answer));
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let (says, log) = (Arc::clone(&answer), Arc::clone(&asked));
+        let lookup: JoinsLookup = Arc::new(move |url: &str, head: &str| {
+            log.lock().unwrap().push((url.to_owned(), head.to_owned()));
+            *says.lock().unwrap()
+        });
+        (lookup, answer, asked)
+    }
+
+    #[test]
+    fn a_ready_notice_says_the_joins_answer_for_that_pr_and_head() {
+        let (lookup, _, asked) = joins_lookup(Some(Joins::Warnings(3)));
+        let fake = Fake::default();
+        let mut auto = AutoTell::new().with_joins(lookup);
+
+        auto.on_ready(&[own_ready(7, 'a')], &fake, 0);
+
+        assert_eq!(
+            fake.ready_prs.borrow()[0].3,
+            format!("{READY_TEXT}; joins: 3 warnings")
+        );
+        assert!(asked.lock().unwrap().contains(&(
+            "https://github.com/acme/app/pull/7".to_owned(),
+            "a".repeat(40)
+        )));
+    }
+
+    #[test]
+    fn a_jobs_ready_notice_says_the_joins_answer_before_how_the_job_ended() {
+        let (lookup, _, _) = joins_lookup(Some(Joins::Clean));
+        let fake = Fake::default();
+        fake.phases
+            .borrow_mut()
+            .insert("j1".to_owned(), JobPhase::Ended(JobEnd::Failed));
+        let mut auto = AutoTell::new().with_joins(lookup);
+
+        auto.on_ready(&[job_ready(7)], &fake, 0);
+
+        assert_eq!(
+            fake.ready_jobs.borrow()[0].1,
+            format!("{READY_TEXT}; joins: clean; the job failed")
+        );
+    }
+
+    #[test]
+    fn a_pr_with_no_joins_answer_says_nothing_about_joins() {
+        let (lookup, _, _) = joins_lookup(None);
+        let fake = Fake::default();
+        let mut auto = AutoTell::new().with_joins(lookup);
+
+        auto.on_ready(&[own_ready(7, 'a')], &fake, 0);
+
+        assert_eq!(fake.ready_prs.borrow()[0].3, READY_TEXT);
+    }
+
+    #[test]
+    fn a_later_joins_answer_neither_delays_resends_nor_takes_back_the_notice() {
+        let (lookup, answer, _) = joins_lookup(Some(Joins::NotChecked));
+        let fake = Fake::default();
+        let mut auto = AutoTell::new().with_joins(lookup);
+        let snap = [own_ready(7, 'a')];
+
+        auto.on_ready(&snap, &fake, 0);
+        assert_eq!(fake.ready_prs.borrow().len(), 1, "not held for a check");
+        *answer.lock().unwrap() = Some(Joins::Warnings(1));
+        auto.on_ready(&snap, &fake, 1_000);
+        *fake.pr_outcome.borrow_mut() = Some(Outcome::Told);
+        auto.settle_ready(&fake, 2_000);
+        *answer.lock().unwrap() = Some(Joins::Clean);
+        auto.on_ready(&snap, &fake, 3_000);
+
+        assert_eq!(fake.ready_prs.borrow().len(), 1);
+        assert!(fake.retracted.borrow().is_empty());
     }
 }

@@ -1,5 +1,6 @@
 //! What identifies a plan file: its bytes (SHA-256), its first `# ` heading and
-//! the `Node: <id>` lines near its top. Lambert matches a Mother job's plan copy
+//! the `Node: <id>` lines near its top, and whether it asks for the list of what
+//! was left for another task. Lambert matches a Mother job's plan copy
 //! to a plan file in a node's `plan_docs` by content, since Mother keeps a copy
 //! of the plan and not its path.
 
@@ -8,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::SystemTime;
 
+use lambert_core::loose_ends::ASKED_MARKER;
 use sha2::{Digest, Sha256};
 
 /// `Node:` lines count only within this many lines of the top.
@@ -20,6 +22,8 @@ pub struct Fingerprint {
     pub first_heading: Option<String>,
     /// Values of `Node: <id>` lines in the first 40 lines, in order, deduplicated.
     pub node_ids: Vec<String>,
+    /// Whether a line is Lambert's marker asking for what was left.
+    pub asks_for_loose_ends: bool,
 }
 
 impl Fingerprint {
@@ -39,6 +43,7 @@ impl Fingerprint {
             sha256: Sha256::digest(bytes).into(),
             first_heading,
             node_ids,
+            asks_for_loose_ends: text.lines().any(|l| l.trim() == ASKED_MARKER),
         }
     }
 }

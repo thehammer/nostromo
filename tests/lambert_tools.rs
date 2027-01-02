@@ -1,4 +1,4 @@
-//! Lambert slice NS3: the 15 `lambert.*` MCP tools, from the outside.
+//! Lambert slice NS3: the 17 `lambert.*` MCP tools, from the outside.
 //!
 //! The tools are thin wrappers over `lambert_core::ops`. Every call goes
 //! through `nostromo::mcp::tools::dispatch` (and the tool list through
@@ -8,7 +8,7 @@
 //!
 //! What is pinned here (PRD "The tools", criteria 1-7, 53-58, 62, 63):
 //!
-//! * NS3-2  all 15 tools are listed, in the crate's order, with the crate's
+//! * NS3-2  all 17 tools are listed, in the crate's order, with the crate's
 //!   input schemas, and each is dispatched.
 //! * NS3-3  `lambert.list` / `lambert.get` answer from the fixture tree: open
 //!   roots without `children`, the front-matter-less PRD under
@@ -456,6 +456,10 @@ fn write_calls() -> Vec<(&'static str, Value)> {
         ("lambert.backfill", json!({"undo": "batch-1"})),
         ("lambert.frame", json!({"node_id": "demo"})),
         ("lambert.job_plan", json!({"node_id": "demo.task-b"})),
+        (
+            "lambert.join_settle",
+            json!({"node_id": "demo", "join": "made_twice:x", "answer": "separate", "reason": "two things"}),
+        ),
     ]
 }
 
@@ -472,17 +476,18 @@ fn read_calls() -> Vec<(&'static str, Value)> {
             json!({"session_id": "no-such-session"}),
         ),
         ("lambert.summarize_lineage", json!({"node_id": "demo"})),
+        ("lambert.joins", json!({"node_id": "demo"})),
         // Without `apply` or `undo`, backfill only proposes.
         ("lambert.backfill", json!({})),
     ]
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
-// NS3-2  the 15 tools are listed and dispatched
+// NS3-2  the 17 tools are listed and dispatched
 // ═════════════════════════════════════════════════════════════════════════════
 
 #[test]
-fn all_fifteen_lambert_tools_are_listed_in_the_crates_order_with_the_crates_schemas() {
+fn all_seventeen_lambert_tools_are_listed_in_the_crates_order_with_the_crates_schemas() {
     let listed: Vec<Value> = tool_descriptors()
         .into_iter()
         .filter(|d| {
@@ -493,8 +498,8 @@ fn all_fifteen_lambert_tools_are_listed_in_the_crates_order_with_the_crates_sche
         .collect();
     let want = ops::descriptors();
 
-    assert_eq!(listed.len(), 15, "{listed:?}");
-    assert_eq!(want.len(), 15);
+    assert_eq!(listed.len(), 17, "{listed:?}");
+    assert_eq!(want.len(), 17);
     for (got, want) in listed.iter().zip(&want) {
         assert_eq!(got["name"], want.name);
         assert_eq!(
@@ -704,6 +709,32 @@ async fn requests_seen(server: &MockServer) -> usize {
         .await
         .expect("request recording is on")
         .len()
+}
+
+#[tokio::test]
+async fn list_get_and_joins_never_read_a_pull_requests_contents() {
+    let github = github_with(merged_answer()).await;
+    let w = Build::new()
+        .pr_cached_open()
+        .github(api_factory(&github))
+        .build();
+
+    w.call("lambert.list", json!({"depth": "all"})).await;
+    w.call("lambert.get", json!({"node_id": "demo"})).await;
+    let joins = w.call("lambert.joins", json!({"node_id": "demo"})).await;
+
+    assert!(error_code(&joins).is_none(), "{joins}");
+    // The linked PR and the one the archived job of `demo.task-a` opened.
+    assert_eq!(joins["counts"]["prs_not_checked"], 2, "{joins}");
+    let contents: Vec<String> = github
+        .received_requests()
+        .await
+        .expect("request recording is on")
+        .iter()
+        .map(|r| r.url.path().to_owned())
+        .filter(|p| p.contains("/pulls/"))
+        .collect();
+    assert!(contents.is_empty(), "{contents:?}");
 }
 
 #[tokio::test]
@@ -1172,7 +1203,7 @@ fn mark_network_driven(w: &World, tag: &str) {
 }
 
 #[tokio::test]
-async fn an_ordinary_session_is_offered_all_fifteen_lambert_tools() {
+async fn an_ordinary_session_is_offered_all_seventeen_lambert_tools() {
     let w = Build::new().build();
 
     let offered = tool_descriptors_for(&w.state, Some("cody-ordinary")).await;
@@ -1190,7 +1221,7 @@ async fn a_network_driven_session_is_offered_no_lambert_tool_while_others_keep_t
     let other = tool_descriptors_for(&w.state, Some("cody-other")).await;
 
     assert_eq!(lambert_names(&driven), Vec::<String>::new());
-    assert_eq!(lambert_names(&other).len(), 15);
+    assert_eq!(lambert_names(&other).len(), 17);
     // It still has the tools that are not the plan tree's.
     assert!(driven.iter().any(|d| d["name"] == "nostromo.get_self"));
 }

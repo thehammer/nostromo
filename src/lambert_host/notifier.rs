@@ -39,6 +39,54 @@ pub trait NoticePort: Send + Sync {
     ) -> anyhow::Result<NoticeDelivery>;
 }
 
+/// What each session has been left waiting of one class of notice, so that the
+/// text which replaces a waiting notice still says all of it.
+#[derive(Default)]
+pub(super) struct Waiting {
+    /// Per session tag: the notices left waiting (oldest first), as the
+    /// message each was written as.
+    by_tag: Mutex<HashMap<String, Vec<String>>>,
+}
+
+impl Waiting {
+    /// Hands `fresh` to `tag` through `port` as notice `key`, merged with what
+    /// still waits. After a failure nothing is taken to wait.
+    pub(super) fn deliver(
+        &self,
+        port: &dyn NoticePort,
+        tag: &str,
+        key: &str,
+        fresh: String,
+    ) -> anyhow::Result<()> {
+        let mut by_tag = self.by_tag.lock().unwrap_or_else(|e| e.into_inner());
+        let mut all = by_tag.get(tag).cloned().unwrap_or_default();
+        all.push(fresh.clone());
+        let skip = all.len().saturating_sub(MAX_WAITING);
+        all.drain(..skip);
+        let merged = all.join("\n");
+
+        match port.deliver(tag, key, &merged, &fresh) {
+            // Still waiting, now with this one folded in.
+            Ok(NoticeDelivery::Replaced) => {
+                by_tag.insert(tag.to_owned(), all);
+            }
+            // Left waiting behind a turn: only this one is.
+            Ok(NoticeDelivery::Queued) => {
+                by_tag.insert(tag.to_owned(), vec![fresh]);
+            }
+            // Written to an idle session: nothing waits.
+            Ok(NoticeDelivery::Woke) => {
+                by_tag.remove(tag);
+            }
+            Err(e) => {
+                by_tag.remove(tag);
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+}
+
 /// The session manager as a [`NoticePort`]. Holds it weakly: the notifier
 /// never keeps the manager alive.
 pub struct ManagerNoticePort(Weak<Mutex<SessionManager>>);
@@ -71,16 +119,14 @@ impl NoticePort for ManagerNoticePort {
 /// Writes one session notice per finished frame run.
 pub struct SessionNotifier {
     port: Arc<dyn NoticePort>,
-    /// Per session tag: the notices left waiting (oldest first), as the
-    /// message each was written as.
-    waiting: Mutex<HashMap<String, Vec<String>>>,
+    waiting: Waiting,
 }
 
 impl SessionNotifier {
     pub fn new(port: Arc<dyn NoticePort>) -> Self {
         Self {
             port,
-            waiting: Mutex::new(HashMap::new()),
+            waiting: Waiting::default(),
         }
     }
 }
@@ -94,30 +140,8 @@ impl FrameNotifier for SessionNotifier {
         let key = format!("{LAMBERT_FRAME_KEY_PREFIX}{tag}#{}", notice.run_id);
         let fresh = render(&notice);
 
-        let mut waiting = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
-        let mut all = waiting.get(tag).cloned().unwrap_or_default();
-        all.push(fresh.clone());
-        let skip = all.len().saturating_sub(MAX_WAITING);
-        all.drain(..skip);
-        let merged = all.join("\n");
-
-        match self.port.deliver(tag, &key, &merged, &fresh) {
-            // Still waiting, now with this one folded in.
-            Ok(NoticeDelivery::Replaced) => {
-                waiting.insert(tag.to_owned(), all);
-            }
-            // Left waiting behind a turn: only this one is.
-            Ok(NoticeDelivery::Queued) => {
-                waiting.insert(tag.to_owned(), vec![fresh]);
-            }
-            // Written to an idle session: nothing waits.
-            Ok(NoticeDelivery::Woke) => {
-                waiting.remove(tag);
-            }
-            Err(e) => {
-                waiting.remove(tag);
-                debug!(error = %e, "frame run notice not delivered");
-            }
+        if let Err(e) = self.waiting.deliver(&*self.port, tag, &key, fresh) {
+            debug!(error = %e, "frame run notice not delivered");
         }
         Ok(())
     }
@@ -144,7 +168,7 @@ fn render(notice: &RunNotice) -> String {
 /// `s` safe inside a double-quoted attribute or a line of text: markup
 /// characters escaped, control characters (a newline could forge a line)
 /// replaced by a space.
-fn escape(s: &str) -> String {
+pub(super) fn escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match c {

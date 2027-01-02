@@ -132,8 +132,9 @@ use inject::PendingOrigin;
 pub use inject::{
     combine_injected, LifecycleHook, NoticeDelivery, SessionEndHook, SessionLifecycle, StartOrigin,
     TurnAuthor, TurnEvent, TurnHook, INJECT_MERGE_CAP, LAMBERT_FRAME_KEY_PREFIX,
-    MOTHER_NOTICE_KEY_PREFIX, PR_NOTICE_KEY_PREFIX, REVIEW_REQUEST_KEY_PREFIX,
-    SELECTION_KEY_PREFIX, SUBSCRIPTION_KEY_PREFIX, TERMINAL_FOLLOW_KEY_PREFIX,
+    LAMBERT_JOINS_KEY_PREFIX, MOTHER_NOTICE_KEY_PREFIX, PR_NOTICE_KEY_PREFIX,
+    REVIEW_REQUEST_KEY_PREFIX, SELECTION_KEY_PREFIX, SUBSCRIPTION_KEY_PREFIX,
+    TERMINAL_FOLLOW_KEY_PREFIX,
 };
 pub use login::{ResendOutcome, ResendTrigger};
 pub(crate) use model_switch::AgentChoiceError;

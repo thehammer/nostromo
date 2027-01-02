@@ -10,7 +10,11 @@
 
 use std::path::{Path, PathBuf};
 
-use lambert_core::sources::{JobFacts, JobState, Landed, LinkSources, PrStatus};
+use lambert_core::loose_ends::ASKED_MARKER;
+use lambert_core::sources::{
+    JobFacts, JobState, Landed, LinkSources, LooseEndsFact, PrNamesFact, PrStatus,
+};
+use nostromo::data::pr_contents::PrContents;
 use nostromo::data::pr_states::Landed as CachedLanded;
 use nostromo::data::pr_states::PrStatus as CachedPrStatus;
 use nostromo::data::pr_states::{PrState, PrStateCache};
@@ -444,4 +448,51 @@ fn pr_is_none_for_everything_when_the_cache_is_empty() {
     let sources = sources_with_live(&[]);
 
     assert_eq!(sources.pr("https://github.com/o/r/pull/101"), None);
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// what a pull request holds, and whether a plan asked for the list
+// ═════════════════════════════════════════════════════════════════════════════
+
+#[test]
+fn with_nothing_cached_a_prs_names_are_not_checked_and_its_list_not_fetched() {
+    let dir = TempDir::new().unwrap();
+    let contents = PrContents::open(dir.path());
+    let history = snapshot();
+    let fingerprints = FingerprintCache::default();
+    let prs = PrStateCache::open(dir.path());
+    let url = "https://github.com/o/r/pull/101";
+
+    let without = NostromoSources::build(&history, &[], None, &fingerprints, &prs);
+    let with =
+        NostromoSources::build(&history, &[], None, &fingerprints, &prs).with_contents(&contents);
+
+    for sources in [&without, &with] {
+        assert!(matches!(
+            sources.pr_names(url),
+            PrNamesFact::NotChecked { .. }
+        ));
+        assert!(matches!(
+            sources.loose_ends(url),
+            LooseEndsFact::NotFetched { .. }
+        ));
+    }
+}
+
+#[test]
+fn a_plan_print_says_whether_the_plan_asked_for_what_was_left() {
+    let dir = TempDir::new().unwrap();
+    let asked = dir.path().join("asked.md");
+    std::fs::write(&asked, format!("# The plan\n\n{ASKED_MARKER}\n")).unwrap();
+    // The marker is a whole line; quoting it in a sentence asks for nothing.
+    let not_asked = dir.path().join("not-asked.md");
+    std::fs::write(
+        &not_asked,
+        format!("# The plan\n\nThe line `{ASKED_MARKER}` is not used here.\n"),
+    )
+    .unwrap();
+    let sources = sources_with_live(&[]);
+
+    assert!(sources.doc_print(&asked).unwrap().asks_for_loose_ends);
+    assert!(!sources.doc_print(&not_asked).unwrap().asks_for_loose_ends);
 }

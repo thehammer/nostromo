@@ -1,5 +1,5 @@
 //! The daemon's Lambert background work: a warm-up, the status sync and the
-//! pull-request refresher. Each only schedules calls into the engine and the
+//! pull-request refresher (states, then contents: [`pr_refresh`]). Each only schedules calls into the engine and the
 //! caches; no Lambert rule lives here.
 //!
 //! Logs carry counts and error text only: never a PR url, a PR title or a node
@@ -17,9 +17,10 @@ use tokio::sync::watch;
 use tokio::time::{interval_at, Instant, MissedTickBehavior};
 use tracing::{info, warn};
 
-use super::{ApiFactory, Availability, LambertHost};
+use super::{pr_refresh, ApiFactory, Availability, LambertHost};
 use crate::config::Config;
 use crate::data::github_client::{GithubClient, GITHUB_API_BASE};
+use crate::data::pr_contents::PrContents;
 use crate::data::pr_states::{PrRef, PrStateCache, PrStatus};
 use crate::mother::history::JobHistory;
 use crate::mother::plan_fingerprint::FingerprintCache;
@@ -67,6 +68,7 @@ pub fn build_host(
             GITHUB_API_BASE.to_owned(),
         ))
     });
+    let contents = PrContents::open(state_dir.clone());
     Ok(LambertHost::new(
         engine,
         availability,
@@ -76,7 +78,8 @@ pub fn build_host(
         PrStateCache::open(state_dir),
         Some(api),
         Arc::new(|| crate::approvals::guard::process_snapshot().ok()),
-    ))
+    )
+    .with_pr_contents(contents))
 }
 
 /// Starts the background work when this host serves the tree; otherwise does
@@ -130,6 +133,8 @@ pub fn spawn_background(host: Arc<LambertHost>, live: watch::Receiver<Vec<Mother
         loop {
             tick.tick().await;
             refresh_prs(&host, &live).await;
+            let jobs = live.borrow().clone();
+            pr_refresh::refresh(&host, &jobs).await;
         }
     });
 }
@@ -148,6 +153,7 @@ async fn read_open_prs(
         }
         host.engine
             .read_view(&host.sources(&jobs))
+            .inspect(|v| host.remember_checks(v))
             .map(|v| v.open_pr_urls())
             .map_err(|e| e.to_string())
     })

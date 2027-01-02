@@ -2452,3 +2452,31 @@ async fn a_lambert_frame_notice_is_its_own_class_coalescing_only_with_its_own_ki
     assert_eq!(items[1], frame2);
     mgr.stop("lf");
 }
+
+// ── lambert-joins notices ────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn a_lambert_joins_notice_replaces_only_a_waiting_one_of_its_own_kind() {
+    let mut mgr = busy_session("lj");
+    let msg = |marker: &str| format!("<nostromo-lambert-joins count=\"1\"/>\n{marker}");
+    let key = |n: u32| format!("{LAMBERT_JOINS_KEY_PREFIX}lj#{n}");
+    let frame = lambert_frame_msg("run-1");
+    mgr.inject_notice("lj", &lambert_frame_key("lj", "run-1"), &frame, &frame)
+        .unwrap();
+
+    let first = msg("<<W1>>");
+    assert_eq!(
+        mgr.inject_notice("lj", &key(1), &first, &first).unwrap(),
+        NoticeDelivery::Queued
+    );
+    let merged = msg("<<W1>> <<W2>>");
+    assert_eq!(
+        mgr.inject_notice("lj", &key(2), &merged, &msg("<<W2>>"))
+            .unwrap(),
+        NoticeDelivery::Replaced
+    );
+
+    assert_eq!(LAMBERT_JOINS_KEY_PREFIX, "lambert-joins:");
+    assert_eq!(queued(&mgr, "lj"), vec![frame, merged]);
+    mgr.stop("lj");
+}

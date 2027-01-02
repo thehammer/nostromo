@@ -286,7 +286,7 @@ the PR's state changes. A PR the focus opened itself has no job to be about: it 
 per head commit and only after the job has ended, from a read of the PR at most 6 minutes old
 (`READY_READ_MAX_AGE_MS`) and newer than the job's end and the last push. What needs attention outranks it: the two
 are never in one message about a PR, and a ready notice that waits is taken back when something asks the focus to
-act, or when the PR stops being ready. It is not kept through a restart. Its `reason` is fixed words and the 8-digit head. A PR the focus
+act, or when the PR stops being ready. It is not kept through a restart. Its `reason` is fixed words, the 8-digit head and, for a PR in a plan, the joins state. A PR the focus
 opened itself is told in a PR notice whose `update` starts with `ready to merge: `. See "Telling the owner a PR is
 ready" in `docs/authored-prs.md`.
 
