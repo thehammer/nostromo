@@ -1,0 +1,30 @@
+# Throwaway spike (spikes/siri-voice-probe), never merged: source check and unsigned simulator build.
+name: voice-probe
+
+on:
+  push:
+    branches: [spike/siri-voice-probe]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Voice Probe check and build
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Check the sources
+        run: python3 spikes/siri-voice-probe/check_probe.py
+
+      - name: Select Xcode
+        run: sudo xcode-select -s /Applications/Xcode_26.4.1.app
+
+      - name: Build (unsigned, simulator)
+        run: |
+          xcodebuild -project spikes/siri-voice-probe/VoiceProbe.xcodeproj -scheme VoiceProbe \
+            -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build
