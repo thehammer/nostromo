@@ -24,9 +24,12 @@
 //! [`Candidate`] this module produced.
 
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tracing::warn;
 
 use super::request::{PermissionRequest, Reason, ReasonKind, ToolKind};
 use super::shell;
@@ -798,7 +801,24 @@ pub(super) fn bounded_in<T: Send + 'static>(
     timeout: std::time::Duration,
     f: impl FnOnce() -> T + Send + 'static,
 ) -> Option<T> {
-    bounded_capped(slots, MAX_HELPERS, "rule-match", timeout, f)
+    let asked = std::time::Instant::now();
+    let running = Arc::new(AtomicBool::new(false));
+    let flag = running.clone();
+    let out = bounded_capped(slots, MAX_HELPERS, "rule-match", timeout, move || {
+        flag.store(true, Ordering::SeqCst);
+        f()
+    });
+    if out.is_none() {
+        // `helper_ran` tells a helper that never got a CPU (or was refused one) from one
+        // that was stuck or slow in its work. No command or path: those are the agent's.
+        warn!(
+            budget_ms = timeout.as_millis() as u64,
+            waited_ms = asked.elapsed().as_millis() as u64,
+            helper_ran = running.load(Ordering::SeqCst),
+            "approval rule helper gave no answer: no rule candidates, or no rule match"
+        );
+    }
+    out
 }
 
 /// A request that passed every eligibility check: its trimmed command and words.

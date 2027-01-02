@@ -260,6 +260,8 @@ impl Rig {
             },
         );
         broker.set_home_for_test(home.clone());
+        // A loaded test machine must not look like a hung mount (the production budget is 500 ms).
+        broker.set_rule_timeout_for_test(Duration::from_secs(60));
         let (tx, frames) = broadcast::channel(8192);
         broker.configure_broadcast(tx);
         let sink = FakeSink::new();

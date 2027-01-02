@@ -139,6 +139,9 @@ still resolve to the value stored when the rule was created (a directory that la
 reach), then resolves each path: one that leaves the prefix, lands in a protected place, or is a dangling or looping
 symlink does not match. All of a request's rules are checked on one helper thread with a 500 ms limit in total, and deriving candidates for a
 held request gets its own 500 ms limit (no candidates on a timeout). A file system that does not answer is no match.
+The limit is wall-clock time, so a Mac too busy to finish in it has the same result: the card shows without the
+"allow for this session" and "always allow" choices. The daemon logs `approval rule helper gave no answer`, with
+the time waited and whether the helper ran at all.
 At most 4 timed-out helper threads may still be stuck in a hung mount at once (a blocked syscall cannot be cancelled;
 the thread ends when it returns; the limit is shared by all sessions, so one hung mount turns rule matching off everywhere, which is safe: cards are shown as usual); past that, new work is refused instead of piling up threads. A rule also belongs to the session id it was granted under:
 grant and match use the same value (the request's `session_id` when present, else the registered one), so a request
