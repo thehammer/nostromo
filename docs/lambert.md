@@ -78,7 +78,9 @@ feature branch leaves the task `in-progress`, and so its goal not done:
 
 - **merged, not on main** (`merged, not on main (merged into <branch>)`): GitHub says the merge commit is not in the
   default branch. `lambert.get` gives this in `not_done_because`, and the node carries `merged_not_on_main` in
-  `attention`. It is asked again hourly, since the branch can reach `main` later.
+  `attention`. It is asked again hourly, since the branch can reach `main` later. That
+  recheck only sees the task's own merge commit: if the feature branch reaches `main` by a **squash or rebase**, the
+  commit never does, so link the later pull request by hand (below).
 - **not known** (`merged; not known to be on main: <why>`): GitHub has not answered yet (`not checked yet`), the
   comparison failed, or there is no merge commit or default branch to compare. It raises no attention, and a node file
   that already says `done` is not rewritten while the answer is unknown.
@@ -183,9 +185,22 @@ When the host is available, the daemon:
   stale after 10 minutes and closed ones are kept for good. A merged one also records whether its work is on the default
   branch: **yes** is kept for good, **no** is asked again after an hour, **not known** after 10 minutes. Merged entries
   cached before this was recorded are checked once, and while any remain a run carries on in batches of 50, up to 500,
-  stopping at the first rate limit or failed request. `lambert.get` also refreshes its own subtree within 5 s.
+  stopping at the first rate limit or failed request. Within each kind (open or new, unchecked, due a recheck) the one
+  fetched longest ago goes first, never fetched before all. `lambert.get` also refreshes its own subtree within 5 s.
   `lambert.list` never waits on the network;
 - marks run records left `running` by a previous daemon process `failed` (`daemon_restarted`).
+
+### A damaged PR-state cache
+
+If `pr-states.json` cannot be read, an empty cache would let `done` files be rewritten. Instead the daemon renames it to
+`pr-states.json.bad-<time>`, writes the marker `pr-states.rebuilding` and logs a warning. Until every linked PR has been
+fetched again (up to 500 a run, across restarts), no node file is written: every `lambert.*` tool and the CLI answer
+`pr_states_not_available` (`PR states not available yet`), and the status sync waits. With no GitHub token it stays that
+way; fix the token. Do not delete the marker to skip the wait.
+
+A rebuilt cache only knows what GitHub says now. A merged PR that GitHub no longer shows (deleted repo, access lost)
+comes back unknown, so a `done` task resting on it can be rewritten to `in-progress`; the `.bad-` file holds the old
+answers.
 
 ## The CLI, for scripts
 

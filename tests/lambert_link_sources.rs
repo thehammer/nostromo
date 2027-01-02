@@ -1788,6 +1788,115 @@ async fn a_yes_is_not_overwritten_by_a_slower_refresh_that_got_no_answer() {
     }
 }
 
+/// PR `n` as GraphQL answers it when not merged: `state` is OPEN or CLOSED.
+fn not_merged(n: u64, state: &str) -> Value {
+    let mut pr = merged_into(n, "main");
+    pr["state"] = json!(state);
+    pr["merged"] = json!(false);
+    pr["mergedAt"] = Value::Null;
+    pr["mergeCommit"] = Value::Null;
+    pr
+}
+
+#[tokio::test]
+async fn a_stored_merged_pr_stays_merged_when_github_says_open_or_closed() {
+    let old = "2020-01-01T00:00:00Z";
+    // Every kind of merged entry that is still asked about.
+    let answers_still_open = [
+        None,
+        Some(json!({"no": {"branch": OTHER_BASE}})),
+        Some(json!({"unknown": {"why": "no answer"}})),
+    ];
+    for state in ["OPEN", "CLOSED"] {
+        let server = github_with_prs((1..=3).map(|n| not_merged(n, state)).collect(), vec![]).await;
+        let dir = TempDir::new().unwrap();
+        let cache = cache_holding(
+            dir.path(),
+            (1..)
+                .zip(&answers_still_open)
+                .map(|(n, landed)| stored(n, "merged", landed.clone(), old))
+                .collect(),
+        );
+
+        cache.refresh(&api(&server), &urls(1..=3), 10).await;
+
+        assert_eq!(graphql_requests(&server).await.len(), 1, "they were asked");
+        for cache in [&cache, &PrStateCache::open(dir.path())] {
+            for n in 1..=3 {
+                assert_eq!(
+                    status_word(&cache.get(&url_of(n)).unwrap()),
+                    json!("merged"),
+                    "PR {n} after GitHub said {state}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_yes_is_not_overwritten_by_a_slower_refresh_that_saw_the_pr_open_or_closed() {
+    for state in ["OPEN", "CLOSED"] {
+        let slow = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_millis(600))
+                    .set_body_json(json!({"data": {"p0": {"pullRequest": not_merged(1, state)}}})),
+            )
+            .mount(&slow)
+            .await;
+        let fast = github_with_prs(vec![merged_into(1, "main")], vec![]).await;
+        let dir = TempDir::new().unwrap();
+        let cache = PrStateCache::open(dir.path());
+        let all = urls(1..=1);
+        let (slow_api, fast_api) = (api(&slow), api(&fast));
+
+        tokio::join!(cache.refresh(&slow_api, &all, 10), async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            cache.refresh(&fast_api, &all, 10).await
+        });
+
+        assert_eq!(graphql_requests(&slow).await.len(), 1, "both were asked");
+        for cache in [&cache, &PrStateCache::open(dir.path())] {
+            assert_eq!(landed_of(cache, 1), Some(Landed::Yes), "{state}");
+            assert_eq!(
+                status_word(&cache.get(&url_of(1)).unwrap()),
+                json!("merged"),
+                "{state}"
+            );
+        }
+    }
+}
+
+// ── a file that cannot be read ────────────────────────────────────────────
+
+#[test]
+fn every_damaged_pr_cache_is_kept_aside_and_none_replaces_an_earlier_one() {
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("pr-states.json");
+    let damaged: [&[u8]; 2] = [b"{\"first\": ", b"not json, the second time"];
+
+    for bytes in damaged {
+        std::fs::write(&file, bytes).unwrap();
+        PrStateCache::open(dir.path());
+    }
+
+    let kept: Vec<Vec<u8>> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap())
+        .filter(|e| e.file_name() != "pr-states.json" && e.file_type().unwrap().is_file())
+        .map(|e| std::fs::read(e.path()).unwrap())
+        .collect();
+    for bytes in damaged {
+        assert!(
+            kept.iter().any(|k| k == bytes),
+            "{:?} is gone",
+            String::from_utf8_lossy(bytes)
+        );
+    }
+}
+
 // ═════════════════════════════════════════════════════════════════════════════
 // A job plan Mother accepts, and the job it queues linked back to its task
 // ═════════════════════════════════════════════════════════════════════════════

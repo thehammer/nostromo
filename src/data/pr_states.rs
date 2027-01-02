@@ -6,10 +6,17 @@
 //! ten minutes, and `Closed` ones never. A `Merged` PR is also asked whether
 //! its work reached the default branch ([`Landed`]): a yes is final, a no is
 //! asked again after an hour (a branch can reach it later), no answer after ten
-//! minutes, and an entry never asked is stale at once.
+//! minutes, and an entry never asked is stale at once. A stored merge is never
+//! taken back.
+//!
+//! A file that cannot be read is not an empty cache: it is renamed to
+//! `pr-states.json.bad-<time>` and the cache is "rebuilding" (marked on disk by
+//! `pr-states.rebuilding`, so a restart remembers) until every linked PR is
+//! held again; see [`PrStateCache::is_rebuilding`].
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use chrono::{DateTime, Duration, Utc};
@@ -19,6 +26,8 @@ use crate::data::authored_prs::github::{Api, ApiError, RawPrState, Target, MAX_A
 use crate::data::authored_prs::snapshot::safe_segment;
 
 const FILE: &str = "pr-states.json";
+/// Present while the cache is rebuilding.
+const REBUILDING: &str = "pr-states.rebuilding";
 
 fn stale_after() -> Duration {
     Duration::minutes(10)
@@ -228,22 +237,96 @@ async fn landing(api: &Api, pr: &PrRef, raw: &RawPrState) -> Result<Landed, ApiE
     }
 }
 
+/// What `path` holds (nothing when there is no file), or why it cannot be
+/// read. The reason goes to the log, so it quotes nothing from the file.
+fn load(path: &Path) -> Result<HashMap<String, PrState>, String> {
+    match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| {
+            format!(
+                "it does not parse (line {}, column {})",
+                e.line(),
+                e.column()
+            )
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(HashMap::new()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Marks the cache as rebuilding, then renames the unreadable file so that it
+/// is kept. In that order, so a restart never finds neither.
+fn set_aside(path: &Path, marker: &Path) -> std::io::Result<()> {
+    std::fs::write(marker, b"")?;
+    let stamp = Utc::now().format("%Y%m%dT%H%M%S%.9fZ");
+    std::fs::rename(path, path.with_extension(format!("json.bad-{stamp}")))
+}
+
 pub struct PrStateCache {
     path: PathBuf,
     states: Mutex<HashMap<String, PrState>>,
+    marker: PathBuf,
+    /// Only ever goes from true to false.
+    rebuilding: AtomicBool,
 }
 
 impl PrStateCache {
-    /// Loads `<dir>/pr-states.json` when it exists and parses.
+    /// Loads `<dir>/pr-states.json`. A file that cannot be read is set aside
+    /// and the cache starts out rebuilding (see the module docs).
     pub fn open(dir: impl Into<PathBuf>) -> Self {
-        let path = dir.into().join(FILE);
-        let states = std::fs::read(&path)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
+        let dir = dir.into();
+        let path = dir.join(FILE);
+        let marker = dir.join(REBUILDING);
+        let (states, damaged) = match load(&path) {
+            Ok(states) => (states, false),
+            Err(why) => {
+                tracing::warn!(
+                    %why,
+                    "the PR-state cache cannot be read; setting it aside and rebuilding it"
+                );
+                if let Err(e) = set_aside(&path, &marker) {
+                    tracing::warn!(error = %e, "could not set the PR-state cache aside");
+                }
+                (HashMap::new(), true)
+            }
+        };
         Self {
             path,
             states: Mutex::new(states),
+            rebuilding: AtomicBool::new(damaged || marker.exists()),
+            marker,
+        }
+    }
+
+    /// Whether the cache was lost and has not yet been fetched again. Until
+    /// then a missing entry says nothing about its PR, so no status may be
+    /// derived from this cache and written down.
+    pub fn is_rebuilding(&self) -> bool {
+        self.rebuilding.load(Ordering::SeqCst)
+    }
+
+    /// Ends a rebuild once every pull request among `urls` is held, and what
+    /// is held is on disk.
+    pub fn finish_rebuild(&self, urls: &[String]) {
+        if !self.is_rebuilding() {
+            return;
+        }
+        let states = self.states.lock().unwrap();
+        let mut prs = urls.iter().filter_map(|u| PrRef::parse(u));
+        if prs.any(|pr| !states.contains_key(&pr.url())) {
+            return;
+        }
+        let ended = self
+            .persist(&states)
+            .and_then(|()| match std::fs::remove_file(&self.marker) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            });
+        match ended {
+            Ok(()) => {
+                self.rebuilding.store(false, Ordering::SeqCst);
+                tracing::info!("the PR-state cache is rebuilt");
+            }
+            Err(e) => tracing::warn!(error = %e, "could not finish rebuilding the PR-state cache"),
         }
     }
 
@@ -315,8 +398,8 @@ impl PrStateCache {
         report
     }
 
-    /// Writes `fetched` over what is held and persists. Merged is final, so a
-    /// missing answer never takes it back, and a yes is never replaced.
+    /// Writes `fetched` over what is held and persists. Merged is final, so no
+    /// other answer takes it back, and a yes is never replaced.
     fn store(&self, fetched: Vec<PrState>) {
         if fetched.is_empty() {
             return;
@@ -328,9 +411,9 @@ impl PrStateCache {
                     if old.landed == Some(Landed::Yes) && new.landed != Some(Landed::Yes) {
                         continue;
                     }
-                    if new.status == PrStatus::Unknown {
+                    if new.status != PrStatus::Merged {
                         new = PrState {
-                            landed: Some(unknown_landing("GitHub did not answer")),
+                            landed: Some(unknown_landing("GitHub did not confirm the merge")),
                             fetched_at: new.fetched_at,
                             ..old.clone()
                         };
