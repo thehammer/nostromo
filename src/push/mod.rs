@@ -317,6 +317,8 @@ struct State {
     connected: BTreeSet<String>,
     seeded_mother: BTreeSet<String>,
     seeded_reviews: BTreeSet<String>,
+    /// Hosts whose latest queue frame is not a working fetch.
+    stale_reviews: BTreeSet<String>,
     resync: bool,
     last_reconcile: DateTime<Utc>,
     last_prune: DateTime<Utc>,
@@ -528,6 +530,7 @@ impl PushEngine {
                 connected: BTreeSet::new(),
                 seeded_mother: BTreeSet::new(),
                 seeded_reviews: BTreeSet::new(),
+                stale_reviews: BTreeSet::new(),
                 resync: false,
                 last_reconcile: now,
                 last_prune: now,
@@ -860,10 +863,13 @@ impl PushEngine {
                 item
             })
             .collect();
+        let reviews_current =
+            self.hosts_without_a_review_queue(&st).is_empty() && st.stale_reviews.is_empty();
         VoiceWaiting {
             badge: enabled.len() as u32,
             items,
             withheld_sensitive_approvals,
+            reviews_current,
         }
     }
 
@@ -1027,17 +1033,26 @@ impl PushEngine {
             // A frame built before any queue fetch landed says nothing: its empty
             // queue is unknown, not empty. Seeding from it would make every
             // requested review look new once the first real snapshot lands.
+            // It does say that a queue read earlier is no longer current (that
+            // daemon restarted).
             ServerMsg::PerriState {
                 queue_unfetched: true,
-                ..
-            } => false,
-            ServerMsg::PerriState {
-                queue,
-                queue_hidden,
                 host,
                 ..
             } => {
                 let host = self.label(host);
+                note_review_freshness(&mut st, &host, false);
+                false
+            }
+            ServerMsg::PerriState {
+                queue,
+                queue_hidden,
+                queue_stale,
+                host,
+                ..
+            } => {
+                let host = self.label(host);
+                note_review_freshness(&mut st, &host, !queue_stale);
                 // Visible and hidden rows together: a row moving between
                 // groups never creates or withdraws a push.
                 let rows = review_rows(&queue, &queue_hidden);
@@ -1204,12 +1219,19 @@ impl PushEngine {
                         queue_hidden,
                         host: Some(host),
                         queue_unfetched: false,
+                        queue_stale,
                         ..
                     } if overwrite || !st.reviews.contains_key(&host) => {
+                        note_review_freshness(&mut st, &host, !queue_stale);
                         let rows = review_rows(&queue, &queue_hidden);
                         self.put_reviews(&mut st, &host, review_items(&host, &rows), now);
                         put_review_texts(&mut st, &host, &rows);
                     }
+                    ServerMsg::PerriState {
+                        host: Some(host),
+                        queue_unfetched: true,
+                        ..
+                    } if overwrite => note_review_freshness(&mut st, &host, false),
                     // What a lagged receiver may have missed of a session's
                     // approvals is what the retained frame says now.
                     frame @ ServerMsg::ApprovalPending { host: Some(_), .. } if overwrite => {
@@ -1240,6 +1262,7 @@ impl PushEngine {
             st.withheld.retain(|(h, _), _| *h != host);
             st.seeded_mother.remove(&host);
             st.seeded_reviews.remove(&host);
+            st.stale_reviews.remove(&host);
         }
         st.withheld
             .retain(|_, (_, since)| now - *since < schedule::APPROVAL_AWAY_LIMIT);
@@ -1631,6 +1654,15 @@ fn approval_expiry() -> ChronoDuration {
 fn heard_from(st: &mut State, host: &str, now: DateTime<Utc>) {
     st.host_seen.insert(host.to_string(), now);
     st.host_since.entry(host.to_string()).or_insert(now);
+}
+
+/// Record whether `host`'s latest queue frame came from a working fetch.
+fn note_review_freshness(st: &mut State, host: &str, current: bool) {
+    if current {
+        st.stale_reviews.remove(host);
+    } else {
+        st.stale_reviews.insert(host.to_string());
+    }
 }
 
 /// Fold a satellite's `approval_pending` into the approval sessions: held with

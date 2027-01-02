@@ -3368,6 +3368,11 @@ impl SessionManager {
         self.jobs_feed.as_ref()?.current_jobs()
     }
 
+    /// Are [`Self::own_jobs`] known and up to date ([`crate::mother::JobsFeed::is_current`])?
+    pub fn own_jobs_current(&self) -> bool {
+        self.jobs_feed.as_ref().is_some_and(|f| f.is_current())
+    }
+
     /// The origin book, when the daemon wired one in.
     pub fn origin_book(&self) -> Option<OriginBook> {
         self.origin_book.clone()

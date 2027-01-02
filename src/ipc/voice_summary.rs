@@ -61,6 +61,13 @@ pub struct VoiceSummary {
     /// groups are partial (the primary's own decisions and a satellite's are
     /// not in the view), so an app must not say nothing needs the user.
     pub complete: bool,
+    /// The primary's latest `mother list` worked and every job in it was read.
+    /// When false `mother`'s counts are unknown or old, not zero.
+    #[serde(default)]
+    pub jobs_current: bool,
+    /// [`VoiceWaiting::reviews_current`]; false with no push engine.
+    #[serde(default)]
+    pub reviews_current: bool,
     pub not_in_badge: NotInBadge,
     pub mother: MotherSummary,
     pub activity: Activity,
@@ -188,6 +195,7 @@ pub fn build_with(
     );
 
     let badge = waiting.as_ref().map(|w| w.badge);
+    let reviews_current = waiting.as_ref().is_some_and(|w| w.reviews_current);
     let (waiting_items, private_approvals) = match waiting {
         Some(w) => (w.items, w.withheld_sensitive_approvals),
         None => (world.fallback_items(), 0),
@@ -229,6 +237,9 @@ pub fn build_with(
         decisions: decisions_g,
         badge,
         complete: badge.is_some(),
+        // Not in a view: the route, which holds the job feed, sets it.
+        jobs_current: false,
+        reviews_current,
         not_in_badge,
         activity: Activity {
             sessions_working: world.sessions_working(),

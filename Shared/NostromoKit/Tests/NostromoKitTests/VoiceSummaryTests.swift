@@ -26,6 +26,7 @@ private enum VoiceBodies {
             "now": group(now), "waiting": group(waiting), "decisions": group(decisions),
             "mother": ["running": running, "queued": 0],
             "stale_hosts": [Any](),
+            "jobs_current": true, "reviews_current": true,
         ]
     }
 
@@ -218,6 +219,25 @@ final class VoiceAnswerResponseTests: XCTestCase {
     func test_a_null_or_missing_badge_cannot_tell_even_with_zero_counts() {
         XCTAssertEqual(answer(VoiceBodies.quiet(["badge": NSNull()])), .cantTell)
         XCTAssertEqual(answer(VoiceBodies.quiet(["badge": nil])), .cantTell)
+    }
+
+    func test_unless_jobs_and_reviews_are_both_current_it_cannot_tell_whatever_the_counts() {
+        // nil removes the key. A number or a string is not a yes.
+        let unknown: [(String, Any?)] = [("false", false), ("missing", nil), ("null", NSNull()),
+                                         ("a number", 1), ("a string", "true")]
+        for (now, running) in [(0, 0), (3, 2)] {
+            for flag in ["jobs_current", "reviews_current"] {
+                for (label, value) in unknown {
+                    var body = VoiceBodies.object(now: now, running: running)
+                    body[flag] = value
+                    XCTAssertEqual(answer(VoiceBodies.data(body)), .cantTell, "\(flag) \(label), now \(now)")
+                }
+            }
+        }
+    }
+
+    func test_an_older_mac_that_says_neither_cannot_tell() {
+        XCTAssertEqual(answer(VoiceBodies.quiet(["jobs_current": nil, "reviews_current": nil])), .cantTell)
     }
 
     func test_a_200_missing_what_the_answer_needs_cannot_tell() {

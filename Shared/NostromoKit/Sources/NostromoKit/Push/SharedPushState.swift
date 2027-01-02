@@ -97,11 +97,17 @@ public struct SharedPushState: @unchecked Sendable {
 
     // MARK: - Review notifications
 
-    /// The primary's last word that this phone's review notifications are off, so a spoken count of
-    /// zero reviews cannot be trusted. Absent means on.
-    public var reviewNotificationsOff: Bool {
-        get { defaults.bool(forKey: Key.reviewsOff) }
-        nonmutating set { defaults.set(newValue, forKey: Key.reviewsOff) }
+    /// The primary's last word on whether this phone's review notifications are off. When they are,
+    /// or when it never said (`nil`), a spoken count of zero reviews cannot be trusted.
+    public var reviewNotificationsOff: Bool? {
+        get { defaults.object(forKey: Key.reviewsOff) as? Bool }
+        nonmutating set {
+            if let newValue {
+                defaults.set(newValue, forKey: Key.reviewsOff)
+            } else {
+                defaults.removeObject(forKey: Key.reviewsOff)
+            }
+        }
     }
 
     /// Forget everything: this phone is no longer paired.

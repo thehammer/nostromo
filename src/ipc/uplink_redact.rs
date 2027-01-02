@@ -501,6 +501,7 @@ pub fn redact_for_uplink_metadata(
             queue,
             host,
             queue_unfetched,
+            queue_stale,
             queue_hidden,
             curation,
             ..
@@ -515,6 +516,7 @@ pub fn redact_for_uplink_metadata(
             jira_site: None,
             host,
             queue_unfetched,
+            queue_stale,
             queue_hidden: queue_hidden
                 .iter()
                 .take(MAX_LIST)

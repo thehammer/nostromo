@@ -907,6 +907,7 @@ fn a_work_satellites_unfetched_queue_marker_survives_the_uplink() {
             jira_site: None,
             host: Some("kobe".into()),
             queue_unfetched: unfetched,
+            queue_stale: false,
             queue_hidden: vec![],
             curation: None,
         });
@@ -917,6 +918,29 @@ fn a_work_satellites_unfetched_queue_marker_survives_the_uplink() {
             panic!()
         };
         assert_eq!(*queue_unfetched, unfetched);
+        assert!(nostromo::ipc::uplink_redact::is_uplink_metadata_shape(&out));
+    }
+}
+
+#[test]
+fn a_work_satellites_review_frame_keeps_that_its_queue_is_stale() {
+    // Lost here, the primary would speak an old queue from this host as current.
+    for stale in [true, false] {
+        let out = redacted(ServerMsg::PerriState {
+            tag: "perri".into(),
+            queue: vec![],
+            current: None,
+            jira_site: None,
+            host: Some("kobe".into()),
+            queue_unfetched: false,
+            queue_stale: stale,
+            queue_hidden: vec![],
+            curation: None,
+        });
+        let ServerMsg::PerriState { queue_stale, .. } = &out else {
+            panic!()
+        };
+        assert_eq!(*queue_stale, stale);
         assert!(nostromo::ipc::uplink_redact::is_uplink_metadata_shape(&out));
     }
 }
@@ -941,6 +965,7 @@ fn a_work_satellites_review_frame_keeps_the_changed_lines_number() {
         jira_site: None,
         host: Some("kobe".into()),
         queue_unfetched: false,
+        queue_stale: false,
         queue_hidden: vec![],
         curation: None,
     });

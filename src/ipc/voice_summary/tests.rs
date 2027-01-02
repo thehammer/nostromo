@@ -190,6 +190,7 @@ fn waiting(items: Vec<VoiceWaitingItem>) -> VoiceWaiting {
         badge: items.len() as u32,
         items,
         withheld_sensitive_approvals: 0,
+        reviews_current: true,
     }
 }
 
@@ -1352,6 +1353,7 @@ fn waiting_from_parity(fixture: &Value) -> (VoiceWaiting, u32) {
         VoiceWaiting {
             items,
             badge,
+            reviews_current: true,
             withheld_sensitive_approvals: facts["withheld_sensitive_approvals"].as_u64().unwrap()
                 as usize,
         },
@@ -1556,4 +1558,29 @@ fn a_work_owned_job_and_a_work_org_focus_label_are_not_spoken() {
         assert!(!text.contains(never), "{never}: {text}");
     }
     assert!(text.contains("MARK-OWN-TITLE"), "{text}");
+}
+
+// ── what the answer says it knows ─────────────────────────────────────────
+
+/// A zero that may be spoken needs the builder to say what it rests on: the
+/// review flag is the waiting list's own, and without an engine there is none.
+/// `jobs_current` is the route's to set (it knows the feed); a view holding a
+/// job frame is no evidence that the latest `mother list` succeeded.
+#[test]
+fn the_builder_takes_reviews_current_from_the_waiting_list_and_never_claims_jobs_current() {
+    let view = vec![jobs(Some("kobe"), vec![])];
+    for current in [true, false] {
+        let mut w = waiting(vec![]);
+        w.reviews_current = current;
+        let s = summarize(&view, Some(w));
+        assert_eq!(s.reviews_current, current);
+        assert!(!s.jobs_current);
+    }
+    let none = summarize(&view, None);
+    assert!(!none.reviews_current, "no engine, nothing known of reviews");
+    assert!(!none.jobs_current);
+    // Both are always on the wire, false included.
+    let json = serde_json::to_value(&none).unwrap();
+    assert_eq!(json["reviews_current"], false);
+    assert_eq!(json["jobs_current"], false);
 }

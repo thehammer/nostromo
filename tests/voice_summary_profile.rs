@@ -54,6 +54,8 @@ const ROOT_KEYS: &[&str] = &[
     "mother",
     "activity",
     "stale_hosts",
+    "jobs_current",
+    "reviews_current",
 ];
 const GROUP_KEYS: &[&str] = &["count", "items"];
 const ITEM_KEYS: &[&str] = &[
@@ -198,6 +200,9 @@ fn assert_voice_shape(body: &Value) {
     assert_eq!(body["v"], 1);
     assert_eq!(body["profile"], "voice");
     number(body, "as_of_ms", "the response");
+    for flag in ["jobs_current", "reviews_current"] {
+        assert!(body[flag].is_boolean(), "{flag} is not a bool: {body}");
+    }
     for g in ["now", "waiting", "decisions"] {
         check_group(&body[g], g, check_item);
     }
@@ -375,6 +380,7 @@ fn waiting_of(fixture: &Value) -> VoiceWaiting {
     let w = &fixture["waiting"];
     VoiceWaiting {
         badge: w["badge"].as_u64().unwrap() as u32,
+        reviews_current: true,
         withheld_sensitive_approvals: w["withheld_sensitive_approvals"].as_u64().unwrap() as usize,
         items: w["items"]
             .as_array()

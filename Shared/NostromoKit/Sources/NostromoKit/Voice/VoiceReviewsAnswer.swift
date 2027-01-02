@@ -4,7 +4,8 @@
 // waiting item only its `kind` is decoded. The primary sends at most 12 items across the three groups,
 // so the number of reviews is exact only when every waiting item was sent; a cut list never gives an
 // exact number or zero. The primary also leaves reviews out when this phone's review notifications
-// are off, which must not sound like none.
+// are off, which must not sound like none. Nor must a queue the Mac has not fetched or could not
+// refresh: unless it says its reviews are current (`reviews_current`) there is no count to speak.
 
 import Foundation
 
@@ -22,24 +23,26 @@ public enum VoiceReviewsAnswer: Equatable, Sendable, VoiceReply {
     case needsSecuring
     case tooOld
 
-    /// The primary's HTTP answer. `reviewsOff` is the primary's last word on this phone's switch.
-    public init(status: Int, body: Data, reviewsOff: Bool) {
+    /// The primary's HTTP answer. `reviewsOff` is the primary's last word on this phone's switch,
+    /// `nil` when this phone never heard it.
+    public init(status: Int, body: Data, reviewsOff: Bool?) {
         if let failure = Self.failure(status: status) {
             self = failure
             return
         }
         guard let summary = try? JSONDecoder().decode(Summary.self, from: body),
-              summary.complete, summary.badge != nil,
+              summary.complete, summary.badge != nil, summary.reviewsCurrent == true,
               summary.waiting.items.count <= summary.waiting.count else {
             self = .cantTell
             return
         }
         let seen = summary.waiting.items.filter { $0.kind == "review" }.count
         let macs = summary.staleHosts.count
-        if seen == 0 && reviewsOff {
+        if seen == 0 && reviewsOff == true {
             self = .switchedOff
         } else if summary.waiting.items.count == summary.waiting.count {
-            self = .reviews(count: seen, macsNotConnected: macs)
+            // None seen may only mean the switch is off, if the phone never heard it.
+            self = seen == 0 && reviewsOff == nil ? .cantTell : .reviews(count: seen, macsNotConnected: macs)
         } else if seen == 0 {
             self = .cutNoneSeen
         } else {
@@ -87,10 +90,12 @@ public enum VoiceReviewsAnswer: Equatable, Sendable, VoiceReply {
         let complete: Bool
         let badge: Int?
         let staleHosts: [VoiceWords.Unread]
+        let reviewsCurrent: Bool?
 
         enum CodingKeys: String, CodingKey {
             case waiting, complete, badge
             case staleHosts = "stale_hosts"
+            case reviewsCurrent = "reviews_current"
         }
     }
 }

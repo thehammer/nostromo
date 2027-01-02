@@ -1,8 +1,9 @@
 // NostromoKit — VoiceJobsAnswer.swift
 //
 // What Siri says to "how are my jobs?", from the same response as `VoiceAnswer`, and on the same
-// terms: only numbers are decoded. `complete` and `badge` cover the needs-me groups and say nothing
-// about jobs, so they are not read.
+// terms: only numbers and a flag are decoded. `complete` and `badge` cover the needs-me groups and say
+// nothing about jobs, so they are not read. Unless the Mac says its job counts are current
+// (`jobs_current`; an older Mac says nothing) there is no count to speak, and no zero.
 
 import Foundation
 
@@ -18,7 +19,8 @@ public enum VoiceJobsAnswer: Equatable, Sendable, VoiceReply {
     public init(status: Int, body: Data) {
         if let failure = Self.failure(status: status) {
             self = failure
-        } else if let summary = try? JSONDecoder().decode(Summary.self, from: body) {
+        } else if let summary = try? JSONDecoder().decode(Summary.self, from: body),
+                  summary.jobsCurrent == true {
             let mother = summary.mother
             self = .jobs(running: mother.running, queued: mother.queued, held: mother.held.count,
                          failedToday: mother.failedToday.count, macsNotConnected: summary.staleHosts.count)
@@ -77,10 +79,12 @@ public enum VoiceJobsAnswer: Equatable, Sendable, VoiceReply {
         }
         let mother: Mother
         let staleHosts: [VoiceWords.Unread]
+        let jobsCurrent: Bool?
 
         enum CodingKeys: String, CodingKey {
             case mother
             case staleHosts = "stale_hosts"
+            case jobsCurrent = "jobs_current"
         }
     }
 }

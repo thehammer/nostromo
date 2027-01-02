@@ -21,6 +21,9 @@ pub struct VoiceWaiting {
     /// Approvals the device could answer but its host withholds because the
     /// focus is sensitive: not in `items` or the badge, one per focus.
     pub withheld_sensitive_approvals: usize,
+    /// Every contributing host's review queue has been fetched and its latest
+    /// fetch worked. When false the reviews may be missing or out of date.
+    pub reviews_current: bool,
 }
 
 /// One waiting item, reduced.

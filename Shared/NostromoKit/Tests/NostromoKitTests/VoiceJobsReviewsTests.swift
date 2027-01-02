@@ -36,6 +36,7 @@ private enum SpokenBodies {
             "waiting": ["count": total ?? sentCount, "items": items] as [String: Any],
             "mother": ["running": running, "queued": queued, "held": group(held), "failed_today": group(failed)] as [String: Any],
             "stale_hosts": (0..<stale).map { _ in [String: Any]() },
+            "jobs_current": true, "reviews_current": true,
         ]
     }
 
@@ -55,6 +56,11 @@ private enum SpokenBodies {
 
     /// `waiting` with exactly these keys.
     static func waiting(_ group: Any) -> Data { quiet(["waiting": group]) }
+
+    /// Every way a `..._current` flag can fail to be a yes (nil removes the key).
+    static var notCurrent: [(String, Any?)] {
+        [("false", false), ("missing", nil), ("null", NSNull()), ("a number", 1), ("a string", "true")]
+    }
 }
 
 private func jobs(_ running: Int, _ queued: Int, held: Int = 0, failed: Int = 0, notConnected: Int = 0) -> String {
@@ -213,14 +219,14 @@ final class VoiceJobsReviewsFailureTests: XCTestCase {
         let body = SpokenBodies.quiet()
         for status in [201, 204, 400, 403, 405, 426, 429, 500, 502, 503] {
             XCTAssertEqual(VoiceJobsAnswer(status: status, body: body), .cantTell, "status \(status)")
-            for off in [false, true] {
+            for off in [false, true, nil] as [Bool?] {
                 XCTAssertEqual(VoiceReviewsAnswer(status: status, body: body, reviewsOff: off), .cantTell,
                                "status \(status)")
             }
         }
         XCTAssertEqual(VoiceJobsAnswer(status: 401, body: body), .notPaired)
         XCTAssertEqual(VoiceJobsAnswer(status: 404, body: body), .tooOld)
-        for off in [false, true] {
+        for off in [false, true, nil] as [Bool?] {
             XCTAssertEqual(VoiceReviewsAnswer(status: 401, body: body, reviewsOff: off), .notPaired)
             XCTAssertEqual(VoiceReviewsAnswer(status: 404, body: body, reviewsOff: off), .tooOld)
         }
@@ -229,7 +235,7 @@ final class VoiceJobsReviewsFailureTests: XCTestCase {
     func test_a_200_that_is_not_a_summary_cannot_tell() {
         for text in ["", "{}", "[]", "null", "<html>", #"{"error":"summary_unavailable"}"#] {
             XCTAssertEqual(VoiceJobsAnswer(status: 200, body: Data(text.utf8)), .cantTell, "body \(text)")
-            for off in [false, true] {
+            for off in [false, true, nil] as [Bool?] {
                 XCTAssertEqual(VoiceReviewsAnswer(status: 200, body: Data(text.utf8), reviewsOff: off), .cantTell,
                                "body \(text)")
             }
@@ -264,6 +270,27 @@ final class VoiceJobsResponseTests: XCTestCase {
         }
     }
 
+    func test_unless_jobs_are_current_it_cannot_tell_whatever_the_counts() {
+        for (running, held) in [(0, 0), (3, 2)] {
+            for (label, value) in SpokenBodies.notCurrent {
+                var body = SpokenBodies.object(running: running, held: held)
+                body["jobs_current"] = value
+                XCTAssertEqual(answer(SpokenBodies.data(body)), .cantTell, "\(label), running \(running)")
+            }
+        }
+    }
+
+    func test_jobs_do_not_depend_on_reviews_being_current() {
+        let expected = VoiceJobsAnswer.jobs(running: 0, queued: 0, held: 0, failedToday: 0, macsNotConnected: 0)
+        for (label, value) in SpokenBodies.notCurrent {
+            XCTAssertEqual(answer(SpokenBodies.quiet(["reviews_current": value])), expected, label)
+        }
+    }
+
+    func test_an_older_mac_that_says_neither_cannot_tell() {
+        XCTAssertEqual(answer(SpokenBodies.quiet(["jobs_current": nil, "reviews_current": nil])), .cantTell)
+    }
+
     func test_a_missing_field_the_answer_needs_cannot_tell() {
         XCTAssertEqual(answer(SpokenBodies.quiet(["mother": nil])), .cantTell)
         XCTAssertEqual(answer(SpokenBodies.quiet(["stale_hosts": nil])), .cantTell)
@@ -294,7 +321,7 @@ final class VoiceJobsResponseTests: XCTestCase {
 
 final class VoiceReviewsResponseTests: XCTestCase {
 
-    private func answer(_ body: Data, off: Bool = false) -> VoiceReviewsAnswer {
+    private func answer(_ body: Data, off: Bool? = false) -> VoiceReviewsAnswer {
         VoiceReviewsAnswer(status: 200, body: body, reviewsOff: off)
     }
 
@@ -352,11 +379,51 @@ final class VoiceReviewsResponseTests: XCTestCase {
                        .atLeast(count: 2, macsNotConnected: 0))
     }
 
+    func test_unless_reviews_are_current_it_cannot_tell_seen_or_not_and_whatever_the_switch_says() {
+        for (reviews, total) in [(0, 0), (2, 2), (2, 20)] {
+            for (label, value) in SpokenBodies.notCurrent {
+                var object = SpokenBodies.object(reviews: reviews, total: total)
+                object["reviews_current"] = value
+                for off in [false, true, nil] as [Bool?] {
+                    XCTAssertEqual(answer(SpokenBodies.data(object), off: off), .cantTell,
+                                   "\(label) reviews \(reviews)/\(total) off \(String(describing: off))")
+                }
+            }
+        }
+    }
+
+    func test_reviews_do_not_depend_on_jobs_being_current() {
+        for (label, value) in SpokenBodies.notCurrent {
+            XCTAssertEqual(answer(SpokenBodies.quiet(["jobs_current": value])),
+                           .reviews(count: 0, macsNotConnected: 0), label)
+        }
+    }
+
+    func test_an_older_mac_that_says_neither_cannot_tell() {
+        let body = SpokenBodies.quiet(["jobs_current": nil, "reviews_current": nil])
+        for off in [false, true, nil] as [Bool?] {
+            XCTAssertEqual(answer(body, off: off), .cantTell, "off \(String(describing: off))")
+        }
+    }
+
+    func test_when_the_phone_never_heard_the_switch_no_review_seen_is_not_an_all_clear() {
+        XCTAssertEqual(answer(body(reviews: 0), off: nil), .cantTell, "complete, empty")
+        XCTAssertEqual(answer(body(reviews: 0, sent: 3), off: nil), .cantTell, "complete, other items")
+        XCTAssertEqual(answer(body(reviews: 0, stale: 1), off: nil), .cantTell, "a Mac away")
+        XCTAssertEqual(answer(body(reviews: 0, sent: 12, total: 20), off: nil), .cutNoneSeen, "cut")
+    }
+
+    func test_when_the_phone_never_heard_the_switch_reviews_that_are_seen_are_answered_normally() {
+        XCTAssertEqual(answer(body(reviews: 2), off: nil), .reviews(count: 2, macsNotConnected: 0))
+        XCTAssertEqual(answer(body(reviews: 2, sent: 12, total: 20, stale: 1), off: nil),
+                       .atLeast(count: 2, macsNotConnected: 1))
+    }
+
     func test_an_incomplete_summary_or_no_badge_cannot_tell() {
         let changes: [[String: Any?]] = [["complete": false], ["badge": NSNull()], ["badge": nil],
                                          ["complete": false, "badge": NSNull()]]
         for change in changes {
-            for off in [false, true] {
+            for off in [false, true, nil] as [Bool?] {
                 XCTAssertEqual(answer(SpokenBodies.quiet(change), off: off), .cantTell, "\(change) off \(off)")
             }
         }
@@ -519,6 +586,10 @@ final class VoiceJobsReviewsClientTests: XCTestCase {
         let offResult = await VoiceSummaryClient(transport: transport())
             .askReviews(credential: try credential(), host: "primary.test", port: 4242, reviewsOff: true)
         XCTAssertEqual(offResult, .switchedOff)
+
+        let unheardResult = await VoiceSummaryClient(transport: transport())
+            .askReviews(credential: try credential(), host: "primary.test", port: 4242, reviewsOff: nil)
+        XCTAssertEqual(unheardResult, .cantTell)
     }
 
     func test_a_refused_token_is_not_paired_and_nothing_is_retried() async throws {

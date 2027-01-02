@@ -2,10 +2,11 @@
 //
 // What Siri says to "does anything need me?", from the primary's `POST /v1/voice/summary`
 // (`docs/device-voice.md`). Siri speaks to whoever is in earshot, on a locked phone, so the sentence
-// holds counts and nothing else: only the numbers are decoded from the response, so no name, host,
-// repository or title can reach it.
+// holds counts and nothing else: only numbers and flags are decoded from the response, so no name,
+// host, repository or title can reach it.
 //
-// It never says nothing needs the operator unless the Mac said it can tell (`complete`, with a badge).
+// It never says nothing needs the operator unless the Mac said it can tell (`complete`, with a badge,
+// and both `jobs_current` and `reviews_current`; an older Mac says neither, so it cannot tell).
 // A disconnected Mac (`stale_hosts`) may hold something the counts miss, so then every count is
 // qualified: it speaks only for the Macs that are connected.
 
@@ -30,7 +31,8 @@ public enum VoiceAnswer: Equatable, Sendable, VoiceReply {
             return
         }
         guard let summary = try? JSONDecoder().decode(Summary.self, from: body),
-              summary.complete, summary.badge != nil else {
+              summary.complete, summary.badge != nil,
+              summary.jobsCurrent == true, summary.reviewsCurrent == true else {
             self = .cantTell
             return
         }
@@ -77,10 +79,13 @@ public enum VoiceAnswer: Equatable, Sendable, VoiceReply {
         let complete: Bool
         let badge: Int?
         let staleHosts: [VoiceWords.Unread]
+        let jobsCurrent, reviewsCurrent: Bool?
 
         enum CodingKeys: String, CodingKey {
             case now, waiting, decisions, mother, complete, badge
             case staleHosts = "stale_hosts"
+            case jobsCurrent = "jobs_current"
+            case reviewsCurrent = "reviews_current"
         }
     }
 }

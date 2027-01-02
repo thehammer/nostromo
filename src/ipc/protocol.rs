@@ -4807,6 +4807,12 @@ pub enum ServerMsg {
         /// would otherwise push every requested review once the fetch lands).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         queue_unfetched: bool,
+        /// True when a fetch landed once but the latest one failed, so `queue`
+        /// is the last one read and may be out of date. A voice answer does not
+        /// speak it as current. Additive: absent otherwise and from an older
+        /// daemon (read as current).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        queue_stale: bool,
         /// Rows the curated queue keeps out of sight (waiting on the author,
         /// held, checks not ready), each with its `group` and `reason`.
         /// Additive: absent from an older daemon (read as none) and omitted
@@ -8592,6 +8598,7 @@ mod tests {
             jira_site: None,
             host: None,
             queue_unfetched: false,
+            queue_stale: false,
             queue_hidden: vec![],
             curation: None,
         });
@@ -8651,6 +8658,7 @@ mod tests {
             jira_site: Some("carefeed.atlassian.net".into()),
             host: None,
             queue_unfetched: false,
+            queue_stale: false,
             queue_hidden: vec![],
             curation: None,
         });
@@ -8674,6 +8682,7 @@ mod tests {
             jira_site: None,
             host: None,
             queue_unfetched: false,
+            queue_stale: false,
             queue_hidden: vec![hidden],
             curation: Some(QueueCuration {
                 revision: 3,
@@ -8706,6 +8715,7 @@ mod tests {
             jira_site: None,
             host: None,
             queue_unfetched: false,
+            queue_stale: false,
             queue_hidden: vec![hidden],
             curation: Some(QueueCuration {
                 revision: 4,
@@ -8749,6 +8759,7 @@ mod tests {
             jira_site: None,
             host: None,
             queue_unfetched: false,
+            queue_stale: false,
             queue_hidden: vec![],
             curation: None,
         })
@@ -8775,6 +8786,7 @@ mod tests {
             jira_site: Some("carefeed.atlassian.net".into()),
             host: None,
             queue_unfetched: false,
+            queue_stale: false,
             queue_hidden: vec![],
             curation: None,
         })

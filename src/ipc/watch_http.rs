@@ -1922,6 +1922,8 @@ async fn voice_summary(
         .get("day_start_ms")
         .and_then(Value::as_i64)
         .filter(|ms| *ms >= 0);
+    // Read before the view: a list that lands after it must not vouch for it.
+    let jobs_current = shared.session_mgr.lock().unwrap().own_jobs_current();
     // The view's own limit is the 5 s bound: building from it is instant.
     let view = match collect_device_view(
         hub,
@@ -1943,7 +1945,7 @@ async fn voice_summary(
         |push| push.local_host().to_string(),
     );
     let satellites = hub.registry().satellite_last_seen();
-    let summary = super::voice_summary::build_with(
+    let mut summary = super::voice_summary::build_with(
         &view,
         waiting,
         &satellites,
@@ -1952,6 +1954,7 @@ async fn voice_summary(
         now,
         repo_rule(push),
     );
+    summary.jobs_current = jobs_current;
     // Counts and duration only: never a name, a frame or a body.
     info!(
         device = %device_id,

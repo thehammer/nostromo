@@ -119,17 +119,18 @@ final class SharedPushStateTests: XCTestCase {
 
     // MARK: - Review notifications off (the voice answer for reviews)
 
-    func testReviewNotificationsAreNotOffUntilSomethingSaysSo() {
-        XCTAssertFalse(state.reviewNotificationsOff)
+    func testWhetherReviewNotificationsAreOffIsUnknownUntilSomethingSaysSo() {
+        XCTAssertNil(state.reviewNotificationsOff)
     }
 
     func testTheReviewNotificationsSwitchRoundTrips() {
         state.reviewNotificationsOff = true
-        XCTAssertTrue(state.reviewNotificationsOff)
-        XCTAssertTrue(SharedPushState(defaults: defaults).reviewNotificationsOff, "another reader sees it")
+        XCTAssertEqual(state.reviewNotificationsOff, true)
+        XCTAssertEqual(SharedPushState(defaults: defaults).reviewNotificationsOff, true, "another reader sees it")
 
         state.reviewNotificationsOff = false
-        XCTAssertFalse(SharedPushState(defaults: defaults).reviewNotificationsOff)
+        XCTAssertEqual(SharedPushState(defaults: defaults).reviewNotificationsOff, false,
+                       "on is a known answer, not unknown")
     }
 
     func testClearForgetsTheReviewNotificationsSwitch() {
@@ -138,7 +139,7 @@ final class SharedPushStateTests: XCTestCase {
 
         state.clear()
 
-        XCTAssertFalse(state.reviewNotificationsOff)
+        XCTAssertNil(state.reviewNotificationsOff)
         XCTAssertEqual(storedKeys, [], "the key itself is removed")
     }
 

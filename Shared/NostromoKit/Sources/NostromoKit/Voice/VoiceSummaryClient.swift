@@ -37,7 +37,7 @@ public struct VoiceSummaryClient: Sendable {
 
     /// "Any reviews waiting on me?"
     public func askReviews(credential: DeviceCredential?, host: String?, port: UInt16,
-                           reviewsOff: Bool) async -> VoiceReviewsAnswer {
+                           reviewsOff: Bool?) async -> VoiceReviewsAnswer {
         await post(#"{"v":1}"#, credential: credential, host: host, port: port) {
             VoiceReviewsAnswer(status: $0, body: $1, reviewsOff: reviewsOff)
         }

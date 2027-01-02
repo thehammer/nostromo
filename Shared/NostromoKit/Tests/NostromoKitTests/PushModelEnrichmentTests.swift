@@ -238,10 +238,10 @@ final class PushModelEnrichmentTests: XCTestCase {
         defer { withExtendedLifetime(model) {} }
 
         await deliverStatus(hostClasses: [:], reviews: false, via: transport)
-        XCTAssertTrue(SharedPushState(defaults: defaults).reviewNotificationsOff)
+        XCTAssertEqual(SharedPushState(defaults: defaults).reviewNotificationsOff, true)
 
         await deliverStatus(hostClasses: [:], reviews: true, via: transport)
-        XCTAssertFalse(SharedPushState(defaults: defaults).reviewNotificationsOff)
+        XCTAssertEqual(SharedPushState(defaults: defaults).reviewNotificationsOff, false)
     }
 
     func testOnlyTheReviewSwitchCounts() async {
@@ -250,7 +250,7 @@ final class PushModelEnrichmentTests: XCTestCase {
 
         await deliverStatus(hostClasses: [:], reviews: true, mother: false, via: transport)
 
-        XCTAssertFalse(SharedPushState(defaults: defaults).reviewNotificationsOff)
+        XCTAssertEqual(SharedPushState(defaults: defaults).reviewNotificationsOff, false)
     }
 
     func testASatellitesPushStatusDoesNotChangeWhetherReviewsAreOff() async {
@@ -261,7 +261,7 @@ final class PushModelEnrichmentTests: XCTestCase {
 
         await deliverStatus(hostClasses: [:], from: "kobe", reviews: true, via: transport)
 
-        XCTAssertTrue(SharedPushState(defaults: defaults).reviewNotificationsOff)
+        XCTAssertEqual(SharedPushState(defaults: defaults).reviewNotificationsOff, true)
     }
 
     func testALocalEditThePrimaryHasNotTakenDoesNotCount() async {
@@ -270,13 +270,13 @@ final class PushModelEnrichmentTests: XCTestCase {
         await connect(transport)
 
         model.update { $0.kinds.review = false }
-        XCTAssertFalse(shared.reviewNotificationsOff, "the primary has not said so yet")
+        XCTAssertNil(shared.reviewNotificationsOff, "the primary has not said so yet")
 
         await deliverStatus(hostClasses: [:], reviews: true, via: transport)
-        XCTAssertFalse(shared.reviewNotificationsOff, "the primary's word, not the pending edit")
+        XCTAssertEqual(shared.reviewNotificationsOff, false, "the primary's word, not the pending edit")
 
         await deliverStatus(hostClasses: [:], reviews: false, via: transport)
-        XCTAssertTrue(shared.reviewNotificationsOff)
+        XCTAssertEqual(shared.reviewNotificationsOff, true)
     }
 
     // MARK: - Never a token in the App Group

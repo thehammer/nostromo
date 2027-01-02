@@ -226,6 +226,12 @@ impl JobsFeed {
         Some(self.jobs_tx.borrow().clone())
     }
 
+    /// Did the latest `mother list` work, with every job in it read?
+    pub fn is_current(&self) -> bool {
+        matches!(*self.source_tx.borrow(), MotherSourceState::Fresh { .. })
+            && self.skipped_count() == 0
+    }
+
     pub fn source_rx(&self) -> watch::Receiver<MotherSourceState> {
         self.source_tx.subscribe()
     }

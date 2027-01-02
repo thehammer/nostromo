@@ -340,6 +340,7 @@ mod uplink_half {
             jira_site: None,
             host: None,
             queue_unfetched: false,
+            queue_stale: false,
             queue_hidden: vec![],
             curation: None,
         }
@@ -360,6 +361,28 @@ mod uplink_half {
             // Not a session a device may attach, though.
             assert!(!f.attach_allowed("perri"));
         }
+    }
+
+    #[test]
+    fn a_personal_hosts_review_frame_keeps_that_its_queue_is_stale() {
+        let h = H::new(on());
+        let mut f = forwarder(&h.sensitive, true);
+        f.refresh_registry(&[focus("perri", "perri", None)]);
+        let mut frame = perri_state("perri");
+        if let ServerMsg::PerriState { queue_stale, .. } = &mut frame {
+            *queue_stale = true;
+        }
+        let out = f.publish(frame);
+        assert!(
+            matches!(
+                out,
+                Some(ServerMsg::PerriState {
+                    queue_stale: true,
+                    ..
+                })
+            ),
+            "{out:?}"
+        );
     }
 
     #[test]
