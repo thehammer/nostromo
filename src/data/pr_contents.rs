@@ -83,6 +83,13 @@ impl From<StoredReport> for Report {
     }
 }
 
+impl StoredReport {
+    /// Whether it lists at least one thing left.
+    fn lists_something(&self) -> bool {
+        matches!(self, Self::Listed(ends) if !ends.is_empty())
+    }
+}
+
 /// A pull request read in full.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Read {
@@ -95,7 +102,7 @@ struct Read {
 }
 
 /// Why the last read of a pull request did not succeed.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct Failed {
     why: String,
     /// The head seen since the one held, whose files were not read.
@@ -228,10 +235,7 @@ impl PrContents {
         match (&entry.read, &entry.failed) {
             // A list that has since moved on may not be given as empty, but
             // what it did list still counts.
-            (Some(read), Some(f))
-                if f.moved_to.is_some()
-                    && !matches!(&read.left, StoredReport::Listed(ends) if !ends.is_empty()) =>
-            {
+            (Some(read), Some(f)) if f.moved_to.is_some() && !read.left.lists_something() => {
                 not_fetched(&f.why)
             }
             (Some(read), _) => LooseEndsFact::Fetched(read.left.clone().into()),
@@ -243,14 +247,11 @@ impl PrContents {
     /// Whether nothing more is ever to be read of `url`: it was read, or found
     /// unreadable for good, after it merged.
     pub fn is_final(&self, url: &str) -> bool {
-        self.lock()
-            .prs
-            .get(url)
-            .is_some_and(|e| match (&e.read, &e.failed) {
-                (_, Some(f)) => f.too_many && f.merged,
-                (Some(read), None) => read.merged,
-                (None, None) => false,
-            })
+        self.entry_is(url, |e| match (&e.read, &e.failed) {
+            (_, Some(f)) => f.too_many && f.merged,
+            (Some(read), None) => read.merged,
+            (None, None) => false,
+        })
     }
 
     pub fn tried_at(&self, url: &str) -> Option<DateTime<Utc>> {
@@ -260,20 +261,16 @@ impl PrContents {
     /// Whether the files of `head` were already read, so that only the body of
     /// `url` can have changed.
     pub fn holds_head(&self, url: &str, head: &str) -> bool {
-        self.lock()
-            .prs
-            .get(url)
-            .and_then(|e| e.read.as_ref())
-            .is_some_and(|r| r.head == head)
+        self.entry_is(url, |e| e.read.as_ref().is_some_and(|r| r.head == head))
     }
 
     /// Whether `head` of `url` is known to have too many changed files.
     pub fn has_too_many(&self, url: &str, head: &str) -> bool {
-        self.lock()
-            .prs
-            .get(url)
-            .and_then(|e| e.failed.as_ref())
-            .is_some_and(|f| f.too_many && f.moved_to.as_deref() == Some(head))
+        self.entry_is(url, |e| {
+            e.failed
+                .as_ref()
+                .is_some_and(|f| f.too_many && f.moved_to.as_deref() == Some(head))
+        })
     }
 
     /// The body was read again at the head already held.
@@ -323,7 +320,6 @@ impl PrContents {
             tried_at: now,
         });
         let held = entry.read.as_ref().map(|r| r.head.as_str());
-        let before = entry.failed.take();
         let failed = match new.head {
             Some(head) => Failed {
                 why: new.why,
@@ -334,9 +330,7 @@ impl PrContents {
             // Nothing was learnt about the head: what was known stands.
             None => Failed {
                 why: new.why,
-                moved_to: before.as_ref().and_then(|f| f.moved_to.clone()),
-                too_many: before.as_ref().is_some_and(|f| f.too_many),
-                merged: before.as_ref().is_some_and(|f| f.merged),
+                ..entry.failed.take().unwrap_or_default()
             },
         };
         entry.failed = Some(failed);
@@ -374,6 +368,11 @@ impl PrContents {
         if added {
             self.persist(&stored);
         }
+    }
+
+    /// Whether anything is held of `url` and `test` is true of it.
+    fn entry_is(&self, url: &str, test: impl FnOnce(&Entry) -> bool) -> bool {
+        self.lock().prs.get(url).is_some_and(test)
     }
 
     fn lock(&self) -> MutexGuard<'_, Stored> {

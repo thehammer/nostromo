@@ -7,23 +7,20 @@
 //! one waits unwritten behind a busy turn the next replaces its text, which then
 //! still says every waiting warning.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use chrono::{DateTime, Duration, Utc};
 use lambert_core::engine::View;
 use tracing::warn;
 
-use super::notifier::{escape, NoticePort};
+use super::notifier::{escape, NoticePort, Waiting};
 use crate::data::pr_contents::{PrContents, Telling};
 use crate::data::pr_states::{PrRef, PrStateCache, PrStatus};
-use crate::ipc::session_manager::{NoticeDelivery, LAMBERT_JOINS_KEY_PREFIX};
+use crate::ipc::session_manager::LAMBERT_JOINS_KEY_PREFIX;
 use crate::mother::origin::{NotifyLevel, OriginKind};
 use crate::mother::MotherJob;
-
-/// The most messages kept in one merged text. Older ones fall off first.
-const MAX_WAITING: usize = 20;
 
 /// How long an undelivered warning is tried again.
 fn give_up_after() -> Duration {
@@ -38,8 +35,7 @@ struct New {
 
 pub struct JoinNotices {
     port: Arc<dyn NoticePort>,
-    /// Per session tag: the messages left waiting, oldest first.
-    waiting: Mutex<HashMap<String, Vec<String>>>,
+    waiting: Waiting,
     sent: AtomicU64,
 }
 
@@ -47,7 +43,7 @@ impl JoinNotices {
     pub fn new(port: Arc<dyn NoticePort>) -> Self {
         Self {
             port,
-            waiting: Mutex::new(HashMap::new()),
+            waiting: Waiting::default(),
             sent: AtomicU64::new(0),
         }
     }
@@ -84,26 +80,12 @@ impl JoinNotices {
                 .map(|r| r.node.node_id.clone())
                 .unwrap_or_default();
             for (tag, numbers) in sessions_of(&open, jobs) {
-                match contents.telling(&warning.key, &tag) {
-                    Some(Telling::Done) => continue,
-                    Some(Telling::Failing { since }) if now - since >= give_up_after() => {
-                        warn!("a join warning could not be delivered for a day; giving up");
-                        contents.set_telling(&tag, [warning.key.as_str()], |_| Telling::Done);
-                        continue;
-                    }
-                    _ => {}
+                if is_due(contents, &warning.key, &tag, now) {
+                    new.entry(tag).or_default().push(New {
+                        key: warning.key.clone(),
+                        line: line_of(&numbers, &warning.line, &root),
+                    });
                 }
-                let numbers: Vec<String> = numbers.iter().map(|n| format!("#{n}")).collect();
-                let line = format!(
-                    "PR {}: {} Read it with lambert.joins {{ node_id: \"{}\" }}",
-                    numbers.join(", "),
-                    escape(&warning.line),
-                    escape(&root),
-                );
-                new.entry(tag).or_default().push(New {
-                    key: warning.key.clone(),
-                    line,
-                });
             }
         }
         contents.note_known(known);
@@ -121,38 +103,47 @@ impl JoinNotices {
 
     /// Whether the session took the message.
     fn deliver(&self, tag: &str, warnings: &[New], now: DateTime<Utc>) -> bool {
-        let fresh = render(warnings);
-        let mut waiting = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
-        let mut all = waiting.get(tag).cloned().unwrap_or_default();
-        all.push(fresh.clone());
-        let skip = all.len().saturating_sub(MAX_WAITING);
-        all.drain(..skip);
-        let merged = all.join("\n");
         let nth = self.sent.fetch_add(1, Ordering::SeqCst);
         let key = format!(
             "{LAMBERT_JOINS_KEY_PREFIX}{tag}#{}-{nth}",
             now.timestamp_millis()
         );
-
-        match self.port.deliver(tag, &key, &merged, &fresh) {
-            Ok(NoticeDelivery::Replaced) => {
-                waiting.insert(tag.to_owned(), all);
-            }
-            Ok(NoticeDelivery::Queued) => {
-                waiting.insert(tag.to_owned(), vec![fresh]);
-            }
-            Ok(NoticeDelivery::Woke) => {
-                waiting.remove(tag);
-            }
+        let taken = self
+            .waiting
+            .deliver(&*self.port, tag, &key, render(warnings))
+            .is_ok();
+        if !taken {
             // The error names the session, which is not for the log.
-            Err(_) => {
-                waiting.remove(tag);
-                warn!("join warnings not delivered; trying again later");
-                return false;
-            }
+            warn!("join warnings not delivered; trying again later");
         }
-        true
+        taken
     }
+}
+
+/// Whether `session` is still to be told of the warning `key`. One that has
+/// failed to be delivered for too long is given up on here.
+fn is_due(contents: &PrContents, key: &str, session: &str, now: DateTime<Utc>) -> bool {
+    match contents.telling(key, session) {
+        Some(Telling::Done) => false,
+        Some(Telling::Failing { since }) if now - since >= give_up_after() => {
+            warn!("a join warning could not be delivered for a day; giving up");
+            contents.set_telling(session, [key], |_| Telling::Done);
+            false
+        }
+        _ => true,
+    }
+}
+
+/// What a message says of one warning to a session, whose pull requests in it
+/// are `numbers`.
+fn line_of(numbers: &BTreeSet<u64>, warning: &str, root: &str) -> String {
+    let numbers: Vec<String> = numbers.iter().map(|n| format!("#{n}")).collect();
+    format!(
+        "PR {}: {} Read it with lambert.joins {{ node_id: \"{}\" }}",
+        numbers.join(", "),
+        escape(warning),
+        escape(root),
+    )
 }
 
 /// The sessions that queued the jobs of the pull requests at `urls`, each with

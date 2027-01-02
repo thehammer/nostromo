@@ -105,11 +105,7 @@ async fn read_wanted(host: &LambertHost, wanted: Vec<(String, PrRef)>) {
     }
     let Some(api) = host.api.as_ref().and_then(|factory| factory()) else {
         for (url, _) in &wanted {
-            let why = "no GitHub token".to_owned();
-            let failure = NewFailure {
-                why,
-                ..NewFailure::default()
-            };
+            let failure = head_unknown("no GitHub token");
             host.contents.fail(url, failure, host.engine.clock().now());
         }
         warn!(
@@ -160,19 +156,11 @@ async fn read_one(
     let pull = match timeout_at(deadline, api.pull(&pr.owner, &pr.repo, pr.number)).await {
         Ok(Ok(pull)) => pull,
         Ok(Err(f)) => {
-            let failure = NewFailure {
-                why: why(f.error),
-                ..NewFailure::default()
-            };
-            contents.fail(url, failure, now());
+            contents.fail(url, head_unknown(why(f.error)), now());
             return outcome_of(f.error);
         }
         Err(_) => {
-            let failure = NewFailure {
-                why: TIMED_OUT.to_owned(),
-                ..NewFailure::default()
-            };
-            contents.fail(url, failure, now());
+            contents.fail(url, head_unknown(TIMED_OUT), now());
             return Outcome::TimedOut;
         }
     };
@@ -182,21 +170,13 @@ async fn read_one(
         return Outcome::Read;
     }
 
-    let fail = |why: String, too_many: bool| {
-        let failure = NewFailure {
-            why,
-            head: Some(pull.head.clone()),
-            too_many,
-            merged: pull.merged,
-        };
-        contents.fail(url, failure, now());
+    // A head already known to have too many files is not listed again.
+    let names = if contents.has_too_many(url, &pull.head) {
+        Ok(Err(NamesError::TooMany))
+    } else {
+        timeout_at(deadline, names_of(api, pr, pull.changed_files)).await
     };
-    let too_many = || "too many changed files".to_owned();
-    if contents.has_too_many(url, &pull.head) {
-        fail(too_many(), true);
-        return Outcome::Read;
-    }
-    match timeout_at(deadline, names_of(api, pr, pull.changed_files)).await {
+    let (why, too_many, outcome) = match names {
         Ok(Ok(names)) => {
             let new = NewRead {
                 head: pull.head,
@@ -205,25 +185,33 @@ async fn read_one(
                 merged: pull.merged,
             };
             contents.store(url, new, now());
-            Outcome::Read
+            return Outcome::Read;
         }
         // A fact about the pull request, not a failure to reach GitHub.
-        Ok(Err(NamesError::TooMany)) => {
-            fail(too_many(), true);
-            Outcome::Read
-        }
-        Ok(Err(NamesError::Incomplete)) => {
-            fail("not all changed files were listed".to_owned(), false);
-            Outcome::Failed
-        }
-        Ok(Err(NamesError::Api(error))) => {
-            fail(why(error), false);
-            outcome_of(error)
-        }
-        Err(_) => {
-            fail(TIMED_OUT.to_owned(), false);
-            Outcome::TimedOut
-        }
+        Ok(Err(NamesError::TooMany)) => ("too many changed files".to_owned(), true, Outcome::Read),
+        Ok(Err(NamesError::Incomplete)) => (
+            "not all changed files were listed".to_owned(),
+            false,
+            Outcome::Failed,
+        ),
+        Ok(Err(NamesError::Api(error))) => (why(error), false, outcome_of(error)),
+        Err(_) => (TIMED_OUT.to_owned(), false, Outcome::TimedOut),
+    };
+    let failure = NewFailure {
+        why,
+        head: Some(pull.head),
+        too_many,
+        merged: pull.merged,
+    };
+    contents.fail(url, failure, now());
+    outcome
+}
+
+/// A failure that learnt nothing of the pull request's head.
+fn head_unknown(why: impl Into<String>) -> NewFailure {
+    NewFailure {
+        why: why.into(),
+        ..NewFailure::default()
     }
 }
 
