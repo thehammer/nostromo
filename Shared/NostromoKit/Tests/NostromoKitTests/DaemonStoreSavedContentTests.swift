@@ -133,7 +133,7 @@ final class DaemonStoreSavedContentTests: XCTestCase {
 
     // MARK: - The age of what is shown
 
-    func testBackgroundingAfterTheLinkDroppedSavesTheDropTimeAndAReconnectSavesTheCurrentTime() async throws {
+    func testBackgroundingAfterTheLinkDroppedSavesTheDropTimeAndAFrameAfterAReconnectSavesItsArrivalTime() async throws {
         let cacheClock = StoreClock(start)
         let storeClock = StoreClock(start)
         let (store, transport) = await makeStore(cacheClock: cacheClock, storeClock: storeClock)
@@ -146,9 +146,82 @@ final class DaemonStoreSavedContentTests: XCTestCase {
         store.scenePhaseChanged(to: .background)
         XCTAssertEqual(try savedTime(), start.addingTimeInterval(60))
 
+        storeClock.now = start.addingTimeInterval(3600)
         await setLink(true, transport)
+        await deliver(motherJobs, via: transport)
         store.scenePhaseChanged(to: .background)
         XCTAssertEqual(try savedTime(), start.addingTimeInterval(3600))
+    }
+
+    func testADropNoticedOnResumeAfterSuspensionKeepsTheTimeOfGoingToTheBackground() async throws {
+        let clock = StoreClock(start)
+        let (store, transport) = await makeStore(cacheClock: clock, storeClock: clock)
+        await setLink(true, transport)
+        await deliver(motherJobs, via: transport)
+        store.scenePhaseChanged(to: .background)
+
+        clock.now = start.addingTimeInterval(8 * 3600)   // suspended all this time
+        store.scenePhaseChanged(to: .active)
+        await setLink(false, transport)
+        XCTAssertEqual(store.lastKnownAt, start)
+
+        store.scenePhaseChanged(to: .background)
+        XCTAssertEqual(try savedTime(), start)
+    }
+
+    func testAFrameArrivingInTheBackgroundMovesTheSavedTimeToItsArrivalNotToTheResume() async throws {
+        let clock = StoreClock(start)
+        let (store, transport) = await makeStore(cacheClock: clock, storeClock: clock)
+        await setLink(true, transport)
+        await deliver(motherJobs, via: transport)
+        store.scenePhaseChanged(to: .background)
+
+        let arrival = start.addingTimeInterval(20)
+        clock.now = arrival
+        await deliver(motherJobs, via: transport)   // not yet suspended
+
+        clock.now = start.addingTimeInterval(8 * 3600)
+        store.scenePhaseChanged(to: .active)
+        await setLink(false, transport)
+        XCTAssertEqual(store.lastKnownAt, arrival)
+
+        store.scenePhaseChanged(to: .background)
+        XCTAssertEqual(try savedTime(), arrival)
+    }
+
+    func testAReconnectThatHearsNothingDoesNotMakeTheContentLookNewer() async throws {
+        let clock = StoreClock(start)
+        let (store, transport) = await makeStore(cacheClock: clock, storeClock: clock)
+        await setLink(true, transport)
+        await deliver(motherJobs, via: transport)
+        let dropped = start.addingTimeInterval(60)
+        clock.now = dropped
+        await setLink(false, transport)
+
+        clock.now = start.addingTimeInterval(3600)
+        await setLink(true, transport)   // no snapshot follows
+        clock.now = start.addingTimeInterval(4 * 3600)
+        store.scenePhaseChanged(to: .background)
+        XCTAssertEqual(try savedTime(), dropped)
+
+        store.scenePhaseChanged(to: .active)
+        await setLink(false, transport)
+        XCTAssertEqual(store.lastKnownAt, dropped)
+        store.scenePhaseChanged(to: .background)
+        XCTAssertEqual(try savedTime(), dropped)
+    }
+
+    func testARelaunchThatConnectsButHearsNothingKeepsTheSavedTime() async throws {
+        await earlierRun([motherJobs])
+
+        let later = StoreClock(start.addingTimeInterval(86_400))
+        let (relaunched, transport) = await makeStore(cacheClock: later, storeClock: later)
+        await setLink(true, transport)
+        relaunched.scenePhaseChanged(to: .background)
+        XCTAssertEqual(try savedTime(), start)
+
+        await setLink(false, transport)
+        XCTAssertEqual(relaunched.lastKnownAt, start)
     }
 
     func testARelaunchThatNeverConnectsDoesNotMakeTheContentLookNewer() async throws {

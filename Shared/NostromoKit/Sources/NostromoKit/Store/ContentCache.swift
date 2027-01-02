@@ -105,18 +105,19 @@ public final class ContentCache: @unchecked Sendable {
     // MARK: - Write
 
     /// Remembers `raw` (one frame about `host`) if its type is on the allow-list, and schedules a
-    /// write. Anything else is ignored.
-    public func record(host: String?, raw: Data) {
+    /// write. Anything else is ignored. Returns whether the frame was one the cache keeps.
+    @discardableResult
+    public func record(host: String?, raw: Data) -> Bool {
         guard let json = try? JSONSerialization.jsonObject(with: raw) as? [String: Any],
               let type = json["type"] as? String,
-              let text = String(data: raw, encoding: .utf8) else { return }
-        if Self.neverCachedTypes.contains(type) { return }
+              let text = String(data: raw, encoding: .utf8) else { return false }
+        if Self.neverCachedTypes.contains(type) { return false }
         guard Self.cachedTypes.contains(type)
                 || (host != nil && Self.hostedOnlyTypes.contains(type))
-                || (host == nil && Self.primaryOnlyTypes.contains(type)) else { return }
+                || (host == nil && Self.primaryOnlyTypes.contains(type)) else { return false }
         var stored = text
         if Self.primaryOnlyTypes.contains(type) {
-            guard let reduced = Self.reducedWaiting(json) else { return }
+            guard let reduced = Self.reducedWaiting(json) else { return false }
             stored = reduced
         }
         // A registry update replaces the list, so they share a slot.
@@ -126,14 +127,15 @@ public final class ContentCache: @unchecked Sendable {
             frames[Self.slot(frame)] = frame
             scheduleWrite()
         }
+        return true
     }
 
-    /// The link dropped at `date`: from now on a write says the content is that old.
+    /// The content was last known live at `date`: from now on a write says it is that old.
     public func linkDropped(at date: Date) {
         queue.async { [self] in droppedAt = date }
     }
 
-    /// The link is up: what is held is current again.
+    /// A live frame arrived: what is held is current again.
     public func linkRestored() {
         queue.async { [self] in droppedAt = nil }
     }

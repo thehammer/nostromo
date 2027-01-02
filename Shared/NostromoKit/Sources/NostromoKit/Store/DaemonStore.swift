@@ -133,9 +133,17 @@ public final class DaemonStore: ObservableObject {
     /// What the screen shows is last-known, not live: it came from the cache or from before a drop.
     @Published public private(set) var isStale: Bool = false
 
-    /// When what the screen shows stopped being live: the cache's save time after a relaunch, or the
-    /// moment of a drop. Cleared when a connection is made.
+    /// When what the screen shows was last known live: the cache's save time after a relaunch, the
+    /// moment of a drop, or earlier when the drop was noticed late. Cleared when a connection is made.
     @Published public private(set) var lastKnownAt: Date? = nil
+
+    /// The latest time the held content is known to have been live; `nil` while it is current. A
+    /// connection alone does not clear it (no snapshot has arrived yet): only a cacheable frame does.
+    private var contentAsOf: Date? = nil
+
+    /// In the background the app may be suspended at any moment, and a dead link is noticed only on
+    /// resume, so the content is dated as of the last thing heard.
+    private var isBackgrounded = false
 
     /// The waiting list as the cache had it at launch, for `PushModel` to start from.
     public private(set) var savedWaiting: SavedWaiting?
@@ -812,7 +820,6 @@ public final class DaemonStore: ObservableObject {
                 let wasConnected = self?.connected ?? false
                 self?.connected = isConnected
                 if isConnected {
-                    self?.cache?.linkRestored()
                     self?.isWiped = false
                     self?.isStale = false
                     self?.lastKnownAt = nil
@@ -831,7 +838,7 @@ public final class DaemonStore: ObservableObject {
                     // The daemon dropped this device's reports with the old connection.
                     if let self { for report in self.drawnReports.values { self.client.send(report) } }
                 } else {
-                    if wasConnected, let self { self.cache?.linkDropped(at: self.now()) }
+                    if wasConnected, let self, self.contentAsOf == nil { self.holdContent(asOf: self.now()) }
                     self?.listInFlight.removeAll()
                     self?.sessionListRefresher.connectionChanged(false)
                     // With a cache, the cached collections are last-known content: keep them on
@@ -840,7 +847,7 @@ public final class DaemonStore: ObservableObject {
                     // entries if the daemon is restarted.
                     if self?.cache != nil {
                         if wasConnected, self?.lastKnownAt == nil, self?.hasLastKnownContent == true {
-                            self?.lastKnownAt = self?.now()
+                            self?.lastKnownAt = self?.contentAsOf
                         }
                         // While the app remakes the link quietly the content still looks live;
                         // the quiet sink below applies this when the quiet ends unconnected.
@@ -886,7 +893,9 @@ public final class DaemonStore: ObservableObject {
                 guard self?.isWiped == false else { return }
                 // A name the primary could not have admitted is no satellite's (see `HostName`).
                 if let host = frame.host, !HostName.isValid(host) { return }
-                if let raw = frame.raw { self?.cache?.record(host: frame.host, raw: raw) }
+                if let raw = frame.raw, self?.cache?.record(host: frame.host, raw: raw) == true {
+                    self?.noteLiveContent()
+                }
                 self?.noteRefusal(frame)
                 self?.handle(frame.msg, host: frame.host)
                 self?.noteSnapshot(frame)
@@ -963,6 +972,22 @@ public final class DaemonStore: ObservableObject {
         motherJobsReceived = false   // cached, not live
         isStale = true
         lastKnownAt = snapshot.savedAt
+        contentAsOf = snapshot.savedAt
+    }
+
+    private func holdContent(asOf date: Date) {
+        contentAsOf = date
+        cache?.linkDropped(at: date)
+    }
+
+    private func noteLiveContent() {
+        guard connected else { return }
+        if isBackgrounded {
+            holdContent(asOf: now())
+        } else {
+            contentAsOf = nil
+            cache?.linkRestored()
+        }
     }
 
     /// The primary's own full-replacement frames (`mother_jobs`, `perri_state`) clear a gap's mark once
@@ -1134,6 +1159,7 @@ public final class DaemonStore: ObservableObject {
         motherJobsReceived = false
         isStale = false
         lastKnownAt = nil
+        contentAsOf = nil
         // No read state survives an unpair. (There is no per-satellite "forget" on the phone: a
         // satellite's marks go by the per-list prune, the 200-entry bound and this wipe.)
         sessionActivity.wipe()
@@ -1982,7 +2008,9 @@ extension DaemonStore {
     /// coming back to `.active` settles what never went out.
     public func scenePhaseChanged(to phase: ScenePhase) {
         actSession.scenePhaseChanged(to: phase)
+        isBackgrounded = (phase == .background)
         if phase == .background {
+            if connected, contentAsOf == nil { holdContent(asOf: now()) }
             actDrafts?.flush()
             // The process may end before the cache's write delay does.
             cache?.flush()
