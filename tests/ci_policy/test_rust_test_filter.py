@@ -619,6 +619,7 @@ READS_ONLY_OTHER_PATHS = {
     "tests/huey_fetch.rs": "lists src/huey/sources",
     "tests/huey_run.rs": "lists temp state dirs",
     "tests/lambert_link_sources.rs": "copies tests/fixtures/lambert/mother_root to a temp dir",
+    "tests/lambert_pr_contents.rs": 'lists a temp contents dir; its "src/..." strings are file names in fake pull requests',
     "tests/linux_startup.rs": "lists a temp log dir; reads dist/systemd/nostromd.service by name",
     "tests/mcp_create_focus_item.rs": "lists temp fake-mother plan dirs; reads the model catalogue fixture by name",
     "tests/mcp_tracker.rs": "lists temp board dirs; includes fixture text",
