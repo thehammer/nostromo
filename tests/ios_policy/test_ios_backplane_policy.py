@@ -20,7 +20,8 @@ answering or mutating call and no `.send(`: the phone answers nothing for anothe
 W11 fix round 1 adds five more source checks (each with a "bites" test):
   - the client's `allowedTypes` equals the daemon's `NETWORK_ALLOWED` (`src/ipc/peer.rs`), and its
     separate `pairedDeviceTypes` is exactly the five push verbs (W13's `register_push`,
-    `set_push_prefs`, `push_sent_log`, `push_waiting` and W16's `push_detail`), none of them in `NETWORK_ALLOWED`, and
+    `set_push_prefs`, `push_sent_log`, `push_waiting` and W16's `push_detail`) plus `described_interface_drawn`,
+    `client_diagnostics_report` and `changes_watch`, none of them in `NETWORK_ALLOWED`, and
     `operator_presence` in neither list;
   - `Info.plist` allows local networking for App Transport Security and never arbitrary loads;
   - the pairing start screen reaches the legacy local-network transport;
@@ -139,7 +140,9 @@ PUSH_VERBS = {"register_push", "set_push_prefs", "push_sent_log", "push_waiting"
 DRAWN_VERB = "described_interface_drawn"
 # A paired device's numbers-only performance snapshot (client diagnostics): not a network verb either.
 DIAG_VERB = "client_diagnostics_report"
-PAIRED_VERBS = PUSH_VERBS | {DRAWN_VERB, DIAG_VERB}
+# A paired iPhone or iPad saying it is looking at Changes: starts a check, acts on no PR, not a network verb.
+CHANGES_VERB = "changes_watch"
+PAIRED_VERBS = PUSH_VERBS | {DRAWN_VERB, DIAG_VERB, CHANGES_VERB}
 SWIFT_PAIRED_RE = re.compile(r"static let pairedDeviceTypes: Set<String> = \[(.*?)\]", re.S)
 
 
@@ -152,7 +155,7 @@ def swift_paired_device_types(source):
 
 
 def paired_device_violations(rust_source, swift_source):
-    """`pairedDeviceTypes` is exactly the five push verbs plus `described_interface_drawn` and `client_diagnostics_report`, outside NETWORK_ALLOWED and `allowedTypes`;
+    """`pairedDeviceTypes` is exactly the five push verbs plus `described_interface_drawn`, `client_diagnostics_report` and `changes_watch`, outside NETWORK_ALLOWED and `allowedTypes`;
     `operator_presence` (the Mac app's verb) is on neither list."""
     paired = swift_paired_device_types(swift_source)
     allowed = swift_allowed_types(swift_source)
@@ -356,7 +359,7 @@ class OutboundAllowListTests(unittest.TestCase):
     def test_the_phone_allow_list_equals_the_daemons_network_allowed(self):
         self.assertEqual(allow_list_violations(_read(PEER_RS), _read(WS_CLIENT)), [])
 
-    def test_the_paired_device_set_is_exactly_the_push_verbs_and_the_drawn_report(self):
+    def test_the_paired_device_set_is_exactly_the_push_verbs_and_the_three_device_reports(self):
         self.assertEqual(paired_device_violations(_read(PEER_RS), _read(WS_CLIENT)), [])
         self.assertEqual(swift_paired_device_types(_read(WS_CLIENT)), PAIRED_VERBS)
 
@@ -367,14 +370,14 @@ class OutboundAllowListTests(unittest.TestCase):
             return ('static let allowedTypes: Set<String> = [%s]\n'
                     'static let pairedDeviceTypes: Set<String> = [%s]' % (allowed, paired))
         four = ('"register_push", "set_push_prefs", "push_sent_log", "push_waiting", "push_detail", '
-                '"described_interface_drawn", "client_diagnostics_report"')
+                '"described_interface_drawn", "client_diagnostics_report", "changes_watch"')
         self.assertEqual(paired_device_violations(rust, swift(four)), [])
         # the drawn report is required, not optional
         self.assertEqual(len(paired_device_violations(rust, swift(
             '"register_push", "set_push_prefs", "push_sent_log", "push_waiting", "push_detail", '
-            '"client_diagnostics_report"'))), 1)
+            '"client_diagnostics_report", "changes_watch"'))), 1)
         self.assertEqual(len(paired_device_violations(rust, swift(four + ', "mother_action"'))), 1)
-        self.assertEqual(len(paired_device_violations(rust, swift('"register_push", "set_push_prefs", "push_waiting", "push_detail", "described_interface_drawn", "client_diagnostics_report"'))), 1)
+        self.assertEqual(len(paired_device_violations(rust, swift('"register_push", "set_push_prefs", "push_waiting", "push_detail", "described_interface_drawn", "client_diagnostics_report", "changes_watch"'))), 1)
         self.assertEqual(len(paired_device_violations(rust, swift(four + ', "operator_presence"'))), 2)
         self.assertEqual(len(paired_device_violations(rust, swift(four, '"hello", "push_waiting"'))), 1)
         self.assertEqual(len(paired_device_violations(

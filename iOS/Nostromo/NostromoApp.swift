@@ -126,7 +126,7 @@ struct PushGate<Content: View>: View {
     }
 }
 
-/// Root content view — TabView with Sessions, Jobs, Reviews, and Tasks tabs.
+/// Root content view — TabView with Sessions, Jobs, Changes, Reviews, and Tasks tabs.
 struct ContentView: View {
     @EnvironmentObject var store: DaemonStore
     @EnvironmentObject var session: AppSession
@@ -136,7 +136,7 @@ struct ContentView: View {
     /// Decisions the operator closed on this phone: closing hides the card here and sends nothing.
     @State private var locallyClosedDecisions: Set<String> = []
 
-    enum Tab: Hashable { case sessions, queue, perri, teri }
+    enum Tab: Hashable { case sessions, queue, changes, perri, teri }
     @State private var selection: Tab = .sessions
     /// The Sessions tab's stack: an approval route pushes the session's chat onto it (`apply`).
     @State private var sessionsPath = NavigationPath()
@@ -330,6 +330,12 @@ struct ContentView: View {
         apply(TabRoute.sendScreenChat(host: host, tag: tag), label: label)
     }
 
+    /// A Changes row's owner: that session's chat, on its own Mac, pushed onto the Sessions stack.
+    private func openChangesOwner(_ target: ChangesOwnerTarget) {
+        selection = .sessions
+        sessionsPath = NavigationPath([FocusScreenSelection(host: target.host, tag: target.tag, label: target.name)])
+    }
+
     /// The only writer of `selection` from a route, and of either tab path. A session's chat goes only onto the
     /// Sessions stack; Queue and Perri are shown at their root, Perri scrolled to a decision when one is asked for.
     private func apply(_ route: TabRoute, label: String? = nil) {
@@ -396,6 +402,11 @@ struct ContentView: View {
                 }
                 .badge(queueBadge)
 
+            // No badge: an open PR is not something waiting on the operator's phone.
+            ChangesTab(openOwner: openChangesOwner)
+                .tag(Tab.changes)
+                .tabItem { Label("Changes", systemImage: "arrow.triangle.pull") }
+
             PerriTab()
                 .tag(Tab.perri)
                 .tabItem {
@@ -409,6 +420,8 @@ struct ContentView: View {
                 .tag(Tab.teri)
                 .tabItem { Label("Tasks", systemImage: "checklist") }
         }
+        // The Macs check GitHub while the Changes tab is on screen. A chat opened from it is on Sessions.
+        .onChange(of: selection, initial: true) { _, tab in store.changesTabShown(tab == .changes) }
         // Decision modals present above the root TabView (ios-curated-view-
         // parity W3, D1) — never from a region/focus view — so a decision
         // arriving while the operator is on, say, the Tasks tab leaves them
@@ -632,6 +645,19 @@ private struct QueueTab: View {
         NavigationStack(path: $path) {
             MotherQueueView()
                 .navigationTitle("Jobs")
+        }
+    }
+}
+
+// MARK: - ChangesTab
+
+private struct ChangesTab: View {
+    let openOwner: (ChangesOwnerTarget) -> Void
+
+    var body: some View {
+        NavigationStack {
+            ChangesView(openOwner: openOwner)
+                .navigationTitle("Changes")
         }
     }
 }

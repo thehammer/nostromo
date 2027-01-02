@@ -36,6 +36,7 @@
 		AA0000010000000000000014 /* MotherQueueView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000010000000000000015 /* MotherQueueView.swift */; };
 		AA0000010000000000000016 /* MotherJobDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000010000000000000017 /* MotherJobDetailView.swift */; };
 		AA0000010000000000000018 /* TeriView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000010000000000000019 /* TeriView.swift */; };
+		AA0000010000000000C40001 /* ChangesView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000010000000000C40002 /* ChangesView.swift */; };
 		AA0000010000000000000020 /* PerriView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000010000000000000021 /* PerriView.swift */; };
 		AA0000010000000000000022 /* FredView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000010000000000000023 /* FredView.swift */; };
 		AA0000010000000000000024 /* DaemonDiscoveryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000010000000000000025 /* DaemonDiscoveryView.swift */; };
@@ -246,6 +247,7 @@
 		AA0000010000000000000015 /* MotherQueueView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MotherQueueView.swift; sourceTree = "<group>"; };
 		AA0000010000000000000017 /* MotherJobDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MotherJobDetailView.swift; sourceTree = "<group>"; };
 		AA0000010000000000000019 /* TeriView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TeriView.swift; sourceTree = "<group>"; };
+		AA0000010000000000C40002 /* ChangesView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChangesView.swift; sourceTree = "<group>"; };
 		AA0000010000000000000021 /* PerriView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PerriView.swift; sourceTree = "<group>"; };
 		AA0000010000000000000023 /* FredView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FredView.swift; sourceTree = "<group>"; };
 		AA0000010000000000000025 /* DaemonDiscoveryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DaemonDiscoveryView.swift; sourceTree = "<group>"; };
@@ -521,6 +523,7 @@
 				AA0000010000000000000015 /* MotherQueueView.swift */,
 				AA0000010000000000000017 /* MotherJobDetailView.swift */,
 				AA0000010000000000000019 /* TeriView.swift */,
+				AA0000010000000000C40002 /* ChangesView.swift */,
 				AA0000010000000000000021 /* PerriView.swift */,
 				AA0000010000000000000023 /* FredView.swift */,
 				AA0000010000000000000025 /* DaemonDiscoveryView.swift */,
@@ -1023,6 +1026,7 @@
 				AA0000010000000000000014 /* MotherQueueView.swift in Sources */,
 				AA0000010000000000000016 /* MotherJobDetailView.swift in Sources */,
 				AA0000010000000000000018 /* TeriView.swift in Sources */,
+				AA0000010000000000C40001 /* ChangesView.swift in Sources */,
 				AA0000010000000000000020 /* PerriView.swift in Sources */,
 				AA0000010000000000000022 /* FredView.swift in Sources */,
 				AA0000010000000000000024 /* DaemonDiscoveryView.swift in Sources */,
