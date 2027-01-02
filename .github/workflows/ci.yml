@@ -1159,7 +1159,7 @@ jobs:
     name: ${{ github.event_name == 'workflow_dispatch' && 'iOS simulator build (dispatch)' || 'iOS simulator build' }}
     # Linux when the classifier skipped the Swift steps: see "Runner choice" above.
     runs-on: ${{ needs.changes.outputs.ios == 'true' && needs.rust-fmt.result != 'failure' && (needs.changes.outputs.sh_rest == 'true' && 'nostromo-macos-vm' || 'macos-26') || 'ubuntu-24.04' }}
-    timeout-minutes: 40
+    timeout-minutes: 60
     concurrency:
       group: ios-simulator-build-${{ github.event_name }}-${{ github.ref }}
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}

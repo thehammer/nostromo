@@ -1118,7 +1118,7 @@ same ACK trick) and `tests/linux_startup.rs` (Linux-only).
 **The `bundle` and `archive` gates.** `Distributed app bundle` (52.6 minutes: a 34-minute link-time-optimised Rust
 release build of five binaries and a 10-minute Release app build) and the TestFlight archive step (archiving the
 committed project is 6.2 of the iOS job's 18 minutes; the step then archives again without the watch app, and the
-job's limit is 40 minutes) check packaging. Most source changes cannot break packaging, so each has its own gate. Both run by
+job's limit is 60 minutes) check packaging. Most source changes cannot break packaging, so each has its own gate. Both run by
 default: a gate is `false` only when every changed path is on its explicit skippable list and is not a trigger.
 
 | Changed paths | `bundle` | `archive` |
