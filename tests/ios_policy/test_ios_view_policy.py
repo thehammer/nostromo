@@ -2220,18 +2220,63 @@ class NoAnsweredStateInDecisionViewsTests(unittest.TestCase):
         self.assertEqual(check_no_answered_state_in_decision_views([("DecisionSheetView.swift", source)]), [])
 
 
-class RootTabBarNamesTests(unittest.TestCase):
-    """The app's bottom bar: Sessions, Jobs, Reviews, Tasks, in that order, and no Fred tab."""
+def _tab_statements(code):
+    """The top-level statements of the `TabView { ... }` body: one per tab, each with its modifiers."""
+    m = re.search(r"\bTabView\b[^{\n]*\{", code)
+    if not m:
+        return []
+    body = code[m.end():_balanced_span(code, m.end() - 1) - 1]
+    statements, depth, start = [], 0, 0
+    for i, ch in enumerate(body):
+        if ch in "({[":
+            depth += 1
+        elif ch in ")}]":
+            depth -= 1
+        elif ch == "\n" and depth == 0 and not body[i:].lstrip().startswith("."):
+            statements.append(body[start:i])
+            start = i
+    statements.append(body[start:])
+    return [s.strip() for s in statements if s.strip()]
 
-    def test_the_tabs_are_sessions_jobs_reviews_tasks_and_there_is_no_fred_tab(self):
+
+def check_changes_tab_has_no_badge(code):
+    """The Changes tab carries no badge: an open PR is not something waiting on the operator's phone."""
+    tabs = [s for s in _tab_statements(code) if re.search(r'\bLabel\(\s*"Changes"', s)]
+    if len(tabs) != 1:
+        return ["expected one tab labelled Changes, found %d" % len(tabs)]
+    return ["the Changes tab has a .badge("] if re.search(r"\.badge\s*\(", tabs[0]) else []
+
+
+class RootTabBarNamesTests(unittest.TestCase):
+    """The app's bottom bar: Sessions, Jobs, Changes, Reviews, Tasks, in that order, and no Fred tab."""
+
+    def _app(self):
         path = next(p for p in _ios_swift_files() if os.path.basename(p) == "NostromoApp.swift")
-        code = _strip_line_comments(_read(path))
+        return _strip_line_comments(_read(path))
+
+    def test_the_tabs_are_sessions_jobs_changes_reviews_tasks_and_there_is_no_fred_tab(self):
+        code = self._app()
         names = []
         for m in re.finditer(r"\.tabItem\s*\{", code):
             body = code[m.end() - 1:_balanced_span(code, m.end() - 1)]
             names += re.findall(r'\bLabel\(\s*"([^"]*)"', body)
-        self.assertEqual(names, ["Sessions", "Jobs", "Reviews", "Tasks"])
+        self.assertEqual(names, ["Sessions", "Jobs", "Changes", "Reviews", "Tasks"])
         self.assertNotRegex(code, r"\bFredTab\b|\bTab\.fred\b|\.tag\(\s*Tab\.fred\s*\)")
+
+    def test_the_changes_tab_has_no_badge(self):
+        self.assertEqual(check_changes_tab_has_no_badge(self._app()), [])
+
+    def test_the_badge_check_bites_on_the_changes_tab_only(self):
+        def app(before="", after=""):
+            return ('TabView(selection: $selection) {\n'
+                    '    JobsTab()\n        .tabItem { Label("Jobs", systemImage: "a") }\n        .badge(2)\n\n'
+                    '    ChangesTab()\n        .tag(Tab.changes)\n' + before +
+                    '        .tabItem {\n            Label("Changes", systemImage: "b")\n        }\n' + after +
+                    '\n    PerriTab()\n        .tabItem { Label("Reviews", systemImage: "c") }\n        .badge(3)\n}\n')
+        self.assertEqual(check_changes_tab_has_no_badge(app()), [])
+        self.assertEqual(len(check_changes_tab_has_no_badge(app(before="        .badge(n)\n"))), 1)
+        self.assertEqual(len(check_changes_tab_has_no_badge(app(after="        .badge(n)\n"))), 1)
+        self.assertEqual(len(check_changes_tab_has_no_badge("TabView {\n}")), 1)
 
 
 class DecisionSheetConstructedOnlyFromAppRootTests(unittest.TestCase):

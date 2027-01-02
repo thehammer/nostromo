@@ -243,10 +243,20 @@ extension AuthoredPrsPresentation {
                                      confirmation: nil)
     }
 
+    /// "In merge queue (2)" for an open PR GitHub says is queued, whatever its group; nil otherwise.
+    public static func queueWords(_ pr: AuthoredPr) -> String? {
+        guard pr.lifecycle == .open, let queue = pr.queue else { return nil }
+        return queueTitle(queue.position)
+    }
+
+    private static func queueTitle(_ position: Int?) -> String {
+        position.map { "In merge queue (\($0))" } ?? "In merge queue"
+    }
+
     /// "In merge queue" (and the position, when GitHub said): the same width as every other state of the button.
     private static func queuedButton(_ pr: AuthoredPr) -> AuthoredPrMergeButton {
         let position = pr.queue?.position
-        let title = position.map { "In merge queue (\($0))" } ?? "In merge queue"
+        let title = queueTitle(position)
         let spoken = position.map { "In merge queue, position \($0)" } ?? "In merge queue"
         return AuthoredPrMergeButton(
             state: .queued, title: title, reason: nil,

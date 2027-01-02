@@ -836,7 +836,23 @@ ignores the new fields.
 personal Macs and from the primary. There is no separate switch.** Turning the list off (`authored_prs = false`),
 protecting a repository (`phi_repos`) or excluding its owner keeps it off the phone. Nothing here can merge, tell,
 mark handled or otherwise change a PR. Code: `src/ipc/changes_device.rs`, the only place a phone's row is built.
-The phone's tab is the next job; no shipped app shows the list yet.
+
+### The Changes tab
+
+The third tab on iPhone and iPad (Sessions, Jobs, Changes, Reviews, Tasks), with no badge and no buttons. Code:
+`Shared/NostromoKit/Sources/NostromoKit/Changes/`, which reuses the Mac overview's groups, words, badges and merge
+reasons, and `iOS/Nostromo/Views/ChangesView.swift`.
+
+- **One row per PR** across Macs, by repository (any case) and number. A connected Mac's row wins over an away
+  one's, then the newest check, then the Mac's name. Another Mac adds only Perri's verdict on the same head, and an
+  owner when the winning row has none.
+- A PR that only away Macs list is marked **Last known**. It is dropped once a connected Mac's newer, complete list
+  names another PR in that repository and not this one.
+- A row opens the PR on GitHub. Its owner opens that session's chat on its own Mac.
+- Below the checked time: one line per Mac for what is not shown (`PRs on <Mac> stay there`, `<n> more on <Mac>`).
+- **No open PRs** is said only when every connected Mac that takes part has checked and none withheld any.
+- It sends `changes_watch` while the tab is on screen and the app is active, and nothing otherwise. The list is
+  held in memory only.
 
 ### The frame
 
