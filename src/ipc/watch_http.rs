@@ -1821,7 +1821,7 @@ pub(super) async fn collect_device_view(
     registry.touch(device_id);
 
     let (client_side, server_side) = tokio::io::duplex(buffer);
-    let handler = tokio::spawn(handle_client(
+    let session = handle_client(
         server_side,
         PeerOrigin::Ws {
             device_id: device_id.to_string(),
@@ -1843,7 +1843,20 @@ pub(super) async fn collect_device_view(
         Arc::clone(&shared.terminals),
         Arc::clone(&shared.hub_slot),
         Arc::clone(&shared.seq),
-    ));
+    );
+    // The session takes the session manager's lock synchronously, so it gets a
+    // thread of its own: on a runtime worker a held lock can stall the timer
+    // that enforces `limit`. Dropping `_cancel` ends it at its next await.
+    let (_cancel, cancelled) = tokio::sync::oneshot::channel::<()>();
+    let runtime = tokio::runtime::Handle::current();
+    let handler = tokio::task::spawn_blocking(move || {
+        runtime.block_on(async {
+            tokio::select! {
+                _ = session => {}
+                _ = cancelled => {}
+            }
+        })
+    });
     let (mut rd, mut wr) = tokio::io::split(client_side);
 
     // What the phone sends at start: `Hello`, then `Subscribe` to everything.
@@ -1882,9 +1895,8 @@ pub(super) async fn collect_device_view(
     .await;
     drop(wr);
     let Ok(all) = collected else {
-        // Never wait on a handler that may be blocked writing: end it.
-        handler.abort();
-        let _ = handler.await;
+        // Never wait on the handler: it may be blocked on that lock. Returning
+        // drops `_cancel`, which ends it.
         warn!(device = %device_id, "a device view did not complete");
         return Err(Reply::error(503, unavailable));
     };
